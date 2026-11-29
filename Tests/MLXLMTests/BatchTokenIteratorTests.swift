@@ -174,6 +174,60 @@ struct BatchTokenIteratorTests {
         }
     }
 
+    @Test(
+        "A decode step whose tokens fail to evaluate throws, and the iterator decodes new rows",
+        arguments: [DeviceType.cpu, .gpu])
+    func failedDecodeEvaluation(device: DeviceType) throws {
+        try Device.withDefaultDevice(Device(device)) {
+            let model = tinyLlama()
+            let sampler = FailingDrawSampler()
+            var iterator = BatchTokenIterator(model: model, sampler: sampler, maxTokens: 8)
+            let failing = iterator.insert(prompts: [[1, 2, 3], [4, 5]])
+            while !iterator.pendingIDs.isEmpty { _ = try iterator.next() }
+
+            sampler.failsNextDraw = true
+            let error = #expect(throws: MLXError.self) { _ = try iterator.next() }
+            if case .caught(let message) = error {
+                #expect(message.contains("[metal::malloc] Attempting to allocate"))
+            }
+            // The failed step's work is not left behind for the wait to evaluate again.
+            iterator.synchronizeGeneration()
+
+            // A failed decode step invalidates the batch. Once its rows are removed, a new
+            // row decodes as it does alone.
+            iterator.remove(failing)
+            let row = iterator.insert(prompts: [[6, 7]])
+            let alone = try generateAlone(
+                model, prompt: [6, 7], sampler: ArgMaxSampler(), maxTokens: 8)
+            #expect(try collect(&iterator, uids: row) == [alone])
+        }
+    }
+
+    @Test(
+        "A joining row whose first token fails to evaluate fails alone",
+        arguments: [DeviceType.cpu, .gpu])
+    func failedJoinEvaluation(device: DeviceType) throws {
+        try Device.withDefaultDevice(Device(device)) {
+            let model = tinyLlama()
+            let alone = try generateAlone(
+                model, prompt: [1, 2, 3], sampler: ArgMaxSampler(), maxTokens: 6)
+            var iterator = BatchTokenIterator(model: model, maxTokens: 6)
+            let running = iterator.insert(prompts: [[1, 2, 3]])
+            var events = try #require(try iterator.next())
+            let joining = iterator.insert(
+                prompts: [[4, 5]], samplers: [FailingDrawSampler(failsNextDraw: true)])
+            while let step = try iterator.next() { events += step }
+
+            let failure = try #require(failures(events).first)
+            #expect(failures(events).count == 1)
+            #expect(failure.id == joining[0])
+            #expect("\(failure.error)".contains("[metal::malloc] Attempting to allocate"))
+            // The running row decodes on as it does alone.
+            #expect(tokenIDs(events).allSatisfy { $0 == running[0] })
+            #expect(tokens(events) == alone)
+        }
+    }
+
     @Test("A first row whose supplied cache lacks the model's layers fails before its prefill")
     func firstRowLayerCount() throws {
         try Device.withDefaultDevice(.cpu) {
@@ -2399,6 +2453,24 @@ private struct RecordingProcessor: LogitProcessor {
     mutating func didSample(token: MLXArray) {}
     mutating func didEmit(token: Int) { log.entries.append("emit \(name) \(token)") }
     mutating func finalizeGeneration() { log.entries.append("finalize \(name)") }
+}
+
+/// Draws the largest logit. When asked, its next draw also depends on an array larger than a
+/// Metal buffer can hold: building it allocates nothing, and evaluating the draw fails in MLX.
+private final class FailingDrawSampler: LogitSampler {
+    var failsNextDraw: Bool
+
+    init(failsNextDraw: Bool = false) {
+        self.failsNextDraw = failsNextDraw
+    }
+
+    func sample(logits: MLXArray) -> MLXArray {
+        let tokens = argMax(logits, axis: -1)
+        guard failsNextDraw else { return tokens }
+        failsNextDraw = false
+        let oversized = MLXArray.zeros([1 << 20, 1 << 20, 1 << 10], dtype: .uint8)
+        return tokens + oversized.sum().asType(tokens.dtype)
+    }
 }
 
 private final class AdmissionCountingSampler: LogitSampler {

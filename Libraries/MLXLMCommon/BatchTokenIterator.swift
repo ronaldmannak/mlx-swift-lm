@@ -509,7 +509,10 @@ public struct BatchTokenIterator {
     ///   decoding or queued
     /// - Throws: ``StateError/invalidatedByModelState`` when the model returns state while
     ///   decoding several rows. An error from a batched forward invalidates the batch because
-    ///   its cache writes cannot be undone; remove all rows before resuming.
+    ///   its cache writes cannot be undone; remove all rows before resuming. This includes an
+    ///   `MLXError` from submitting the decoding rows' next tokens for evaluation. A queued
+    ///   row whose prefill chunk or first token fails to submit ends with a `.failed` event
+    ///   instead, and the decoding rows go on.
     ///   `CancellationError` when a prefill stops because the current task was cancelled:
     ///   admission stops before any sampling or decoding, and the queued rows that have not
     ///   failed stay queued. `.failed` events from a throwing call are returned by the next one.
@@ -642,12 +645,12 @@ public struct BatchTokenIterator {
             }
             if resume.next < resume.chunks.count {
                 let range = resume.chunks[resume.next]
-                autoreleasepool {
+                try autoreleasepool {
                     model.prefillChunk(resume.prompt, range: range, cache: resume.cache)
                     // Submit this chunk, even for a model that leaves its cache writes lazy,
                     // then wait for the previous one: the CPU builds the next chunk's graph
                     // while the GPU evaluates this one, with at most two chunks in flight.
-                    let marker = submit(resume.cache.flatMap { $0.innerState() })
+                    let marker = try submit(resume.cache.flatMap { $0.innerState() })
                     if let previous = resume.submitted { eval(previous) }
                     resume.submitted = marker
                     // As PrefillParameters.forEachChunk does after each chunk.
@@ -676,8 +679,13 @@ public struct BatchTokenIterator {
         }
     }
 
+    /// Starts evaluating `outputs` and returns a marker that covers them and all work
+    /// submitted before.
+    ///
+    /// - Throws: `MLXError` when MLX cannot submit the evaluation, such as when an
+    ///   allocation fails. The submitted work then stays as it was.
     @discardableResult
-    private mutating func submit(_ outputs: [MLXArray]) -> MLXArray {
+    private mutating func submit(_ outputs: [MLXArray]) throws -> MLXArray {
         // Give the marker the current stream and its own tiny backing buffer. Include
         // the previous marker so this one still covers work submitted on other streams.
         let placeholder = MLXArray(Int32(0)).expandedDimensions(axis: 0)
@@ -686,7 +694,11 @@ public struct BatchTokenIterator {
         let marker =
             dependencies.isEmpty
             ? placeholder : depends(input: placeholder, dependencies: dependencies)
-        asyncEval(outputs + [marker])
+        // A graph that fails to evaluate stays unevaluated. Keeping a marker that depends on
+        // it would fail again in every later submission and in `synchronizeGeneration()`.
+        try withError {
+            asyncEval(outputs + [marker])
+        }
         submittedWork = marker
         return marker
     }
@@ -776,7 +788,8 @@ public struct BatchTokenIterator {
     }
 
     /// Merges prefilled rows into the batch and samples their first tokens. Returns a
-    /// `.failed` event for each when they cannot merge, leaving the batch unchanged.
+    /// `.failed` event for each when they cannot merge or their first tokens cannot be
+    /// submitted, leaving the batch unchanged.
     private mutating func join(_ admitted: [Prefilled], state admittedState: LMOutput.State?)
         -> [BatchEvent]
     {
@@ -823,7 +836,13 @@ public struct BatchTokenIterator {
         batch.rows = admitted.map(\.row)
         batch.cache = merged
         batch.submittedWork = submittedWork
-        let sampled = batch.sampleNext(concatenated(admitted.map(\.logits)))
+        let sampled: MLXArray
+        do {
+            sampled = try batch.sampleNext(concatenated(admitted.map(\.logits)))
+        } catch {
+            for row in admitted { end(row.row) }
+            return admitted.map { .failed(id: $0.row.id, error: error) }
+        }
         submittedWork = batch.submittedWork
 
         state = joinedState
@@ -981,12 +1000,14 @@ public struct BatchTokenIterator {
             throw StateError.invalidatedByModelState
         }
         state = output.state
-        nextTokens = sampleNext(output.logits[0..., -1, 0...])
+        nextTokens = try sampleNext(output.logits[0..., -1, 0...])
         return current.asArray(Int32.self).map { Int($0) }
     }
 
     /// Every row's next token from its `[B, V]` logits, through the rows' processors.
-    private mutating func sampleNext(_ logits: MLXArray) -> MLXArray {
+    ///
+    /// - Throws: `MLXError` when the tokens cannot be submitted for evaluation.
+    private mutating func sampleNext(_ logits: MLXArray) throws -> MLXArray {
         // Preserve the raw graph even when a processor or sampler replaces its input.
         let rawLogits = cacheEvaluationPolicy == .attentionDependencies ? logits[.ellipsis] : nil
         var logits = logits
@@ -1010,7 +1031,7 @@ public struct BatchTokenIterator {
         if let state, let stateModel {
             evaluationState.append(contentsOf: stateModel.generationStateArrays(state))
         }
-        submit(evaluationState)
+        try submit(evaluationState)
         return sampled
     }
 
