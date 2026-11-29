@@ -1155,6 +1155,9 @@ public struct TokenIterator: TokenIteratorProtocol {
 
     /// The MLX error from submitting a decode step for evaluation. ``next()`` returns `nil` once
     /// it is set, and the failed step's work is never evaluated again.
+    ///
+    /// The failed step has already written the cache, so a caller that supplied the cache
+    /// must not continue from it: start the next generation from a fresh cache.
     public private(set) var failure: (any Error)?
 
     public var tokenCount = 0
