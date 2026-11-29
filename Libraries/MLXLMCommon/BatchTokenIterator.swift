@@ -213,7 +213,10 @@ public struct BatchTokenIterator {
     /// Covers submitted work even after its rows are removed.
     private var submittedWork: MLXArray?
     private var state: LMOutput.State?
-    private var invalidatedByModelState = false
+    /// Why the batch is unusable: a step failed after its forward wrote the caches and
+    /// `state`. ``next()`` throws it again and removal captures no snapshots until every row
+    /// is removed.
+    private var invalidation: (any Error)?
     /// `.failed` events from a ``next()`` call that then threw, returned by the next call.
     private var undelivered: [BatchEvent] = []
 
@@ -444,7 +447,7 @@ public struct BatchTokenIterator {
         }
         pending.removeAll { removed.contains($0.row.id) }
         for index in rows.indices where removed.contains(rows[index].id) {
-            if !invalidatedByModelState && captureIDs.contains(rows[index].id) {
+            if invalidation == nil && captureIDs.contains(rows[index].id) {
                 snapshots.append(captureRow(at: index))
             }
             rows[index].processor?.finalizeGeneration()
@@ -510,9 +513,10 @@ public struct BatchTokenIterator {
     /// - Throws: ``StateError/invalidatedByModelState`` when the model returns state while
     ///   decoding several rows. An error from a batched forward invalidates the batch because
     ///   its cache writes cannot be undone; remove all rows before resuming. This includes an
-    ///   `MLXError` from submitting the decoding rows' next tokens for evaluation. A queued
-    ///   row whose prefill chunk or first token fails to submit ends with a `.failed` event
-    ///   instead, and the decoding rows go on.
+    ///   `MLXError` from submitting the decoding rows' next tokens for evaluation. Until every
+    ///   row is removed, `next()` throws the same error again and removal captures no
+    ///   snapshots. A queued row whose prefill chunk or first token fails to submit ends with
+    ///   a `.failed` event instead, and the decoding rows go on.
     ///   `CancellationError` when a prefill stops because the current task was cancelled:
     ///   admission stops before any sampling or decoding, and the queued rows that have not
     ///   failed stay queued. `.failed` events from a throwing call are returned by the next one.
@@ -561,7 +565,7 @@ public struct BatchTokenIterator {
                 undeliveredEnded = []
                 return events
             }
-            guard !invalidatedByModelState else { throw StateError.invalidatedByModelState }
+            if let invalidation { throw invalidation }
             guard !rows.isEmpty || !pending.isEmpty else { return nil }
 
             if let resumableModel {
@@ -996,11 +1000,17 @@ public struct BatchTokenIterator {
         let output = model.nextTokenLogits(
             .init(tokens: current[0..., .newAxis]), cache: cache, state: state)
         if output.state?.isEmpty == false, rows.count > 1, stateModel == nil {
-            invalidatedByModelState = true
+            invalidation = StateError.invalidatedByModelState
             throw StateError.invalidatedByModelState
         }
         state = output.state
-        nextTokens = try sampleNext(output.logits[0..., -1, 0...])
+        do {
+            nextTokens = try sampleNext(output.logits[0..., -1, 0...])
+        } catch {
+            // The forward has written the caches and `state` already.
+            invalidation = error
+            throw error
+        }
         return current.asArray(Int32.self).map { Int($0) }
     }
 
@@ -1064,7 +1074,7 @@ public struct BatchTokenIterator {
             cache = []
             nextTokens = nil
             state = nil
-            invalidatedByModelState = false
+            invalidation = nil
             return
         }
         let indices = MLXArray(keep.map { Int32($0) })
@@ -1086,7 +1096,7 @@ public struct BatchTokenIterator {
     private mutating func trimReplacedBatchCache() {
         guard batchCacheNeedsTrim else { return }
         batchCacheNeedsTrim = false
-        guard !invalidatedByModelState else { return }
+        guard invalidation == nil else { return }
         let state = cache.flatMap { $0.innerState() }
         guard !state.isEmpty, shouldClearCacheAfterBatchResize?() == true else { return }
         eval(state)

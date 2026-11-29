@@ -228,6 +228,32 @@ struct BatchTokenIteratorTests {
         }
     }
 
+    @Test("A failed decode submission leaves the batch unusable until its rows are removed")
+    func failedDecodeInvalidatesBatch() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = tinyLlama()
+            let sampler = FailingDrawSampler()
+            var iterator = BatchTokenIterator(
+                model: model, sampler: sampler, maxTokens: 8, clearCacheAfterBatchResize: true)
+            let failing = iterator.insert(prompts: [[1, 2, 3], [4, 5]])
+            while !iterator.pendingIDs.isEmpty { _ = try iterator.next() }
+
+            sampler.failsNextDraw = true
+            #expect(throws: MLXError.self) { _ = try iterator.next() }
+            // The forward wrote the caches before the tokens failed: the batch is not decoded
+            // again, and its rows yield no snapshots, until every row is removed.
+            #expect(throws: MLXError.self) { _ = try iterator.next() }
+            #expect(iterator.remove([failing[0]], capturingFinalCachesFor: Set(failing)).isEmpty)
+            #expect(throws: MLXError.self) { _ = try iterator.next() }
+            #expect(iterator.remove([failing[1]], capturingFinalCachesFor: Set(failing)).isEmpty)
+
+            let row = iterator.insert(prompts: [[6, 7]])
+            let alone = try generateAlone(
+                model, prompt: [6, 7], sampler: ArgMaxSampler(), maxTokens: 8)
+            #expect(try collect(&iterator, uids: row) == [alone])
+        }
+    }
+
     @Test("A first row whose supplied cache lacks the model's layers fails before its prefill")
     func firstRowLayerCount() throws {
         try Device.withDefaultDevice(.cpu) {
