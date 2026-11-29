@@ -515,8 +515,8 @@ public struct BatchTokenIterator {
     ///   its cache writes cannot be undone; remove all rows before resuming. This includes an
     ///   `MLXError` from submitting the decoding rows' next tokens for evaluation. Until every
     ///   row is removed, `next()` throws the same error again and removal captures no
-    ///   snapshots. A queued row whose prefill chunk or first token fails to submit ends with
-    ///   a `.failed` event instead, and the decoding rows go on.
+    ///   snapshots. A queued row whose prefill chunk, prefilled cache or first token fails to
+    ///   evaluate ends with a `.failed` event instead, and the decoding rows go on.
     ///   `CancellationError` when a prefill stops because the current task was cancelled:
     ///   admission stops before any sampling or decoding, and the queued rows that have not
     ///   failed stay queued. `.failed` events from a throwing call are returned by the next one.
@@ -970,10 +970,12 @@ public struct BatchTokenIterator {
         // cache, so its layers' shapes are known now: a row they cannot satisfy fails.
         var rowCache = rowCache
         try cachePlan.applyAndValidate(to: &rowCache)
-        eval(rowCache)
-        eval(logits)
+        // Checked, so a prefill that fails to evaluate fails this row alone: its cache is its
+        // own until it joins.
+        try checkedEval(rowCache)
+        try checkedEval(logits)
         if let stateModel, let rowState {
-            eval(stateModel.generationStateArrays(rowState))
+            try checkedEval(stateModel.generationStateArrays(rowState))
         }
 
         // Check every layer against the active rows and the rows admitted before it, so a

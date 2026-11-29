@@ -895,6 +895,10 @@ public protocol TokenIteratorProtocol: Sequence, IteratorProtocol where Element 
     var evictedTokenCount: Int { get }
     var reasoningTokenCount: Int? { get }
 
+    /// The error that ended generation, when the iterator stopped because its work failed.
+    /// The generation loop then reports ``GenerateStopReason/failed``.
+    var failure: (any Error)? { get }
+
     /// Records a token included in the generated completion.
     mutating func recordEmittedToken(_ token: Int)
     mutating func discardGeneratedToken()
@@ -919,6 +923,7 @@ extension TokenIteratorProtocol {
     public var lastLogProbabilities: DeferredTokenLogProbabilities? { nil }
     public var evictedTokenCount: Int { 0 }
     public var reasoningTokenCount: Int? { nil }
+    public var failure: (any Error)? { nil }
     public mutating func recordEmittedToken(_ token: Int) {}
     public mutating func discardGeneratedToken() {}
 
@@ -1148,6 +1153,10 @@ public struct TokenIterator: TokenIteratorProtocol {
     /// Log probabilities for the token returned by the most recent ``next()`` call.
     public private(set) var lastLogProbabilities: DeferredTokenLogProbabilities?
 
+    /// The MLX error from submitting a decode step for evaluation. ``next()`` returns `nil` once
+    /// it is set, and the failed step's work is never evaluated again.
+    public private(set) var failure: (any Error)?
+
     public var tokenCount = 0
     public let maxTokens: Int?
 
@@ -1334,7 +1343,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             // applied below, validated, now that the prompt has populated the cache.
             let token = step(previous: y, applyingCachePlan: false)
             y = .init(tokens: token)
-            evaluateTokenAndLogProbabilities(y.tokens)
+            try evaluateTokenAndLogProbabilities(y.tokens)
 
             // the model reported per-chunk progress; the remainder it left to us
             // completes the prompt (models returning .logits report their own terminal)
@@ -1346,7 +1355,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             // carry the prefill state into decode, as step(previous:) does for later steps
             self.state = result.state
             y = .init(tokens: convertToToken(logits: result.logits))
-            evaluateTokenAndLogProbabilities(y.tokens)
+            try evaluateTokenAndLogProbabilities(y.tokens)
 
             break
         }
@@ -1414,9 +1423,11 @@ public struct TokenIterator: TokenIteratorProtocol {
         return y
     }
 
+    /// - Throws: `MLXError` when MLX cannot submit the evaluation, such as when an allocation
+    ///   fails.
     private mutating func evaluateTokenAndLogProbabilities(
         _ token: MLXArray, cacheState: [MLXArray] = []
-    ) {
+    ) throws {
         var evaluationState = [token] + cacheState
         if let pendingRawLogits {
             evaluationState.append(pendingRawLogits)
@@ -1424,7 +1435,9 @@ public struct TokenIterator: TokenIteratorProtocol {
         if let deferredLogProbabilities {
             evaluationState += deferredLogProbabilities.arrays
         }
-        asyncEval(evaluationState)
+        try withError {
+            asyncEval(evaluationState)
+        }
         pendingRawLogits = nil
     }
 
@@ -1447,6 +1460,9 @@ public struct TokenIterator: TokenIteratorProtocol {
 
     mutating public func next() -> Int? {
         generationStreams.capture()
+        if failure != nil {
+            return nil
+        }
         if let maxTokens, tokenCount >= maxTokens {
             return nil
         }
@@ -1467,10 +1483,16 @@ public struct TokenIterator: TokenIteratorProtocol {
             // compute the next state and async eval the next token
             let token = step(previous: previousY)
             y = .init(tokens: token)
-            // The default settles every cache. Opting in omits only attention
-            // state the caller guarantees is already consumed by the logits.
-            evaluateTokenAndLogProbabilities(
-                token, cacheState: evaluationPolicy.evaluationState(for: cache))
+            do {
+                // The default settles every cache. Opting in omits only attention
+                // state the caller guarantees is already consumed by the logits.
+                try evaluateTokenAndLogProbabilities(
+                    token, cacheState: evaluationPolicy.evaluationState(for: cache))
+            } catch {
+                // The step's cache writes cannot be undone, so generation ends here.
+                failure = error
+                return nil
+            }
 
             // Periodically return freed buffers that cannot be reused (odd or
             // monotonically growing sizes accumulate in the pool otherwise).
@@ -2138,6 +2160,7 @@ private struct SynchronousGenerationLoopResult {
     let generateTime: TimeInterval
     let promptPrefillTime: TimeInterval
     let stopReason: GenerateStopReason
+    let failure: (any Error)?
     let evictedTokenCount: Int
     let reasoningTokenCount: Int?
 }
@@ -2203,9 +2226,11 @@ private func runSynchronousGenerationLoop(
         }
     }
 
-    // If the iterator ends naturally, the max-token limit was reached.
+    // If the iterator ends naturally, its work failed or the max-token limit was reached.
     if stopReason == nil {
-        if let maxTokens = iterator.maxTokens, iterator.tokenCount >= maxTokens {
+        if iterator.failure != nil {
+            stopReason = .failed
+        } else if let maxTokens = iterator.maxTokens, iterator.tokenCount >= maxTokens {
             stopReason = .length
         } else {
             stopReason = .cancelled
@@ -2232,6 +2257,7 @@ private func runSynchronousGenerationLoop(
         generateTime: generateTime,
         promptPrefillTime: iterator.promptPrefillTime,
         stopReason: stopReason ?? .cancelled,
+        failure: stopReason == .failed ? iterator.failure : nil,
         evictedTokenCount: iterator.evictedTokenCount,
         reasoningTokenCount: reasoningTokenCount
     )
@@ -2402,7 +2428,8 @@ public func generate(
         },
         promptTime: result.promptTime + result.promptPrefillTime,
         generationTime: result.generateTime,
-        stopReason: result.stopReason
+        stopReason: result.stopReason,
+        failure: result.failure
     )
 }
 
@@ -3346,7 +3373,9 @@ private func generateLoopTask<
             }
 
             if stopReason == nil {
-                if Task.isCancelled {
+                if iterator.failure != nil {
+                    stopReason = .failed
+                } else if Task.isCancelled {
                     stopReason = .cancelled
                 } else if let maxTokens = iterator.maxTokens, iterator.tokenCount >= maxTokens {
                     stopReason = .length
@@ -3369,13 +3398,14 @@ private func generateLoopTask<
                 iterator = finalizing
             }
 
+            // A failure stays the reason: the handler cannot have produced the missing output.
             switch handler.onGenerationEnd(emit: emit) {
             case .more:
                 break
             case .stop:
-                if stopReason != .cancelled { stopReason = .stop }
+                if stopReason != .cancelled, stopReason != .failed { stopReason = .stop }
             case .cancelled:
-                stopReason = .cancelled
+                if stopReason != .failed { stopReason = .cancelled }
             }
 
             let now = Date.timeIntervalSinceReferenceDate
@@ -3394,6 +3424,7 @@ private func generateLoopTask<
                 promptTime: promptTime + iterator.promptPrefillTime,
                 generationTime: generateTime,
                 stopReason: stopReason ?? .cancelled,
+                failure: stopReason == .failed ? iterator.failure : nil,
                 proposedDraftTokens: mtpStats?.proposedDraftTokens,
                 acceptedDraftTokens: mtpStats?.acceptedDraftTokens,
                 passthroughReason: mtpStats?.passthroughReason,
@@ -3460,6 +3491,10 @@ public enum GenerateStopReason: Sendable {
 
     /// Generation stopped due to explicit task cancellation or early stream termination.
     case cancelled
+
+    /// Generation stopped because the iterator's work failed, such as an MLX error while
+    /// evaluating a step. ``GenerateCompletionInfo/failure`` holds the error.
+    case failed
 }
 
 /// Represents metadata and statistics related to token generation.
@@ -3501,6 +3536,9 @@ public struct GenerateCompletionInfo: Sendable {
 
     /// Reason generation stopped.
     public let stopReason: GenerateStopReason
+
+    /// The error that ended generation when ``stopReason`` is ``GenerateStopReason/failed``.
+    public let failure: (any Error)?
 
     /// Total tokens proposed by the MTP drafter across all speculation rounds
     /// in this stream, or nil for non-MTP iterators. Sourced from the
@@ -3566,6 +3604,7 @@ public struct GenerateCompletionInfo: Sendable {
         promptTime: TimeInterval,
         generationTime: TimeInterval,
         stopReason: GenerateStopReason = .stop,
+        failure: (any Error)? = nil,
         proposedDraftTokens: Int? = nil,
         acceptedDraftTokens: Int? = nil,
         passthroughReason: String? = nil,
@@ -3583,6 +3622,7 @@ public struct GenerateCompletionInfo: Sendable {
         self.promptTime = promptTime
         self.generateTime = generationTime
         self.stopReason = stopReason
+        self.failure = failure
         self.proposedDraftTokens = proposedDraftTokens
         self.acceptedDraftTokens = acceptedDraftTokens
         self.passthroughReason = passthroughReason
@@ -3623,6 +3663,7 @@ public struct GenerateCompletionInfo: Sendable {
             promptTime: promptTime,
             generationTime: generateTime,
             stopReason: stopReason,
+            failure: failure,
             proposedDraftTokens: proposedDraftTokens,
             acceptedDraftTokens: acceptedDraftTokens,
             passthroughReason: passthroughReason,

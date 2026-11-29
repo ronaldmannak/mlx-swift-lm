@@ -254,6 +254,31 @@ struct BatchTokenIteratorTests {
         }
     }
 
+    @Test(
+        "A queued row whose prefill fails to evaluate fails alone with the MLX error",
+        arguments: [false, true])
+    func failedRowPrefill(resumable: Bool) throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = resumable ? FailingResumableForwardModel() : FailingForwardModel()
+            var iterator = BatchTokenIterator(model: model, maxTokens: 6)
+            let running = iterator.insert(prompts: [[1]])
+            var events: [BatchEvent] = []
+            while !iterator.pendingIDs.isEmpty { events += try iterator.next() ?? [] }
+
+            model.failsOnToken = 2
+            let joining = iterator.insert(prompts: [[2]])
+            while let step = try iterator.next() { events += step }
+
+            let failed = try #require(failures(events).first)
+            #expect(failures(events).count == 1)
+            #expect(failed.id == joining[0])
+            #expect("\(failed.error)".contains("[metal::malloc] Attempting to allocate"))
+            // The running row decodes all its tokens.
+            #expect(tokenIDs(events).allSatisfy { $0 == running[0] })
+            #expect(tokens(events) == [Int](repeating: 0, count: 6))
+        }
+    }
+
     @Test("A first row whose supplied cache lacks the model's layers fails before its prefill")
     func firstRowLayerCount() throws {
         try Device.withDefaultDevice(.cpu) {
@@ -2499,6 +2524,45 @@ private final class FailingDrawSampler: LogitSampler {
     }
 }
 
+/// Uniform logits over three tokens, so every sample is token 0, and a one-layer cache. The
+/// logits of a forward whose input contains `failsOnToken` also depend on an array larger than
+/// a Metal buffer can hold, so evaluating them fails in MLX.
+private class FailingForwardModel: Module, LanguageModel {
+    var failsOnToken: Int32?
+
+    func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        .tokens(input.text)
+    }
+
+    func callAsFunction(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        let tokens = input.tokens
+        let keys = tokens.asType(.float32).reshaped([tokens.dim(0), 1, tokens.dim(1), 1])
+        _ = cache?.first?.update(keys: keys, values: keys)
+        let logits = zeros([tokens.dim(0), tokens.dim(1), 3])
+        guard let failsOnToken, tokens.asArray(Int32.self).contains(failsOnToken) else {
+            return LMOutput(logits: logits)
+        }
+        let oversized = MLXArray.zeros([1 << 20, 1 << 20, 1 << 10], dtype: .uint8)
+        return LMOutput(logits: logits + oversized.sum().asType(logits.dtype))
+    }
+
+    func newCache(parameters: GenerateParameters?) -> [KVCache] { [KVCacheSimple()] }
+}
+
+/// ``FailingForwardModel`` with resumable prefill and no chunks: the whole prompt goes through
+/// the forward that samples its first token.
+private final class FailingResumableForwardModel: FailingForwardModel, ResumablePrefillModel {
+    func prefillChunks(for prompt: LMInput.Text, prefill: PrefillParameters) -> [Range<Int>] {
+        []
+    }
+
+    func prefillChunk(_ prompt: LMInput.Text, range: Range<Int>, cache: [KVCache]) {}
+}
+
 private final class AdmissionCountingSampler: LogitSampler {
     private let sampler = CategoricalSampler(temperature: 20, seed: 43)
     private(set) var calls = 0
@@ -2703,6 +2767,55 @@ extension QwenVLBatchedPositionTests {
             }
             let actual = try batchGenerate(model: model, prompts: prompts, maxTokens: 6)
             #expect(actual == expected)
+        }
+    }
+}
+
+/// A `TokenIterator` whose step fails to evaluate reports the MLX error instead of ending the
+/// process.
+@Suite(.serialized)
+struct TokenIteratorFailureTests {
+
+    @Test("A decode step that fails to evaluate ends the iterator with the MLX error")
+    func failedDecode() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = FailingForwardModel()
+            var iterator = try TokenIterator(
+                input: LMInput(tokens: MLXArray([Int32(1)])), model: model,
+                processor: nil, sampler: ArgMaxSampler(), maxTokens: 6)
+            #expect(iterator.next() == 0)
+            #expect(iterator.next() == 0)
+
+            // Every decode step feeds token 0.
+            model.failsOnToken = 0
+            #expect(iterator.next() == nil)
+            #expect(
+                iterator.failure.map { "\($0)".contains("[metal::malloc] Attempting to allocate") }
+                    == true)
+            #expect(iterator.next() == nil)
+            iterator.synchronizeGeneration()
+
+            model.failsOnToken = nil
+            let fresh = try TokenIterator(
+                input: LMInput(tokens: MLXArray([Int32(1)])), model: model,
+                processor: nil, sampler: ArgMaxSampler(), maxTokens: 6)
+            #expect(Array(IteratorSequence(fresh)) == [Int](repeating: 0, count: 6))
+        }
+    }
+
+    @Test("A first token that fails to evaluate throws the MLX error from the initializer")
+    func failedFirstToken() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = FailingForwardModel()
+            model.failsOnToken = 1
+            let error = #expect(throws: MLXError.self) {
+                _ = try TokenIterator(
+                    input: LMInput(tokens: MLXArray([Int32(1)])), model: model,
+                    processor: nil, sampler: ArgMaxSampler(), maxTokens: 6)
+            }
+            if case .caught(let message) = error {
+                #expect(message.contains("[metal::malloc] Attempting to allocate"))
+            }
         }
     }
 }
