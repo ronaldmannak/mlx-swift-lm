@@ -3,6 +3,7 @@
 // Tiny random Inkling 2 models, after `tests/models/test_inkling2.py` of the draft mlx-lm
 // port (jundot/mlx-lm@0c4c9919).
 
+import Cmlx
 import Foundation
 import MLX
 import MLXNN
@@ -638,6 +639,12 @@ private func onCPU<R>(_ body: () throws -> R) rethrows -> R {
     try Device.withDefaultDevice(.cpu, body)
 }
 
+/// Whether `array` holds data, rather than a graph still waiting to be evaluated.
+private func isAvailable(_ array: MLXArray) -> Bool {
+    var available = false
+    return _mlx_array_is_available(&available, array.ctx) == 0 && available
+}
+
 @Suite(.serialized)
 struct Inkling2Tests {
 
@@ -823,6 +830,35 @@ struct Inkling2Tests {
             let together = try batchGenerate(
                 model: model, prompts: prompts, maxTokens: 10, prefill: prefill)
             #expect(together == alone)
+        }
+    }
+
+    // `.attentionDependencies` evaluates attention caches only through the logits, so a
+    // write the logits do not read stays a lazy graph that keeps every step's input alive.
+    // The CPU runs the general attention path, the GPU the compiled decode.
+    @Test(
+        "Decoding with attention dependencies settles every attention cache write",
+        arguments: [DeviceType.cpu, .gpu])
+    func attentionDependenciesSettleCacheWrites(device: DeviceType) throws {
+        try Device.withDefaultDevice(Device(device)) {
+            let model = try makeInkling2(loop: true)
+            let cache = try model.newCache(parameters: nil)
+            // Layer 5 in each of the three passes, and layer 7: four global visits, each with
+            // a key/value cache and a positions cache.
+            let attention = cache.compactMap { $0 as? KVCacheSimple }
+            #expect(attention.count == 8)
+            var iterator = try TokenIterator(
+                prompt: MLXArray(Int32(1) ..< Int32(6)), model: model, cache: cache,
+                parameters: GenerateParameters(
+                    maxTokens: 8, temperature: 0, cacheEvaluationPolicy: .attentionDependencies))
+            for _ in 0 ..< 4 {
+                #expect(iterator.next() != nil)
+                Stream.defaultStream.synchronize()
+                for layer in attention {
+                    #expect(layer.keys.map(isAvailable) == true)
+                    #expect(layer.values.map(isAvailable) == true)
+                }
+            }
         }
     }
 
