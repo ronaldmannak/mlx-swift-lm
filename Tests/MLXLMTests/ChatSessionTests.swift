@@ -678,6 +678,50 @@ public class ChatSessionTests: XCTestCase {
         XCTAssertFalse(result.isEmpty)
     }
 
+    func testFailedEvaluationThrowsAndTheNextTurnStartsFromTheTranscript() async throws {
+        let (messages, messageContinuation) = AsyncStream<[RecordedMessage]>.makeStream()
+        let tokenizer = PseudoWordTokenizer()
+        let processor = TestInputProcessor(
+            tokenizer: tokenizer, configuration: ModelConfiguration(id: "test"),
+            messageGenerator: RecordingMessageGenerator(continuation: messageContinuation),
+            vocabularySize: tokenizer.vocabularySize)
+        var context = model(processor: processor)
+        let failing = FailingForwardLanguageModel(context.model)
+        context.model = failing
+        let session = ChatSession(
+            context, generateParameters: GenerateParameters(maxTokens: 6, temperature: 0),
+            components: GenerationComponents {
+                ForceTokenSequenceProcessor(state: TokenSequenceState(tokens: [7]))
+            })
+
+        // Every decode step feeds the forced token 7. The second one fails to evaluate, after
+        // the first emitted a token.
+        failing.failure = (token: 7, feed: 2)
+        var text = ""
+        var info: GenerateCompletionInfo?
+        do {
+            for try await item in session.streamDetails(to: "first") {
+                text += item.chunk ?? ""
+                if let value = item.info { info = value }
+            }
+            XCTFail("A failed evaluation ended the response normally")
+        } catch let error as MLXError {
+            XCTAssertTrue("\(error)".contains("[metal::malloc] Attempting to allocate"))
+        }
+        XCTAssertFalse(text.isEmpty)
+        XCTAssertEqual(info?.stopReason, .failed)
+
+        // The failed turn was not recorded: the next turn's prompt holds its own message only.
+        failing.failure = nil
+        let answer = try await session.respond(to: "second")
+        XCTAssertFalse(answer.isEmpty)
+        var prompts = messages.makeAsyncIterator()
+        let firstPrompt = await prompts.next()
+        let secondPrompt = await prompts.next()
+        XCTAssertEqual(firstPrompt?.map(\.content), ["first"])
+        XCTAssertEqual(secondPrompt?.map(\.content), ["second"])
+    }
+
     private struct RecordedMessage: Equatable, Sendable {
         var role: Chat.Message.Role
         var content: String
@@ -2252,6 +2296,45 @@ public class ChatSessionTests: XCTestCase {
             additionalContext: [String: any Sendable]?
         ) throws -> [Int] {
             [97]
+        }
+    }
+
+    /// `base`, except that the logits of the forward that feeds `failure.token` alone for the
+    /// `failure.feed`th time also depend on an array larger than a Metal buffer can hold, so
+    /// evaluating them fails in MLX.
+    private final class FailingForwardLanguageModel: Module, LanguageModel {
+        let base: any LanguageModel
+        var failure: (token: Int32, feed: Int)?
+        private var feeds = 0
+
+        init(_ base: any LanguageModel) {
+            self.base = base
+            super.init()
+        }
+
+        func prepare(
+            _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+        ) throws -> PrepareResult {
+            try base.prepare(input, cache: cache, state: state, prefill: prefill)
+        }
+
+        func callAsFunction(
+            _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+        ) -> LMOutput {
+            let output = base(input, cache: cache, state: state)
+            guard let failure, input.tokens.asArray(Int32.self) == [failure.token] else {
+                return output
+            }
+            feeds += 1
+            guard feeds == failure.feed else { return output }
+            let oversized = MLXArray.zeros([1 << 20, 1 << 20, 1 << 10], dtype: .uint8)
+            return LMOutput(
+                logits: output.logits + oversized.sum().asType(output.logits.dtype),
+                state: output.state)
+        }
+
+        func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+            try base.newCache(parameters: parameters)
         }
     }
 

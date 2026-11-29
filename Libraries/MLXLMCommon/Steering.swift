@@ -94,7 +94,7 @@ extension GenerateStopReason {
     var isSafePoint: Bool {
         switch self {
         case .steered, .interrupted: true
-        case .stop, .length, .cancelled: false
+        case .stop, .length, .cancelled, .failed: false
         }
     }
 }

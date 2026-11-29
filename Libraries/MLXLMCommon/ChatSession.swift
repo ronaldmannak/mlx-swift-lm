@@ -315,6 +315,8 @@ public final class ChatSession {
         var toolCalls: [ToolCall] = []
         var rejectedToolCalls: [RejectedToolCall] = []
         var stopReason: GenerateStopReason?
+        /// The error that ended generation, when its work failed.
+        var failure: (any Error)?
         var wasTerminatedByConsumer = false
 
         /// Whether any `.reasoning` arrived.
@@ -338,6 +340,7 @@ public final class ChatSession {
                 && rejectedToolCalls.isEmpty
                 && !wasTerminatedByConsumer
                 && stopReason != .cancelled
+                && failure == nil
         }
 
         mutating func consume(_ item: Generation) {
@@ -364,6 +367,7 @@ public final class ChatSession {
             }
             if let info = item.info {
                 stopReason = info.stopReason
+                failure = info.failure
             }
         }
     }
@@ -2057,6 +2061,20 @@ public final class ChatSession {
                         lmState = completedGeneration.state
                         mtpDrafterContinuation =
                             completedGeneration.mtpDrafterContinuation
+
+                        if let failure = assistant.failure {
+                            // The failed step's cache writes cannot be undone, so the next turn
+                            // starts from a fresh cache. The turn is not recorded: this pass's
+                            // cleanup rolls the conversation back to its last committed turn,
+                            // and no tool runs.
+                            kvCache = KVCacheStorage(
+                                try model.newCache(parameters: generateParameters),
+                                plan: kvCachePlan)
+                            draftKVCache = nil
+                            lmState = nil
+                            mtpDrafterContinuation = nil
+                            throw failure
+                        }
 
                         if var currentConversation = conversation {
                             let recordedAssistant = currentConversation.record(

@@ -159,6 +159,28 @@ import Testing
         #expect(info?.stopReason == (stopped ? .stop : .length))
         #expect(info?.generationTokenCount == 1)
     }
+
+    @Test("An iterator whose work fails ends generation with that failure in the info")
+    func generationReportsIteratorFailure() async {
+        let tokenizer = FinalizationTokenizer(pieces: ["visible"])
+        let (stream, task) = generateTask(
+            promptTokenCount: 1, modelConfiguration: .init(id: "fixture"),
+            tokenizer: tokenizer, iterator: FailingTokenIterator())
+        var output = ""
+        var info: GenerateCompletionInfo?
+        for await event in stream {
+            switch event {
+            case .chunk(let text): output += text
+            case .info(let value): info = value
+            default: Issue.record("Unexpected generation event")
+            }
+        }
+        await task.value
+        #expect(output == "visible")
+        #expect(info?.stopReason == .failed)
+        #expect(info?.failure is FailingTokenIterator.Failure)
+        #expect(info?.generationTokenCount == 1)
+    }
 }
 
 private struct FinalizationTokenizer: Tokenizer {
@@ -184,6 +206,25 @@ private struct FinalizationTokenIterator: TokenIteratorProtocol {
     let promptPrefillTime: TimeInterval = 0
     mutating func next() -> Int? {
         guard tokenCount == 0 else { return nil }
+        tokenCount += 1
+        return 0
+    }
+}
+
+/// Generates token 0, then stops with a failure.
+private struct FailingTokenIterator: TokenIteratorProtocol {
+    struct Failure: Error {}
+
+    var tokenCount = 0
+    let maxTokens: Int? = nil
+    let promptPrefillTime: TimeInterval = 0
+    private(set) var failure: (any Error)?
+
+    mutating func next() -> Int? {
+        guard tokenCount == 0 else {
+            failure = Failure()
+            return nil
+        }
         tokenCount += 1
         return 0
     }
