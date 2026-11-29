@@ -922,8 +922,7 @@ final class Inkling2Attention: Module {
                 stored = which(mask, stored, MLXArray(Float(0)))
             }
             stored = stored.reshaped(B, 1, L, 1)
-            storedKeyPositions = cache.positions.update(keys: stored, values: stored).0
-            storedKeyPositions = storedKeyPositions.reshaped(B, -1)
+            storedKeyPositions = Self.storePositions(stored, in: cache.positions).reshaped(B, -1)
         } else {
             queryPositions = broadcast(
                 MLXArray(Int32(0) ..< Int32(L)).asType(.float32)[.newAxis], to: [B, L])
@@ -942,6 +941,18 @@ final class Inkling2Attention: Module {
         return (
             self.output(output, gate: projected.gate), projected.keyState, projected.valueState
         )
+    }
+
+    /// Writes the key positions `[B, 1, L, 1]` to `cache` and returns every stored key
+    /// position.
+    ///
+    /// The cache stores the positions as both keys and values, and attention reads only the
+    /// keys. The result also depends on the values write: with
+    /// ``KVCacheEvaluationPolicy/attentionDependencies`` nothing else evaluates it, and each
+    /// unevaluated write keeps that step's positions alive until the cache is freed.
+    static func storePositions(_ positions: MLXArray, in cache: KVCache) -> MLXArray {
+        let (keys, values) = cache.update(keys: positions, values: positions)
+        return depends(input: keys, dependencies: [values])
     }
 
     /// Each row's positions of the `length` tokens just written, `[B, L]` float32, or with
@@ -1483,7 +1494,8 @@ package final class Inkling2DecoderLayer: Module {
             cache.keyValues, batch: B, length: L, written: false)
         let input = inputTrace(self, [x, states[0], states[1], positions] + extras)
         let (keys, values) = cache.keyValues.update(keys: input[2], values: input[3])
-        let stored = cache.positions.update(keys: input[7], values: input[7]).0.reshaped(B, -1)
+        let stored = Inkling2Attention.storePositions(input[7], in: cache.positions)
+            .reshaped(B, -1)
         let attended = attention.attention(
             queries: input[1], keys: keys, values: values, positionBias: input[4],
             sinks: input[5], queryPositions: positions, storedKeyPositions: stored,
