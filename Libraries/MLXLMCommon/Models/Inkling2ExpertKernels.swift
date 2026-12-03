@@ -317,3 +317,127 @@ private let fusedExpertDownSource =
             m = k == 0 ? product : m + product;
         }
     """ + fusedExpertEpilogueTail
+
+let inkling2OrderedVerifyExpertsEnabled =
+    ProcessInfo.processInfo.environment["MLX_INKLING2_ORDERED_VERIFY_EXPERTS"] == "1"
+
+extension Inkling2FusedExpertTensors {
+    func supportsOrderedVerify(pairs: Int, inputDimensions: Int) -> Bool {
+        // Match MLX's per-pair gather, including its matrix-kernel and fast-vector cutoffs.
+        mode == .nvfp4 && weight.dim(0) > 0 && pairs / weight.dim(0) < 4
+            && weight.dim(1).isMultiple(of: 8) && !inputDimensions.isMultiple(of: 512)
+    }
+}
+
+func inkling2OrderedExpertProjection(
+    _ x: MLXArray, experts: Inkling2FusedExpertTensors, routes: MLXArray,
+    order: MLXArray, pairsPerInput: Int
+) -> MLXArray {
+    let inputWidth = x.dim(-1)
+    let outputWidth = experts.weight.dim(1)
+    let pairs = routes.size
+    let projected = inkling2OrderedExpertKernel(
+        [x, experts.weight, experts.scales, routes, order],
+        template: [
+            ("T", x.dtype), ("K", inputWidth), ("N", outputWidth),
+            ("PAIRS_PER_INPUT", pairsPerInput),
+        ],
+        grid: (32, 2 * pairs, outputWidth / 8),
+        threadGroup: (32, 2, 1),
+        outputShapes: [[pairs, outputWidth]], outputDTypes: [x.dtype]
+    )[0]
+    guard let globalScale = experts.globalScale else { return projected }
+    // Inkling2ScaledSwitchLinear rounds both the projection and this scale before multiplying.
+    let scale = (globalScale[routes] / Inkling2ScaledSwitchLinear.unitScale).asType(x.dtype)
+    return projected * scale.expandedDimensions(axis: -1)
+}
+
+// Dispatch neighboring pairs for the same expert together, as in oMLX #5572.
+// Keep each lane's arithmetic aligned with the pinned MLX fp_qmv_impl (four rows, eight values).
+private let inkling2OrderedExpertKernel = MLXFast.metalKernel(
+    name: "inkling2_ordered_verify_experts",
+    inputNames: ["x", "w", "scales", "routes", "order"],
+    outputNames: ["y"],
+    source: """
+        constexpr int valuesPerLane = 8;
+        constexpr int rowsPerSimdgroup = 4;
+        constexpr int packStep = valuesPerLane * 32;
+        const int lane = thread_index_in_simdgroup;
+        const uint pair = order[threadgroup_position_in_grid.y];
+        const uint row = threadgroup_position_in_grid.z * 8
+            + simdgroup_index_in_threadgroup * rowsPerSimdgroup;
+        const size_t expertRow = size_t(routes[pair]) * N + row;
+        const int bytesPerRow = K / 2;
+        const int scalesPerRow = K / 16;
+        const device uint8_t* packed = (const device uint8_t*)w + expertRow * bytesPerRow
+            + lane * (valuesPerLane / 2);
+        const device uint8_t* groupScales = scales + expertRow * scalesPerRow + lane / 2;
+        const device T* input = x + size_t(pair / PAIRS_PER_INPUT) * K + lane * valuesPerLane;
+        float values[valuesPerLane];
+        float sums[rowsPerSimdgroup] = {0};
+
+        int k = 0;
+        for (; k < K - packStep; k += packStep) {
+            #pragma unroll
+            for (int i = 0; i < valuesPerLane; ++i) {
+                values[i] = input[i];
+            }
+            for (int r = 0; r < rowsPerSimdgroup; ++r) {
+                const float scale = inkling2_nvfp4_scale(groupScales[r * scalesPerRow]);
+                sums[r] += inkling2_nvfp4_dot(packed + r * bytesPerRow, values, scale, valuesPerLane);
+            }
+            packed += packStep / 2;
+            groupScales += packStep / 16;
+            input += packStep;
+        }
+
+        const int remaining = clamp(K - k - lane * valuesPerLane, 0, valuesPerLane);
+        if (remaining > 0) {
+            for (int i = 0; i < remaining; ++i) {
+                values[i] = input[i];
+            }
+            for (int i = remaining; i < valuesPerLane; ++i) {
+                values[i] = 0;
+            }
+            for (int r = 0; r < rowsPerSimdgroup; ++r) {
+                const float scale = inkling2_nvfp4_scale(groupScales[r * scalesPerRow]);
+                sums[r] += inkling2_nvfp4_dot(packed + r * bytesPerRow, values, scale, remaining);
+            }
+        }
+        for (int r = 0; r < rowsPerSimdgroup; ++r) {
+            const float total = simd_sum(sums[r]);
+            if (lane == 0) {
+                y[size_t(pair) * N + row + r] = static_cast<T>(total);
+            }
+        }
+        """,
+    header: """
+        inline float inkling2_nvfp4(ushort code) {
+            half value = as_type<half>(ushort((code & 7) << 9));
+            value *= 16384.0;
+            return float(code & 8 ? -value : value);
+        }
+
+        inline float inkling2_nvfp4_scale(uint8_t bits) {
+            const ushort magnitude = bits & 127;
+            const ushort halfBits = (magnitude << 7) | (((magnitude + 1) >> 7) << 14)
+                | (ushort(bits & 128) << 8);
+            const half value = as_type<half>(halfBits);
+            return float(half(value * 256.0));
+        }
+
+        inline float inkling2_nvfp4_dot(
+            const device uint8_t* packed, const thread float* values, float scale, int count
+        ) {
+            const device ushort* words = (const device ushort*)packed;
+            float sum = 0;
+            for (int i = 0; i < count / 4; ++i) {
+                const ushort word = words[i];
+                sum += (values[4 * i] * inkling2_nvfp4(word)
+                    + values[4 * i + 1] * inkling2_nvfp4(word >> 4)
+                    + values[4 * i + 2] * inkling2_nvfp4(word >> 8)
+                    + values[4 * i + 3] * inkling2_nvfp4(word >> 12));
+            }
+            return scale * sum;
+        }
+        """)
