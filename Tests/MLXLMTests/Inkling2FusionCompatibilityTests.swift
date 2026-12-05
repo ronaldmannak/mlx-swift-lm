@@ -214,7 +214,9 @@ struct Inkling2FusionCompatibilityTests {
         #expect(first.count == 16)
     }
 
-    @Test("Bfloat16 DSpark keeps greedy and sampled target draws", arguments: [Float(0), 0.8])
+    @Test(
+        "Bfloat16 DSpark keeps greedy draws and repeats seeded sampled ones",
+        arguments: [Float(0), 0.8])
     func dsparkSampling(temperature: Float) throws {
         // Uniform logits isolate RNG consumption from harmless prefill/decode rounding.
         // The target still runs the quantized experts, bfloat16 decoder and rewind operations.
@@ -227,18 +229,27 @@ struct Inkling2FusionCompatibilityTests {
         parameters.seed = 47
         let expected = try fusionTokens(target, input: input, parameters: parameters)
         parameters.kvCache = KVCacheConfiguration(rewind: try .init(maxTokens: 4))
-        var iterator = try MTPSpeculativeTokenIterator(
-            input: input, mainModel: target, drafter: draft, parameters: parameters, blockSize: 4)
-        var output = [Int]()
-        while let token = iterator.next() { output.append(token) }
-        Stream.defaultStream(.gpu).synchronize()
-        #expect(output == expected)
-        #expect(iterator.passthroughReason == nil)
-        #expect(iterator.proposedCount > 0)
+        func speculative() throws -> (tokens: [Int], accepted: Int) {
+            var iterator = try MTPSpeculativeTokenIterator(
+                input: input, mainModel: target, drafter: draft, parameters: parameters,
+                blockSize: 4)
+            var output = [Int]()
+            while let token = iterator.next() { output.append(token) }
+            Stream.defaultStream(.gpu).synchronize()
+            #expect(iterator.passthroughReason == nil)
+            #expect(iterator.proposedCount > 0)
+            return (output, iterator.acceptedCount)
+        }
+        let output = try speculative()
         if temperature == 0 {
-            #expect(iterator.acceptedCount > 0)
+            #expect(output.tokens == expected)
+            #expect(output.accepted > 0)
         } else {
-            #expect(Set(output).count > 1)
+            // Speculative sampling draws other random numbers than plain decoding, so only
+            // the seed's own run is repeated.
+            #expect(output.tokens.count == expected.count)
+            #expect(try speculative().tokens == output.tokens)
+            #expect(Set(output.tokens).count > 1)
         }
     }
 

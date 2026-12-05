@@ -335,13 +335,12 @@ public final class Inkling2DSparkDraftModel: Module, StatefulMTPDrafterModel,
     public var maximumBlockSize: Int? { configuration.draft.blockSize }
     public let requiresSharedTargetKV = false
     public let requiresPromptPrefill = true
-    /// Sampling keeps the target's distribution. The draft proposes its most likely tokens at
-    /// any temperature, and the iterator samples each verified position from the target and
-    /// keeps a proposal only where the sample matches it. For a proposal the draft makes for
-    /// certain, that is speculative sampling's acceptance, min(1, p/q) with q one: the token is
-    /// kept with the target's probability for it, and otherwise the target's own sample stands
-    /// in. The draft draws nothing from the request's random stream either, so a seeded request
-    /// samples what plain decoding samples.
+    /// Sampling keeps the target's distribution. With a temperature the draft draws each
+    /// proposal from the request's distribution over its own logits, through the iterator's
+    /// proposal sampler, and the iterator keeps a proposal with probability min(1, p/q). That
+    /// keeps more proposals than drafting the most likely token does. The draws come from the
+    /// proposal sampler's own random stream, but the verify pass draws differently from plain
+    /// decoding, so a seeded request repeats itself without sampling plain decoding's tokens.
     public let requiresGreedySampling = false
     public var targetLayerIds: [Int]? { configuration.draft.targetLayers }
 
@@ -444,12 +443,18 @@ public final class Inkling2DSparkDraftModel: Module, StatefulMTPDrafterModel,
         var proposals = [MLXArray]()
         let cap = configuration.target.text.finalLogitSoftcap
         let vocabulary = configuration.target.text.unpaddedVocabularySize
-        // The most likely proposal, past any suppressed tokens, whatever the request samples
-        // with (see ``requiresGreedySampling``).
+        // A proposal sampler records each draw's distribution for the verify pass (see
+        // ``requiresGreedySampling``). Any other sampler is verified by matching the target's
+        // sample, so the draft proposes its most likely token, past any suppressed tokens,
+        // and leaves the request's random stream alone.
         let proposer: any LogitSampler =
-            (sampler as? SuppressTokensSampler).map {
-                SuppressTokensSampler(base: ArgMaxSampler(), suppressor: $0.suppressor)
-            } ?? ArgMaxSampler()
+            if sampler is DraftProposalSampler {
+                sampler
+            } else if let suppressed = sampler as? SuppressTokensSampler {
+                SuppressTokensSampler(base: ArgMaxSampler(), suppressor: suppressed.suppressor)
+            } else {
+                ArgMaxSampler()
+            }
         for i in 0 ..< count {
             let (next, bias) = markovHead.step(
                 state: recurrent, previous: previous, context: context[0..., i], fold: folded)

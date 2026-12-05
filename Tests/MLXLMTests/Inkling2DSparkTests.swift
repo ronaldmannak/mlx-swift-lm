@@ -91,21 +91,6 @@ private func speculative(maxTokens: Int, rewind: Int = 4) throws -> GeneratePara
     return parameters
 }
 
-/// What plain decoding samples at `temperature`, seeded, and the same parameters with a
-/// rewind window for a speculative run.
-private func sampled(
-    _ model: any LanguageModel, _ input: LMInput, maxTokens: Int, temperature: Float,
-    topP: Float = 1
-) throws -> (tokens: [Int], speculative: GenerateParameters) {
-    var parameters = GenerateParameters(maxTokens: maxTokens, temperature: temperature, topP: topP)
-    parameters.seed = 7
-    var iterator = try TokenIterator(input: input, model: model, parameters: parameters)
-    var tokens = [Int]()
-    while let token = iterator.next() { tokens.append(token) }
-    parameters.kvCache = KVCacheConfiguration(rewind: try .init(maxTokens: 4))
-    return (tokens, parameters)
-}
-
 private func greedy(_ model: any LanguageModel, _ input: LMInput, maxTokens: Int) throws -> [Int] {
     var iterator = try TokenIterator(
         input: input, model: model,
@@ -185,16 +170,21 @@ struct Inkling2DSparkTests {
     }
 
     @Test(
-        "With a temperature, rounds that keep none to all of their proposals sample plain decoding's tokens",
+        "Sampled rounds that keep none to all of their proposals rewind exactly",
         arguments: [5, 21])
     func sampledRoundsRewindExactly(promptLength: Int) throws {
         try onCPU {
             let target = try makeTarget()
             let input = prompt(promptLength)
-            let (expected, parameters) = try sampled(
-                target, input, maxTokens: 24, temperature: 0.8)
+            let expected = try greedy(target, input, maxTokens: 24)
             let drafter = ScriptedDrafter(
                 expected: expected, promptLength: promptLength, rightProposals: [0, 3, 1, 2])
+            // Top-k 1 puts all of the target's probability on its most likely token, so the
+            // verify pass keeps exactly the right proposals and samples the greedy tokens.
+            var parameters = try speculative(maxTokens: 24)
+            parameters.temperature = 0.8
+            parameters.topK = 1
+            parameters.seed = 7
             var iterator = try MTPSpeculativeTokenIterator(
                 input: input, mainModel: target, drafter: drafter, parameters: parameters,
                 blockSize: 4)
@@ -209,23 +199,85 @@ struct Inkling2DSparkTests {
     }
 
     @Test(
-        "With a temperature, the bundled draft samples plain decoding's tokens",
+        "With a temperature, the bundled draft's rounds give a fresh pass's log probabilities and repeat with a seed",
         arguments: [(Float(1.0), Float(1.0), 2), (0.7, 0.9, 4)])
     func draftKeepsSampledTokens(temperature: Float, topP: Float, blockSize: Int) throws {
         try onCPU {
             let target = try makeTarget()
             let input = prompt(13)
-            let (expected, parameters) = try sampled(
-                target, input, maxTokens: 20, temperature: temperature, topP: topP)
-            var iterator = try MTPSpeculativeTokenIterator(
-                input: input, mainModel: target, drafter: try makeDraft(),
-                parameters: parameters, blockSize: blockSize)
-            var output = [Int]()
-            while let token = iterator.next() { output.append(token) }
+            func run() throws -> (tokens: [Int], logProbabilities: [Float]) {
+                var parameters = try speculative(maxTokens: 20)
+                parameters.temperature = temperature
+                parameters.topP = topP
+                parameters.seed = 7
+                parameters.logProbabilities = 1
+                parameters.logProbabilitySource = .model
+                var iterator = try MTPSpeculativeTokenIterator(
+                    input: input, mainModel: target, drafter: try makeDraft(),
+                    parameters: parameters, blockSize: blockSize)
+                var tokens = [Int]()
+                var logProbabilities = [Float]()
+                while let token = iterator.next() {
+                    tokens.append(token)
+                    let reported = try #require(iterator.lastLogProbabilities).materialize()
+                    logProbabilities.append(reported.chosen.logProbability)
+                }
+                #expect(iterator.passthroughReason == nil)
+                #expect(iterator.proposedCount > 0)
+                return (tokens, logProbabilities)
+            }
+            let first = try run()
+            #expect(first.tokens.count == 20)
+            #expect(try run().tokens == first.tokens)
 
-            #expect(output == expected)
-            #expect(iterator.passthroughReason == nil)
-            #expect(iterator.proposedCount > 0)
+            // Each token's log probability is the one a single pass over the prompt and the
+            // tokens before it gives, so every round left the target where plain decoding
+            // would have.
+            let tokens =
+                input.text.tokens.asArray(Int32.self) + first.tokens.dropLast().map(Int32.init)
+            let logits = target(
+                MLXArray(tokens).reshaped(1, -1), cache: try target.newCache(parameters: nil))
+            let fresh = logSoftmax(logits[0, 12..., 0...].asType(.float32), axis: -1)
+            for (position, token) in first.tokens.enumerated() {
+                let expected = fresh[position, token].item(Float.self)
+                #expect(abs(first.logProbabilities[position] - expected) < 1e-3)
+            }
+        }
+    }
+
+    @Test("With a temperature, the draft draws its proposals and reports their distributions")
+    func draftDrawsProposals() throws {
+        try onCPU {
+            let target = try makeTarget()
+            let draft = try makeDraft()
+            MLXRandom.seed(9)
+            let hidden = MLXRandom.normal([1, 10, 4 * 64])
+            let bonus = MLXArray([Int32(17)])
+            var blocks = Set<[Int32]>()
+            for seed: UInt64 in 0 ..< 8 {
+                let sampler = DraftProposalSampler(
+                    distribution: CategoricalSampler(temperature: 2), suppressor: nil,
+                    randomState: MLXRandom.RandomState(seed: seed))
+                var state = draft.makeState(parameters: nil)
+                draft.prepareDrafterState(
+                    target: target, promptTokens: MLXArray([Int32]()), targetHidden: hidden,
+                    firstBonus: bonus, positionDeltas: nil, state: &state, sampler: sampler)
+                let proposals = draft.draftBlock(
+                    target: target, lastToken: bonus, lastHidden: hidden[0..., (-1)...],
+                    sharedKV: [:], positionDeltas: nil, queryOffset: 10, blockSize: 4,
+                    state: &state, sampler: sampler
+                ).asArray(Int32.self)
+                let distributions = try #require(sampler.takeProposals())
+                #expect(proposals.count == 3)
+                #expect(distributions.shape == [3, vocabulary])
+                // Each proposal is a token its distribution can draw.
+                for (row, token) in proposals.enumerated() {
+                    #expect(distributions[row, Int(token)].item(Float.self) > -Float.infinity)
+                }
+                blocks.insert(proposals)
+            }
+            // The most likely tokens would give one block for every seed.
+            #expect(blocks.count > 1)
         }
     }
 
