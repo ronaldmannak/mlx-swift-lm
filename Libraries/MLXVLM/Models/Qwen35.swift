@@ -1519,7 +1519,6 @@ public enum Qwen35Language {
                         state[ropeDeltasKey] = deltas
                     }
                 } else {
-                    // Each row continues from its own offset in the anchor cache.
                     positionIds = QwenVL.decodePositionIds(
                         cache: anchorCache, ropeDeltas: ropeDeltas ?? MLXArray(Int32(0)),
                         batch: inputs.dim(0), length: inputs.dim(1))

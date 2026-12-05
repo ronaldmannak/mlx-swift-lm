@@ -144,7 +144,6 @@ private enum Language {
                 // MROPE path: compute 3D-aware cos/sin from position IDs
                 let (cosValues, sinValues) = mropeCosSin(positionIds: positionIds, dtype: x.dtype)
                 // Apply rotary embedding: expand dims for head broadcasting
-                // [batch, 1, seq, dim], broadcast over the heads of [batch, heads, seq, dim].
                 let cos = cosValues[0..., .newAxis, 0..., 0...]
                 let sin = sinValues[0..., .newAxis, 0..., 0...]
                 let qEmbed = (queries * cos) + (QwenVL.rotateHalf(queries) * sin)
@@ -1100,6 +1099,8 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
 
         var mropePositionDeltas: [Int] = []
         let mask = attentionMask ?? ones(like: inputIds)
+        var imageIndex = 0
+        var videoIndex = 0
 
         for batchIdx in 0 ..< batchSize {
             var batchInputIds = inputIds[batchIdx, 0...]
@@ -1117,8 +1118,6 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
             var st = 0
             var remainImages = imageNums
             var remainVideos = videoNums
-            var imageIndex = 0
-            var videoIndex = 0
 
             for _ in 0 ..< (imageNums + videoNums) {
                 let edImage: Int
@@ -1134,6 +1133,8 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
                 } else {
                     edVideo = inputTokens.count + 1
                 }
+
+                guard edImage < inputTokens.count || edVideo < inputTokens.count else { break }
 
                 let (t, h, w, ed): (Int, Int, Int, Int)
                 if edImage < edVideo {
@@ -1217,7 +1218,7 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
                     expandedMask, expandedPositions,
                     positionIds[0..., batchIdx ..< batchIdx + 1, 0...])
 
-                positionIds = newPositions
+                positionIds[0..., batchIdx ..< batchIdx + 1, 0...] = newPositions
 
                 let maxPosId = llmPositions.max().item(Int.self)
                 mropePositionDeltas.append(maxPosId + 1 - inputTokens.count)

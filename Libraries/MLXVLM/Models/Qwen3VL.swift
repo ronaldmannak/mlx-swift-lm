@@ -1472,8 +1472,10 @@ extension Qwen3VLLanguage {
 
         var mropePositionDeltas: [Int] = []
         let mask = attentionMask ?? ones(like: inputIds)
+        var imageIndex = 0
+        var videoIndex = 0
 
-        // Process each batch item (assume batch=1 for now)
+        // Process each batch item.
         for batchIdx in 0 ..< batchSize {
             var batchInputIds = inputIds[batchIdx, 0...]
 
@@ -1502,8 +1504,6 @@ extension Qwen3VLLanguage {
             var st = 0
             var remainImages = imageNums
             var remainVideos = videoNums
-            var imageIndex = 0
-            var videoIndex = 0
 
             // Process each image/video in sequence
             for _ in 0 ..< (imageNums + videoNums) {
@@ -1521,6 +1521,8 @@ extension Qwen3VLLanguage {
                 } else {
                     edVideo = inputTokens.count + 1
                 }
+
+                guard edImage < inputTokens.count || edVideo < inputTokens.count else { break }
 
                 let (t, h, w, ed): (Int, Int, Int, Int)
                 if edImage < edVideo {
@@ -1617,8 +1619,7 @@ extension Qwen3VLLanguage {
                     expandedMask, expandedPositions,
                     positionIds[0..., batchIdx ..< batchIdx + 1, 0...])
 
-                // Replace this batch's position IDs (assumes batch size = 1)
-                positionIds = newPositions
+                positionIds[0..., batchIdx ..< batchIdx + 1, 0...] = newPositions
 
                 let maxPosId = llmPositions.max().item(Int.self)
                 mropePositionDeltas.append(maxPosId + 1 - inputTokens.count)
