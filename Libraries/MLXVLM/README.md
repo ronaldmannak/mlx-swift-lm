@@ -83,6 +83,7 @@ Currently supported model types are:
 - gemma3
 - smolvlm
 - muse_glimmer
+- inkling2, inkling2_loop
 - diffusion_gemma
 
 ## DiffusionGemma
@@ -105,6 +106,18 @@ Checkpoint preparation maps text and vision tensors together with their file
 metadata and per-layer quantization settings. Conflicting aliases fail loading,
 and unknown tensors remain visible to strict parameter validation. Untied output
 projections require their own checkpoint weights.
+
+## Inkling 2
+
+Inkling 2 (`inkling2`) and Inkling 2 Mini (`inkling2_loop`) load through
+`VLMModelFactory`, or through `LLMModelFactory` for text only. Thinking and tool calls
+stream through the `.inkling` tool-call format.
+
+The DSpark draft that ships in `mtp.safetensors` loads from the model's directory with
+`MTPDrafterModelFactory.shared`, after `Inkling2DSparkRegistration.register()`.
+
+This fork carries its own Inkling 2 port, with batching and tensor parallelism, in place
+of the upstream port.
 
 See [llm-tool](../../Tools/llm-tool)
 
@@ -508,3 +521,12 @@ configuration by id:
 # Using a Model
 
 See [MLXLMCommon/README.md](../MLXLMCommon/README.md#using-a-model).
+
+## LFM3-VL component loading
+
+LFM3-VL loads its vision encoder and projector on first image or video use.
+Set `ModelConfiguration.excludedComponents = [.vision]` for text-only use.
+An image or video request then throws `OnDemandComponentError.unavailable(.vision)`.
+Use `componentLoading: .immediate` to load vision together with the language model,
+including when converting a checkpoint. The model memory report includes the
+vision component after it loads.

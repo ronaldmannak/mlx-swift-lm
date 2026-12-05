@@ -36,9 +36,17 @@ starts.
 The standalone legacy ``maybeQuantizeKVCache(cache:kvBits:kvGroupSize:quantizedKVStart:kvScheme:)``
 hook leaves custom schemes unchanged; generation APIs reject them.
 
-Prefill is unaffected: the cache stores raw fp16 during prompt processing,
-compresses on the first decode step, and encodes each new token incrementally
-afterwards. Compressed caches round-trip through prompt-cache save/restore.
+When the model starts its caches compressed (``KVCacheStart/compressed(headDim:)``)
+and the strategy compresses from token 0, the cache starts compressed and
+encodes every prefill chunk as it lands, so the full-precision cache never
+exists. This moves compression earlier, not only allocation: each prefill chunk
+after the first attends over already-compressed history, where the dynamic path
+ran the whole first prompt at full precision before converting. Expect small
+logit differences between the two, growing with chunk count and shrinking with
+more bits. Models that start ``KVCacheStart/deferred``, deferred compression starts, and
+TurboQuant keep the dynamic path: raw fp16 during prompt processing, one
+conversion on the first decode step, then incremental encoding. Compressed
+caches round-trip through prompt-cache save/restore either way.
 
 ## Continuous batching
 
@@ -138,6 +146,24 @@ let peak = estimator.cache.peakBytes(tokens: 32_768, promptTokens: 4_096)
 The estimate covers the cache, not the activations of a prefill step, which grow
 with ``PrefillParameters/stepSize``.
 
+To choose a model before its weights are downloaded, estimate it from its
+`config.json`.
+``ModelTypeRegistry/estimator(configuration:precision:parameters:)`` builds the
+model without weights and traces it as a loaded model is traced, so both give the
+same estimate. Nothing is evaluated, so the weights are never allocated:
+
+```swift
+let estimator = try await LLMTypeRegistry.shared.estimator(configuration: configData)
+let maxTokens = estimator.cache.maxTokens(fittingIn: budgetBytes)
+```
+
+The caches hold keys and values in the precision of the weights, which the
+configuration declares as `torch_dtype` or `dtype`, at its top level or in its
+`text_config`. A configuration that declares none is taken as `bfloat16`. For
+quantized weights it is the precision of their scales. Some repositories store
+another precision than they declare; pass the stored one as `precision`. Use
+`VLMTypeRegistry.shared` for a vision-language model.
+
 ``KVCacheStatus/memoryBytes`` is the measured counterpart: the bytes a cache
 holds now. Each ``GenerationEstimator/Cache/Layer`` has its bytes per token,
 fixed bytes, and capacity. Combine layers from several models, such as a target
@@ -198,7 +224,11 @@ the latest reply instead of before the first one. The session restores the longe
 checkpoint the new prompt starts with.
 
 The checkpoint copies only rotating and recurrent leaves, including inside composite
-caches. Global attention history is trimmed in place. Variance-normalized caches save
+caches. Global attention history is trimmed in place. A requested capacity
+(``KVCacheConfiguration/capacity``) can span the whole context, so its checkpoint
+copies nothing while a trim can still restore it. The first write that would evict a
+position copies the checkpoint's prefix first. A checkpoint taken after the capacity
+evicts is copied like a sliding window. Variance-normalized caches save
 only the incomplete raw tile and reuse the immutable compressed prefix. Crossing a
 tile boundary without that saved tail cannot be rewound exactly. Checkpoint storage
 is therefore bounded by window, recurrent-state, and raw-tile sizes, plus token-prefix

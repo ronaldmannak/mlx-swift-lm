@@ -130,7 +130,7 @@ class Mistral3MLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        return down(silu(gate(x)) * up(x))
+        return down(swiGLU(gate(x), up(x)))
     }
 }
 
@@ -280,6 +280,7 @@ public class Mistral3TextModelInner: Module {
 public class Mistral3TextModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: Mistral3TextModelInner
     fileprivate let args: Mistral3TextConfiguration
@@ -359,7 +360,7 @@ public class Mistral3TextModel: Module, LLMModel, KVCacheDimensionProvider {
             try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: args.slidingWindow,
-                usesSlidingWindow: layer.useSliding)
+                usesSlidingWindow: layer.useSliding, start: .deferred)
         }
     }
 }

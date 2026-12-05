@@ -271,8 +271,7 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
         case .inkling:
             return []
         case .json, .lfm2, .xmlFunction, .qwen35, .glm4, .gemma, .gemma4, .kimiK2, .minimaxM2,
-            .miniCPM5, .mistral,
-            .llama3:
+            .miniCPM5, .mistral, .llama3, .inkling:
             return []
         }
     }
