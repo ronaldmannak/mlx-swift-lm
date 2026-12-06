@@ -450,6 +450,20 @@ final class LoadWeightsTests: XCTestCase {
             ["head.safetensors", "model.safetensors"])
     }
 
+    func testNoneSelectsNoFilesNotEvenAdditionalOnes() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        try writeEmptyFile("model.safetensors", in: directory)
+        try writeEmptyFile("projector.safetensors", in: directory)
+        try writeIndex(["model.norm.weight": "model.safetensors"], in: directory)
+
+        XCTAssertEqual(
+            try safetensorWeightURLs(
+                in: directory, selection: .none, additionalFiles: ["projector.safetensors"]),
+            [])
+    }
+
     // MARK: - loadWeights end to end
 
     func testLoadWeightsReadsSidecarWeightsDeclaredByTheModel() throws {
@@ -502,6 +516,19 @@ final class LoadWeightsTests: XCTestCase {
             modelDirectory: directory, model: model, weightFileSelection: .allFilesPresent)
 
         XCTAssertEqual(model.projector.weight.asArray(Float.self), [1, 2, 3, 4])
+    }
+
+    func testLoadWeightsWithNoneReadsNothingAndPreparesNothing() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        // Reading this file would throw, so a load that succeeds read no weights.
+        try writeEmptyFile("model.safetensors", in: directory)
+
+        let model = PreparedSidecarDeclaringModel()
+        try loadWeights(modelDirectory: directory, model: model, weightFileSelection: .none)
+
+        XCTAssertEqual(model.preparationCount, 0)
     }
 
     func testAsyncLoadWeightsMatchesTheSynchronousOverload() async throws {
