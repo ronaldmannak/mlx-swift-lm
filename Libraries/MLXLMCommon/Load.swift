@@ -281,6 +281,13 @@ public enum WeightFileSelection: Sendable, Equatable {
     /// is loaded silently rather than reported, so prefer a model that declares its own
     /// extra files (see ``AdditionalWeightFilesProviding``) where that is possible.
     case allFilesPresent
+
+    /// Read no weight files. The model keeps the parameters its initializer gave it, which
+    /// are never computed, so it must not run.
+    ///
+    /// This is for an app that needs a model's tokenizer, input processor and chat
+    /// conventions, resolved exactly as for a full load, while another engine runs the model.
+    case none
 }
 
 /// The safetensors files in `modelDirectory` that hold the model's weights.
@@ -323,6 +330,8 @@ package func safetensorWeightURLs(
         selected = present
     case .automatic:
         selected = try indexedWeightURLs(in: modelDirectory) ?? conventionalWeightURLs(in: present)
+    case .none:
+        return []
     }
 
     var seen = Set(selected.map(\.standardizedFileURL.path))
@@ -414,6 +423,9 @@ public func loadWeights(
     excludedComponents: Set<ModelComponent> = [],
     componentLoading: ComponentLoading = .onFirstUse
 ) throws {
+    // There is nothing to install, and realizing the initial parameters would allocate the
+    // whole model.
+    guard weightFileSelection != .none else { return }
     let additionalFiles = (model as? any AdditionalWeightFilesProviding)?.additionalWeightFiles
     let weightURLs = try safetensorWeightURLs(
         in: modelDirectory,
@@ -537,6 +549,7 @@ private func loadShardedWeightsOnThisThread(
     perLayerQuantization: BaseConfiguration.PerLayerQuantization?,
     weightFileSelection: WeightFileSelection
 ) throws {
+    guard weightFileSelection != .none else { return }
     let additionalFiles = (model as? any AdditionalWeightFilesProviding)?.additionalWeightFiles
     let weightURLs = try safetensorWeightURLs(
         in: modelDirectory, selection: weightFileSelection, additionalFiles: additionalFiles ?? [])
