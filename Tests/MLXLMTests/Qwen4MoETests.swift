@@ -499,6 +499,7 @@ final class Qwen4MoETests: XCTestCase {
     private func quantizedModel() throws -> Qwen4MoE {
         let model = try referenceModel()
         quantizeProjections(model)
+        model.train(false)
         return model
     }
 
@@ -832,6 +833,69 @@ final class Qwen4MoETests: XCTestCase {
         try fused.prepare()
         XCTAssertEqual(fused.model.fusedProjectionCount, 8)
         assertBitIdentical(try prefillThenDecode(fused, prefill: 4), updated, "prepared again")
+    }
+
+    /// Updating and immediately rebuilding the same fusions changes the arrays captured
+    /// by both the whole decoder layer and the MoE-only trace in a PLE layer.
+    func testRebuiltFusionsUseUpdatedWeightsAtDecode() throws {
+        let model = try quantizedModel()
+        try model.prepare()
+        let original = try prefillThenDecode(model, prefill: 4)
+        eval(original)
+
+        let parameters = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        let updates = try [
+            "model.layers.0.mlp.shared_expert.up_proj.scales",
+            "model.layers.2.linear_attn.in_proj_z.scales",
+        ].map { key in (key, try XCTUnwrap(parameters[key]) * 2) }
+        let updatedWeights = ModuleParameters.unflattened(updates)
+        try model.update(parameters: updatedWeights, verify: [])
+        try model.prepare()
+
+        let fresh = try quantizedModel()
+        try fresh.update(parameters: updatedWeights, verify: [])
+        try fresh.prepare()
+        let expected = try prefillThenDecode(fresh, prefill: 4)
+        XCTAssertFalse(arrayEqual(original[1], expected[1]).item(Bool.self))
+        assertBitIdentical(try prefillThenDecode(model, prefill: 4), expected, "rebuilt fusions")
+    }
+
+    /// The bf16 model uses a fused combine at this width and route count during inference.
+    /// Gradients must still reach the experts and their gate after switching to training.
+    func testMoETrainingAfterDecodeProducesGradients() throws {
+        var args = try configuration().text
+        args.text.hiddenSize = 256
+        args.text.vocabularySize = 256
+        args.text.numExpertsPerTok = 4
+        MLXRandom.seed(23)
+        let model = Qwen4ExpModel(args)
+        model.update(
+            parameters: model.mapParameters { $0.dtype == .float32 ? $0.asType(.bfloat16) : $0 })
+        model.train(false)
+        try model.prepare()
+        let token = MLXArray([Int32(3)]).reshaped(1, 1)
+        eval(model(token, cache: try model.newCache(parameters: nil)))
+        model.train()
+        let lossAndGrad = valueAndGrad(model: model) { model, tokens, _ in
+            model(tokens, cache: nil).asType(.float32).square().mean()
+        }
+        for ids: [Int32] in [[3, 4, 5], [3]] {
+            let (loss, gradients) = try withError {
+                let (loss, gradients) = lossAndGrad(
+                    model, MLXArray(ids).reshaped(1, -1), MLXArray(0))
+                let flat = Dictionary(uniqueKeysWithValues: gradients.flattened())
+                eval([loss] + Array(flat.values))
+                return (loss, flat)
+            }
+            XCTAssertTrue(loss.item(Float.self).isFinite)
+            for key in [
+                "model.layers.0.mlp.gate.weight", "model.layers.0.mlp.switch_mlp.up_proj.weight",
+            ] {
+                let gradient = try XCTUnwrap(gradients[key])
+                XCTAssertTrue(all(isFinite(gradient)).item(Bool.self), key)
+                XCTAssertGreaterThan(abs(gradient).max().item(Float.self), 0, key)
+            }
+        }
     }
 
     /// The fused sparse attention kernel against softmax attention over the same rows.

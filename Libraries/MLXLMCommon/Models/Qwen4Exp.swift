@@ -918,7 +918,7 @@ private final class Qwen4ExpAttention: Module {
                     queries: queries, keys: cachedKeys, values: cachedValues, scale: scale,
                     mask: .array(selection.mask(keys: cachedKeys.dim(2))))
             }
-        } else if let selection, B == 1, let cache = kvCache as? KVCacheSimple,
+        } else if !training, let selection, B == 1, let cache = kvCache as? KVCacheSimple,
             type(of: cache) == KVCacheSimple.self,
             Qwen4ExpSparseAttention.supports(
                 heads: heads, kvHeads: kvHeads, dimensions: headDim, dtype: queries.dtype)
@@ -1159,7 +1159,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        guard x.size == x.dim(-1), shardingGroup == nil else { return forward(x) }
+        guard !training, x.size == x.dim(-1), shardingGroup == nil else { return forward(x) }
         // Decoding runs as one compiled trace, which merges the elementwise steps.
         let fused = fusionState
         if tracedWithFusion != fused {
@@ -1186,10 +1186,13 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         _ x: MLXArray,
         residual: (hyper: MLXArray, inject: MLXArray, connection: Qwen4ExpGatedResidual)?
     ) -> MLXArray {
-        let logits = (router.ready(for: gate) ?? gate)(x.asType(.float32))
+        let projection = training ? gate : router.ready(for: gate) ?? gate
+        let logits = projection(x.asType(.float32))
         let indices: MLXArray
         let topLogits: MLXArray
-        if Device.defaultDevice().deviceType == .gpu, supportsFusedRouterTopK(logits, k: topK) {
+        if !training, Device.defaultDevice().deviceType == .gpu,
+            supportsFusedRouterTopK(logits, k: topK)
+        {
             (indices, topLogits) = fusedRouterTopK(
                 selection: logits, values: logits, k: topK, normalize: false,
                 order: .descending)
@@ -1217,9 +1220,10 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         let order = sorted?.inverseOrder ?? MLXArray.arange(0, indices.size, dtype: .uint32)
 
         let y: MLXArray
-        if qwen4ExpSupportsMoECombine(
-            sorted: routed, inverseOrder: order, logits: topLogits, sharedGate: sharedGate,
-            shared: shared)
+        if !training,
+            qwen4ExpSupportsMoECombine(
+                sorted: routed, inverseOrder: order, logits: topLogits, sharedGate: sharedGate,
+                shared: shared)
         {
             if let residual, shardingGroup == nil,
                 qwen4ExpSupportsMoECombineInject(
@@ -1360,9 +1364,10 @@ private final class Qwen4ExpGatedResidual: Module {
     /// `[..., hc]` for ``injectResidual(_:_:_:)``.
     func callAsFunction(_ hyper: MLXArray) -> (mixed: MLXArray, inject: MLXArray?) {
         let prefix = Array(hyper.shape.dropLast())
-        if qwen4ExpSupportsHyperConnection(
-            hyper, normWeight: hcNorm.weight, down: inputMixWeightDown, up: inputMixWeightUp,
-            streams: hc, lowrank: lowrank)
+        if !training,
+            qwen4ExpSupportsHyperConnection(
+                hyper, normWeight: hcNorm.weight, down: inputMixWeightDown, up: inputMixWeightUp,
+                streams: hc, lowrank: lowrank)
         {
             let (mixed, down) = qwen4ExpHyperConnection(
                 hyper, normWeight: hcNorm.weight, eps: hcNorm.eps, down: inputMixWeightDown,
@@ -1680,7 +1685,7 @@ private final class Qwen4ExpDecoderLayer: Module {
     ) -> MLXArray {
         // Decoding one token runs the layer as compiled traces, which merge the elementwise
         // steps. The attention and its caches stay outside: the caches grow every token.
-        if h.dim(1) == 1, convMask == nil, ple == nil, mlp.shardingGroup == nil {
+        if !training, h.dim(1) == 1, convMask == nil, ple == nil, mlp.shardingGroup == nil {
             if isLinear, let cache = cache as? ArraysCache, cache.currentLengths == nil {
                 return decodeLinearLayer(h, cache: cache)
             }
@@ -1867,6 +1872,8 @@ package final class Qwen4ExpModelInner: Module {
 
     /// Fuse the quantized projections that read the same input; see `Qwen4ExpFusedProjection`.
     package func prepareFusedProjections() throws {
+        // Rebuilding a fusion replaces the arrays captured by layer and MoE decode traces.
+        defer { invalidateCompiledTraces() }
         for layer in layers {
             try layer.linearAttn?.prepareFusedProjection()
             try layer.selfAttn?.prepareFusedProjection()

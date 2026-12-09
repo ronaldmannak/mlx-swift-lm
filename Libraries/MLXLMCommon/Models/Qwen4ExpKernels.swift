@@ -442,7 +442,7 @@ func qwen4ExpGatedDeltaNetDecode(
 private let moeCombineSource = """
         uint f = thread_position_in_grid.x;
         uint t = thread_position_in_grid.y;
-        const device float* x = logits + t * K;
+        auto x = logits + t * K;
         float maxval = Limits<float>::finite_min;
         for (int j = 0; j < K; j++) {
             maxval = (maxval < x[j]) ? x[j] : maxval;
