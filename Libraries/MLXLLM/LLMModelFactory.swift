@@ -73,6 +73,8 @@ public enum LLMTypeRegistry {
         "qwen3_8": create(Qwen35Configuration.self, Qwen35Model.init),
         "qwen3_8_moe": create(Qwen35Configuration.self, Qwen35MoEModel.init),
         "qwen3_8_text": create(Qwen35TextConfiguration.self, Qwen35TextModel.init),
+        "qwen4_moe": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
+        "qwen4_moe_text": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
         "prism_hadamard_qwen35": createPrismHadamardQwen35Model,
         "nanbeige": create(NanbeigeConfiguration.self, NanbeigeModel.init),
         "minicpm": create(MiniCPMConfiguration.self, MiniCPMModel.init),
@@ -381,6 +383,12 @@ public class LLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         extraEOSTokens: ["<|im_end|>"]
     )
 
+    static public let qwen4_35b_a3b_4bit_text = ModelConfiguration(
+        id: "mlx-community/Qwen4-35B-A3B-4bit-text",
+        defaultPrompt: "Why is the sky blue?",
+        extraEOSTokens: ["<|im_end|>"]
+    )
+
     static public let qwen3_8_27b_4bit = ModelConfiguration(
         id: "mlx-community/Qwen3.8-27B-4bit",
         defaultPrompt: "Why is the sky blue?",
@@ -638,6 +646,7 @@ public class LLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             qwen3MoE_30b_a3b_4bit,
             qwen3_5_2b_4bit,
             qwen3_6_27b_4bit,
+            qwen4_35b_a3b_4bit_text,
             qwen3_8_27b_4bit,
             qwen3_8_27b_8bit,
             mellum2_1_12b_a2_5b_thinking_6bit,
