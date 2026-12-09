@@ -3,12 +3,30 @@
 # Mac and checks that a sharded Qwen 3.5 (dense and mixture-of-experts, float and 4-bit)
 # decodes like the whole model, with each rank holding half of every split weight.
 #
-# Usage: sh Tests/ShardedDecodeParity/run.sh <path to the built ShardedDecodeParity>
+# Pass a local Qwen4-35B-A3B-4bit checkpoint to exercise the factory's sharded loader.
+# Usage: sh Tests/ShardedDecodeParity/run.sh <path to the built ShardedDecodeParity> [checkpoint]
 set -eu
 
 runner="$1"
+checkpoint="${2:-}"
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+first=""
+second=""
+cleanup() {
+    for pid in "$first" "$second"; do
+        if [ -n "$pid" ]; then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+if [ -n "$checkpoint" ]; then
+    (unset MLX_RANK; "$runner" --qwen4-checkpoint "$checkpoint") > "$work/solo.json"
+fi
 
 ports="$(python3 -I -c 'import socket
 s = [socket.socket() for _ in range(2)]
@@ -17,12 +35,32 @@ print(" ".join(str(x.getsockname()[1]) for x in s))')"
 set -- $ports
 printf '[["127.0.0.1:%s"], ["127.0.0.1:%s"]]' "$1" "$2" > "$work/hosts.json"
 
-MLX_RANK=0 MLX_HOSTFILE="$work/hosts.json" "$runner" > "$work/rank0.json" &
+set --
+if [ -n "$checkpoint" ]; then set -- --qwen4-checkpoint "$checkpoint"; fi
+MLX_RANK=0 MLX_HOSTFILE="$work/hosts.json" "$runner" "$@" > "$work/rank0.json" &
 first=$!
-MLX_RANK=1 MLX_HOSTFILE="$work/hosts.json" "$runner" > "$work/rank1.json" &
+MLX_RANK=1 MLX_HOSTFILE="$work/hosts.json" "$runner" "$@" > "$work/rank1.json" &
 second=$!
 wait "$first"
+first=""
 wait "$second"
+second=""
+
+if [ -n "$checkpoint" ]; then
+    python3 -I - "$work/solo.json" "$work/rank0.json" "$work/rank1.json" <<'PYQWEN'
+import json, sys
+
+solo, *ranks = [json.load(open(path)) for path in sys.argv[1:]]
+assert solo["size"] == 1 and len(solo["tokens"]) > 1 and solo["endedOnEOS"], solo
+for i, rank in enumerate(ranks):
+    assert (rank["rank"], rank["size"]) == (i, 2), rank
+    assert rank["expertWidth"] * 2 == solo["expertWidth"], (rank, solo)
+    assert rank["parameterBytes"] < solo["parameterBytes"], (rank, solo)
+    assert rank["tokens"] == solo["tokens"] and rank["endedOnEOS"], (rank, solo)
+print(json.dumps({"solo": solo, "ranks": ranks}, indent=2))
+PYQWEN
+    exit 0
+fi
 
 python3 -I - "$work/rank0.json" "$work/rank1.json" <<'PY'
 import json, sys

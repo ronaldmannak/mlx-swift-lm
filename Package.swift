@@ -193,6 +193,7 @@ let package = Package(
         .executableTarget(
             name: "ShardedDecodeParity",
             dependencies: [
+                "BenchmarkHelpers",
                 "MLXLMCommon",
                 "MLXLLM",
                 .product(name: "MLX", package: "mlx-swift"),

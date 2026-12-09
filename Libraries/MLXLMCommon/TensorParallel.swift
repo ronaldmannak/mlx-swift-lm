@@ -51,6 +51,17 @@ package func requireDivisible(_ dimensions: KeyValuePairs<String, Int>, by size:
     }
 }
 
+/// Splits an expert's hidden width: the gate and up projections by output row, the down
+/// projection by input column. The down projection's bias applies to the summed result,
+/// so it stays whole.
+package func expertSharding(_ path: String, _ weight: MLXArray) -> (axis: Int, segments: Segments)?
+{
+    if path.hasPrefix("down_proj.") {
+        return path.hasSuffix(".bias") ? nil : (-1, .count(1))
+    }
+    return path.hasSuffix(".bias") ? (-1, .count(1)) : (weight.ndim - 2, .count(1))
+}
+
 extension Module {
     /// Replaces `Linear` children with this process' shards. The `allToSharded` keys
     /// split their outputs; the `shardedToAll` keys split their inputs and sum the

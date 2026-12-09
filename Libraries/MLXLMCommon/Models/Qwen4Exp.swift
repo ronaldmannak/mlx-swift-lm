@@ -1149,8 +1149,17 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         super.init()
     }
 
+    private(set) var shardingGroup: MLXDistributed.Group?
+
+    func shard(group: MLXDistributed.Group) throws {
+        sharedProjection.invalidate()
+        try shardInPlace(switchMLP, predicate: expertSharding, group: group)
+        try shardInPlace(sharedExpert, predicate: expertSharding, group: group)
+        shardingGroup = group
+    }
+
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        guard x.size == x.dim(-1) else { return forward(x) }
+        guard x.size == x.dim(-1), shardingGroup == nil else { return forward(x) }
         // Decoding runs as one compiled trace, which merges the elementwise steps.
         let fused = fusionState
         if tracedWithFusion != fused {
@@ -1212,7 +1221,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
             sorted: routed, inverseOrder: order, logits: topLogits, sharedGate: sharedGate,
             shared: shared)
         {
-            if let residual,
+            if let residual, shardingGroup == nil,
                 qwen4ExpSupportsMoECombineInject(
                     shared: shared, hyper: residual.hyper, inject: residual.inject,
                     streams: residual.connection.hc)
@@ -1235,8 +1244,10 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
                 } ?? routed
             y = combineExperts(unsorted, expandedDimensions(weights, axis: -1), sharedGate, shared)
         }
-        guard let residual else { return y }
-        return residual.connection.injectResidual(residual.hyper, y, residual.inject)
+        // Reduce the routed and shared partials before injecting the replicated residual.
+        let output = shardingGroup.map { MLXDistributed.allSum(y, group: $0) } ?? y
+        guard let residual else { return output }
+        return residual.connection.injectResidual(residual.hyper, output, residual.inject)
     }
 
     private var sharedProjections: [Linear] {
@@ -1669,7 +1680,7 @@ private final class Qwen4ExpDecoderLayer: Module {
     ) -> MLXArray {
         // Decoding one token runs the layer as compiled traces, which merge the elementwise
         // steps. The attention and its caches stay outside: the caches grow every token.
-        if h.dim(1) == 1, convMask == nil, ple == nil {
+        if h.dim(1) == 1, convMask == nil, ple == nil, mlp.shardingGroup == nil {
             if isLinear, let cache = cache as? ArraysCache, cache.currentLengths == nil {
                 return decodeLinearLayer(h, cache: cache)
             }
@@ -1814,6 +1825,36 @@ package final class Qwen4ExpModelInner: Module {
 
     /// The LoRA targets.
     package var decoderLayers: [Module] { layers }
+
+    package func shardExperts(group: MLXDistributed.Group) throws {
+        guard layers.first?.mlp.shardingGroup == nil else {
+            throw TensorParallelError.alreadySharded
+        }
+        try validateExpertSharding(size: group.size)
+        for layer in layers {
+            try layer.mlp.shard(group: group)
+        }
+    }
+
+    package func validateExpertSharding(size: Int) throws {
+        let routedWidth = configuration.moeIntermediateSize
+        let sharedWidth = configuration.sharedExpertIntermediateSize
+        try requireDivisible(
+            ["expert width": routedWidth, "shared expert width": sharedWidth], by: size)
+        // A down projection splits its packed input columns and their quantization groups.
+        func validate(_ projection: Module, width: Int) throws {
+            if let quantized = projection as? any Quantized,
+                !(width / size).isMultiple(of: quantized.groupSize)
+            {
+                throw ShardingError.quantizationGroup(
+                    inputDimensions: width, groupSize: quantized.groupSize, across: size)
+            }
+        }
+        for layer in layers {
+            try validate(layer.mlp.switchMLP.downProj, width: routedWidth)
+            try validate(layer.mlp.sharedExpert.downProj, width: sharedWidth)
+        }
+    }
 
     /// The number of fused projections in use.
     package var fusedProjectionCount: Int {

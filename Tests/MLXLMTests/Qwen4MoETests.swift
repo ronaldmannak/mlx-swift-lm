@@ -471,6 +471,28 @@ final class Qwen4MoETests: XCTestCase {
         }
     }
 
+    func testExpertShardingMatchesWholeModelInFloatAndFourBit() throws {
+        try assertShardingKeepsTheModel { quantized in
+            let model = Qwen4ExpModel(try self.configuration().text)
+            try self.load(model, try model.sanitize(weights: self.referenceCheckpoint()))
+            if quantized { self.quantizeProjections(model) }
+            try model.prepare()
+            return model
+        }
+    }
+
+    func testExpertShardingRequiresWholeQuantizationGroupsPerRank() throws {
+        let backbone = Qwen4ExpModelInner(try configuration().text.text)
+        try backbone.validateExpertSharding(size: 2)
+        quantizeProjections(backbone)
+        try backbone.validateExpertSharding(size: 1)
+        XCTAssertThrowsError(try backbone.validateExpertSharding(size: 2)) { error in
+            XCTAssertEqual(
+                error as? ShardingError,
+                .quantizationGroup(inputDimensions: 32, groupSize: 32, across: 2))
+        }
+    }
+
     // MARK: - Decoding speed paths
 
     /// The reference model with its projections quantized, as published checkpoints are.
