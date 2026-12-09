@@ -255,6 +255,79 @@ final class Qwen4MoETests: XCTestCase {
         }
     }
 
+    func testMixedImageAndTextBatchMatchesSoloAcrossRowRemoval() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try referenceModel()
+            let imageRow = try model.newCache(parameters: nil)
+            let textRow = try model.newCache(parameters: nil)
+            _ = try prefill(model, length: Qwen4MoEReferenceValues.prefill, cache: imageRow)
+            _ = model(MLXArray([Int32(4), 29, 57]).reshaped(1, -1), cache: textRow)
+            let batch = try zip(imageRow, textRow).map { try mergeCaches([$0, $1]) }
+
+            for step in 0 ..< 4 {
+                let ids = [Int32(41 + step), Int32(71 - step)]
+                let batched = model(MLXArray(ids).reshaped(2, 1), cache: batch)
+                for (row, solo) in [imageRow, textRow].enumerated() {
+                    let expected = decode(model, token: ids[row], cache: solo)
+                    assertClose(
+                        batched[row ..< row + 1, -1], expected, atol: 1e-4, reducedAtol: 1e-4,
+                        "row \(row), step \(step)")
+                }
+            }
+            // The surviving text row crosses the sparse-attention threshold on its own.
+            for cache in batch { cache.filter(batchIndices: MLXArray([Int32(1)])) }
+            for token: Int32 in [47, 53, 59] {
+                let batched = model(MLXArray([token]).reshaped(1, 1), cache: batch)[0..., -1]
+                let expected = decode(model, token: token, cache: textRow)
+                assertClose(batched, expected, atol: 1e-4, reducedAtol: 1e-4)
+            }
+        }
+    }
+
+    func testQuantizedSparseBatchKeepsPhysicalColumnsAfterRaggedSuffix() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try referenceModel()
+            func quantizedRow(_ count: Int) throws -> [KVCache] {
+                let cache = try model.newCache(parameters: nil)
+                eval(
+                    model(MLXArray(Int32(3) ..< Int32(3 + count)).reshaped(1, count), cache: cache))
+                return try cache.map { layer in
+                    guard let list = layer as? CacheList else { return layer }
+                    let keys = try XCTUnwrap(list[0] as? KVCacheSimple)
+                    return CacheList(try keys.toQuantized(groupSize: 32, bits: 4), list[1])
+                }
+            }
+            let first = try quantizedRow(12)
+            let second = try quantizedRow(6)
+            let batch = try zip(first, second).map { try mergeCaches([$0, $1]) }
+            let attention = try XCTUnwrap(
+                batch.compactMap { ($0 as? CacheList)?[0] as? BatchQuantizedKVCache }.first)
+
+            // Both rows have physical padding after the shorter history takes a longer suffix.
+            for layer in batch { layer.prepare(lengths: [1, 3]) }
+            eval(model(MLXArray([Int32(40), 0, 0, 25, 26, 27]).reshaped(2, 3), cache: batch))
+            for layer in batch { layer.finalize() }
+            eval(model(MLXArray([Int32(40)]).reshaped(1, 1), cache: first))
+            eval(model(MLXArray([Int32(25), 26, 27]).reshaped(1, 3), cache: second))
+            XCTAssertEqual(attention.leftPadding.asArray(Int32.self), [2, 6])
+
+            let ids = MLXArray([Int32(41), 28]).reshaped(2, 1)
+            let batched = model(ids, cache: batch)
+            assertClose(
+                batched[0 ..< 1, -1], decode(model, token: 41, cache: first), atol: 1e-4,
+                reducedAtol: 1e-4)
+            assertClose(
+                batched[1 ..< 2, -1], decode(model, token: 28, cache: second), atol: 1e-4,
+                reducedAtol: 1e-4)
+
+            for layer in batch { layer.filter(batchIndices: MLXArray([Int32(1)])) }
+            XCTAssertEqual(attention.leftPadding.asArray(Int32.self), [0])
+            assertClose(
+                decode(model, token: 29, cache: batch), decode(model, token: 29, cache: second),
+                atol: 1e-4, reducedAtol: 1e-4)
+        }
+    }
+
     /// A text prefix prefilled first, then the image and the rest, matches one prefill:
     /// the image positions continue from the cache.
     func testWarmImagePromptMatchesCold() throws {
