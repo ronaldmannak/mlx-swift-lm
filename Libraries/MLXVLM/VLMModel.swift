@@ -10,6 +10,7 @@ public protocol VLMModel: LanguageModel, LoRAModel {
 extension Idefics3: BatchDecodableModel {}
 extension Qwen2VL: BatchDecodableModel {}
 extension Qwen25VL: BatchDecodableModel {}
+extension Qwen4MoE: BatchDecodableModel {}
 
 extension LMInput.Text {
     /// Whether the mask, if any, keeps every token: the all-ones mask a processor pairs with

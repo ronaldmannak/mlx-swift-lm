@@ -60,6 +60,7 @@ public func mergeCaches(_ caches: [any KVCache]) throws -> any BatchableKVCache 
     case is KVCacheSimple: batch = BatchKVCache.self
     case is RotatingKVCache: batch = BatchRotatingKVCache.self
     case is QuantizedKVCache: batch = BatchQuantizedKVCache.self
+    case is Qwen4ExpIndexerKeyCache: batch = Qwen4ExpBatchIndexerKeyCache.self
     default: throw KVCacheError(message: "\(type(of: first)) has no batched form")
     }
     return try batch.merge(caches)

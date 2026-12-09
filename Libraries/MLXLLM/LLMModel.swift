@@ -99,6 +99,7 @@ extension LlamaModel: ResumablePrefillModel, BatchDecodableModel {}
 extension Qwen2Model: ResumablePrefillModel, BatchDecodableModel {}
 extension Qwen3Model: ResumablePrefillModel, BatchDecodableModel {}
 extension Qwen3MoEModel: ResumablePrefillModel, BatchDecodableModel {}
+extension Qwen4ExpModel: ResumablePrefillModel, BatchDecodableModel {}
 extension PhiModel: ResumablePrefillModel, BatchDecodableModel {}
 extension Phi3Model: ResumablePrefillModel, BatchDecodableModel {}
 extension GemmaModel: ResumablePrefillModel, BatchDecodableModel {}

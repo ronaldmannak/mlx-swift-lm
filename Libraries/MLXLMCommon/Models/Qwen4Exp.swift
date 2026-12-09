@@ -433,7 +433,7 @@ private final class Qwen4ExpFusedProjection {
 /// and the Python model never quantizes these layers' caches. The pooled blocks are not
 /// saved: they are rebuilt from the raw keys. After an image, the cache also keeps the
 /// (t, h, w) position of every token, which the blocks rotate to and text continues from.
-private final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
+final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
     override class var serializedClassName: String? { "MLXLLM.Qwen4ExpIndexerKeyCache" }
 
     private static let registration: Void = {
@@ -463,7 +463,7 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
         }
     }
 
-    private var keys: MLXArray?
+    private(set) var keys: MLXArray?
     // `[B, T, 3]` int32 (t, h, w) positions, from the first image on.
     private var positions: MLXArray?
     private var pooled: MLXArray?
@@ -587,6 +587,10 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
     }
 
     override func copy() -> any KVCache {
+        copyRow()
+    }
+
+    func copyRow() -> Qwen4ExpIndexerKeyCache {
         let new = Qwen4ExpIndexerKeyCache()
         let s = state
         if !s.isEmpty {
@@ -647,15 +651,68 @@ private final class Qwen4ExpQSAIndexer: Module {
         return rotary.mrope(expandedDimensions(pooled, axis: 1), positions: starts)[0..., 0]
     }
 
+    /// Pool and select in each row's logical coordinates. Translate to the padded KV
+    /// buffer only after selection, so a short row's first block starts at its first token.
+    func batchSelection(
+        _ qk: MLXArray, cache: Qwen4ExpBatchIndexerKeyCache, rotary: Qwen4ExpRotary,
+        leftPadding: MLXArray
+    ) -> Qwen4ExpSelection? {
+        let length = qk.dim(1)
+        let selections = cache.rows.enumerated().map { row, keys in
+            let range = row ..< row + 1
+            let position: Qwen4ExpRotary
+            switch rotary {
+            case .cacheOffset:
+                position = .cacheOffset
+            case .shifted(let shifts, let positions):
+                position =
+                    keys.hasPositions
+                    ? .shifted(shifts[range], positions: positions[range]) : .cacheOffset
+            case .positions(let positions):
+                position = .positions(positions[range])
+            }
+            return self(qk[range], cache: keys, rotary: position)
+        }
+        guard selections.contains(where: { $0 != nil }) else { return nil }
+
+        // Dense rows take their whole causal prefix. Pad each list of indices to the
+        // same width, with invalid entries, for a single batched attention call.
+        let widths = zip(selections, cache.rows).map { selection, keys in
+            selection?.tokens.dim(2) ?? keys.offset
+        }
+        let width = widths.max()!
+        var indices = [MLXArray]()
+        var valid = [MLXArray]()
+        for (row, selection) in selections.enumerated() {
+            let tokens: MLXArray
+            let keep: MLXArray
+            if let selection {
+                tokens = selection.tokens
+                keep = selection.valid
+            } else {
+                let end = cache.rows[row].offset
+                tokens = broadcast(MLXArray.arange(end, dtype: .int32), to: [1, length, end])
+                keep = tokens
+                    .<= MLXArray.arange(end - length, end, dtype: .int32)
+                    .reshaped(1, length, 1)
+            }
+            let padding: [IntOrPair] = [0, 0, .init((0, width - widths[row]))]
+            indices.append(padded(tokens, widths: padding))
+            valid.append(padded(keep, widths: padding))
+        }
+        return Qwen4ExpSelection(
+            tokens: concatenated(indices, axis: 0) + leftPadding.reshaped(-1, 1, 1),
+            valid: concatenated(valid, axis: 0))
+    }
+
     /// The key positions each query reads, or `nil` when the causal mask is enough.
     func callAsFunction(
-        _ x: MLXArray, projected: MLXArray? = nil, cache: Qwen4ExpIndexerKeyCache?,
+        _ qk: MLXArray, cache: Qwen4ExpIndexerKeyCache?,
         rotary position: Qwen4ExpRotary
     ) -> Qwen4ExpSelection? {
-        let B = x.dim(0)
-        let S = x.dim(1)
+        let B = qk.dim(0)
+        let S = qk.dim(1)
         let r = compressRatio
-        let qk = projected ?? indexQKProj(x)
         let split = heads * headDim
         let q = qk[.ellipsis, ..<split].reshaped(B, S, heads, headDim)
         // One key head (`indexer_kv_heads` is 1).
@@ -672,7 +729,7 @@ private final class Qwen4ExpQSAIndexer: Module {
             return nil
         }
 
-        // Left padding is not supported, so each row's blocks start at position 0.
+        // Indexer keys use logical positions, without the attention cache's left padding.
         let blockCount = kvLength / r
         let pooled =
             cache?.pooledBlocks(ratio: r) { pool($0, first: $1, starts: $2) }
@@ -810,13 +867,6 @@ private final class Qwen4ExpAttention: Module {
         let S = x.dim(1)
         // `cache` holds the attention keys and values, then the indexer keys.
         let kvCache = cache?[0]
-        let indexerCache = cache.map { list -> Qwen4ExpIndexerKeyCache in
-            guard let keys = list[1] as? Qwen4ExpIndexerKeyCache else {
-                preconditionFailure(
-                    "qwen4_exp attention cache must come from newCache(parameters:)")
-            }
-            return keys
-        }
 
         let projected = inputProjection(x, projections)
         let qSplit = (projected?[0] ?? qProj(x)).reshaped(B, S, heads, -1)
@@ -832,17 +882,42 @@ private final class Qwen4ExpAttention: Module {
         queries = rotary(queries, position, offset: offset)
         keys = rotary(keys, position, offset: offset)
 
-        let selection = indexer(
-            x, projected: projected?[3], cache: indexerCache, rotary: position)
+        let qk = projected?[3] ?? indexer.indexQKProj(x)
+        let selection: Qwen4ExpSelection?
+        if let batch = cache?[1] as? Qwen4ExpBatchIndexerKeyCache {
+            let padding: MLXArray
+            if let cache = kvCache as? BatchKVCache {
+                padding = cache.leftPadding
+            } else if let cache = kvCache as? BatchQuantizedKVCache {
+                padding = cache.leftPadding
+            } else {
+                preconditionFailure("Qwen4 batched indexer requires a batched attention cache")
+            }
+            selection = indexer.batchSelection(
+                qk, cache: batch, rotary: position, leftPadding: padding)
+        } else {
+            let keys = cache?[1] as? Qwen4ExpIndexerKeyCache
+            precondition(cache == nil || keys != nil, "Qwen4 requires an indexer key cache")
+            selection = indexer(qk, cache: keys, rotary: position)
+        }
         let output: MLXArray
-        if let selection, S == 1, let kvCache, type(of: kvCache) == KVCacheSimple.self {
-            // Decode reads only the selected keys.
+        if let selection, let kvCache,
+            (S == 1 && type(of: kvCache) == KVCacheSimple.self) || kvCache is BatchKVCache
+        {
             let (cachedKeys, cachedValues) = kvCache.update(keys: keys, values: values)
-            let rows = expandedDimensions(selection.tokens, axis: -1)
-            output = MLXFast.scaledDotProductAttention(
-                queries: queries, keys: takeAlong(cachedKeys, rows, axis: 2),
-                values: takeAlong(cachedValues, rows, axis: 2), scale: scale,
-                mask: .array(expandedDimensions(selection.valid, axis: 1)))
+            if S == 1 {
+                // Decode reads only the selected keys.
+                let rows = expandedDimensions(selection.tokens, axis: -1)
+                output = MLXFast.scaledDotProductAttention(
+                    queries: queries, keys: takeAlong(cachedKeys, rows, axis: 2),
+                    values: takeAlong(cachedValues, rows, axis: 2), scale: scale,
+                    mask: .array(expandedDimensions(selection.valid, axis: 1)))
+            } else {
+                // The physical KV width can include padding shared by every row.
+                output = MLXFast.scaledDotProductAttention(
+                    queries: queries, keys: cachedKeys, values: cachedValues, scale: scale,
+                    mask: .array(selection.mask(keys: cachedKeys.dim(2))))
+            }
         } else if let selection, B == 1, let cache = kvCache as? KVCacheSimple,
             type(of: cache) == KVCacheSimple.self,
             Qwen4ExpSparseAttention.supports(
@@ -857,7 +932,7 @@ private final class Qwen4ExpAttention: Module {
                     scale: scale),
                 axis: 0)
         } else {
-            // The selection is causal and has no padding: it replaces `mask`.
+            // Selected physical columns already exclude padding and future keys.
             let keyCount = (kvCache?.offset ?? 0) + S
             output = attentionWithCacheUpdate(
                 queries: queries, keys: keys, values: values, cache: kvCache, scale: scale,
@@ -1792,18 +1867,26 @@ package final class Qwen4ExpModelInner: Module {
         if let positions {
             return .positions(positions)
         }
-        guard let keys = (cache?[firstAttention] as? CacheList)?[1] as? Qwen4ExpIndexerKeyCache,
-            let last = keys.lastPosition
-        else {
+        let indexer = (cache?[firstAttention] as? CacheList)?[1]
+        let starts: MLXArray
+        let offsets: MLXArray
+        if let keys = indexer as? Qwen4ExpBatchIndexerKeyCache {
+            guard keys.rows.contains(where: \.hasPositions) else { return .cacheOffset }
+            offsets = MLXArray(keys.rows.map { Int32($0.offset) })
+            starts = concatenated(
+                keys.rows.map { row in
+                    row.lastPosition.map { $0.max(axis: -1) + 1 } ?? MLXArray([Int32(row.offset)])
+                })
+        } else if let keys = indexer as? Qwen4ExpIndexerKeyCache, let last = keys.lastPosition {
+            starts = last.max(axis: -1) + 1
+            offsets = MLXArray(Int32(keys.offset))
+        } else {
             return .cacheOffset
         }
-        // Text continues one past the largest position, on every axis.
-        let shift = last.max(axis: -1) + 1 - Int32(keys.offset)
-        let index = MLXArray.arange(keys.offset, keys.offset + length, dtype: .int32)
-        let tokens = broadcast(
-            expandedDimensions(index + expandedDimensions(shift, axis: 1), axis: 2),
-            to: [batch, length, 3])
-        return .shifted(shift, positions: tokens)
+        // After media each row continues from its own last spatial position.
+        let positions1D = starts[0..., .newAxis] + MLXArray.arange(0, length, dtype: .int32)
+        let tokens = broadcast(positions1D[0..., 0..., .newAxis], to: [batch, length, 3])
+        return .shifted(starts - offsets, positions: tokens)
     }
 
     /// The position the next text token of a one-row `cache` takes: one past the largest
