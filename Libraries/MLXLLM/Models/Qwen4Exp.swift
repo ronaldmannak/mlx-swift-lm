@@ -77,6 +77,15 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 }
 
+extension Qwen4ExpModel: TensorParallelModel {
+    /// Each rank keeps part of every expert's intermediate width. Attention, recurrent
+    /// and n-gram layers, embeddings, the router and the output head are replicated.
+    public func shard(group: MLXDistributed.Group) throws {
+        try validateShardable(self)
+        try model.shardExperts(group: group)
+    }
+}
+
 // MARK: - LoRA
 
 extension Qwen4ExpModel: LoRAModel {

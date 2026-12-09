@@ -10,6 +10,11 @@ import MLXLLM
 import MLXLMCommon
 import MLXNN
 
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--qwen4-checkpoint" {
+    try await reportQwen4Checkpoint(at: URL(fileURLWithPath: CommandLine.arguments[2]))
+    exit(0)
+}
+
 let group = try MLXDistributed.initialize(backend: .ring, strict: true)
 
 func makeModel(experts: Int, quantized: Bool, sharded: Bool) throws -> Qwen35TextModel {
