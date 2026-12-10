@@ -196,6 +196,8 @@ public struct BatchTokenIterator {
         let logits: MLXArray
         /// The model state its prefill returned, if any.
         let state: LMOutput.State?
+        /// A copy of the row's cache at the end of its prompt, when it was asked for.
+        let promptSnapshot: BatchRowCacheSnapshot?
     }
 
     private var pending: [Pending] = []
@@ -522,7 +524,10 @@ public struct BatchTokenIterator {
     ///   failed stay queued. `.failed` events from a throwing call are returned by the next one.
     public mutating func next() throws -> [BatchEvent]? {
         var snapshots: [BatchRowCacheSnapshot] = []
-        return try next(capturingFinalCachesFor: [], into: &snapshots)
+        var promptSnapshots: [BatchRowCacheSnapshot] = []
+        return try next(
+            capturingPromptCachesFor: [], into: &promptSnapshots,
+            capturingFinalCachesFor: [], into: &snapshots)
     }
 
     /// Advances the batch and captures selected rows that finish in this step.
@@ -532,11 +537,35 @@ public struct BatchTokenIterator {
     public mutating func next(
         capturingFinalCachesFor ids: Set<Int>
     ) throws -> (events: [BatchEvent], caches: [BatchRowCacheSnapshot])? {
-        var snapshots: [BatchRowCacheSnapshot] = []
-        guard let events = try next(capturingFinalCachesFor: ids, into: &snapshots) else {
+        guard let step = try next(capturingPromptCachesFor: [], finalCachesFor: ids) else {
             return nil
         }
-        return (events, snapshots)
+        return (step.events, step.caches)
+    }
+
+    /// Advances the batch and captures selected rows' caches when their prompts end and when
+    /// they finish.
+    ///
+    /// A prompt snapshot covers the row's prompt and no generated token. It is taken after the
+    /// row's prefill, as the row joins the batch, and the batch never writes to it. A caller
+    /// can keep it for a later prompt that starts with this one but not with the tokens
+    /// generated after it. A row that fails to join yields none. Final snapshots are as for
+    /// ``next(capturingFinalCachesFor:)``. Both lists are in batch order. Like ``next()``, this
+    /// returns `nil` when the iterator is idle.
+    public mutating func next(
+        capturingPromptCachesFor promptIDs: Set<Int>, finalCachesFor finalIDs: Set<Int>
+    ) throws -> (
+        events: [BatchEvent], promptCaches: [BatchRowCacheSnapshot],
+        caches: [BatchRowCacheSnapshot]
+    )? {
+        var snapshots: [BatchRowCacheSnapshot] = []
+        var promptSnapshots: [BatchRowCacheSnapshot] = []
+        guard
+            let events = try next(
+                capturingPromptCachesFor: promptIDs, into: &promptSnapshots,
+                capturingFinalCachesFor: finalIDs, into: &snapshots)
+        else { return nil }
+        return (events, promptSnapshots, snapshots)
     }
 
     /// Waits for the iterator's submitted prefill and decode work before handing off execution.
@@ -551,6 +580,8 @@ public struct BatchTokenIterator {
     }
 
     private mutating func next(
+        capturingPromptCachesFor promptIDs: Set<Int>,
+        into promptSnapshots: inout [BatchRowCacheSnapshot],
         capturingFinalCachesFor ids: Set<Int>, into snapshots: inout [BatchRowCacheSnapshot]
     ) throws -> [BatchEvent]? {
         // Let the step's temporary buffers go before trimming the allocator pool.
@@ -569,10 +600,14 @@ public struct BatchTokenIterator {
             guard !rows.isEmpty || !pending.isEmpty else { return nil }
 
             if let resumableModel {
-                return try resumableStep(resumableModel, capturing: ids, into: &snapshots)
+                return try resumableStep(
+                    resumableModel, capturingPrompts: promptIDs, into: &promptSnapshots,
+                    capturing: ids, into: &snapshots)
             }
             // Every queued row either fails here or joins the rows.
-            var events = pending.isEmpty ? [] : try admit()
+            var events =
+                pending.isEmpty
+                ? [] : try admit(capturingPrompts: promptIDs, into: &promptSnapshots)
             if !rows.isEmpty {
                 do {
                     events += try decode(capturing: ids, into: &snapshots)
@@ -594,7 +629,8 @@ public struct BatchTokenIterator {
     /// row's first sample; the row then joins the rows, and its first token comes with the
     /// next step.
     private mutating func resumableStep(
-        _ model: any ResumablePrefillModel, capturing ids: Set<Int>,
+        _ model: any ResumablePrefillModel, capturingPrompts promptIDs: Set<Int>,
+        into promptSnapshots: inout [BatchRowCacheSnapshot], capturing ids: Set<Int>,
         into snapshots: inout [BatchRowCacheSnapshot]
     ) throws -> [BatchEvent] {
         var events: [BatchEvent] = []
@@ -616,7 +652,7 @@ public struct BatchTokenIterator {
         } else if !rows.isEmpty && decodeOnlyStepsRemaining > 0 {
             decodeOnlyStepsRemaining -= 1
         } else {
-            let progress = prefillStep(model)
+            let progress = prefillStep(model, capturingPrompts: promptIDs, into: &promptSnapshots)
             events += progress
             if case .prefill = progress.first, !rows.isEmpty {
                 decodeOnlyStepsRemaining = max(1, prefill.decodeStepsPerChunk) - 1
@@ -631,7 +667,10 @@ public struct BatchTokenIterator {
 
     /// Feeds one chunk of the first queued row's prefill. Returns its `.prefill` progress, and
     /// on the final chunk the row joins the rows; or a `.failed` event when it cannot.
-    private mutating func prefillStep(_ model: any ResumablePrefillModel) -> [BatchEvent] {
+    private mutating func prefillStep(
+        _ model: any ResumablePrefillModel, capturingPrompts promptIDs: Set<Int>,
+        into promptSnapshots: inout [BatchRowCacheSnapshot]
+    ) -> [BatchEvent] {
         var item = pending[0]
         let id = item.row.id
         let total = item.prompt.count
@@ -672,10 +711,14 @@ public struct BatchTokenIterator {
                 remainder[text: .newAxis], cache: resume.cache, state: nil)
             prefill.progress?(total, total)
             let (row, rowState) = try joinable(
-                item, cache: resume.cache, output: output, joining: [])
+                item, cache: resume.cache, output: output, joining: [],
+                capturingPrompt: promptIDs.contains(id))
             pending.removeFirst()
-            return [.prefill(id: id, processed: total, total: total)]
-                + join([row], state: rowState)
+            let joined = join([row], state: rowState)
+            if joined.isEmpty, let snapshot = row.promptSnapshot {
+                promptSnapshots.append(snapshot)
+            }
+            return [.prefill(id: id, processed: total, total: total)] + joined
         } catch {
             pending.removeFirst()
             end(item.row)
@@ -760,7 +803,9 @@ public struct BatchTokenIterator {
     /// Prefills the queued prompts separately, in queue order, and joins the ones that can
     /// to the rows. Returns a `.failed` event for each one that cannot; the active rows and
     /// the other queued rows are unaffected by it.
-    private mutating func admit() throws -> [BatchEvent] {
+    private mutating func admit(
+        capturingPrompts promptIDs: Set<Int>, into promptSnapshots: inout [BatchRowCacheSnapshot]
+    ) throws -> [BatchEvent] {
         let queued = pending
         pending = []
         var events: [BatchEvent] = []
@@ -769,7 +814,8 @@ public struct BatchTokenIterator {
         for item in queued {
             do {
                 let (row, rowState) = try prefillRow(
-                    item, joining: admitted, admittedState: admittedState)
+                    item, joining: admitted, admittedState: admittedState,
+                    capturingPrompt: promptIDs.contains(item.row.id))
                 if rowState != nil { admittedState = rowState }
                 admitted.append(row)
             } catch is CancellationError where Task.isCancelled {
@@ -788,7 +834,11 @@ public struct BatchTokenIterator {
             }
         }
         guard !admitted.isEmpty else { return events }
-        return events + join(admitted, state: admittedState)
+        let joined = join(admitted, state: admittedState)
+        if joined.isEmpty {
+            promptSnapshots += admitted.compactMap(\.promptSnapshot)
+        }
+        return events + joined
     }
 
     /// Merges prefilled rows into the batch and samples their first tokens. Returns a
@@ -870,7 +920,8 @@ public struct BatchTokenIterator {
     ///
     /// - Returns: the prefilled row, and the model state its prefill returned, if any
     private func prefillRow(
-        _ item: Pending, joining admitted: [Prefilled], admittedState: LMOutput.State?
+        _ item: Pending, joining admitted: [Prefilled], admittedState: LMOutput.State?,
+        capturingPrompt: Bool
     ) throws -> (Prefilled, LMOutput.State?) {
         let rowCache = try rowCache(for: item, joining: admitted, admittedState: admittedState)
 
@@ -896,7 +947,9 @@ public struct BatchTokenIterator {
         case .logits(let prepared):
             output = prepared
         }
-        return try joinable(item, cache: rowCache, output: output, joining: admitted)
+        return try joinable(
+            item, cache: rowCache, output: output, joining: admitted,
+            capturingPrompt: capturingPrompt)
     }
 
     private func promptPositionCount(for item: Pending, cache: [KVCache]) -> Int {
@@ -958,7 +1011,8 @@ public struct BatchTokenIterator {
     ///
     /// - Returns: the row, and the model state its prefill returned, if any
     private func joinable(
-        _ item: Pending, cache rowCache: [KVCache], output: LMOutput, joining admitted: [Prefilled]
+        _ item: Pending, cache rowCache: [KVCache], output: LMOutput, joining admitted: [Prefilled],
+        capturingPrompt: Bool
     ) throws -> (Prefilled, LMOutput.State?) {
         let rowState = output.state?.isEmpty == false ? output.state : nil
         if rowState != nil, stateModel == nil, !rows.isEmpty || !admitted.isEmpty {
@@ -989,9 +1043,17 @@ public struct BatchTokenIterator {
                 try cache[layer].validateExtension(other: batches[layer])
             }
         }
+        // `copy()` gives each array a new object, so the batch's writes leave it unchanged.
+        let promptSnapshot =
+            capturingPrompt
+            ? BatchRowCacheSnapshot(
+                id: item.row.id,
+                snapshot: PromptCacheSnapshot(cache: rowCache.map { $0.copy() }, state: rowState),
+                processedPositionCount: item.row.promptPositionCount) : nil
         return (
             Prefilled(
-                row: item.row, cache: rowCache, batches: batches, logits: logits, state: rowState),
+                row: item.row, cache: rowCache, batches: batches, logits: logits, state: rowState,
+                promptSnapshot: promptSnapshot),
             rowState
         )
     }
