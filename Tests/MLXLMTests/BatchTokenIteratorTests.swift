@@ -1681,6 +1681,56 @@ struct BatchTokenIteratorTests {
         }
     }
 
+    @Test("A prompt snapshot covers the prompt alone and the batch never writes to it")
+    func capturePromptCache() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = BatchTextOnlyModel(preparation: .tokens)
+            var iterator = BatchTokenIterator(model: model, maxTokens: 3)
+            let ids = iterator.insert(prompts: [[1, 2], [5, 6, 7]])
+            let first = try #require(
+                try iterator.next(capturingPromptCachesFor: [ids[0], Int.max], finalCachesFor: []))
+            let row = try #require(first.promptCaches.first)
+            #expect(first.promptCaches.map(\.id) == [ids[0]])
+            #expect(first.caches.isEmpty)
+            #expect(row.processedPositionCount == 2)
+            let cache = try #require(row.snapshot.cache.first as? KVCacheSimple)
+            _ = try collect(&iterator, uids: ids)
+            #expect(cache.offset == 2)
+            #expect(try #require(cache.state.first).asArray(Float.self) == [1, 2])
+        }
+    }
+
+    @Test(
+        "A prompt snapshot resumes like uninterrupted generation",
+        arguments: [1, PrefillParameters.defaultStepSize])
+    func promptSnapshotResumes(stepSize: Int) throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = tinyLlama()
+            let prompt = [1, 2, 3, 4, 5]
+            let expected = try generateAlone(
+                model, prompt: prompt, sampler: ArgMaxSampler(), maxTokens: 4)
+            var iterator = BatchTokenIterator(
+                model: model, maxTokens: 4, prefill: .init(stepSize: stepSize))
+            let id = iterator.insert(prompt: prompt)
+            var emitted: [Int] = []
+            var captured: [BatchRowCacheSnapshot] = []
+            while let step = try iterator.next(capturingPromptCachesFor: [id], finalCachesFor: []) {
+                emitted += tokens(step.events)
+                captured += step.promptCaches
+            }
+            #expect(emitted == expected)
+            let row = try #require(captured.first)
+            #expect(captured.map(\.id) == [id])
+            #expect(row.processedPositionCount == prompt.count)
+            #expect(row.snapshot.cache.allSatisfy { $0.offset == prompt.count })
+
+            // The prompt's cache, fed the first generated token, continues the same way.
+            var resumed = BatchTokenIterator(model: model, maxTokens: expected.count - 1)
+            let resumedID = resumed.insert(prompt: [expected[0]], cache: row.snapshot.cache)
+            #expect([expected[0]] + (try collect(&resumed, uids: [resumedID])[0]) == expected)
+        }
+    }
+
     @Test("A captured cache covers a fed stop token and excludes the sampled lookahead")
     func capturedCacheCoversStopToken() throws {
         try Device.withDefaultDevice(.cpu) {
