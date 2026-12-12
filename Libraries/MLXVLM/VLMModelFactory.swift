@@ -516,7 +516,8 @@ public final class VLMModelFactory: GenericModelFactory {
             modelDirectory: modelDirectory, model: model,
             perLayerQuantization: baseConfig.perLayerQuantization,
             weightFileSelection: configuration.weightFileSelection,
-            excludedComponents: configuration.excludedComponents)
+            excludedComponents: configuration.excludedComponents,
+            qwen4NGramPolicy: configuration.qwen4NGramPolicy)
 
         let tokenizer = try await tokenizerTask
         try model.validate(tokenizer: tokenizer)

@@ -7,7 +7,7 @@ import MLXNN
 /// A model that can keep only its share of the weights, so that a group of processes
 /// runs it together with tensor parallelism.
 ///
-/// ``loadShardedWeights(modelDirectory:model:group:quantization:perLayerQuantization:weightFileSelection:)``
+/// ``loadShardedWeights(modelDirectory:model:group:quantization:perLayerQuantization:weightFileSelection:qwen4NGramPolicy:)``
 /// shards a model through this protocol before it reads the weights. Port of the `shard`
 /// methods of mlx-lm's models.
 public protocol TensorParallelModel {

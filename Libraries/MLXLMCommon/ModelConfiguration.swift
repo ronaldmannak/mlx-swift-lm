@@ -140,6 +140,9 @@ public struct ModelConfiguration: Sendable {
     /// that case before reaching for it.
     public var weightFileSelection: WeightFileSelection = .automatic
 
+    /// Storage for frozen Qwen4 n-gram embeddings. Use `.resident` for training or export.
+    public var qwen4NGramPolicy: Qwen4NGramPolicy = .automatic
+
     /// Components to never load, such as ``ModelComponent/vision`` for text-only use.
     ///
     /// Their weights are never read, and inputs that need them fail. You do not need this to
@@ -247,6 +250,7 @@ public struct ModelConfiguration: Sendable {
             messageGenerator: messageGenerator,
             generationConfig: generationConfig,
             weightFileSelection: weightFileSelection,
+            qwen4NGramPolicy: qwen4NGramPolicy,
             excludedComponents: excludedComponents,
             tensorParallelGroup: tensorParallelGroup,
             inkling2RecurrentKVCacheMode: inkling2RecurrentKVCacheMode)
@@ -303,6 +307,7 @@ extension ModelConfiguration: Equatable {
             && lhs.toolCallFormat == rhs.toolCallFormat
             && lhs.reasoningConfig == rhs.reasoningConfig
             && lhs.weightFileSelection == rhs.weightFileSelection
+            && lhs.qwen4NGramPolicy == rhs.qwen4NGramPolicy
             && lhs.excludedComponents == rhs.excludedComponents
             && lhs.generationConfig == rhs.generationConfig
             && lhs.tensorParallelGroup === rhs.tensorParallelGroup

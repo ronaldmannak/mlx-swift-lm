@@ -421,6 +421,164 @@ final class Qwen4MoETests: XCTestCase {
 
     // MARK: - Checkpoints
 
+    #if canImport(Darwin)
+    /// Write the reference model with only its n-gram tables quantized. The sharded
+    /// layout crosses head boundaries and includes padding after the last head.
+    private func nGramCheckpoint(sharded: Bool, missingBias: Bool = false) throws -> (
+        directory: URL, settings: BaseConfiguration.PerLayerQuantization, bytes: Int
+    ) {
+        var weights = referenceCheckpoint()
+        var quantization: [String: Any] = ["group_size": sharded ? 64 : 32, "bits": 4]
+        for layer in 0 ..< 2 {
+            let prefix = "model.layers.\(layer).ple.ple_embedding.ngram_embedding."
+            var tables = try (0 ..< 4).map {
+                try XCTUnwrap(weights.removeValue(forKey: "\(prefix)\($0).weight"))
+            }
+            if sharded {
+                let padded = concatenated(tables + [MLXArray.zeros([4, 32])])
+                tables = MLX.split(padded, parts: 8, axis: 0)
+            }
+            for (i, table) in tables.enumerated() {
+                let path = sharded ? "language_model.\(prefix)shards.\(i)" : "\(prefix)\(i)"
+                if sharded { quantization[path] = ["group_size": 32, "bits": 4] }
+                let (packed, scales, biases) = quantized(table, groupSize: 32, bits: 4)
+                weights["\(path).weight"] = packed
+                weights["\(path).scales"] = scales
+                weights["\(path).biases"] = biases
+            }
+        }
+        if missingBias {
+            weights["model.layers.0.ple.ple_embedding.ngram_embedding.0.biases"] = nil
+        }
+
+        var config = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: configurationData) as? [String: Any])
+        config["quantization"] = quantization
+        let data = try JSONSerialization.data(withJSONObject: config)
+        let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
+        let directory = FileManager.default.temporaryDirectory.appending(
+            component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        try data.write(to: directory.appending(component: "config.json"))
+        let bytes = weights.filter { $0.key.contains(".ngram_embedding.") }
+            .values.reduce(0) { $0 + $1.nbytes }
+        if sharded {
+            let scales = weights.filter { $0.key.hasSuffix(".scales") }
+            try MLX.save(
+                arrays: scales, url: directory.appending(component: "model-scales.safetensors"))
+            weights = weights.filter { !$0.key.hasSuffix(".scales") }
+        }
+        try MLX.save(arrays: weights, url: directory.appending(component: "model.safetensors"))
+        return (directory, try XCTUnwrap(base.perLayerQuantization), bytes)
+    }
+
+    private func nGramModels<Model: BaseLanguageModel>(
+        sharded: Bool, create: () throws -> Model
+    ) throws -> (Model, Model) {
+        let checkpoint = try nGramCheckpoint(sharded: sharded)
+        let plan = try XCTUnwrap(Qwen4NGramPlan.prepare(in: checkpoint.directory))
+        XCTAssertEqual(plan.byteCount, checkpoint.bytes)
+        XCTAssertEqual(plan.reassemblyBytes, sharded ? checkpoint.bytes : 0)
+        let peak = checkpoint.bytes + plan.reassemblyBytes
+        XCTAssertFalse(plan.needsOffload(residentBytes: checkpoint.bytes, availableBytes: peak))
+        XCTAssertTrue(plan.needsOffload(residentBytes: checkpoint.bytes, availableBytes: peak - 1))
+        XCTAssertTrue(
+            plan.needsOffload(
+                residentBytes: checkpoint.bytes, availableBytes: peak,
+                generationBytes: plan.reassemblyBytes + 1))
+        let resident = try create()
+        let backed = try create()
+        try loadWeights(
+            modelDirectory: checkpoint.directory, model: resident,
+            perLayerQuantization: checkpoint.settings, qwen4NGramPolicy: .resident)
+        try loadWeights(
+            modelDirectory: checkpoint.directory, model: backed,
+            perLayerQuantization: checkpoint.settings, qwen4NGramPolicy: .fileBacked(plan))
+        resident.train(false)
+        backed.train(false)
+        func hasTables(_ model: Model) -> Bool {
+            model.parameters().flattened().contains { $0.0.contains(".ngram_embedding.") }
+        }
+        XCTAssertTrue(hasTables(resident))
+        XCTAssertFalse(hasTables(backed))
+        return (resident, backed)
+    }
+
+    func testNGramPolicySurvivesConfigurationResolution() throws {
+        let checkpoint = try nGramCheckpoint(sharded: false)
+        let directory = checkpoint.directory
+        var configuration = ModelConfiguration(directory: directory)
+        let original = configuration
+        XCTAssertEqual(configuration.qwen4NGramPolicy, .automatic)
+        let plan = try XCTUnwrap(Qwen4NGramPlan.prepare(in: directory))
+        for policy in [Qwen4NGramPolicy.resident, .fileBacked(plan)] {
+            configuration.qwen4NGramPolicy = policy
+            XCTAssertNotEqual(configuration, original)
+            XCTAssertEqual(
+                configuration.resolved(modelDirectory: directory, tokenizerDirectory: directory)
+                    .qwen4NGramPolicy, policy)
+        }
+        XCTAssertNil(try Qwen4NGramPlan.prepare(in: directory, weightFileSelection: .none))
+    }
+
+    func testFileBackedNGramsMatchImagePrefillAndCachedDecode() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let (resident, backed) = try nGramModels(sharded: false) {
+                Qwen4MoE(try configuration())
+            }
+            func scores(_ model: Qwen4MoE) throws -> [MLXArray] {
+                let cache = try model.newCache(parameters: nil)
+                let prompt = try prefill(
+                    model, length: Qwen4MoEReferenceValues.prefill, cache: cache)
+                return [prompt]
+                    + [Int32(1), 7, 7, 19].map { decode(model, token: $0, cache: cache) }
+            }
+            assertBitIdentical(try scores(backed), try scores(resident), "image and EOS")
+        }
+    }
+
+    func testFileBackedNGramShardsMatchBatchedText() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let (resident, backed) = try nGramModels(sharded: true) {
+                Qwen4ExpModel(try configuration().text)
+            }
+            func scores(_ model: Qwen4ExpModel) throws -> [MLXArray] {
+                let first = try model.newCache(parameters: nil)
+                let second = try model.newCache(parameters: nil)
+                let a = model(MLXArray([Int32(5), 7, 1, 11]).reshaped(1, -1), cache: first)
+                let b = model(MLXArray([Int32(5), 7]).reshaped(1, -1), cache: second)
+                let batch = try zip(first, second).map { try mergeCaches([$0, $1]) }
+                let step = model(MLXArray([Int32(11), 1]).reshaped(2, 1), cache: batch)
+                let next = model(MLXArray([Int32(7), 7]).reshaped(2, 1), cache: batch)
+                return [a, b, step, next]
+            }
+            assertBitIdentical(try scores(backed), try scores(resident), "padded shards and EOS")
+        }
+    }
+
+    func testFileBackedNGramPlanRejectsMissingBias() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let checkpoint = try nGramCheckpoint(sharded: false, missingBias: true)
+            XCTAssertThrowsError(try Qwen4NGramPlan.prepare(in: checkpoint.directory))
+        }
+    }
+
+    func testFileBackedNGramPlanRejectsReplacedCheckpoint() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let checkpoint = try nGramCheckpoint(sharded: false)
+            let plan = try XCTUnwrap(Qwen4NGramPlan.prepare(in: checkpoint.directory))
+            let url = checkpoint.directory.appending(component: "model.safetensors")
+            try Data(contentsOf: url).write(to: url, options: .atomic)
+            let model = Qwen4ExpModel(try configuration().text)
+            XCTAssertThrowsError(
+                try loadWeights(
+                    modelDirectory: checkpoint.directory, model: model,
+                    perLayerQuantization: checkpoint.settings, qwen4NGramPolicy: .fileBacked(plan)))
+        }
+    }
+    #endif
+
     /// transformers' `model.visual` with a Conv3d patch embedding and mlx-vlm's
     /// `vision_tower` with its MLX layout load as mlx-lm's Linear does.
     func testVisionCheckpointLayouts() throws {

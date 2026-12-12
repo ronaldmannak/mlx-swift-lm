@@ -1427,7 +1427,7 @@ private struct Qwen4ExpHyperConnectionFusions {
 
 /// splitmix64 and the n-gram hash constants, with Python's arbitrary-precision math as
 /// wrapping `UInt64` arithmetic.
-private enum Qwen4ExpNGramHash {
+enum Qwen4ExpNGramHash {
     static let gamma: UInt64 = 0x9E37_79B9_7F4A_7C15
     static let m1: UInt64 = 0xBF58_476D_1CE4_E5B9
     static let m2: UInt64 = 0x94D0_49BB_1331_11EB
@@ -1483,6 +1483,7 @@ private final class Qwen4ExpNGramEmbedding: Module {
     let ngramHeads: Int
     let eosTokenId: Int
     let headVocabSizes: [Int]
+    private let storage: Qwen4NGramStorage?
 
     // One table per head keeps each checkpoint file small (~6 GB in bf16).
     @ModuleInfo(key: "ngram_embedding") var ngramEmbedding: [Embedding]
@@ -1492,7 +1493,11 @@ private final class Qwen4ExpNGramEmbedding: Module {
     let _sizes: MLXArray
     let _offsets: MLXArray
 
-    init(_ args: Qwen4ExpTextConfiguration, pleLayerIndex: Int) {
+    init(
+        _ args: Qwen4ExpTextConfiguration, pleLayerIndex: Int,
+        storage: Qwen4NGramStorage? = nil
+    ) {
+        self.storage = storage
         ngramSize = args.ngramSize
         headsPerNgram = args.headsPerNgram
         ngramHeads = (ngramSize - 1) * headsPerNgram
@@ -1504,9 +1509,12 @@ private final class Qwen4ExpNGramEmbedding: Module {
             from: args.ngramVocabSizeBase, skipping: pleLayerIndex * ngramHeads,
             count: ngramHeads)
         headVocabSizes = sizes
-        _ngramEmbedding.wrappedValue = sizes.map {
-            Embedding(embeddingCount: $0, dimensions: headDim)
-        }
+        _ngramEmbedding.wrappedValue =
+            storage != nil
+            ? []
+            : sizes.map {
+                Embedding(embeddingCount: $0, dimensions: headDim)
+            }
 
         let multipliers = Qwen4ExpNGramHash.multipliers(
             vocabularySize: args.vocabularySize, ngramSize: ngramSize,
@@ -1559,6 +1567,7 @@ private final class Qwen4ExpNGramEmbedding: Module {
         }
         let hashed = concatenated(rows, axis: -1)
 
+        if let storage { return storage.lookup(hashed) }
         return concatenated(
             ngramEmbedding.enumerated().map { h, table in table(hashed[.ellipsis, h]) },
             axis: -1)
@@ -1973,6 +1982,44 @@ package final class Qwen4ExpModelInner: Module {
 // MARK: - Checkpoint
 
 extension Qwen4ExpModelInner {
+    /// Replace the tables only after checkpoint preparation has checked the hash constants
+    /// and used the original shard names to choose the normalization convention.
+    func installNGramStorage(
+        _ plan: Qwen4NGramPlan, checkpoint: inout ModelCheckpoint
+    ) throws {
+        guard plan.layers.count == configuration.pleLayerIds.count else {
+            throw ModelFactoryError.invalidConfiguration("Qwen4 PLE layer count changed")
+        }
+        for (position, id) in configuration.pleLayerIds.enumerated() {
+            let index = id - 1
+            guard let ple = layers[index].ple, let layer = plan.layers[index],
+                layer.sizes == ple.pleEmbedding.headVocabSizes,
+                configuration.pleEmbedDim == layer.headDim * layer.sizes.count
+            else {
+                throw ModelFactoryError.invalidConfiguration(
+                    "Qwen4 PLE layout changed at layer \(index)")
+            }
+            for (head, count) in layer.sizes.enumerated() {
+                let path = "model.layers.\(index).ple.ple_embedding.ngram_embedding.\(head)"
+                guard let q = checkpoint.perLayerQuantization?.quantization(layer: path),
+                    q == layer.quantization,
+                    checkpoint.weights.removeValue(forKey: path + ".weight")?.shape
+                        == [count, layer.headDim * q.bits / 32],
+                    checkpoint.weights.removeValue(forKey: path + ".scales")?.shape
+                        == [count, layer.headDim / q.groupSize],
+                    checkpoint.weights.removeValue(forKey: path + ".biases")?.shape
+                        == [count, layer.headDim / q.groupSize]
+                else {
+                    throw ModelFactoryError.invalidConfiguration("Qwen4 table changed: \(path)")
+                }
+            }
+            let replacement = Qwen4ExpNGramEmbedding(
+                configuration, pleLayerIndex: position, storage: layer.storage)
+            try ple.update(
+                modules: .unflattened(["ple_embedding": replacement]), verify: [.noUnusedKeys])
+        }
+    }
+
     /// The components a Qwen4Exp checkpoint can carry.
     package static let components: [ModelComponent: [CheckpointComponent]] = [
         .vision: [
@@ -2104,8 +2151,8 @@ extension Qwen4ExpModelInner {
             name.removeFirst("language_model.".count)
         }
         // Rename the n-gram shards to `shards.{i}`, as mlx-vlm saves them.
-        return name.replacing(/\.ngram_embedding\.shard_(\d+)\./) {
-            ".ngram_embedding.shards.\($0.1)."
+        return name.replacing(/\.ngram_embedding\.shard_(\d+)(?=\.|$)/) {
+            ".ngram_embedding.shards.\($0.1)"
         }
     }
 

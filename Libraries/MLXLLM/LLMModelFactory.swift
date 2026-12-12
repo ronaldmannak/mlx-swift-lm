@@ -853,13 +853,15 @@ public final class LLMModelFactory: GenericModelFactory {
             try await loadShardedWeights(
                 modelDirectory: modelDirectory, model: shardable, group: group,
                 perLayerQuantization: baseConfig.perLayerQuantization,
-                weightFileSelection: configuration.weightFileSelection)
+                weightFileSelection: configuration.weightFileSelection,
+                qwen4NGramPolicy: configuration.qwen4NGramPolicy)
         } else {
             try await loadWeights(
                 modelDirectory: modelDirectory, model: model,
                 perLayerQuantization: baseConfig.perLayerQuantization,
                 weightFileSelection: configuration.weightFileSelection,
-                excludedComponents: configuration.excludedComponents)
+                excludedComponents: configuration.excludedComponents,
+                qwen4NGramPolicy: configuration.qwen4NGramPolicy)
         }
 
         let tokenizer = try await tokenizerTask
