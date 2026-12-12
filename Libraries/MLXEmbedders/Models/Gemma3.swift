@@ -514,6 +514,16 @@ public class EmbeddingGemma: Module, EmbeddingModel {
             processedWeights = Dictionary(uniqueKeysWithValues: lm.flattened())
         }
 
+        // Gemma3TextModel saves its backbone without the wrapper namespace.
+        if processedWeights["embed_tokens.weight"] != nil,
+            processedWeights["model.embed_tokens.weight"] == nil
+        {
+            for key in Array(processedWeights.keys)
+            where key.hasPrefix("layers.") || key == "embed_tokens.weight" || key == "norm.weight" {
+                processedWeights["model." + key] = processedWeights.removeValue(forKey: key)
+            }
+        }
+
         // Dense head hidden dim is not in config, infer from checkpoint weight.
         // Use update(modules:) to replace values with correct shape.
         if let dense0Weight = processedWeights["dense.0.weight"] {

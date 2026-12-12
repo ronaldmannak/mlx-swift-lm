@@ -5,6 +5,15 @@ import Testing
 @testable import MLXEmbedders
 
 struct EmbeddingPoolingTests {
+    @Test func compactLastToken() throws {
+        let data = Data(#"{"embedding_dimension":1,"pooling_mode":"lasttoken"}"#.utf8)
+        let pooling = Pooling(
+            config: try JSONDecoder().decode(PoolingConfiguration.self, from: data))
+        let h = MLXArray([Float(1), 2, 3, 4, 5, 6]).reshaped(3, 2, 1)
+        let mask = MLXArray([0, 1, 1, 0, 0, 0]).reshaped(3, 2)
+        let v = pooling(EmbeddingModelOutput(hiddenStates: h, pooledOutput: nil), mask: mask)
+        #expect(v.asArray(Float.self) == [2, 3, 0])
+    }
 
     @Test("Last-token pooling uses the final non-padding token")
     func testLastPoolingRespectsMask() {
