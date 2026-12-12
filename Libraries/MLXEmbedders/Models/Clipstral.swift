@@ -76,6 +76,7 @@ private final class Block: Module {
 final class ClipstralTextEncoder: Module, EmbeddingModel {
     let vocabularySize: Int
     let eos: Int
+    var poolingStrategy: Pooling.Strategy? { Pooling.Strategy.none }
     @ModuleInfo(key: "embed_tokens") var embedding: Embedding
     private let layers: [Block]
     let norm: RMSNorm
@@ -108,6 +109,13 @@ final class ClipstralTextEncoder: Module, EmbeddingModel {
     }
 
     func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        // A checkpoint saved from this tower already uses unprefixed keys.
+        if !weights.keys.contains(where: { $0.hasPrefix("text_model.") }) {
+            return weights.filter { key, _ in
+                key.hasPrefix("embed_tokens.") || key.hasPrefix("layers.")
+                    || key.hasPrefix("norm.") || key.hasPrefix("text_projection.")
+            }
+        }
         var text = [String: MLXArray]()
         for (key, value) in weights where key.hasPrefix("text_model.") {
             text[String(key.dropFirst("text_model.".count))] = value
