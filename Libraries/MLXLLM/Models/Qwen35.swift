@@ -971,7 +971,7 @@ public class Qwen35TextModelInner: Module {
     let ssmIdx: Int?
     let faIdx: Int?
 
-    init(_ args: Qwen35TextConfiguration) {
+    package init(_ args: Qwen35TextConfiguration) {
         precondition(args.vocabularySize > 0)
 
         _embedTokens.wrappedValue = Embedding(
@@ -1014,7 +1014,7 @@ public class Qwen35TextModelInner: Module {
         super.init()
     }
 
-    func callAsFunction(_ inputs: MLXArray, cache: [KVCache?]? = nil) -> MLXArray {
+    package func callAsFunction(_ inputs: MLXArray, cache: [KVCache?]? = nil) -> MLXArray {
         forward(inputs, cache: cache, applyFinalNorm: true)
     }
 
@@ -1318,6 +1318,11 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        Self.sanitizeBackbone(
+            filterLMHeadWeights(from: weights, tiedWordEmbeddings: configuration.tieWordEmbeddings))
+    }
+
+    package static func sanitizeBackbone(_ weights: [String: MLXArray]) -> [String: MLXArray] {
         let hasUnsanitizedConv1d = weights.contains { key, value in
             key.contains("conv1d.weight") && value.dim(-1) != 1
         }
@@ -1328,9 +1333,6 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
         let shouldShiftNormWeights = hasUnsanitizedConv1d
 
         var weights = Qwen35CheckpointPolicy.targetWeights(weights)
-
-        weights = filterLMHeadWeights(
-            from: weights, tiedWordEmbeddings: configuration.tieWordEmbeddings)
 
         let normKeys = [
             ".input_layernorm.weight",

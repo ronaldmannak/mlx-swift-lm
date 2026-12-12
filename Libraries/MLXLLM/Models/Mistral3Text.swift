@@ -189,7 +189,7 @@ public class Mistral3TextModelInner: Module {
     let faIdx: Int
     let swaIdx: Int?
 
-    init(_ args: Mistral3TextConfiguration) {
+    package init(_ args: Mistral3TextConfiguration) {
         self.args = args
         self.vocabularySize = args.vocabularySize
         self.numHiddenLayers = args.hiddenLayers
@@ -217,8 +217,13 @@ public class Mistral3TextModelInner: Module {
         super.init()
     }
 
+    package func bidirectionalStates(_ inputs: MLXArray, mask: MLXArray) -> MLXArray {
+        callAsFunction(inputs, encoderMask: mask)
+    }
+
     func callAsFunction(
-        _ inputs: MLXArray, cache: [KVCache]? = nil, inputEmbeddings: MLXArray? = nil
+        _ inputs: MLXArray, cache: [KVCache]? = nil, inputEmbeddings: MLXArray? = nil,
+        encoderMask: MLXArray? = nil
     ) -> MLXArray {
         // Use provided embeddings or compute from inputs
         var h: MLXArray
@@ -229,7 +234,12 @@ public class Mistral3TextModelInner: Module {
         }
 
         // Create full attention mask
-        let faMask = createAttentionMask(h: h, cache: cache?[faIdx])
+        let faMask: MLXFast.ScaledDotProductAttentionMaskMode
+        if let encoderMask {
+            faMask = .array(encoderMask.asType(.bool)[0..., .newAxis, .newAxis, 0...])
+        } else {
+            faMask = createAttentionMask(h: h, cache: cache?[faIdx])
+        }
 
         // Create sliding window attention mask
         let swaMask: MLXFast.ScaledDotProductAttentionMaskMode
@@ -382,6 +392,10 @@ public struct Mistral3TextConfiguration: Codable, Sendable {
     var tieWordEmbeddings: Bool = false
     var layerTypes: [String]
     var slidingWindow: Int?
+
+    package var supportsFullAttentionEncoder: Bool {
+        layerTypes.count == hiddenLayers && layerTypes.allSatisfy { $0 == "full_attention" }
+    }
 
     var resolvedHeadDimensions: Int {
         headDimensions ?? (hiddenSize / attentionHeads)

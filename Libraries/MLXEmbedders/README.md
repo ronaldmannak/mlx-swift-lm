@@ -221,3 +221,23 @@ if await embedding.supportedModalities.contains(.image) {
 
 Register custom architectures with
 `MultimodalEmbeddingTypeRegistry.shared.registerModelType(_:creator:)`.
+
+## Retrieval encoders
+
+Use right padding, a mask made from the original token lengths, and the model's own
+tokenizer with special tokens. Keep the real EOS valid even when padding with EOS.
+Normalize the pooled output and disable additional layer normalization. Store a
+separate index for each model, dimension and prompting recipe.
+
+- SPECTER3-small uses a bare Gemma3 backbone. Keep the bundled compact
+  `1_Pooling/config.json` for last-token pooling. Use an instruction on asymmetric queries.
+- Nemotron-3-Embed-1B uses bidirectional Ministral3 and masked mean pooling.
+  Prefix queries with `query: ` and documents with `passage: `.
+- Clipstral loads only the text tower of Mistral Multimodal Embed. Its first EOS
+  selects a projected 1024-dimensional vector. Preserve BOS and EOS.
+- WeMM-Embedding-Omni-0.9B loads the dense text tower from the original snapshot.
+  Format one user turn, with no assistant response. The tokenizer appends
+  `<embedding>`. Preserve this marker through truncation.
+
+References include [MLX-VLM](https://github.com/Neywa-Labs/mlx-vlm/tree/502f350f3aa86d38e1bf34f2d6cc4884e432f04f/mlx_vlm/models)
+and [Tencent WeMM](https://huggingface.co/tencent/WeMM-Embedding-Omni-0.9B).
