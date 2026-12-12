@@ -5,6 +5,27 @@ import Testing
 @testable import MLXEmbedders
 
 struct RetrievalEncoderTests {
+    @Test func youtuUsesMeanAfterPrompt() async throws {
+        let config = """
+            {"model_type":"utu","hidden_size":16,"intermediate_size":32,"num_hidden_layers":1,
+            "vocab_size":24,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":8,
+            "rms_norm_eps":1e-8,"rope_theta":1600000}
+            """
+        let model = try await EmbedderTypeRegistry.shared.createModel(
+            configuration: Data(config.utf8), modelType: "utu")
+        #expect(model.poolingStrategy == .mean)
+        let input = MLXArray([1, 2, 3, 4, 1, 2, 3, 4]).reshaped(2, 4)
+        let output = model(
+            input, positionIds: nil, tokenTypeIds: nil,
+            attentionMask: MLXArray([1, 1, 1, 0, 1, 1, 1, 1]).reshaped(2, 4))
+        let h = try #require(output.hiddenStates)
+        let vectors = Pooling(strategy: .mean)(
+            output,
+            mask: MLXArray([0, 1, 1, 0, 0, 0, 1, 1]).reshaped(2, 4))
+        #expect(allClose(vectors[0], (h[0, 1] + h[0, 2]) / 2).item(Bool.self))
+        #expect(allClose(vectors[1], (h[1, 2] + h[1, 3]) / 2).item(Bool.self))
+    }
+
     @Test func clipstralFirstEOS() throws {
         let c = ClipstralConfig(
             text_dim: 16, text_head_dim: 8, text_intermediate_size: 32, text_num_attention_heads: 2,
