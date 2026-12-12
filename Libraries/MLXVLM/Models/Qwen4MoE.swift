@@ -61,6 +61,10 @@ private final class Qwen4MoEVision: Module {
     }
 }
 
+extension Qwen4MoE: Qwen4NGramModel {
+    package var qwen4Backbone: Qwen4ExpModelInner { model }
+}
+
 public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider {
     @ModuleInfo(key: "vision_tower") private var visionModel: Qwen3VLVision.VisionModel?
     @ModuleInfo(key: "model") var model: Qwen4ExpModelInner

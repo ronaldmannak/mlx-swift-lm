@@ -163,15 +163,18 @@ func loadWeightArrays(urls: [URL]) throws -> (
 
 /// Tensors under `excludedNamespaces` are never read. A file that holds only excluded tensors
 /// still supplies its metadata.
-func loadModelCheckpoint(urls: [URL], excludedNamespaces: [String] = []) throws
+func loadModelCheckpoint(urls: [URL], excludedNamespaces: [String] = [], deferred: Set<String> = [])
+    throws
     -> ModelCheckpoint
 {
     let exclusions = CheckpointNameMapping(excludedNamespaces.map { .excludePrefix($0) })
-    return try loadModelCheckpoint(urls: urls) { exclusions.mapName($0) != nil }
+    return try loadModelCheckpoint(urls: urls, deferred: deferred) { exclusions.mapName($0) != nil }
 }
 
 /// Only tensors whose names pass `isRead` are read.
-func loadModelCheckpoint(urls: [URL], isRead: @escaping @Sendable (String) -> Bool) throws
+func loadModelCheckpoint(
+    urls: [URL], deferred: Set<String> = [], isRead: @escaping @Sendable (String) -> Bool
+) throws
     -> ModelCheckpoint
 {
     struct WorkItem {
@@ -243,7 +246,9 @@ func loadModelCheckpoint(urls: [URL], isRead: @escaping @Sendable (String) -> Bo
                 }
 
                 // force this range's I/O here, on this stream, in file-offset order
-                if !selected.isEmpty { eval(Array(selected.values)) }
+                let eager =
+                    deferred.isEmpty ? selected : selected.filter { !deferred.contains($0.key) }
+                if !eager.isEmpty { eval(Array(eager.values)) }
                 state.merge(file: item.file, weights: selected, metadata: metadata)
             }
         } catch {
@@ -415,13 +420,17 @@ private func topLevelSafetensorURLs(in modelDirectory: URL) -> [URL] {
 /// needs them, unless `componentLoading` is ``ComponentLoading/immediate``. Tensors of components
 /// that do not load now and of the model's ``BaseLanguageModel/excludedCheckpointNamespaces`` are
 /// not read.
+///
+/// The low-level loader keeps Qwen4 tables resident by default for checkpoint conversion.
+/// Inference factories pass the policy from ``ModelConfiguration/qwen4NGramPolicy``.
 public func loadWeights(
     modelDirectory: URL, model: BaseLanguageModel,
     quantization: BaseConfiguration.Quantization? = nil,
     perLayerQuantization: BaseConfiguration.PerLayerQuantization? = nil,
     weightFileSelection: WeightFileSelection = .automatic,
     excludedComponents: Set<ModelComponent> = [],
-    componentLoading: ComponentLoading = .onFirstUse
+    componentLoading: ComponentLoading = .onFirstUse,
+    qwen4NGramPolicy: Qwen4NGramPolicy = .resident
 ) throws {
     // There is nothing to install, and realizing the initial parameters would allocate the
     // whole model.
@@ -442,10 +451,12 @@ public func loadWeights(
     // The checkpoint goes out of scope before materialization, so tensors that preparation
     // replaces are freed by then.
     do {
+        let plan = try qwen4NGramPolicy.resolve(for: model, in: modelDirectory, files: weightURLs)
         var checkpoint = try loadModelCheckpoint(
-            urls: weightURLs, excludedNamespaces: excludedNamespaces)
+            urls: weightURLs, excludedNamespaces: excludedNamespaces, deferred: plan?.names ?? [])
         checkpoint.perLayerQuantization = perLayerQuantization
         checkpoint = try model.prepareCheckpoint(checkpoint)
+        try plan?.install(in: model, checkpoint: &checkpoint)
         try applyCheckpoint(checkpoint, to: model)
     }
 
@@ -467,7 +478,7 @@ func applyCheckpoint(_ checkpoint: ModelCheckpoint, to module: Module) throws {
 }
 
 /// Async variant of
-/// ``loadWeights(modelDirectory:model:quantization:perLayerQuantization:weightFileSelection:excludedComponents:componentLoading:)-858j8``.
+/// `loadWeights`.
 ///
 /// Loading blocks its thread on file I/O and fans out with `DispatchQueue.concurrentPerform`.
 /// Swift concurrency's cooperative threads must never block, so this overload runs the load
@@ -479,7 +490,8 @@ public func loadWeights(
     perLayerQuantization: BaseConfiguration.PerLayerQuantization? = nil,
     weightFileSelection: WeightFileSelection = .automatic,
     excludedComponents: Set<ModelComponent> = [],
-    componentLoading: ComponentLoading = .onFirstUse
+    componentLoading: ComponentLoading = .onFirstUse,
+    qwen4NGramPolicy: Qwen4NGramPolicy = .resident
 ) async throws {
     let model = SendableBox(model)
     let progress = ModelLoadProgressScope.reporter
@@ -497,7 +509,8 @@ public func loadWeights(
                                 perLayerQuantization: perLayerQuantization,
                                 weightFileSelection: weightFileSelection,
                                 excludedComponents: excludedComponents,
-                                componentLoading: componentLoading)
+                                componentLoading: componentLoading,
+                                qwen4NGramPolicy: qwen4NGramPolicy)
                         }
                     }
                 })
@@ -507,7 +520,7 @@ public func loadWeights(
 
 /// Load model weights for tensor parallelism, keeping only this process' share in memory.
 ///
-/// The steps of ``loadWeights(modelDirectory:model:quantization:perLayerQuantization:weightFileSelection:excludedComponents:componentLoading:)-858j8``
+/// The steps of `loadWeights`
 /// in another order, as in mlx-lm's `sharded_load`: the weights are set on the model
 /// unread, the model is sharded, and only then is each tensor read. Each is read whole,
 /// this process' part is kept, and the rest is released before the next is read, so the
@@ -521,7 +534,8 @@ public func loadShardedWeights(
     group: MLXDistributed.Group,
     quantization: BaseConfiguration.Quantization? = nil,
     perLayerQuantization: BaseConfiguration.PerLayerQuantization? = nil,
-    weightFileSelection: WeightFileSelection = .automatic
+    weightFileSelection: WeightFileSelection = .automatic,
+    qwen4NGramPolicy: Qwen4NGramPolicy = .resident
 ) async throws {
     let model = SendableBox(model)
     try await withCheckedThrowingContinuation {
@@ -536,7 +550,8 @@ public func loadShardedWeights(
                                 ?? quantization.map {
                                     .init(quantization: $0, perLayerQuantization: [:])
                                 },
-                            weightFileSelection: weightFileSelection)
+                            weightFileSelection: weightFileSelection,
+                            qwen4NGramPolicy: qwen4NGramPolicy)
                     }
                 })
         }
@@ -547,7 +562,8 @@ private func loadShardedWeightsOnThisThread(
     modelDirectory: URL, model: any BaseLanguageModel & TensorParallelModel,
     group: MLXDistributed.Group,
     perLayerQuantization: BaseConfiguration.PerLayerQuantization?,
-    weightFileSelection: WeightFileSelection
+    weightFileSelection: WeightFileSelection,
+    qwen4NGramPolicy: Qwen4NGramPolicy
 ) throws {
     guard weightFileSelection != .none else { return }
     let additionalFiles = (model as? any AdditionalWeightFilesProviding)?.additionalWeightFiles
@@ -555,6 +571,7 @@ private func loadShardedWeightsOnThisThread(
         in: modelDirectory, selection: weightFileSelection, additionalFiles: additionalFiles ?? [])
     let excluded = CheckpointNameMapping(
         model.excludedCheckpointNamespaces.map { .excludePrefix($0) })
+    let plan = try qwen4NGramPolicy.resolve(for: model, in: modelDirectory, files: weightURLs)
     do {
         // Scoped: a reference left on an unread tensor would keep it whole once read.
         var weights = [String: MLXArray]()
@@ -566,9 +583,10 @@ private func loadShardedWeightsOnThisThread(
             }
             if metadata.isEmpty { metadata = fileMetadata }
         }
-        let checkpoint = try model.prepareCheckpoint(
+        var checkpoint = try model.prepareCheckpoint(
             ModelCheckpoint(
                 weights: weights, metadata: metadata, perLayerQuantization: perLayerQuantization))
+        try plan?.install(in: model, checkpoint: &checkpoint)
         try applyCheckpoint(checkpoint, to: model)
     }
     try model.shard(group: group)

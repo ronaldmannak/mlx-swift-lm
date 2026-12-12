@@ -29,6 +29,27 @@ print(try await session.respond(to: "What are two things to see in San Francisco
 print(try await session.respond(to: "How about a great place to eat?"))
 ```
 
+## Qwen4 n-gram storage
+
+The text and vision factories default to ``Qwen4NGramPolicy/automatic``. They compare
+the checkpoint size and the space to assemble row shards with the remaining MLX
+working set. When that estimate exceeds the budget, the model reads selected rows
+from the original local safetensors through read-only mappings. The OS can cache
+those pages. Cold prompts can take longer.
+
+This supports affine 4-bit and 8-bit tables in per-head or equal-row shards on
+Apple platforms. Other layouts use resident weights. Keep the files unchanged
+for the lifetime of the model. Set ``ModelConfiguration/qwen4NGramPolicy`` to
+`.resident` before training, saving, or converting a model, since mapped tables
+are absent from the model's parameters. Low-level weight loaders default to
+`.resident`.
+
+An application with its own memory budget can call ``Qwen4NGramPlan/prepare(in:weightFileSelection:)``
+and use ``Qwen4NGramPlan/needsOffload(residentBytes:availableBytes:generationBytes:)``
+to account for other loads and expected KV cache usage. If it deducts the plan's
+`byteCount` from a reservation, it must pass `.fileBacked(plan)` to the factory.
+The load fails if the mapped files have changed before installation.
+
 ## Downloaders and Tokenizers
 
 There are 3 general ways to select and use concrete Downloader and Tokenizer implementations:

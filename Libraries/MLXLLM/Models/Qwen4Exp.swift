@@ -77,6 +77,10 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 }
 
+extension Qwen4ExpModel: Qwen4NGramModel {
+    package var qwen4Backbone: Qwen4ExpModelInner { model }
+}
+
 extension Qwen4ExpModel: TensorParallelModel {
     /// Each rank keeps part of every expert's intermediate width. Attention, recurrent
     /// and n-gram layers, embeddings, the router and the output head are replicated.

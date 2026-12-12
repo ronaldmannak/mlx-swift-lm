@@ -89,6 +89,9 @@ public struct ResolvedModelConfiguration: Sendable {
     /// - ``ModelConfiguration/weightFileSelection``
     public var weightFileSelection: WeightFileSelection
 
+    /// See ``ModelConfiguration/qwen4NGramPolicy``.
+    public var qwen4NGramPolicy: Qwen4NGramPolicy
+
     /// Components to load the model without.
     ///
     /// ## See Also
@@ -114,6 +117,7 @@ public struct ResolvedModelConfiguration: Sendable {
         messageGenerator: (any MessageGenerator)? = nil,
         generationConfig: GenerationConfigFile? = nil,
         weightFileSelection: WeightFileSelection = .automatic,
+        qwen4NGramPolicy: Qwen4NGramPolicy = .automatic,
         excludedComponents: Set<ModelComponent> = [],
         tensorParallelGroup: MLXDistributed.Group? = nil,
         inkling2RecurrentKVCacheMode: Inkling2RecurrentKVCacheMode? = nil
@@ -130,6 +134,7 @@ public struct ResolvedModelConfiguration: Sendable {
         self.messageGenerator = messageGenerator
         self.generationConfig = generationConfig
         self.weightFileSelection = weightFileSelection
+        self.qwen4NGramPolicy = qwen4NGramPolicy
         self.excludedComponents = excludedComponents
         self.tensorParallelGroup = tensorParallelGroup
         self.inkling2RecurrentKVCacheMode = inkling2RecurrentKVCacheMode
