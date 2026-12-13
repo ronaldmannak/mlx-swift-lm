@@ -6,6 +6,18 @@ import Testing
 @testable import MLXEmbedders
 
 struct RetrievalCheckpointTests {
+    @Test func youtuMixedPrecision() async throws {
+        let config = """
+            {"model_type":"utu","hidden_size":16,"intermediate_size":32,"num_hidden_layers":1,
+            "vocab_size":24,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":8,
+            "rms_norm_eps":1e-8,"rope_theta":1600000}
+            """
+        let model = try await EmbedderTypeRegistry.shared.createModel(
+            configuration: Data(config.utf8), modelType: "utu")
+        try verifyMapping(model, from: "", to: "model.")
+        try verifyMapping(model, from: "model.", to: "model.")
+    }
+
     @Test func mixedPrecisionPaths() throws {
         let clipstral = ClipstralTextEncoder(
             ClipstralConfig(
