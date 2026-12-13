@@ -27,10 +27,11 @@ private func config(
 }
 
 private func model(_ c: Gemma3Configuration, seed: UInt64 = 0) -> EmbeddingGemma {
-    MLXRandom.seed(seed)
-    let m = EmbeddingGemma(c)
-    eval(m)
-    return m
+    withRandomState(MLXRandom.RandomState(seed: seed)) {
+        let m = EmbeddingGemma(c)
+        eval(m)
+        return m
+    }
 }
 
 /// Token ids 1...63 (0 is the pad id), deterministic.

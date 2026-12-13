@@ -6,6 +6,18 @@ import Testing
 @testable import MLXEmbedders
 
 struct RetrievalCheckpointTests {
+    @Test func youtuMixedPrecision() async throws {
+        let config = """
+            {"model_type":"utu","hidden_size":16,"intermediate_size":32,"num_hidden_layers":1,
+            "vocab_size":24,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":8,
+            "rms_norm_eps":1e-8,"rope_theta":1600000}
+            """
+        let model = try await EmbedderTypeRegistry.shared.createModel(
+            configuration: Data(config.utf8), modelType: "utu")
+        try verifyMapping(model, from: "", to: "model.")
+        try verifyMapping(model, from: "model.", to: "model.")
+    }
+
     @Test func mixedPrecisionPaths() throws {
         let clipstral = ClipstralTextEncoder(
             ClipstralConfig(
@@ -27,6 +39,13 @@ struct RetrievalCheckpointTests {
                 "num_key_value_heads":1,"num_hidden_layers":1,"layer_types":["full_attention"]}}
                 """.utf8))
         try verifyMapping(clipstral, from: "text_model.", to: "")
+        try verifyMapping(clipstral, from: "", to: "")
+        let standalone = try clipstral.prepareCheckpoint(
+            .init(weights: [
+                "embed_tokens.weight": MLXArray.ones([16, 16]),
+                "vision_model.weight": MLXArray.ones([1]),
+            ]))
+        #expect(Set(standalone.weights.keys) == ["embed_tokens.weight"])
         try verifyMapping(nemotron, from: "", to: "model.")
         try verifyMapping(weMM, from: "model.language_model.", to: "model.")
     }

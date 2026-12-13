@@ -37,6 +37,9 @@ public enum EmbedderTypeRegistry {
         "mistral_contrastive": create(ClipstralConfig.self) { ClipstralTextEncoder($0) },
         "ministral3": { try NemotronEncoder(data: $0) },
         "qwen3_5": { try WeMMEncoder(data: $0) },
+        // Youtu uses the same causal decoder and Q/K normalization as Qwen3.
+        // Callers exclude instruction tokens from the mean after attention.
+        "utu": create(Qwen3Configuration.self) { Qwen3Model($0, pooling: .mean) },
         "qwen3": create(Qwen3Configuration.self) { Qwen3Model($0) },
         "embedding_gemma2": create(EmbeddingGemma2Configuration.self) { EmbeddingGemma2($0) },
         "embedding_gemma2_text": create(EmbeddingGemma2Configuration.self) { EmbeddingGemma2($0) },
