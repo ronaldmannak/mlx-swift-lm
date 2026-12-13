@@ -15,8 +15,17 @@ final class NemotronEncoder: Module, EmbeddingModel {
             let is_causal: Bool
             let vocab_size: Int
         }
+        struct Wrapper: Decodable {
+            let textConfig: Config?
+            enum CodingKeys: String, CodingKey {
+                case textConfig = "text_config"
+            }
+        }
         let decoder = JSONDecoder.json5()
-        let config = try decoder.decode(Config.self, from: data)
+        // Read the same configuration as Mistral3TextConfiguration.
+        let config =
+            try decoder.decode(Wrapper.self, from: data).textConfig
+            ?? decoder.decode(Config.self, from: data)
         let args = try decoder.decode(Mistral3TextConfiguration.self, from: data)
         guard !config.is_causal, args.supportsFullAttentionEncoder else {
             throw DecodingError.dataCorrupted(
@@ -59,7 +68,7 @@ final class WeMMEncoder: Module, EmbeddingModel {
     let model: Qwen35TextModelInner
     let vocabularySize: Int
     let marker: Int
-    var poolingStrategy: Pooling.Strategy? { .none }
+    var poolingStrategy: Pooling.Strategy? { Pooling.Strategy.none }
 
     init(data: Data) throws {
         struct Config: Decodable {
@@ -71,6 +80,13 @@ final class WeMMEncoder: Module, EmbeddingModel {
         guard config.pooling_type == "LAST", config.text_config.numExperts == 0 else {
             throw DecodingError.dataCorrupted(
                 .init(codingPath: [], debugDescription: "Expected dense WeMM with LAST pooling"))
+        }
+        guard config.embedding_token_id >= 0,
+            config.embedding_token_id < config.text_config.vocabularySize
+        else {
+            throw DecodingError.dataCorrupted(
+                .init(
+                    codingPath: [], debugDescription: "embedding_token_id outside text vocabulary"))
         }
         marker = config.embedding_token_id
         vocabularySize = config.text_config.vocabularySize

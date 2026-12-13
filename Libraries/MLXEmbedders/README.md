@@ -241,3 +241,29 @@ separate index for each model, dimension and prompting recipe.
 
 References include [MLX-VLM](https://github.com/Neywa-Labs/mlx-vlm/tree/502f350f3aa86d38e1bf34f2d6cc4884e432f04f/mlx_vlm/models)
 and [Tencent WeMM](https://huggingface.co/tencent/WeMM-Embedding-Omni-0.9B).
+
+### Tencent Youtu-Embedding
+
+The factory uses mean pooling for `utu` and last-token pooling for `qwen3` when
+the checkpoint has no pooling configuration. With a Youtu container, encode the
+instruction and text together so the text can attend to the instruction. Exclude
+the encoded instruction from the mean. For documents, set `prefix` to `""` and
+still encode it with special tokens to exclude BOS.
+
+```swift
+let vector = try await container.perform { context in
+    let prefix = "Instruction: Given a search query, retrieve passages that answer the question \nQuery:"
+    let text = "北京位于哪里？"
+    let excluded = context.tokenizer.encode(text: prefix, addSpecialTokens: true).count
+    let ids = context.tokenizer.encode(text: prefix + text, addSpecialTokens: true)
+    let input = MLXArray(ids)[.newAxis]
+    let output = context.model(input, positionIds: nil, tokenTypeIds: nil, attentionMask: nil)
+    let content = (MLXArray(0 ..< ids.count) .>= excluded)[.newAxis]
+    let vector = context.pooling(output, mask: content, normalize: true)
+    try MLX.checkedEval(vector)
+    return vector.asArray(Float.self)
+}
+```
+
+For right-padded batches, pass the padding mask to the model and combine it
+with the content mask for pooling. Ensure each row has at least one content token.

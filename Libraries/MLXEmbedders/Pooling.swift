@@ -80,8 +80,10 @@ public struct PoolingConfiguration: Codable {
 /// - Parameter model: The loaded embedding model.
 /// - Returns: An initialized `Pooling` module.
 func loadPooling(modelDirectory: URL, model: EmbeddingModel) -> Pooling {
-    // EmbeddingGemma 2 performs masked pooling and projection inside the model.
-    if model is EmbeddingGemma2 { return Pooling(strategy: .none) }
+    // These encoders project internally and expose no token states to pool again.
+    if model is EmbeddingGemma2 || model is WeMMEncoder || model is ClipstralTextEncoder {
+        return Pooling(strategy: .none)
+    }
     let configurationURL = modelDirectory.appending(components: "1_Pooling", "config.json")
     if let poolingConfig = try? JSONDecoder.json5().decode(
         PoolingConfiguration.self, from: Data(contentsOf: configurationURL))
@@ -190,7 +192,8 @@ open class Pooling: Module {
         case .last:
             let hiddenStates = inputs.hiddenStates!
             let positions = MLXArray(1 ... hiddenStates.dim(1))
-            let ends = MLX.max(_mask.asType(.int32) * positions, axis: -1)
+            // Keep a batch axis when a single sequence has a 1-D mask.
+            let ends = MLX.max((_mask .!= 0) * positions, axis: -1).reshaped(-1)
             let tokenIndices = MLX.maximum(ends - 1, 0)
             let indices = tokenIndices.expandedDimensions(axes: [1, 2])
             let gathered = MLX.takeAlong(hiddenStates, indices, axis: 1)
