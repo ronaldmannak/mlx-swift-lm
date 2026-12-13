@@ -20,6 +20,71 @@ public protocol TensorParallelModel {
     func shard(group: MLXDistributed.Group) throws
 }
 
+/// The image rows and token positions for a single prompt or one chunk of it.
+public struct TensorParallelImageInput {
+    /// One row per placeholder, in the text embedding dtype, shaped [N, hidden].
+    public let features: MLXArray
+    /// Increasing token indices relative to the start of this chunk.
+    public let indices: [Int]
+    /// Int32 positions for every token, shaped [length, axes], or nil for ordinary text positions.
+    public let positions: MLXArray?
+
+    public init(features: MLXArray, indices: [Int], positions: MLXArray?) {
+        self.features = features
+        self.indices = indices
+        self.positions = positions
+    }
+
+    package func insert(into embeddings: MLXArray) {
+        guard !indices.isEmpty else { return }
+        embeddings[0, MLXArray(indices), 0...] = features
+    }
+}
+
+extension TensorParallelImageInput {
+    /// Select a prefill chunk. Placeholder indices become chunk-relative, while
+    /// rotary positions keep their original values even in text-only chunks.
+    public func slice(_ range: Range<Int>) -> TensorParallelImageInput {
+        func firstRow(atOrAfter token: Int) -> Int {
+            var low = 0
+            var high = indices.count
+            while low < high {
+                let mid = low + (high - low) / 2
+                if indices[mid] < token {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+            return low
+        }
+
+        let rows = firstRow(atOrAfter: range.lowerBound) ..< firstRow(atOrAfter: range.upperBound)
+        return TensorParallelImageInput(
+            features: features[rows], indices: indices[rows].map { $0 - range.lowerBound },
+            positions: positions?[range])
+    }
+}
+
+/// A language shard that can prefill image features computed by the host.
+public protocol TensorParallelImageModel: TensorParallelModel {
+    var imageFeatureWidth: Int { get }
+    /// Zero when the model derives positions from its cache.
+    var imagePositionWidth: Int { get }
+    var imagePlaceholderID: Int { get }
+
+    /// Run one aligned chunk on every rank. Tokens have shape [1, length].
+    /// A chunk with no placeholders still needs any positions supplied by the encoder.
+    func imageLogits(tokens: MLXArray, input: TensorParallelImageInput, cache: [KVCache])
+        -> MLXArray
+}
+
+/// The host holds the full vision tower alongside its language shard.
+public protocol TensorParallelImageEncoder: TensorParallelImageModel {
+    /// Encode a complete unpadded image prompt starting from an empty cache.
+    func encodeImages(_ input: LMInput) throws -> TensorParallelImageInput
+}
+
 /// Why a model cannot be sharded.
 public enum TensorParallelError: Error, Equatable {
     /// The model holds unfused LoRA or DoRA layers, which sharding would drop. Fuse the

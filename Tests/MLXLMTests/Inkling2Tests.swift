@@ -1080,6 +1080,32 @@ final class Inkling2ShardingTests: XCTestCase {
         try assertShardingKeepsTheModel(makeModel(loop: true))
     }
 
+    func testShardedImagePrefillMatchesStandalone() async throws {
+        try await Device.withDefaultDevice(.cpu) {
+            MLXRandom.seed(17)
+            let ids: [Int32] = [1, 127, 127, 2, 3, 127, 127, 127, 127, 4]
+            let input = LMInput(
+                text: .init(tokens: MLXArray(ids).reshaped(1, -1)),
+                image: .init(
+                    pixels: MLXRandom.normal([3 * (4 * 8 + 8 * 8)]),
+                    frames: [THW(1, 4, 8), THW(1, 8, 8)]))
+            let image = try await assertShardedImageParity(
+                config: Data(inkling2ConfigJSON(loop: true, vision: true).utf8),
+                processor: Data(#"{"processor_class":"Inkling2Processor"}"#.utf8), input: input
+            ) {
+                let reference = try makeInkling2VLM(loop: true)
+                return (
+                    reference, Dictionary(uniqueKeysWithValues: reference.parameters().flattened())
+                )
+            }
+            XCTAssertEqual(image.indices, [1, 2, 5, 6, 7, 8])
+            XCTAssertEqual(image.features.shape, [6, 64])
+            XCTAssertNil(image.positions)
+            XCTAssertEqual(image.slice(2 ..< 7).indices, [0, 3, 4])
+            XCTAssertEqual(image.slice(3 ..< 5).features.shape, [0, 64])
+        }
+    }
+
     func testShardingReplacesTheProjections() throws {
         let model = try makeInkling2()
         try model.shard(group: MLXDistributed.initialize())

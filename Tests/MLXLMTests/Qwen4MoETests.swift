@@ -629,6 +629,29 @@ final class Qwen4MoETests: XCTestCase {
         }
     }
 
+    func testShardedImagePrefillMatchesStandalone() async throws {
+        try await Device.withDefaultDevice(.cpu) {
+            let processor = Qwen3VLProcessorConfiguration(
+                qwen35VisionConfiguration: try configuration().vision)
+            let length = Qwen4MoEReferenceValues.prefill
+            let input = LMInput(text: .init(tokens: tokens[0..., ..<length]), image: image)
+            let encoded = try await assertShardedImageParity(
+                config: configurationData, processor: JSONEncoder().encode(processor), input: input
+            ) {
+                (try referenceModel(), referenceCheckpoint())
+            }
+            XCTAssertEqual(encoded.indices, Array(3 ..< 9))
+            XCTAssertEqual(encoded.features.shape, [6, 64])
+            let positions = try XCTUnwrap(encoded.positions)
+            XCTAssertEqual(positions.dtype, .int32)
+            XCTAssertEqual(positions.shape, [length, 3])
+            // Six image rows occupy a 2x3 grid. Text resumes past its highest coordinate.
+            let tail = encoded.slice(9 ..< 11)
+            XCTAssertTrue(tail.indices.isEmpty)
+            XCTAssertEqual(tail.positions?.asArray(Int32.self), [6, 6, 6, 7, 7, 7])
+        }
+    }
+
     func testExpertShardingMatchesWholeModelInFloatAndFourBit() throws {
         try assertShardingKeepsTheModel { quantized in
             let model = Qwen4ExpModel(try self.configuration().text)

@@ -619,6 +619,47 @@ public protocol UserInputProcessor: Sendable {
     func prepare(input: UserInput) async throws -> LMInput
 }
 
+/// A distributed vision host keeps the text model's chat format for turns without media.
+package struct LLMUserInputProcessor: UserInputProcessor {
+    private let tokenizer: any Tokenizer
+    private let messageGenerator: any MessageGenerator
+    private let mediaProcessor: (any UserInputProcessor)?
+
+    package init(
+        tokenizer: any Tokenizer, messageGenerator: any MessageGenerator,
+        mediaProcessor: (any UserInputProcessor)? = nil
+    ) {
+        self.tokenizer = tokenizer
+        self.messageGenerator = messageGenerator
+        self.mediaProcessor = mediaProcessor
+    }
+
+    package func prepare(input: UserInput) async throws -> LMInput {
+        if let mediaProcessor,
+            !input.images.isEmpty || !input.videos.isEmpty || !input.audios.isEmpty
+        {
+            return try await mediaProcessor.prepare(input: input)
+        }
+        let messages = messageGenerator.generate(from: input)
+        do {
+            let promptTokens = try tokenizer.applyChatTemplate(
+                messages: messages, tools: input.tools, additionalContext: input.additionalContext)
+
+            return LMInput(tokens: MLXArray(promptTokens))
+        } catch TokenizerError.missingChatTemplate {
+            print(
+                "No chat template was included or provided, so converting messages to simple text format. This is not optimal for model performance, so applications should provide a chat template if none is included with the model."
+            )
+            let prompt =
+                messages
+                .compactMap { $0["content"] as? String }
+                .joined(separator: "\n\n")
+            let promptTokens = tokenizer.encode(text: prompt)
+            return LMInput(tokens: MLXArray(promptTokens))
+        }
+    }
+}
+
 /// Applies a configured message generator before delegating input processing.
 ///
 /// This lets a model configuration override a VLM processor's built-in generator without

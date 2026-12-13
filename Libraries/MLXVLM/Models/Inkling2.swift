@@ -295,33 +295,47 @@ public final class Inkling2VLM: Module, VLMModel {
     /// Token embeddings `[1, L, hidden]` with each image's rows at its image tokens.
     func inputEmbeddings(tokens: MLXArray, image: LMInput.ProcessedImage?) throws -> MLXArray {
         let tokens = tokens.ndim == 1 ? tokens.expandedDimensions(axis: 0) : tokens
-        var embeddings = model.languageModel.embed(tokens)
+        let embeddings = model.languageModel.embed(tokens)
         guard let image else { return embeddings }
+        let rows = try imageRows(tokens: tokens, image: image, dtype: embeddings.dtype)
+        rows.insert(into: embeddings)
+        return embeddings
+    }
+
+    private func imageRows(
+        tokens: MLXArray, image: LMInput.ProcessedImage, dtype: DType
+    ) throws -> TensorParallelImageInput {
         guard let visionTower = model.visionTower else {
             throw VLMError.processing("This Inkling 2 checkpoint has no vision tower")
         }
 
         let channels = configuration.vision?.channels ?? 3
-        let frames = image.frames ?? []
+        guard let frames = image.frames, !frames.isEmpty, image.pixels.ndim == 1 else {
+            throw VLMError.processing("Inkling 2 requires image pixels and frame dimensions")
+        }
         var offset = 0
         var features = [MLXArray]()
         for frame in frames {
+            guard frame.h > 0, frame.w > 0, channels > 0,
+                frame.h <= (image.pixels.size - offset) / channels / frame.w
+            else { throw VLMError.processing("Inkling 2 image dimensions exceed the pixel count") }
             let count = channels * frame.h * frame.w
             let pixels = image.pixels[offset ..< (offset + count)].reshaped(
                 channels, frame.h, frame.w)
             features.append(try visionTower(pixels))
             offset += count
         }
-        let rows = concatenated(features, axis: 0).asType(embeddings.dtype)
-        let positions = tokens[0].asArray(Int.self).enumerated().compactMap {
-            $0.element == configuration.imageTokenId ? Int32($0.offset) : nil
+        guard offset == image.pixels.size else {
+            throw VLMError.processing("Inkling 2 image dimensions do not cover all pixels")
         }
+        let rows = concatenated(features, axis: 0).asType(dtype)
+        let ids = tokens[0].asArray(Int.self)
+        let positions = ids.indices.filter { ids[$0] == configuration.imageTokenId }
         guard positions.count == rows.dim(0) else {
             throw VLMError.processing(
                 "Inkling 2 has \(positions.count) image tokens for \(rows.dim(0)) image rows")
         }
-        embeddings[0..., MLXArray(positions), 0...] = rows.expandedDimensions(axis: 0)
-        return embeddings
+        return .init(features: rows, indices: positions, positions: nil)
     }
 
     public func prepare(
@@ -354,6 +368,32 @@ extension Inkling2VLM: LoRAModel {
 extension Inkling2VLM: Inkling2LanguageModel {
     package var inkling2TextModel: Inkling2TextModel { model.languageModel }
     package var inkling2Head: Linear { lmHead }
+}
+
+extension Inkling2VLM: TensorParallelImageEncoder {
+    public var imageFeatureWidth: Int { configuration.text.hiddenSize }
+    public var imagePositionWidth: Int { 0 }
+    public var imagePlaceholderID: Int { configuration.imageTokenId }
+
+    public func shard(group: MLXDistributed.Group) throws {
+        guard model.visionTower != nil else {
+            throw ModelFactoryError.invalidConfiguration("Inkling 2 lacks a vision tower")
+        }
+        try validateShardable(self)
+        try model.languageModel.shard(group: group)
+    }
+
+    public func encodeImages(_ input: LMInput) throws -> TensorParallelImageInput {
+        let (tokens, image) = try imagePrompt(input)
+        let dtype = model.languageModel.embed(tokens[0..., ..<1]).dtype
+        return try imageRows(tokens: tokens, image: image, dtype: dtype)
+    }
+
+    public func imageLogits(
+        tokens: MLXArray, input: TensorParallelImageInput, cache: [KVCache]
+    ) -> MLXArray {
+        inkling2ImageLogits(tokens: tokens, input: input, cache: cache)
+    }
 }
 
 // MARK: - Processor

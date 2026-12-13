@@ -15,6 +15,7 @@ public typealias Qwen4ExpConfiguration = MLXLMCommon.Qwen4ExpConfiguration
 public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public let imagePlaceholderID: Int
 
     let configuration: Qwen4ExpTextConfiguration
     @ModuleInfo(key: "model") private var model: Qwen4ExpModelInner
@@ -23,6 +24,7 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     public init(_ args: Qwen4ExpConfiguration) {
         let text = args.text
         configuration = text
+        imagePlaceholderID = args.imageTokenId
         vocabularySize = text.vocabularySize
         kvHeads = Array(repeating: text.kvHeads, count: text.hiddenLayers)
         _model.wrappedValue = Qwen4ExpModelInner(text)
@@ -81,7 +83,16 @@ extension Qwen4ExpModel: Qwen4NGramModel {
     package var qwen4Backbone: Qwen4ExpModelInner { model }
 }
 
-extension Qwen4ExpModel: TensorParallelModel {
+extension Qwen4ExpModel: TensorParallelImageModel {
+    public var imageFeatureWidth: Int { configuration.hiddenSize }
+    public var imagePositionWidth: Int { 3 }
+
+    public func imageLogits(
+        tokens: MLXArray, input: TensorParallelImageInput, cache: [KVCache]
+    ) -> MLXArray {
+        logits(model.imageHiddenStates(tokens: tokens, input: input, cache: cache))
+    }
+
     /// Each rank keeps part of every expert's intermediate width. Attention, recurrent
     /// and n-gram layers, embeddings, the router and the output head are replicated.
     public func shard(group: MLXDistributed.Group) throws {

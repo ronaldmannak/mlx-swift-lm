@@ -18,16 +18,21 @@ import MLXNN
 public struct Qwen4ExpConfiguration: Codable, Sendable {
     package var modelType: String
     package var text: Qwen4ExpTextConfiguration
+    private let configuredImageTokenId: Int?
+    package var imageTokenId: Int { configuredImageTokenId ?? 248_056 }
 
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
         case text = "text_config"
+        case configuredImageTokenId = "image_token_id"
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.modelType =
             try container.decodeIfPresent(String.self, forKey: .modelType) ?? "qwen4_exp"
+        configuredImageTokenId = try container.decodeIfPresent(
+            Int.self, forKey: .configuredImageTokenId)
         // transformers saves a text-only model (`qwen4_moe_text`) without `text_config`.
         self.text =
             try container.decodeIfPresent(Qwen4ExpTextConfiguration.self, forKey: .text)
@@ -1888,6 +1893,16 @@ package final class Qwen4ExpModelInner: Module {
             try layer.selfAttn?.prepareFusedProjection()
             try layer.mlp.prepareFusedProjection()
         }
+    }
+
+    package func imageHiddenStates(
+        tokens: MLXArray, input: TensorParallelImageInput, cache: [KVCache]
+    ) -> MLXArray {
+        let embeddings = embedTokens(tokens)
+        input.insert(into: embeddings)
+        return self(
+            tokens, embeddings: embeddings, cache: cache.isEmpty ? nil : cache,
+            positions: input.positions?.expandedDimensions(axis: 0))
     }
 
     /// The final hidden states of `ids` `[B, S]`.

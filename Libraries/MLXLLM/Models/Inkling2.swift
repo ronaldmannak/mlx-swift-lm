@@ -95,7 +95,17 @@ extension Inkling2Model: LoRAModel {
     }
 }
 
-extension Inkling2Model: TensorParallelModel {
+extension Inkling2Model: TensorParallelImageModel {
+    public var imageFeatureWidth: Int { configuration.text.hiddenSize }
+    public var imagePositionWidth: Int { 0 }
+    public var imagePlaceholderID: Int { configuration.imageTokenId }
+
+    public func imageLogits(
+        tokens: MLXArray, input: TensorParallelImageInput, cache: [KVCache]
+    ) -> MLXArray {
+        inkling2ImageLogits(tokens: tokens, input: input, cache: cache)
+    }
+
     /// Keeps this process' share of the text model; see ``Inkling2TextModel/shard(group:)``.
     public func shard(group: MLXDistributed.Group) throws {
         try validateShardable(self)
