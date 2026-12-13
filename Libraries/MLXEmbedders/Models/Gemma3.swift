@@ -501,19 +501,31 @@ public class EmbeddingGemma: Module, EmbeddingModel {
         return EmbeddingModelOutput(hiddenStates: hiddenStates, pooledOutput: pooledOutput)
     }
 
-    /// Preprocesses the weights, handling key remapping and vocabulary truncation.
-    ///
-    /// - Parameter weights: The original dictionary of weights.
-    /// - Returns: A sanitized dictionary of weights compatible with the model structure.
-    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        var processedWeights = weights
-
-        // Support language_model prefix from VLMs
-        let unflattened = ModuleParameters.unflattened(weights)
-        if let lm = unflattened["language_model"] {
-            processedWeights = Dictionary(uniqueKeysWithValues: lm.flattened())
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var result = checkpoint
+        if result.weights.keys.contains(where: { $0.hasPrefix("language_model.") }) {
+            let wrapper = CheckpointNameMapping([.replacePrefix("language_model", with: "")])
+            result = try result.mapNames { name in
+                name.hasPrefix("language_model.") ? wrapper.mapName(name) : nil
+            }
         }
+        if result.weights["embed_tokens.weight"] != nil,
+            result.weights["model.embed_tokens.weight"] == nil
+        {
+            let mapping = CheckpointNameMapping(
+                ["layers", "embed_tokens", "norm"].map { .replacePrefix($0, with: "model." + $0) })
+            result = try result.mapNames(using: mapping)
+        }
+        result.weights = prepareWeights(result.weights)
+        return result
+    }
 
+    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        (try? prepareCheckpoint(.init(weights: weights)).weights) ?? weights
+    }
+
+    private func prepareWeights(_ weights: [String: MLXArray]) -> [String: MLXArray] {
+        var processedWeights = weights
         // Dense head hidden dim is not in config, infer from checkpoint weight.
         // Use update(modules:) to replace values with correct shape.
         if let dense0Weight = processedWeights["dense.0.weight"] {
@@ -528,10 +540,11 @@ public class EmbeddingGemma: Module, EmbeddingModel {
 
         // Truncate vocab if weights were trained with extra padding tokens
         let expectedVocab = config.vocabularySize
-        if let embedWeight = processedWeights["model.embed_tokens.weight"],
-            embedWeight.dim(0) > expectedVocab
-        {
-            processedWeights["model.embed_tokens.weight"] = embedWeight[0 ..< expectedVocab]
+        for suffix in ["weight", "scales", "biases"] {
+            let key = "model.embed_tokens." + suffix
+            if let value = processedWeights[key], value.dim(0) > expectedVocab {
+                processedWeights[key] = value[0 ..< expectedVocab]
+            }
         }
 
         // Filter out unused keys for embedding
