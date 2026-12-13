@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import MLXLLM
+import MLXLMCommon
 import MLXNN
 
 /// Bidirectional Ministral3 encoder for Nemotron-3-Embed.
@@ -33,6 +34,15 @@ final class NemotronEncoder: Module, EmbeddingModel {
         let mask = attentionMask ?? MLXArray.ones(like: inputs)
         let h = model.bidirectionalStates(inputs, mask: mask)
         return EmbeddingModelOutput(hiddenStates: h, pooledOutput: nil)
+    }
+
+    func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        let mapping = CheckpointNameMapping([
+            .excludePrefix("lm_head"), .replacePrefix("", with: "model"),
+        ])
+        return try checkpoint.mapNames { name in
+            name.hasPrefix("model.") ? name : mapping.mapName(name)
+        }
     }
 
     func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
@@ -80,6 +90,19 @@ final class WeMMEncoder: Module, EmbeddingModel {
         return EmbeddingModelOutput(
             hiddenStates: nil,
             pooledOutput: pooled.asType(.bfloat16).l2Normalized().asType(.float32))
+    }
+
+    func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        let prefix = "model.language_model"
+        var text = checkpoint
+        if checkpoint.weights.keys.contains(where: { $0.hasPrefix(prefix + ".") }) {
+            let mapping = CheckpointNameMapping([.replacePrefix(prefix, with: "model")])
+            text = try checkpoint.mapNames { name in
+                name.hasPrefix(prefix + ".") ? mapping.mapName(name) : nil
+            }
+        }
+        text.weights = Qwen35TextModel.sanitizeBackbone(text.weights)
+        return text
     }
 
     func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
