@@ -1773,6 +1773,16 @@ package protocol Inkling2LanguageModel: LanguageModel {
 }
 
 extension Inkling2LanguageModel {
+    package func inkling2ImageLogits(
+        tokens: MLXArray, input: TensorParallelImageInput, cache: [KVCache]
+    ) -> MLXArray {
+        let embeddings = inkling2TextModel.embed(tokens)
+        input.insert(into: embeddings)
+        return inkling2Output(
+            embeddings: embeddings, cache: cache.isEmpty ? nil : cache, state: nil
+        ).logits
+    }
+
     /// Logits for input embeddings `[B, L, hidden]`. When `state` asks for drafter state
     /// (``mtpEmitFlagKey``), the output state also holds the taps ``mtpTargetLayerIdsKey``
     /// names, concatenated in that order, under ``mtpLastHiddenStatesKey``.

@@ -682,42 +682,6 @@ public class LLMRegistry: AbstractModelRegistry, @unchecked Sendable {
 @available(*, deprecated, renamed: "LLMRegistry", message: "Please use LLMRegistry directly.")
 public typealias ModelRegistry = LLMRegistry
 
-private struct LLMUserInputProcessor: UserInputProcessor {
-
-    let tokenizer: Tokenizer
-    let configuration: ModelConfiguration
-    let messageGenerator: MessageGenerator
-
-    internal init(
-        tokenizer: any Tokenizer, configuration: ModelConfiguration,
-        messageGenerator: MessageGenerator
-    ) {
-        self.tokenizer = tokenizer
-        self.configuration = configuration
-        self.messageGenerator = messageGenerator
-    }
-
-    func prepare(input: UserInput) throws -> LMInput {
-        let messages = messageGenerator.generate(from: input)
-        do {
-            let promptTokens = try tokenizer.applyChatTemplate(
-                messages: messages, tools: input.tools, additionalContext: input.additionalContext)
-
-            return LMInput(tokens: MLXArray(promptTokens))
-        } catch TokenizerError.missingChatTemplate {
-            print(
-                "No chat template was included or provided, so converting messages to simple text format. This is not optimal for model performance, so applications should provide a chat template if none is included with the model."
-            )
-            let prompt =
-                messages
-                .compactMap { $0["content"] as? String }
-                .joined(separator: "\n\n")
-            let promptTokens = tokenizer.encode(text: prompt)
-            return LMInput(tokens: MLXArray(promptTokens))
-        }
-    }
-}
-
 /// Factory for creating new LLMs.
 ///
 /// Callers can use the `shared` instance or create a new instance if custom configuration
@@ -845,24 +809,8 @@ public final class LLMModelFactory: GenericModelFactory {
         async let tokenizerTask = tokenizerLoader.load(
             from: configuration.tokenizerDirectory)
 
-        if let group = configuration.tensorParallelGroup {
-            guard let shardable = model as? any (BaseLanguageModel & TensorParallelModel) else {
-                throw ModelFactoryError.invalidConfiguration(
-                    "\(baseConfig.modelType) models cannot be split across a distributed group")
-            }
-            try await loadShardedWeights(
-                modelDirectory: modelDirectory, model: shardable, group: group,
-                perLayerQuantization: baseConfig.perLayerQuantization,
-                weightFileSelection: configuration.weightFileSelection,
-                qwen4NGramPolicy: configuration.qwen4NGramPolicy)
-        } else {
-            try await loadWeights(
-                modelDirectory: modelDirectory, model: model,
-                perLayerQuantization: baseConfig.perLayerQuantization,
-                weightFileSelection: configuration.weightFileSelection,
-                excludedComponents: configuration.excludedComponents,
-                qwen4NGramPolicy: configuration.qwen4NGramPolicy)
-        }
+        try await loadModelWeights(
+            model: model, configuration: configuration, baseConfig: baseConfig)
 
         let tokenizer = try await tokenizerTask
 
@@ -897,8 +845,7 @@ public final class LLMModelFactory: GenericModelFactory {
         modelConfig.tensorParallelGroup = configuration.tensorParallelGroup
 
         let processor = LLMUserInputProcessor(
-            tokenizer: tokenizer, configuration: modelConfig,
-            messageGenerator: messageGenerator)
+            tokenizer: tokenizer, messageGenerator: messageGenerator)
 
         return .init(
             configuration: modelConfig, model: model, processor: processor,

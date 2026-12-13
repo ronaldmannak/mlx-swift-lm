@@ -12,13 +12,12 @@ import MLXNN
 public struct Qwen4MoEConfiguration: Decodable, Sendable {
     let text: Qwen4ExpConfiguration
     let vision: Qwen3VLConfiguration.VisionConfiguration
-    let imageTokenId: Int
+    var imageTokenId: Int { text.imageTokenId }
     let videoTokenId: Int
     let visionStartTokenId: Int
 
     enum CodingKeys: String, CodingKey {
         case vision = "vision_config"
-        case imageTokenId = "image_token_id"
         case videoTokenId = "video_token_id"
         case visionStartTokenId = "vision_start_token_id"
     }
@@ -27,7 +26,6 @@ public struct Qwen4MoEConfiguration: Decodable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         text = try Qwen4ExpConfiguration(from: decoder)
         vision = try c.decode(Qwen3VLConfiguration.VisionConfiguration.self, forKey: .vision)
-        imageTokenId = try c.decodeIfPresent(Int.self, forKey: .imageTokenId) ?? 248_056
         videoTokenId = try c.decodeIfPresent(Int.self, forKey: .videoTokenId) ?? 248_057
         visionStartTokenId =
             try c.decodeIfPresent(Int.self, forKey: .visionStartTokenId) ?? 248_053
@@ -133,6 +131,32 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider {
         return try onDemandVision.load().model
     }
 
+    private func mediaFeatures(pixels: MLXArray, frames: [THW], count: Int, dtype: DType) throws
+        -> MLXArray
+    {
+        let vision = try vision()
+        let (features, _) = vision(
+            pixels.asType(vision.patchEmbed.proj.weight.dtype), gridTHW: frames)
+        guard count == features.dim(0) else {
+            throw VLMError.processing(
+                "Qwen4 MoE prompt has \(count) media tokens for \(features.dim(0)) media features")
+        }
+        return features.asType(dtype)
+    }
+
+    private func mediaPositions(_ input: LMInput, tokens: MLXArray, offset: Int) -> MLXArray {
+        let (positionIds, _) = Qwen3VLLanguage.getRopeIndex(
+            inputIds: tokens,
+            imageGridTHW: input.image?.frames,
+            videoGridTHW: input.video?.frames,
+            spatialMergeSize: config.vision.spatialMergeSize,
+            imageTokenId: config.imageTokenId,
+            videoTokenId: config.videoTokenId,
+            visionStartTokenId: config.visionStartTokenId,
+            positionOffset: offset)
+        return positionIds.transposed(1, 2, 0)
+    }
+
     public func prepare(
         _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
     ) throws -> PrepareResult {
@@ -172,15 +196,8 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider {
                 }
                 return
             }
-            let vision = try vision()
-            let (features, _) = vision(
-                pixels.asType(vision.patchEmbed.proj.weight.dtype), gridTHW: frames)
-            guard indices.count == features.dim(0) else {
-                throw VLMError.processing(
-                    "Qwen4 MoE prompt has \(indices.count) media tokens for "
-                        + "\(features.dim(0)) media features")
-            }
-            embeddings[0, MLXArray(indices), 0...] = features.asType(embeddings.dtype)
+            embeddings[0, MLXArray(indices), 0...] = try mediaFeatures(
+                pixels: pixels, frames: frames, count: indices.count, dtype: embeddings.dtype)
         }
         try insert(
             pixels: input.image?.pixels, frames: input.image?.frames, token: config.imageTokenId)
@@ -188,16 +205,8 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider {
             pixels: input.video?.pixels, frames: input.video?.frames, token: config.videoTokenId)
 
         // The (t, h, w) positions of the prompt, after the ones the cache holds.
-        let (positionIds, _) = Qwen3VLLanguage.getRopeIndex(
-            inputIds: tokens,
-            imageGridTHW: input.image?.frames,
-            videoGridTHW: input.video?.frames,
-            spatialMergeSize: config.vision.spatialMergeSize,
-            imageTokenId: config.imageTokenId,
-            videoTokenId: config.videoTokenId,
-            visionStartTokenId: config.visionStartTokenId,
-            positionOffset: cache.isEmpty ? 0 : model.nextPosition(cache: cache))
-        let positions = positionIds.transposed(1, 2, 0)
+        let positions = mediaPositions(
+            input, tokens: tokens, offset: cache.isEmpty ? 0 : model.nextPosition(cache: cache))
 
         let cache = cache.isEmpty ? nil : cache
         func forward(_ range: Range<Int>) -> MLXArray {
@@ -269,6 +278,62 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider {
 
     public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
         try prepareCheckpoint(.init(weights: weights)).weights
+    }
+}
+
+extension Qwen4MoE: TensorParallelImageEncoder {
+    public var imageFeatureWidth: Int { config.text.text.hiddenSize }
+    public var imagePositionWidth: Int { 3 }
+    public var imagePlaceholderID: Int { config.imageTokenId }
+
+    public func shard(group: MLXDistributed.Group) throws {
+        try validateShardable(self)
+        try model.shardExperts(group: group)
+    }
+
+    public func encodeImages(_ input: LMInput) throws -> TensorParallelImageInput {
+        let (tokens, image) = try imagePrompt(input)
+        let ids = tokens.asArray(Int.self)
+        let indices = ids.indices.filter { ids[$0] == imagePlaceholderID }
+        guard let frames = image.frames, !ids.contains(config.videoTokenId) else {
+            throw VLMError.processing("Qwen4 MoE expects images only")
+        }
+        // Each grid consumes a contiguous run of placeholders when computing rotary positions.
+        let vision = config.vision
+        let merge = vision.spatialMergeSize
+        let patchWidth =
+            vision.inChannels * vision.temporalPatchSize * vision.patchSize * vision.patchSize
+        guard merge > 0, patchWidth > 0 else {
+            throw VLMError.processing("Qwen4 MoE requires positive patch and merge sizes")
+        }
+        var patches = 0
+        var row = 0
+        for frame in frames {
+            guard frame.h.isMultiple(of: merge), frame.w.isMultiple(of: merge),
+                frame.h <= (image.pixels.size / patchWidth - patches) / frame.w
+            else { throw VLMError.processing("Qwen4 MoE image grid does not match its patches") }
+            patches += frame.h * frame.w
+            let count = (frame.h / merge) * (frame.w / merge)
+            guard count <= indices.count - row,
+                indices[row + count - 1] == indices[row] + count - 1
+            else { throw VLMError.processing("Qwen4 MoE image placeholders do not match the grid") }
+            row += count
+        }
+        guard patches * patchWidth == image.pixels.size, row == indices.count else {
+            throw VLMError.processing("Qwen4 MoE image grids do not cover the prompt and pixels")
+        }
+
+        let dtype = model.embedTokens(tokens[0..., ..<1]).dtype
+        let features = try mediaFeatures(
+            pixels: image.pixels, frames: frames, count: indices.count, dtype: dtype)
+        let positions = mediaPositions(input, tokens: tokens, offset: 0)
+        return .init(features: features, indices: indices, positions: positions[0].asType(.int32))
+    }
+
+    public func imageLogits(
+        tokens: MLXArray, input: TensorParallelImageInput, cache: [KVCache]
+    ) -> MLXArray {
+        logits(model.imageHiddenStates(tokens: tokens, input: input, cache: cache))
     }
 }
 

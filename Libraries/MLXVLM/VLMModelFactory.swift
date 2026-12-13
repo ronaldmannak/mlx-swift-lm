@@ -421,7 +421,6 @@ public final class VLMModelFactory: GenericModelFactory {
         configuration: ResolvedModelConfiguration,
         tokenizerLoader: any TokenizerLoader
     ) async throws -> sending ModelContext {
-        try configuration.refuseTensorParallelism()
         let modelDirectory = configuration.modelDirectory
 
         // Load config.json once and decode for both base config and model-specific config
@@ -447,6 +446,11 @@ public final class VLMModelFactory: GenericModelFactory {
                 to: configData, modelType: baseConfig.modelType)
             model = try await typeRegistry.createModel(
                 configuration: modelConfigData, modelType: baseConfig.modelType)
+        } catch ModelFactoryError.unsupportedModelType
+            where configuration.tensorParallelGroup != nil
+        {
+            throw ModelFactoryError.invalidConfiguration(
+                "\(baseConfig.modelType) has no distributed vision backend")
         } catch let error as DecodingError {
             throw ModelFactoryError.configurationDecodingError(
                 configurationURL.lastPathComponent, configuration.name, error)
@@ -512,12 +516,16 @@ public final class VLMModelFactory: GenericModelFactory {
             context: processorLoadingContext,
             registry: processorLoadingRegistry)
 
-        try await loadWeights(
-            modelDirectory: modelDirectory, model: model,
-            perLayerQuantization: baseConfig.perLayerQuantization,
-            weightFileSelection: configuration.weightFileSelection,
-            excludedComponents: configuration.excludedComponents,
-            qwen4NGramPolicy: configuration.qwen4NGramPolicy)
+        if configuration.tensorParallelGroup != nil {
+            guard type(of: model) is any TensorParallelImageEncoder.Type,
+                !configuration.excludedComponents.contains(.vision)
+            else {
+                throw ModelFactoryError.invalidConfiguration(
+                    "\(baseConfig.modelType) requires a shardable model with an image encoder")
+            }
+        }
+        try await loadModelWeights(
+            model: model, configuration: configuration, baseConfig: baseConfig)
 
         let tokenizer = try await tokenizerTask
         try model.validate(tokenizer: tokenizer)
@@ -539,12 +547,23 @@ public final class VLMModelFactory: GenericModelFactory {
         let baseProcessor = try await processorRegistry.createModel(
             configuration: processorConfiguration.data,
             processorType: processorConfiguration.processorType, tokenizer: tokenizer)
-        let processor: any UserInputProcessor
+        let mediaProcessor: any UserInputProcessor
         if let messageGenerator = mutableConfiguration.messageGenerator {
-            processor = MessageGeneratorUserInputProcessor(
+            mediaProcessor = MessageGeneratorUserInputProcessor(
                 processor: baseProcessor, messageGenerator: messageGenerator, tokenizer: tokenizer)
         } else {
-            processor = baseProcessor
+            mediaProcessor = baseProcessor
+        }
+
+        let processor: any UserInputProcessor
+        if configuration.tensorParallelGroup != nil {
+            processor = LLMUserInputProcessor(
+                tokenizer: tokenizer,
+                messageGenerator: mutableConfiguration.messageGenerator
+                    ?? DefaultMessageGenerator(),
+                mediaProcessor: mediaProcessor)
+        } else {
+            processor = mediaProcessor
         }
 
         // Build a ModelConfiguration for the ModelContext
@@ -552,7 +571,7 @@ public final class VLMModelFactory: GenericModelFactory {
             configuration.tokenizerDirectory == modelDirectory
             ? nil
             : .directory(configuration.tokenizerDirectory)
-        let modelConfig = ModelConfiguration(
+        var modelConfig = ModelConfiguration(
             directory: modelDirectory,
             tokenizerSource: tokenizerSource,
             defaultPrompt: configuration.defaultPrompt,
@@ -564,6 +583,7 @@ public final class VLMModelFactory: GenericModelFactory {
             messageGenerator: mutableConfiguration.messageGenerator,
             generationConfig: mutableConfiguration.generationConfig,
             inkling2RecurrentKVCacheMode: mutableConfiguration.inkling2RecurrentKVCacheMode)
+        modelConfig.tensorParallelGroup = configuration.tensorParallelGroup
 
         return .init(
             configuration: modelConfig, model: model, processor: processor,

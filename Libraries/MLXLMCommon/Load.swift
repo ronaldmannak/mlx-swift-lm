@@ -518,6 +518,31 @@ public func loadWeights(
     }
 }
 
+/// Text and vision factories use the same sharding and quantization policy.
+package func loadModelWeights(
+    model: BaseLanguageModel, configuration: ResolvedModelConfiguration,
+    baseConfig: BaseConfiguration
+) async throws {
+    if let group = configuration.tensorParallelGroup {
+        guard let shardable = model as? any (BaseLanguageModel & TensorParallelModel) else {
+            throw ModelFactoryError.invalidConfiguration(
+                "\(baseConfig.modelType) models cannot be split across a distributed group")
+        }
+        try await loadShardedWeights(
+            modelDirectory: configuration.modelDirectory, model: shardable, group: group,
+            perLayerQuantization: baseConfig.perLayerQuantization,
+            weightFileSelection: configuration.weightFileSelection,
+            qwen4NGramPolicy: configuration.qwen4NGramPolicy)
+    } else {
+        try await loadWeights(
+            modelDirectory: configuration.modelDirectory, model: model,
+            perLayerQuantization: baseConfig.perLayerQuantization,
+            weightFileSelection: configuration.weightFileSelection,
+            excludedComponents: configuration.excludedComponents,
+            qwen4NGramPolicy: configuration.qwen4NGramPolicy)
+    }
+}
+
 /// Load model weights for tensor parallelism, keeping only this process' share in memory.
 ///
 /// The steps of `loadWeights`

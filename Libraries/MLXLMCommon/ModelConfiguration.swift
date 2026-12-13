@@ -154,9 +154,9 @@ public struct ModelConfiguration: Sendable {
 
     /// The distributed group to split the model's weights across, for tensor parallelism.
     ///
-    /// When set, the text model factory shards the model before reading its weights, so this
-    /// process only holds its share; see ``TensorParallelModel``. Factories and models that
-    /// cannot shard refuse a group. `nil`, the default, loads the whole model.
+    /// The factory shards the language model before materializing weights. For image prompts,
+    /// load a ``TensorParallelImageEncoder`` on the host and matching text shards on members.
+    /// Unsupported models refuse a group. The default, `nil`, loads the whole model.
     public var tensorParallelGroup: MLXDistributed.Group? = nil
 
     /// Overrides the ``MessageGenerator`` the model would otherwise supply.
