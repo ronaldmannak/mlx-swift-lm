@@ -1,6 +1,7 @@
 // Text path of Mistral Multimodal Embed. Reference: Neywa-Labs/mlx-vlm, mistral_contrastive.
 import Foundation
 import MLX
+import MLXLMCommon
 import MLXNN
 
 struct ClipstralConfig: Decodable {
@@ -106,6 +107,15 @@ final class ClipstralTextEncoder: Module, EmbeddingModel {
         let projected = projection(pooled).asType(.float32).l2Normalized()
         return EmbeddingModelOutput(
             hiddenStates: nil, pooledOutput: projected * MLX.max(ends, axis: 1, keepDims: true))
+    }
+
+    func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        let wrapped = checkpoint.weights.keys.contains { $0.hasPrefix("text_model.") }
+        let mapping = CheckpointNameMapping([.replacePrefix("text_model", with: "")])
+        return try checkpoint.mapNames { name in
+            if wrapped { return name.hasPrefix("text_model.") ? mapping.mapName(name) : nil }
+            return name
+        }
     }
 
     func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
