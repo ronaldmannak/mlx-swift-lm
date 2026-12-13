@@ -39,6 +39,13 @@ struct RetrievalCheckpointTests {
                 "num_key_value_heads":1,"num_hidden_layers":1,"layer_types":["full_attention"]}}
                 """.utf8))
         try verifyMapping(clipstral, from: "text_model.", to: "")
+        try verifyMapping(clipstral, from: "", to: "")
+        let standalone = try clipstral.prepareCheckpoint(
+            .init(weights: [
+                "embed_tokens.weight": MLXArray.ones([16, 16]),
+                "vision_model.weight": MLXArray.ones([1]),
+            ]))
+        #expect(Set(standalone.weights.keys) == ["embed_tokens.weight"])
         try verifyMapping(nemotron, from: "", to: "model.")
         try verifyMapping(weMM, from: "model.language_model.", to: "model.")
     }

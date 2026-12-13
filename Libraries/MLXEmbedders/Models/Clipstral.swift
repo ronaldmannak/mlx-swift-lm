@@ -114,22 +114,16 @@ final class ClipstralTextEncoder: Module, EmbeddingModel {
         let mapping = CheckpointNameMapping([.replacePrefix("text_model", with: "")])
         return try checkpoint.mapNames { name in
             if wrapped { return name.hasPrefix("text_model.") ? mapping.mapName(name) : nil }
-            return name
+            // Standalone exports already use the tower names.
+            let root = name.prefix { $0 != "." }
+            switch root {
+            case "embed_tokens", "layers", "norm", "text_projection": return name
+            default: return nil
+            }
         }
     }
 
     func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        // A checkpoint saved from this tower already uses unprefixed keys.
-        if !weights.keys.contains(where: { $0.hasPrefix("text_model.") }) {
-            return weights.filter { key, _ in
-                key.hasPrefix("embed_tokens.") || key.hasPrefix("layers.")
-                    || key.hasPrefix("norm.") || key.hasPrefix("text_projection.")
-            }
-        }
-        var text = [String: MLXArray]()
-        for (key, value) in weights where key.hasPrefix("text_model.") {
-            text[String(key.dropFirst("text_model.".count))] = value
-        }
-        return text
+        (try? prepareCheckpoint(.init(weights: weights)).weights) ?? weights
     }
 }
