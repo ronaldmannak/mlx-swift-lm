@@ -231,8 +231,16 @@ separate index for each model, dimension and prompting recipe.
 
 - SPECTER3-small uses a bare Gemma3 backbone. Keep the bundled compact
   `1_Pooling/config.json` for last-token pooling. Use an instruction on asymmetric queries.
+- [Harrier OSS v1 0.6B](https://huggingface.co/microsoft/harrier-oss-v1-0.6b)
+  uses Qwen3 and last-token pooling. Keep the tokenizer's final `<|endoftext|>`
+  and use plain passages. For retrieval, prepend the checkpoint's `web_search_query`
+  prompt to queries.
 - Nemotron-3-Embed-1B uses bidirectional Ministral3 and masked mean pooling.
   Prefix queries with `query: ` and documents with `passage: `.
+- [Nemotron 3.5 Embed 1B](https://huggingface.co/nvidia/Nemotron-3.5-Embed-1B-BF16)
+  uses the same prefixes and pooling. Use `Nemotron35Input.escape(_:)` on user text
+  before prefixing it. Keep the original tokenizer without extra BOS or EOS.
+  Text loading skips the vision tower and projector.
 - Clipstral loads only the text tower of Mistral Multimodal Embed. Its first EOS
   selects a projected 1024-dimensional vector. Preserve BOS and EOS.
 - WeMM-Embedding-Omni-0.9B loads the dense text tower from the original snapshot.
@@ -241,6 +249,23 @@ separate index for each model, dimension and prompting recipe.
 
 References include [MLX-VLM](https://github.com/Neywa-Labs/mlx-vlm/tree/502f350f3aa86d38e1bf34f2d6cc4884e432f04f/mlx_vlm/models)
 and [Tencent WeMM](https://huggingface.co/tencent/WeMM-Embedding-Omni-0.9B).
+
+### Nemotron 3.5 image documents
+
+Load the text container with `EmbedderModelFactory`. To embed single images with
+optional text, also import `MLXVLM` and load the vision weights once from the same
+local BF16 snapshot. The vision model belongs to the caller and should stay on
+one isolation domain. Each document produces one normalized 2048-element vector.
+Use text queries against these vectors.
+
+```swift
+let vision = try await Nemotron35Vision.load(from: directory)
+let features = try vision.features(for: .url(imageURL))
+eval(features)
+let vector = try await container.perform(nonSendable: features) { context, features in
+    try context.nemotron35Document(imageFeatures: features, text: caption).asArray(Float.self)
+}
+```
 
 ### Tencent Youtu-Embedding
 
