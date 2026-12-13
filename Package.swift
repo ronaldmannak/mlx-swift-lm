@@ -121,6 +121,7 @@ let package = Package(
         .target(
             name: "MLXEmbedders",
             dependencies: [
+                "MLXLLM",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .target(name: "MLXLMCommon"),

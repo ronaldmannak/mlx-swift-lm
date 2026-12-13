@@ -34,6 +34,9 @@ public enum EmbedderTypeRegistry {
         "distilbert": create(BertConfiguration.self) { BertModel($0) },
 
         "nomic_bert": create(NomicBertConfiguration.self) { NomicBertModel($0, pooler: false) },
+        "mistral_contrastive": create(ClipstralConfig.self) { ClipstralTextEncoder($0) },
+        "ministral3": { try NemotronEncoder(data: $0) },
+        "qwen3_5": { try WeMMEncoder(data: $0) },
         "qwen3": create(Qwen3Configuration.self) { Qwen3Model($0) },
         "embedding_gemma2": create(EmbeddingGemma2Configuration.self) { EmbeddingGemma2($0) },
         "embedding_gemma2_text": create(EmbeddingGemma2Configuration.self) { EmbeddingGemma2($0) },
