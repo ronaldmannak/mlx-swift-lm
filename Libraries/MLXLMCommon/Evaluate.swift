@@ -889,6 +889,11 @@ public protocol TokenIteratorProtocol: Sequence, IteratorProtocol where Element 
     var maxTokens: Int? { get }
     var tokenCount: Int { get }
     var promptPrefillTime: TimeInterval { get }
+
+    /// Total prompt time for the streaming loop. By default, the first call to
+    /// `next()` follows prefill. Override if the iterator already times that wait.
+    func promptTime(firstTokenWait: TimeInterval) -> TimeInterval
+
     var state: LMOutput.State? { get }
     var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? { get }
     var lastLogProbabilities: DeferredTokenLogProbabilities? { get }
@@ -918,6 +923,10 @@ protocol GenerationFinalizingTokenIterator: TokenIteratorProtocol {
 }
 
 extension TokenIteratorProtocol {
+    public func promptTime(firstTokenWait: TimeInterval) -> TimeInterval {
+        promptPrefillTime + firstTokenWait
+    }
+
     public var state: LMOutput.State? { nil }
     public var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? { nil }
     public var lastLogProbabilities: DeferredTokenLogProbabilities? { nil }
@@ -3282,7 +3291,7 @@ private func generateLoopTask<
             var tokenCollector = tokenCollector
 
             var start = Date.timeIntervalSinceReferenceDate
-            var promptTime: TimeInterval = 0
+            var firstTokenWait: TimeInterval?
             var tokenCount = 0
             var stopReason: GenerateStopReason?
             let emit: (sending Handler.Output) -> Bool = {
@@ -3313,9 +3322,9 @@ private func generateLoopTask<
                 guard let token = autoreleasepool(invoking: { iterator.next() }) else { break }
                 tokenCollector.record(token)
 
-                if promptTime == 0 {
+                if firstTokenWait == nil {
                     let now = Date.timeIntervalSinceReferenceDate
-                    promptTime = now - start
+                    firstTokenWait = now - start
                     start = now
                 }
 
@@ -3424,7 +3433,7 @@ private func generateLoopTask<
                 evictedTokenCount: iterator.evictedTokenCount,
                 reasoningTokenCount: reasoningTokenCount,
                 answerTokenCount: reasoningTokenCount.map { tokenCount - $0 },
-                promptTime: promptTime + iterator.promptPrefillTime,
+                promptTime: iterator.promptTime(firstTokenWait: firstTokenWait ?? 0),
                 generationTime: generateTime,
                 stopReason: stopReason ?? .cancelled,
                 failure: stopReason == .failed ? iterator.failure : nil,

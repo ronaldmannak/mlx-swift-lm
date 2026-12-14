@@ -189,6 +189,15 @@ let package = Package(
             path: "Libraries/MLXScriptedLM",
             exclude: ["README.md"]
         ),
+        .executableTarget(
+            name: "Qwen4PrefixBench",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXLLM",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Benchmarks/Qwen4PrefixBench"
+        ),
         // PicoMLX fork only: one rank of the two-rank tensor-parallel decode check that
         // Tests/ShardedDecodeParity/run.sh launches.
         .executableTarget(

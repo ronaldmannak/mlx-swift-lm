@@ -14,6 +14,8 @@ private final class Qwen4ExpKernels: Sendable {
     let hyperConnectionDown: MLXFast.MLXFastKernel
     let hyperConnectionUp: MLXFast.MLXFastKernel
     let gatedDeltaNet: MLXFast.MLXFastKernel
+    let batchedDeltaInput: MLXFast.MLXFastKernel
+    let batchedDeltaOutput: MLXFast.MLXFastKernel
     let moeCombine: MLXFast.MLXFastKernel
     let moeCombineInject: MLXFast.MLXFastKernel
 
@@ -35,6 +37,17 @@ private final class Qwen4ExpKernels: Sendable {
             ],
             outputNames: ["y", "new_conv_state", "state_out"], source: gatedDeltaNetSource,
             header: mlxOperationsHeader)
+        batchedDeltaInput = MLXFast.metalKernel(
+            name: "qwen4_exp_batched_delta_input",
+            inputNames: [
+                "qkv", "b", "a", "conv_state", "conv_w", "a_log", "dt_bias", "scales", "params",
+            ],
+            outputNames: ["q", "k", "v", "decay", "rate", "new_conv_state"],
+            source: batchedDeltaInputSource, header: mlxOperationsHeader)
+        batchedDeltaOutput = MLXFast.metalKernel(
+            name: "qwen4_exp_batched_delta_output",
+            inputNames: ["raw_y", "norm_w", "z", "params"], outputNames: ["y"],
+            source: batchedDeltaOutputSource, header: mlxOperationsHeader)
         let combine = ["sorted", "inverse", "logits", "shared_gate", "shared"]
         moeCombine = MLXFast.metalKernel(
             name: "qwen4_exp_moe_combine", inputNames: combine, outputNames: ["out"],
@@ -263,15 +276,96 @@ func qwen4ExpHyperConnection(
     return (mixed, first[1])
 }
 
+/// Keep both projections on MLX's native matrix path at batch widths. Replaying a
+/// single-row quantized dot for every slot would change the reduction order on NAX.
+enum Qwen4ExpBatchHC {
+    static func supports(_ hyper: MLXArray, weight: MLXArray, streams: Int) -> Bool {
+        guard hyper.ndim == 3, hyper.dim(0) >= 8, hyper.dim(1) == 1, streams == 4,
+            runsDecodeKernels(hyper.dtype), weight.dtype == hyper.dtype,
+            weight.shape == [hyper.dim(2)]
+        else { return false }
+        let width = hyper.dim(2)
+        return width > 0 && width <= streams * 4096 && width.isMultiple(of: streams * 128)
+    }
+
+    // One group per stream. Preserve MLX's four values per lane, two-level
+    // reduction and separate rounding before multiplication by the learned weight.
+    private static let normKernel = MLXFast.metalKernel(
+        name: "qwen4_exp_batch_hc_norm", inputNames: ["h", "weight", "epsilon"],
+        outputNames: ["normed"],
+        source: """
+            uint stream = threadgroup_position_in_grid.y;
+            uint base = thread_position_in_threadgroup.x * 4;
+            uint index = stream * D + base;
+            uint lane = thread_index_in_simdgroup;
+            uint sg = simdgroup_index_in_threadgroup;
+            threadgroup float partial[32];
+            threadgroup float scale;
+            float v[4];
+            float acc = 0;
+            for (int i = 0; i < 4; ++i) {
+                v[i] = float(h[index + i]);
+                acc += v[i] * v[i];
+            }
+            acc = simd_sum(acc);
+            if (lane == 0) partial[sg] = acc;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                float total = simd_sum(lane < D / 128 ? partial[lane] : 0.0f);
+                if (lane == 0) scale = metal::precise::rsqrt(total / D + epsilon[0]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int i = 0; i < 4; ++i) {
+                T n = static_cast<T>(v[i] * scale);
+                normed[index + i] = n * weight[(stream % 4) * D + base + i];
+            }
+            """)
+
+    // Four ordered products and the mean, matching the strided MLX column sum.
+    private static let mixKernel = MLXFast.metalKernel(
+        name: "qwen4_exp_batch_hc_mix", inputNames: ["up", "normed"], outputNames: ["mixed"],
+        source: """
+            uint col = thread_position_in_grid.x;
+            uint slot = thread_position_in_grid.y;
+            T total = 0;
+            for (int s = 0; s < 4; ++s) {
+                #pragma clang fp contract(off)
+                uint index = (slot * 4 + s) * D + col;
+                T product = mlx_sigmoid(up[index]) * normed[index];
+                total = total + product;
+            }
+            mixed[slot * D + col] = total * static_cast<T>(0.25f);
+            """, header: mlxOperationsHeader)
+
+    static func norm(_ hyper: MLXArray, weight: MLXArray, eps: Float) -> MLXArray {
+        let d = hyper.dim(-1) / 4
+        return normKernel(
+            [hyper, weight, MLXArray([eps])], template: [("T", hyper.dtype), ("D", d)],
+            grid: (d / 4, hyper.dim(0) * 4, 1), threadGroup: (d / 4, 1, 1),
+            outputShapes: [hyper.shape], outputDTypes: [hyper.dtype])[0]
+    }
+
+    static func mix(_ up: MLXArray, normed: MLXArray) -> MLXArray {
+        let d = normed.dim(-1) / 4
+        return mixKernel(
+            [up, normed], template: [("T", normed.dtype), ("D", d)],
+            grid: (d, normed.dim(0), 1), threadGroup: (128, 1, 1),
+            outputShapes: [[normed.dim(0), 1, d]], outputDTypes: [normed.dtype])[0]
+    }
+}
+
 // MARK: - Gated DeltaNet decode
 
-/// One threadgroup of 1024 threads per value head: the depthwise conv and its silu, the q and
-/// k RMSNorms, the decay and update rate, mlx's gated_delta_seq step and the gated RMSNorm.
-private let gatedDeltaNetSource = """
+// Shared by single-row decode and batched preparation.
+private let deltaInputSource = """
         constexpr int C = 2 * HK * DK + HV * DV;
         constexpr int R = HV / HK;
         uint h = threadgroup_position_in_grid.x;
         uint kh = h / R;
+        // Same arithmetic as single-row decode, with one independent state per slot.
+        uint slot = BATCHED ? threadgroup_position_in_grid.y : 0;
+        uint head = slot * HV + h;
+        uint history = slot * (KS - 1) * C;
         uint tid = thread_position_in_threadgroup.x;
         uint lane = thread_index_in_simdgroup;
         uint sg = simdgroup_index_in_threadgroup;
@@ -280,7 +374,6 @@ private let gatedDeltaNetSource = """
         threadgroup float qf[DK];
         threadgroup float kf[DK];
         threadgroup float gb[2];
-        threadgroup T yt[DV];
 
         // The conv over the cached steps and this token, then silu (mlx's depthwise_conv_1d).
         // The q and k channels of a key head are shared: its first value head stores their
@@ -291,14 +384,15 @@ private let gatedDeltaNetSource = """
                                : 2 * HK * DK + h * DV + (tid - 2 * DK);
             float acc = 0.0;
             for (int t = 0; t < KS; t++) {
-                T x = t < KS - 1 ? conv_state[t * C + c] : qkv[c];
+                T x = t < KS - 1 ? conv_state[history + t * C + c] : qkv[slot * C + c];
                 acc += static_cast<float>(x) * conv_w[c * KS + t];
             }
             T conv = static_cast<T>(acc);
             raw[tid] = conv * mlx_sigmoid(conv);
             if (tid >= 2 * DK || h % R == 0) {
                 for (int t = 0; t < KS - 1; t++) {
-                    new_conv_state[t * C + c] = t < KS - 2 ? conv_state[(t + 1) * C + c] : qkv[c];
+                    new_conv_state[history + t * C + c] = t < KS - 2
+                        ? conv_state[history + (t + 1) * C + c] : qkv[slot * C + c];
                 }
             }
         }
@@ -322,43 +416,30 @@ private let gatedDeltaNetSource = """
                 out[lane * (DK / 32) + i] = static_cast<float>(scale * static_cast<T>(xs[i] * inv));
             }
         } else if (sg == 2 && lane == 0) {
-            T sp = mlx_logaddexp(static_cast<T>(a[h] + dt_bias[h]), static_cast<T>(0));
+            T sp = mlx_logaddexp(static_cast<T>(a[head] + dt_bias[h]), static_cast<T>(0));
             gb[0] = metal::precise::exp(
                 -metal::precise::exp(static_cast<float>(a_log[h])) * static_cast<float>(sp));
-            gb[1] = static_cast<float>(mlx_sigmoid(b[h]));
+            gb[1] = static_cast<float>(mlx_sigmoid(b[head]));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // mlx's gated_delta_seq for one step in float32: 4 dk values per lane, one dv row
-        // per simdgroup pass.
-        constexpr int NPT = DK / 32;
-        float g = gb[0];
-        float beta = gb[1];
-        for (int r = sg; r < DV; r += 32) {
-            const device float* is = state_in + (h * DV + r) * DK;
-            device float* os = state_out + (h * DV + r) * DK;
-            float state[NPT];
-            for (int i = 0; i < NPT; ++i) state[i] = is[NPT * lane + i];
-            float kv_mem = 0.0f;
-            for (int i = 0; i < NPT; ++i) {
-                auto s_idx = NPT * lane + i;
-                state[i] = state[i] * g;
-                kv_mem += state[i] * kf[s_idx];
-            }
-            kv_mem = simd_sum(kv_mem);
-            auto delta = (static_cast<float>(raw[2 * DK + r]) - kv_mem) * beta;
-            float out = 0.0f;
-            for (int i = 0; i < NPT; ++i) {
-                auto s_idx = NPT * lane + i;
-                state[i] = state[i] + kf[s_idx] * delta;
-                out += state[i] * qf[s_idx];
-            }
-            out = simd_sum(out);
-            if (lane == 0) yt[r] = static_cast<T>(out);
-            for (int i = 0; i < NPT; ++i) os[NPT * lane + i] = state[i];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    """
 
+private let batchedDeltaInputSource =
+    deltaInputSource + """
+            if (tid < DK && h % R == 0) {
+                uint i = (slot * HK + kh) * DK + tid;
+                q[i] = qf[tid];
+                k[i] = kf[tid];
+            }
+            if (tid < DV) v[head * DV + tid] = raw[2 * DK + tid];
+            if (tid == 0) {
+                decay[head] = gb[0];
+                rate[head] = gb[1];
+            }
+        """
+
+private let deltaOutputSource = """
         // The gated RMSNorm of the head: rms_single_row with weight, then out * sigmoid(z)
         // in float32.
         if (sg == 0) {
@@ -372,37 +453,83 @@ private let gatedDeltaNetSource = """
             for (int i = 0; i < DV / 32; i++) {
                 int r = lane * (DV / 32) + i;
                 T o = norm_w[r] * static_cast<T>(static_cast<float>(yt[r]) * inv);
-                float zg = mlx_sigmoid(static_cast<float>(z[h * DV + r]));
-                y[h * DV + r] = static_cast<T>(static_cast<float>(o) * zg);
+                float zg = mlx_sigmoid(static_cast<float>(z[head * DV + r]));
+                y[head * DV + r] = static_cast<T>(static_cast<float>(o) * zg);
             }
         }
     """
+
+private let gatedDeltaNetSource =
+    deltaInputSource + """
+            threadgroup T yt[DV];
+            // mlx's gated_delta_seq for one step in float32: 4 dk values per lane, one dv row
+            // per simdgroup pass.
+            constexpr int NPT = DK / 32;
+            float g = gb[0];
+            float beta = gb[1];
+            for (int r = sg; r < DV; r += 32) {
+                const device float* is = state_in + (head * DV + r) * DK;
+                device float* os = state_out + (head * DV + r) * DK;
+                float state[NPT];
+                for (int i = 0; i < NPT; ++i) state[i] = is[NPT * lane + i];
+                float kv_mem = 0.0f;
+                for (int i = 0; i < NPT; ++i) {
+                    auto s_idx = NPT * lane + i;
+                    state[i] = state[i] * g;
+                    kv_mem += state[i] * kf[s_idx];
+                }
+                kv_mem = simd_sum(kv_mem);
+                auto delta = (static_cast<float>(raw[2 * DK + r]) - kv_mem) * beta;
+                float out = 0.0f;
+                for (int i = 0; i < NPT; ++i) {
+                    auto s_idx = NPT * lane + i;
+                    state[i] = state[i] + kf[s_idx] * delta;
+                    out += state[i] * qf[s_idx];
+                }
+                out = simd_sum(out);
+                if (lane == 0) yt[r] = static_cast<T>(out);
+                for (int i = 0; i < NPT; ++i) os[NPT * lane + i] = state[i];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        """ + deltaOutputSource
+
+private let batchedDeltaOutputSource = """
+        uint head = threadgroup_position_in_grid.x;
+        uint lane = thread_index_in_simdgroup;
+        constexpr uint sg = 0;
+        const device T* yt = raw_y + head * DV;
+    """ + deltaOutputSource
 
 /// Whether ``qwen4ExpGatedDeltaNetDecode(qkv:z:b:a:convState:convWeight:aLog:dtBias:state:normWeight:keyHeads:valueHeads:keyHeadDim:valueHeadDim:normEps:)``
 /// runs: one token whose unfused step takes mlx's fused gated delta kernel.
 func qwen4ExpSupportsGatedDeltaNetDecode(
     qkv: MLXArray, convState: MLXArray, state: MLXArray, convWeight: MLXArray,
     parameters: [MLXArray], keyHeads: Int, valueHeads: Int, keyHeadDim: Int,
-    valueHeadDim: Int, sigmoidGate: Bool
+    valueHeadDim: Int, sigmoidGate: Bool, allowBatch: Bool = false
 ) -> Bool {
     let dtype = qkv.dtype
     let kernelSize = convWeight.dim(1)
-    return runsDecodeKernels(dtype) && qkv.size == qkv.dim(-1) && sigmoidGate
+    let batch = qkv.dim(0)
+    let channels = 2 * keyHeads * keyHeadDim + valueHeads * valueHeadDim
+    return runsDecodeKernels(dtype) && sigmoidGate
+        && (batch == 1 || (allowBatch && batch > 1))
+        && qkv.shape == [batch, 1, channels] && convWeight.shape == [channels, kernelSize, 1]
         && valueHeads % keyHeads == 0
         && hasFastGatedDelta(
             keyHeads: keyHeads, keyDim: keyHeadDim, valueHeads: valueHeads,
             valueDim: valueHeadDim)
-        && convState.dtype == dtype && convState.dim(0) == 1
-        && convState.dim(1) == kernelSize - 1 && kernelSize >= 2
+        && convState.dtype == dtype && kernelSize >= 2
+        && convState.shape == [batch, kernelSize - 1, channels]
         && convWeight.dtype == dtype && state.dtype == .float32
-        && state.shape == [1, valueHeads, valueHeadDim, keyHeadDim]
+        && state.shape == [batch, valueHeads, valueHeadDim, keyHeadDim]
         && parameters.allSatisfy { $0.dtype == dtype }
 }
 
 /// The Gated DeltaNet step of one token, from the input projections to the input of the
-/// output projection, in one kernel instead of about a dozen.
+/// output projection. Batches fuse the steps before and after the native recurrence.
 ///
-/// - Returns: the gated output `[valueHeads * valueHeadDim]`, the conv state and the
+/// - Returns: the gated output `[batch * valueHeads * valueHeadDim]`, the conv state and the
 ///   recurrent state.
 func qwen4ExpGatedDeltaNetDecode(
     qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray, convState: MLXArray,
@@ -412,26 +539,144 @@ func qwen4ExpGatedDeltaNetDecode(
 ) -> (y: MLXArray, convState: MLXArray, state: MLXArray) {
     let dtype = qkv.dtype
     let kernelSize = convWeight.dim(1)
+    let batch = qkv.dim(0)
     // As the unfused step scales q and k and sets the epsilon of their norms.
     let invScale = pow(Float(keyHeadDim), -0.5)
+    let scales = MLXArray([invScale * invScale, invScale]).asType(dtype)
+    let params = MLXArray([1e-6 * invScale * invScale, normEps])
+    if batch > 1 {
+        // MLX caches the chunk size chosen on the first update. After a long
+        // prefill even one-token steps can use the chunked recurrence.
+        let kernels = Qwen4ExpKernels.shared
+        let qkShape = [batch, 1, keyHeads, keyHeadDim]
+        let valueShape = [batch, 1, valueHeads, valueHeadDim]
+        let threads = 2 * keyHeadDim + valueHeadDim
+        let prepared = kernels.batchedDeltaInput(
+            [qkv, b, a, convState, convWeight, aLog, dtBias, scales, params],
+            template: [
+                ("T", dtype), ("HK", keyHeads), ("HV", valueHeads), ("DK", keyHeadDim),
+                ("DV", valueHeadDim), ("KS", kernelSize), ("BATCHED", 1),
+            ],
+            grid: (threads * valueHeads, batch, 1), threadGroup: (threads, 1, 1),
+            outputShapes: [qkShape, qkShape, valueShape, a.shape, b.shape, convState.shape],
+            outputDTypes: [.float32, .float32, dtype, .float32, .float32, dtype])
+        let (raw, next) = MLXFast.gatedDeltaUpdate(
+            queries: prepared[0], keys: prepared[1], values: prepared[2],
+            gamma: prepared[3], beta: prepared[4], initialState: state)
+        let output = kernels.batchedDeltaOutput(
+            [raw.asType(dtype), normWeight, z, params],
+            template: [("T", dtype), ("DV", valueHeadDim)],
+            grid: (32 * batch * valueHeads, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[batch * valueHeads * valueHeadDim]], outputDTypes: [dtype])
+        return (output[0], prepared[5], next)
+    }
     let out = Qwen4ExpKernels.shared.gatedDeltaNet(
         [
             qkv.reshaped(-1), z.reshaped(-1), b.reshaped(-1), a.reshaped(-1),
             convState.reshaped(-1), convWeight.reshaped(-1), aLog, dtBias, state, normWeight,
-            MLXArray([invScale * invScale, invScale]).asType(dtype),
-            MLXArray([1e-6 * invScale * invScale, normEps]),
+            scales, params,
         ],
         template: [
             ("T", dtype), ("HK", keyHeads), ("HV", valueHeads), ("DK", keyHeadDim),
-            ("DV", valueHeadDim), ("KS", kernelSize),
+            ("DV", valueHeadDim), ("KS", kernelSize), ("BATCHED", 0),
         ],
-        grid: (1024 * valueHeads, 1, 1),
+        grid: (1024 * valueHeads, batch, 1),
         threadGroup: (1024, 1, 1),
         outputShapes: [
-            [valueHeads * valueHeadDim], [1, kernelSize - 1, convState.dim(-1)], state.shape,
+            [batch * valueHeads * valueHeadDim], convState.shape, state.shape,
         ],
         outputDTypes: [dtype, dtype, .float32])
     return (out[0], out[1], out[2])
+}
+
+// MARK: - Batched MoE routing
+
+/// One simdgroup per slot, with the whole decode batch in one threadgroup.
+/// Select the eight highest logits in stable descending order, then rank the
+/// assignments by (expert, route) to get the permutations of both stable sorts.
+struct Qwen4ExpBatchRoutes {
+    let selected: MLXArray
+    let scores: MLXArray
+    let experts: MLXArray
+    let rows: MLXArray
+    let inverse: MLXArray
+
+    private static let kernel = MLXFast.metalKernel(
+        name: "qwen4_exp_batch_routes", inputNames: ["logits"],
+        outputNames: ["selected", "scores", "experts", "rows", "inverse"],
+        source: """
+            uint slot = simdgroup_index_in_threadgroup;
+            uint lane = thread_index_in_simdgroup;
+            uint count = logits_shape[0] * 8;
+            threadgroup uint routes[256];
+            uint keys[8];
+            for (uint j = 0; j < 8; ++j) {
+                float x = logits[slot * 256 + j * 32 + lane];
+                // MLX sorts -logits with NaNs last and equal signed zeros.
+                uint bits = (x == 0.0f) ? 0u : as_type<uint>(x);
+                uint key = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+                keys[j] = metal::isnan(x) ? 1u : key;
+            }
+            for (uint k = 0; k < 8; ++k) {
+                uint best = 0, id = 256;
+                for (uint j = 0; j < 8; ++j) {
+                    if (keys[j] > best) {
+                        best = keys[j];
+                        id = j * 32 + lane;
+                    }
+                }
+                uint winner = simd_max(best);
+                uint expert = simd_min(best == winner ? id : 256u);
+                if (lane == expert % 32) keys[expert / 32] = 0;
+                if (lane == 0) {
+                    uint i = slot * 8 + k;
+                    selected[i] = expert;
+                    scores[i] = logits[slot * 256 + expert];
+                    routes[i] = expert * 256 + i;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // At most 256 assignments. Each lane compares at most eight ranks.
+            for (uint k = 0; k < 8; ++k) {
+                uint i = slot * 8 + k;
+                uint key = routes[i];
+                uint rank = 0;
+                for (uint j = lane; j < count; j += 32) rank += uint(routes[j] < key);
+                rank = simd_sum(rank);
+                if (lane == 0) {
+                    inverse[i] = rank;
+                    experts[rank] = key / 256;
+                    rows[rank] = slot;
+                }
+            }
+            """)
+
+    static func pack(_ logits: MLXArray, k: Int) -> Self? {
+        guard logits.ndim == 3, (2 ... 32).contains(logits.dim(0)),
+            logits.dim(1) == 1, logits.dim(2) == 256, k == 8, logits.dtype == .float32,
+            Device.defaultDevice().deviceType == .gpu
+        else { return nil }
+        let batch = logits.dim(0)
+        let flat = [batch * k]
+        let shape = [batch, 1, k]
+        let out = kernel(
+            [logits], grid: (batch * 32, 1, 1), threadGroup: (batch * 32, 1, 1),
+            outputShapes: [shape, shape, flat, flat, flat],
+            outputDTypes: [.uint32, .float32, .uint32, .uint32, .uint32])
+        return Self(
+            selected: out[0], scores: out[1], experts: out[2], rows: out[3], inverse: out[4])
+    }
+
+    /// Feed the same sorted rows to MLX's native expert projections. The existing
+    /// combine/inject kernel consumes the inverse permutation without an unsort.
+    func project(_ x: MLXArray, using mlp: SwitchGLU) -> (output: MLXArray, inverseOrder: MLXArray)
+    {
+        let flat = x.reshaped(-1, 1, x.dim(-1))[rows]
+        let up = mlp.upProj(flat, experts, sortedIndices: true)
+        let gate = mlp.gateProj(flat, experts, sortedIndices: true)
+        let activated = compiledSiluProduct(gate, up)
+        return (mlp.downProj(activated, experts, sortedIndices: true), inverse)
+    }
 }
 
 // MARK: - MoE combine

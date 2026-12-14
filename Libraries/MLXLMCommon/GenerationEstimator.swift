@@ -350,6 +350,11 @@ extension KVCacheLeaf {
     {
         let state = cache.innerState()
         let kind = CacheLayerKind(cache: cache)
+        if let indexer = cache as? Qwen4ExpIndexerKeyCache {
+            return .init(
+                path: path, kind: kind, strategy: nil, bytesPerToken: indexer.bytesPerToken,
+                fixedBytes: 0, capacity: nil)
+        }
         guard isAttentionCache else {
             var fixedBytes = state.reduce(0) { $0 + $1.nbytes }
             // A rewindable convolution's history keeps growing after the probe, up to

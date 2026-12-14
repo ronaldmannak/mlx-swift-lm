@@ -58,7 +58,9 @@ final class Qwen4ExpBatchIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, Batchab
     }
 
     func filter(batchIndices: MLXArray) {
-        let indices = batchIndices.asArray(Int.self)
+        let indices =
+            batchIndices.dtype == .int32
+            ? batchIndices.asArray(Int32.self).map(Int.init) : batchIndices.asArray(Int.self)
         guard !indices.isEmpty else {
             rows = []
             rightPadding = nil
@@ -103,7 +105,7 @@ final class Qwen4ExpBatchIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, Batchab
     private static func validateLayouts(_ rows: [Qwen4ExpIndexerKeyCache]) throws {
         var reference: MLXArray?
         for row in rows {
-            guard let keys = row.keys else { continue }
+            guard let keys = row.keyLayout else { continue }
             guard keys.ndim == 3, keys.dim(0) == 1 else {
                 throw KVCacheError(message: "Qwen4 indexer keys must hold one sequence per row")
             }

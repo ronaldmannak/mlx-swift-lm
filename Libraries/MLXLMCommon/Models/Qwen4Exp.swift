@@ -337,6 +337,8 @@ private final class Qwen4ExpMRoPE {
 private enum Qwen4ExpRotary {
     /// Text only so far: the cache offset.
     case cacheOffset
+    /// The MTP head reads the next token, starting at position one.
+    case mtp
     /// Text after an image: 1D RoPE at the cache offset plus each row's shift `[B]`.
     case shifted(MLXArray, positions: MLXArray)
     /// An image prompt: `[B, S, 3]` (t, h, w) positions.
@@ -345,7 +347,7 @@ private enum Qwen4ExpRotary {
     /// The (t, h, w) positions `[B, S, 3]` the indexer keeps, `nil` for text only.
     var positions: MLXArray? {
         switch self {
-        case .cacheOffset: nil
+        case .cacheOffset, .mtp: nil
         case .shifted(_, let positions), .positions(let positions): positions
         }
     }
@@ -365,6 +367,12 @@ private final class Qwen4ExpRotaryEmbedding {
     func callAsFunction(_ x: MLXArray, _ rotary: Qwen4ExpRotary, offset: RoPEOffset?) -> MLXArray {
         switch rotary {
         case .cacheOffset: applyRotaryPosition(rope, to: x, offset: offset)
+        case .mtp:
+            switch offset {
+            case .batch(let offsets): rope(x, offset: offsets + 1)
+            case .scalar(let offset): rope(x, offset: offset + 1)
+            case nil: rope(x, offset: 1)
+            }
         case .shifted(let shift, _):
             switch offset {
             case .batch(let offsets): rope(x, offset: offsets + shift)
@@ -468,7 +476,35 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
         }
     }
 
-    private(set) var keys: MLXArray?
+    // Frozen handles are never subscript-assigned. Mutable arrays start at the split.
+    private var prefixKeys: MLXArray?
+    private var prefixPooled: MLXArray?
+    private final class BankIdentity {}
+    private var bankIdentity: BankIdentity?
+
+    /// Views can be trimmed independently. Match both origin and visible extent.
+    fileprivate func commonBank(
+        with rows: [Qwen4ExpIndexerKeyCache], ratio: Int
+    ) -> MLXArray? {
+        guard let bankIdentity, let bank = prefixPooled, bank.dtype == .float32,
+            rows.allSatisfy({
+                $0.bankIdentity === bankIdentity && $0.pooledRatio == ratio
+                    && $0.sharedBlocks == bank.dim(1) && !$0.hasPositions
+            })
+        else { return nil }
+        return bank
+    }
+
+    // Slices hold on to the original allocation, even when shortened by trim.
+    private var prefixKeyBytes = 0
+    private var prefixPooledBytes = 0
+    var sharedStorageBytes: Int {
+        (prefixKeys == nil ? 0 : prefixKeyBytes) + (prefixPooled == nil ? 0 : prefixPooledBytes)
+    }
+    private var keys: MLXArray?
+    var keyLayout: MLXArray? { prefixKeys ?? keys }
+    var sharedPrefixLength: Int { prefixKeys?.dim(1) ?? 0 }
+    private var sharedBlocks: Int { prefixPooled?.dim(1) ?? 0 }
     // `[B, T, 3]` int32 (t, h, w) positions, from the first image on.
     private var positions: MLXArray?
     private var pooled: MLXArray?
@@ -481,6 +517,43 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
         super.init()
     }
 
+    /// The probe can be shorter than a block. Account for the pooled history as well.
+    var bytesPerToken: Int {
+        guard let keys = keyLayout else { return 0 }
+        let raw = keys.dim(2) * keys.dtype.size
+        // Allow for promotion of the pooled bank to the shared scorer's float32 dtype.
+        let block = Swift.max(raw, keys.dim(2) * DType.float32.size)
+        return raw + (block + pooledRatio - 1) / pooledRatio + (hasPositions ? 12 : 0)
+    }
+
+    /// Snapshot an exact text boundary. Separate MLXArray handles protect both writers.
+    func sharedPrefixCopy(widenPooled: Bool = true) -> Qwen4ExpIndexerKeyCache? {
+        guard prefixKeys == nil, !hasPositions, offset > 0, let keys,
+            keys.ndim == 3, keys.dim(0) == 1, offset <= keys.dim(1)
+        else { return nil }
+        let row = Qwen4ExpIndexerKeyCache()
+        row.prefixKeys = keys[0..., ..<offset, 0...]
+        row.prefixKeyBytes = keys.nbytes
+        row.offset = offset
+        row.pooledRatio = pooledRatio
+        if let pooled, pooledCount > 0 {
+            let blocks = pooled[0..., ..<pooledCount, 0...]
+            // Scoring always widens the already rounded, rotated blocks to float32.
+            // Do this once per checkpoint, sharing that exact operand across readers.
+            if widenPooled, blocks.dtype == .float16 || blocks.dtype == .bfloat16 {
+                let cast = blocks.asType(.float32)
+                row.prefixPooled = cast
+                row.prefixPooledBytes = cast.nbytes
+            } else {
+                row.prefixPooled = blocks
+                row.prefixPooledBytes = pooled.nbytes
+            }
+            row.bankIdentity = BankIdentity()
+            row.pooledCount = pooledCount
+        }
+        return row
+    }
+
     /// Whether the cache keeps token positions: an image has been seen.
     var hasPositions: Bool { positions != nil && offset > 0 }
 
@@ -491,28 +564,33 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
     }
 
     /// `buffer` with room for `new` after its first `used` rows.
-    private func reserve(_ buffer: MLXArray?, used: Int, for new: MLXArray) -> MLXArray {
+    private func reserve(
+        _ buffer: MLXArray?, used: Int, for new: MLXArray, ratio: Int = 1
+    ) -> MLXArray {
         if let buffer, used + new.dim(1) <= buffer.dim(1) {
             return buffer
         }
+        // Reserve at most one token step of slack, even in the pooled buffer.
+        let step = Swift.max(1, self.step / ratio)
         let steps = (step + new.dim(1) - 1) / step
         let grown = MLXArray.zeros([new.dim(0), steps * step, new.dim(2)], dtype: new.dtype)
         guard var current = buffer else {
             return grown
         }
-        if used % step != 0 {
+        if used != current.dim(1) {
             current = current[0..., ..<used, 0...]
         }
         return concatenated([current, grown], axis: 1)
     }
 
-    /// Append `newKeys` `[B, S, D]` and return every key so far. `newPositions` `[B, S, 3]`
+    /// Append `newKeys` `[B, S, D]` and return the writable segment. `newPositions` `[B, S, 3]`
     /// are the new tokens' (t, h, w) positions, required once the cache keeps positions.
     func append(_ newKeys: MLXArray, positions newPositions: MLXArray?) -> MLXArray {
         let previous = offset
-        keys = reserve(keys, used: previous, for: newKeys)
+        let used = previous - sharedPrefixLength
+        keys = reserve(keys, used: used, for: newKeys)
         offset += newKeys.dim(1)
-        keys![0..., previous ..< offset, 0...] = newKeys
+        keys![0..., used ..< (used + newKeys.dim(1)), 0...] = newKeys
         if let newPositions {
             if positions == nil, previous > 0 {
                 // Text before the first image sits at its index on every axis.
@@ -527,41 +605,73 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
         } else {
             precondition(positions == nil, "Qwen4ExpIndexerKeyCache needs the token positions")
         }
-        return keys![0..., ..<offset, 0...]
+        return keys![0..., ..<(offset - sharedPrefixLength), 0...]
     }
 
-    /// The pooled keys `[B, offset / ratio, D]` of every complete block.
-    ///
-    /// `pool(keys, first, starts)` pools the raw keys of the blocks from `first` on;
-    /// `starts` holds the (t, h, w) positions of their first tokens when the cache keeps
-    /// positions. It runs only on blocks completed since the last call.
-    func pooledBlocks(ratio: Int, pool: (MLXArray, Int, MLXArray?) -> MLXArray) -> MLXArray {
+    /// Only a block straddling the split needs raw keys from both buffers.
+    private func rawKeys(_ rows: Range<Int>) -> MLXArray {
+        let start = rows.lowerBound
+        let end = rows.upperBound
+        let split = sharedPrefixLength
+        if start >= split {
+            return keys![0..., (start - split) ..< (end - split), 0...]
+        }
+        if end <= split {
+            return prefixKeys![0..., rows, 0...]
+        }
+        return concatenated(
+            [prefixKeys![0..., start..., 0...], keys![0..., ..<(end - split), 0...]], axis: 1)
+    }
+
+    fileprivate func configurePooling(ratio: Int) {
         if ratio != pooledRatio {
             pooledRatio = ratio
             pooledCount = 0
+            prefixPooled = nil
+            pooled = nil
         }
+    }
+
+    /// Complete blocks in chronological order. The last partial prefix block is
+    /// pooled in the private segment once its remaining tokens arrive.
+    func pooledSegments(ratio: Int, pool: (MLXArray, Int, MLXArray?) -> MLXArray) -> [MLXArray] {
+        configurePooling(ratio: ratio)
         let blockCount = offset / ratio
-        if blockCount > pooledCount, let keys {
+        if blockCount > pooledCount {
             let first = pooledCount
             let rows = (first * ratio) ..< (blockCount * ratio)
             let starts = positions.map { $0[0..., rows, 0...][0..., .stride(by: ratio), 0...] }
-            let new = pool(keys[0..., rows, 0...], first, starts)
-            pooled = reserve(pooled, used: first, for: new)
-            pooled![0..., first ..< blockCount, 0...] = new
+            let new = pool(rawKeys(rows), first, starts)
+            let used = first - sharedBlocks
+            pooled = reserve(pooled, used: used, for: new, ratio: ratio)
+            pooled![0..., used ..< (blockCount - sharedBlocks), 0...] = new
             pooledCount = blockCount
         }
-        guard let pooled else {
-            preconditionFailure("Qwen4ExpIndexerKeyCache has no complete block")
+        var result = [MLXArray]()
+        if let prefixPooled { result.append(prefixPooled) }
+        if let pooled, blockCount > sharedBlocks {
+            result.append(pooled[0..., ..<(blockCount - sharedBlocks), 0...])
         }
-        return pooled[0..., ..<blockCount, 0...]
+        precondition(!result.isEmpty, "Qwen4ExpIndexerKeyCache has no complete block")
+        return result
+    }
+
+    func pooledBlocks(ratio: Int, pool: (MLXArray, Int, MLXArray?) -> MLXArray) -> MLXArray {
+        let blocks = pooledSegments(ratio: ratio, pool: pool)
+        return blocks.count == 1 ? blocks[0] : concatenated(blocks, axis: 1)
     }
 
     override func innerState() -> [MLXArray] {
-        [keys, positions, pooled].compactMap { $0 }
+        [prefixKeys, prefixPooled, keys, positions, pooled].compactMap { $0 }
     }
 
     override var state: [MLXArray] {
         get {
+            // Legacy serialization requires one chronological raw history.
+            if prefixKeys != nil {
+                return [rawKeys(0 ..< offset)]
+                    + (positions.map { [$0[0..., ..<offset, 0...]] } ?? [])
+            }
             guard let keys else { return [] }
             return [keys, positions].compactMap { buffer in
                 buffer.map { offset == $0.dim(1) ? $0 : $0[0..., ..<offset, 0...] }
@@ -569,6 +679,8 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
         }
         set {
             precondition(newValue.count <= 2, "Qwen4ExpIndexerKeyCache state holds two arrays")
+            prefixKeys = nil
+            prefixPooled = nil
             keys = newValue.first
             positions = newValue.count > 1 ? newValue[1] : nil
             offset = keys?.dim(1) ?? 0
@@ -585,6 +697,15 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
         let trimmed = Swift.min(Swift.max(n, 0), offset)
         offset -= trimmed
         pooledCount = Swift.min(pooledCount, offset / pooledRatio)
+        if offset < sharedPrefixLength {
+            prefixKeys = offset > 0 ? prefixKeys?[0..., ..<offset, 0...] : nil
+            keys = nil
+            pooled = nil
+            if pooledCount < sharedBlocks {
+                prefixPooled = pooledCount > 0 ? prefixPooled?[0..., ..<pooledCount, 0...] : nil
+            }
+            pooledCount = sharedBlocks
+        }
         if offset == 0 {
             positions = nil
         }
@@ -597,15 +718,17 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
 
     func copyRow() -> Qwen4ExpIndexerKeyCache {
         let new = Qwen4ExpIndexerKeyCache()
-        let s = state
-        if !s.isEmpty {
-            new.state = s.map { $0[.ellipsis] }
-        }
-        if let pooled, pooledCount > 0 {
-            new.pooled = pooled[0..., ..<pooledCount, 0...]
-            new.pooledCount = pooledCount
-            new.pooledRatio = pooledRatio
-        }
+        new.prefixKeys = prefixKeys?[.ellipsis]
+        new.bankIdentity = bankIdentity
+        new.prefixPooled = prefixPooled?[.ellipsis]
+        new.prefixKeyBytes = prefixKeyBytes
+        new.prefixPooledBytes = prefixPooledBytes
+        new.offset = offset
+        new.keys = keys?[0..., ..<(offset - sharedPrefixLength), 0...]
+        new.positions = positions?[0..., ..<offset, 0...]
+        new.pooled = pooled?[0..., ..<(pooledCount - sharedBlocks), 0...]
+        new.pooledCount = pooledCount
+        new.pooledRatio = pooledRatio
         return new
     }
 
@@ -647,13 +770,88 @@ private final class Qwen4ExpQSAIndexer: Module {
 
     /// Pool raw keys `[B, n * ratio, D]` into `[B, n, D]` blocks, the first being block `first`.
     /// Each block rotates to its first token: `starts` `[B, n, 3]` after an image.
-    private func pool(_ keys: MLXArray, first: Int, starts: MLXArray?) -> MLXArray {
+    private func pool(
+        _ keys: MLXArray, first: Int, starts: MLXArray?, rotaryPosition: Qwen4ExpRotary
+    ) -> MLXArray {
         let blocks = keys.reshaped(keys.dim(0), -1, compressRatio, headDim)
         let pooled = kLayerNorm(blocks.asType(.float32).mean(axis: 2).asType(keys.dtype))
+        if case .mtp = rotaryPosition {
+            // The head groups tokens [1, r], [r+1, 2r], ... . Shift the
+            // rotation, leaving physical cache indices and causal masks alone.
+            let count = pooled.dim(1)
+            let starts = MLXArray.arange(first, first + count, dtype: .int32) * compressRatio + 1
+            let offsets = tiled(starts, repetitions: [pooled.dim(0)])
+            return rotary.rope(pooled.reshaped(-1, 1, headDim), offset: offsets).reshaped(
+                pooled.shape)
+        }
         guard let starts else {
             return blockRope(pooled, offset: first)
         }
         return rotary.mrope(expandedDimensions(pooled, axis: 1), positions: starts)[0..., 0]
+    }
+
+    /// One query per reader. The large operand is identical across rows; only
+    /// the short tails need separate pooling and products with ragged lengths.
+    private func sharedDecode(
+        _ qk: MLXArray, rows: [Qwen4ExpIndexerKeyCache], bank: MLXArray
+    ) -> Qwen4ExpSelection {
+        let count = rows.count
+        let split = heads * headDim
+        let q = qk[.ellipsis, ..<split].reshaped(count, 1, heads, headDim)
+        let offsets = MLXArray(rows.map { Int32($0.offset) })
+        let queries = rotary(
+            qLayerNorm(q).transposed(0, 2, 1, 3), .cacheOffset, offset: .batch(offsets)
+        ).asType(.float32)
+        let width = bank.dim(1)
+        let products = matmul(
+            queries.reshaped(count * heads, headDim), bank.squeezed(axis: 0).transposed())
+        let common = maximum(products.reshaped(count, heads, 1, width), 0).sum(axis: 1)
+        let r = compressRatio
+        let longest = (rows.map(\.offset).max()! + 1) / r - width
+        var privateScores = [MLXArray]()
+        for (index, row) in rows.enumerated() {
+            let range = index ..< index + 1
+            _ = row.append(qk[range, 0..., split...], positions: nil)
+            let parts = row.pooledSegments(ratio: r) {
+                pool($0, first: $1, starts: $2, rotaryPosition: .cacheOffset)
+            }
+            guard longest > 0 else { continue }
+            guard parts.count == 2 else {
+                privateScores.append(
+                    MLXArray.full([1, 1, longest], values: MLXArray(-Float.infinity)))
+                continue
+            }
+            let keys = expandedDimensions(parts[1].asType(.float32), axis: 1).swappedAxes(-1, -2)
+            let scores = maximum(matmul(queries[range], keys), 0).sum(axis: 1)
+            let pad = longest - scores.dim(-1)
+            privateScores.append(
+                pad == 0
+                    ? scores
+                    : padded(
+                        scores, widths: [0, 0, .init((0, pad))], value: MLXArray(-Float.infinity)))
+        }
+
+        let scores =
+            privateScores.isEmpty
+            ? common : concatenated([common, concatenated(privateScores, axis: 0)], axis: -1)
+        let top = topBlocks(scores / Float(headDim).squareRoot(), k: blockTopK)
+        let ends = offsets.reshaped(count, 1, 1)
+        let partial = floorDivide(ends + 1, r)
+        let blocks = concatenated([top.asType(.int32), partial], axis: -1)
+        let tokens =
+            (expandedDimensions(blocks, axis: -1) * Int32(r)
+            + MLXArray.arange(0, r, dtype: .int32)).reshaped(count, 1, -1)
+        return Qwen4ExpSelection(tokens: minimum(tokens, ends), valid: tokens .<= ends)
+    }
+
+    private func topBlocks(_ scores: MLXArray, k: Int) -> MLXArray {
+        if Qwen4ServingOptions.current.fastBlockSelection, !training, k == 512,
+            scores.dtype == .float32, scores.dim(-1) >= 4096,
+            Device.defaultDevice().deviceType == .gpu
+        {
+            return stopGradient(Qwen4TopBlocks.select(scores))
+        }
+        return stopGradient(argPartition(-scores, kth: k - 1, axis: -1)[.ellipsis, ..<k])
     }
 
     /// Pool and select in each row's logical coordinates. Translate to the padded KV
@@ -663,12 +861,22 @@ private final class Qwen4ExpQSAIndexer: Module {
         leftPadding: MLXArray
     ) -> Qwen4ExpSelection? {
         let length = qk.dim(1)
+        if Qwen4ServingOptions.current.batchedIndexer, !training, length == 1,
+            case .cacheOffset = rotary, heads == 4, headDim == 128,
+            (2 ... 16).contains(cache.rows.count), Device.defaultDevice().deviceType == .gpu,
+            let bank = cache.rows.first?.commonBank(with: cache.rows, ratio: compressRatio),
+            bank.dim(1) >= max(4096, blockTopK), bank.dim(1) * cache.rows.count <= 8 << 20
+        {
+            let selected = sharedDecode(qk, rows: cache.rows, bank: bank)
+            return Qwen4ExpSelection(
+                tokens: selected.tokens + leftPadding.reshaped(-1, 1, 1), valid: selected.valid)
+        }
         let selections = cache.rows.enumerated().map { row, keys in
             let range = row ..< row + 1
             let position: Qwen4ExpRotary
             switch rotary {
-            case .cacheOffset:
-                position = .cacheOffset
+            case .cacheOffset, .mtp:
+                position = rotary
             case .shifted(let shifts, let positions):
                 position =
                     keys.hasPositions
@@ -721,13 +929,14 @@ private final class Qwen4ExpQSAIndexer: Module {
         let split = heads * headDim
         let q = qk[.ellipsis, ..<split].reshaped(B, S, heads, headDim)
         // One key head (`indexer_kv_heads` is 1).
-        var rawK = qk[.ellipsis, split...].reshaped(B, S, headDim)
+        let rawK = qk[.ellipsis, split...].reshaped(B, S, headDim)
 
         let offset = cache?.offset ?? 0
         if let cache {
-            rawK = cache.append(rawK, positions: position.positions)
+            cache.configurePooling(ratio: r)
+            _ = cache.append(rawK, positions: position.positions)
         }
-        let kvLength = rawK.dim(1)
+        let kvLength = offset + S
 
         // Every visible token fits in the budget: the causal mask is enough.
         if kvLength <= tokenBudget {
@@ -737,20 +946,51 @@ private final class Qwen4ExpQSAIndexer: Module {
         // Indexer keys use logical positions, without the attention cache's left padding.
         let blockCount = kvLength / r
         let pooled =
-            cache?.pooledBlocks(ratio: r) { pool($0, first: $1, starts: $2) }
-            ?? pool(
-                rawK[0..., ..<(blockCount * r), 0...], first: 0,
-                starts: position.positions.map {
-                    $0[0..., ..<(blockCount * r), 0...][0..., .stride(by: r), 0...]
-                })
+            cache?.pooledSegments(ratio: r) {
+                pool($0, first: $1, starts: $2, rotaryPosition: position)
+            }
+            ?? [
+                pool(
+                    rawK[0..., ..<(blockCount * r), 0...], first: 0,
+                    starts: position.positions.map {
+                        $0[0..., ..<(blockCount * r), 0...][0..., .stride(by: r), 0...]
+                    }, rotaryPosition: position)
+            ]
 
         let queries = rotary(
             qLayerNorm(q).transposed(0, 2, 1, 3), position, offset: .scalar(offset))
 
-        // Per block: the sum over heads of relu(q.k), as one matmul.
-        let blockKeys = expandedDimensions(pooled.asType(.float32), axis: 1).swappedAxes(-1, -2)
-        var scores = matmul(queries.asType(.float32), blockKeys)
-        scores = maximum(scores, 0).sum(axis: 1) / Float(headDim).squareRoot()
+        let blockKeys = pooled.map {
+            expandedDimensions($0.asType(.float32), axis: 1).swappedAxes(-1, -2)
+        }
+        // Bound the largest float32 score tensor to 128 MiB during long prefills.
+        let rows = Swift.max(1, (128 << 20) / (B * heads * blockCount * 4))
+        if !training && rows < S {
+            let parts = stride(from: 0, to: S, by: rows).map { start in
+                select(
+                    queries[0..., 0..., start ..< Swift.min(S, start + rows), 0...],
+                    blockKeys: blockKeys, offset: offset + start, kvLength: kvLength)
+            }
+            return Qwen4ExpSelection(
+                tokens: concatenated(parts.map(\.tokens), axis: 1),
+                valid: concatenated(parts.map(\.valid), axis: 1))
+        }
+        return select(queries, blockKeys: blockKeys, offset: offset, kvLength: kvLength)
+    }
+
+    private func select(
+        _ queries: MLXArray, blockKeys: [MLXArray], offset: Int, kvLength: Int
+    ) -> Qwen4ExpSelection {
+        let B = queries.dim(0)
+        let S = queries.dim(2)
+        let r = compressRatio
+        let blockCount = kvLength / r
+        // Concatenate scores, never the bank of pooled keys. Top-k spans both segments.
+        let q = queries.asType(.float32)
+        let parts = blockKeys.map { maximum(matmul(q, $0), 0).sum(axis: 1) }
+        var scores =
+            (parts.count == 1 ? parts[0] : concatenated(parts, axis: -1))
+            / Float(headDim).squareRoot()
 
         // Only blocks fully in the query's past.
         let queryPositions = MLXArray(Int32(offset)) + MLXArray.arange(0, S, dtype: .int32)
@@ -762,7 +1002,7 @@ private final class Qwen4ExpQSAIndexer: Module {
         scores = MLX.where(visible, scores, MLXArray(-Float.infinity))
 
         let k = Swift.min(blockTopK, blockCount)
-        let top = stopGradient(argPartition(-scores, kth: k - 1, axis: -1)[.ellipsis, ..<k])
+        let top = topBlocks(scores, k: k)
         let picked = takeAlong(visible, top, axis: -1)
 
         // The picked blocks, then each query's own partial block (the reference's `tail`):
@@ -776,8 +1016,7 @@ private final class Qwen4ExpQSAIndexer: Module {
         let tokens =
             (expandedDimensions(blocks, axis: -1) * Int32(r) + MLXArray.arange(0, r, dtype: .int32))
             .reshaped(B, S, -1)
-        let queryColumns = expandedDimensions(
-            MLXArray.arange(kvLength - S, kvLength, dtype: .int32), axis: 1)
+        let queryColumns = expandedDimensions(queryPositions, axis: 1)
         let blockPicked = concatenated([picked, MLXArray.ones([B, S, 1], dtype: .bool)], axis: -1)
         let valid = repeated(blockPicked, count: r, axis: -1) .&& (tokens .<= queryColumns)
         // The own block can run past the keys: those positions are masked.
@@ -864,6 +1103,66 @@ private final class Qwen4ExpAttention: Module {
         }
     }
 
+    /// Each row reads logical token indices regardless of the other rows' lengths.
+    /// Decode still runs one SDPA over the gathered selections, as in the padded batch.
+    private func splitAttention(
+        _ rows: [Qwen4SplitKV], queries: MLXArray, keys: MLXArray, values: MLXArray,
+        selection: Qwen4ExpSelection?
+    ) -> MLXArray {
+        let length = queries.dim(2)
+        let metal =
+            !training
+            && Qwen4ExpSparseAttention.supports(
+                heads: heads, kvHeads: kvHeads, dimensions: headDim, dtype: queries.dtype)
+        let tails = rows.enumerated().map { i, row in
+            row.tail.update(keys: keys[i ..< i + 1], values: values[i ..< i + 1])
+        }
+        if length == 1, let selection {
+            let canGather =
+                !training && Device.defaultDevice().deviceType == .gpu
+                && Qwen4ExpSparseAttention.defaultVariant != nil
+            let gathered = rows.enumerated().map { i, row -> (MLXArray, MLXArray) in
+                let indices = selection.tokens[i]
+                if canGather, let prefix = row.prefix {
+                    return Qwen4ExpSparseAttention.gather(
+                        prefixKeys: prefix.unbatchedKeys, prefixValues: prefix.unbatchedValues,
+                        keys: tails[i].0.squeezed(axis: 0), values: tails[i].1.squeezed(axis: 0),
+                        indices: indices)
+                }
+                let (k, v) = row.currentKeyValues()!
+                let picks = expandedDimensions(indices, axis: -1)
+                return (
+                    takeAlong(k.squeezed(axis: 0), picks, axis: 1),
+                    takeAlong(v.squeezed(axis: 0), picks, axis: 1)
+                )
+            }
+            return MLXFast.scaledDotProductAttention(
+                queries: queries, keys: stacked(gathered.map { $0.0 }),
+                values: stacked(gathered.map { $0.1 }), scale: scale,
+                mask: .array(expandedDimensions(selection.valid, axis: 1)))
+        }
+        return stacked(
+            rows.enumerated().map { i, row in
+                if metal, let selection, let prefix = row.prefix {
+                    let indices = MLX.where(selection.valid[i], selection.tokens[i], Int32(-1))
+                    return Qwen4ExpSparseAttention.attention(
+                        queries: queries[i], prefixKeys: prefix.unbatchedKeys,
+                        prefixValues: prefix.unbatchedValues,
+                        keys: tails[i].0.squeezed(axis: 0), values: tails[i].1.squeezed(axis: 0),
+                        indices: indices, scale: scale)
+                }
+                let (k, v) = row.currentKeyValues()!
+                var mask: MLXFast.ScaledDotProductAttentionMaskMode = length == 1 ? .none : .causal
+                if let selection {
+                    let picks = Qwen4ExpSelection(
+                        tokens: selection.tokens[i ..< i + 1], valid: selection.valid[i ..< i + 1])
+                    mask = .array(picks.mask(keys: row.offset))
+                }
+                return MLXFast.scaledDotProductAttention(
+                    queries: queries[i ..< i + 1], keys: k, values: v, scale: scale, mask: mask)[0]
+            })
+    }
+
     func callAsFunction(
         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: CacheList?,
         rotary position: Qwen4ExpRotary
@@ -893,6 +1192,8 @@ private final class Qwen4ExpAttention: Module {
             let padding: MLXArray
             if let cache = kvCache as? BatchKVCache {
                 padding = cache.leftPadding
+            } else if kvCache is Qwen4SplitBatch {
+                padding = MLXArray.zeros([B], dtype: .int32)
             } else if let cache = kvCache as? BatchQuantizedKVCache {
                 padding = cache.leftPadding
             } else {
@@ -906,7 +1207,27 @@ private final class Qwen4ExpAttention: Module {
             selection = indexer(qk, cache: keys, rotary: position)
         }
         let output: MLXArray
-        if let selection, let kvCache,
+        if let row = kvCache as? Qwen4SplitKV {
+            output = splitAttention(
+                [row], queries: queries, keys: keys, values: values,
+                selection: selection)
+        } else if let batch = kvCache as? Qwen4SplitBatch, S == 1, let selection,
+            !training, Device.defaultDevice().deviceType == .gpu,
+            Qwen4ExpSparseAttention.defaultVariant != nil, let common = batch.commonPrefixBatch()
+        {
+            let (k, v) = common.tails.update(keys: keys, values: values)
+            let (pickedK, pickedV) = Qwen4ExpSparseAttention.gatherBatch(
+                prefixKeys: common.prefix.keys, prefixValues: common.prefix.values,
+                keys: k, values: v, indices: selection.tokens, leftPadding: common.tails.leftPadding
+            )
+            output = MLXFast.scaledDotProductAttention(
+                queries: queries, keys: pickedK, values: pickedV, scale: scale,
+                mask: .array(expandedDimensions(selection.valid, axis: 1)))
+        } else if let batch = kvCache as? Qwen4SplitBatch {
+            output = splitAttention(
+                batch.rows, queries: queries, keys: keys, values: values,
+                selection: selection)
+        } else if let selection, let kvCache,
             (S == 1 && type(of: kvCache) == KVCacheSimple.self) || kvCache is BatchKVCache
         {
             let (cachedKeys, cachedValues) = kvCache.update(keys: keys, values: values)
@@ -932,9 +1253,10 @@ private final class Qwen4ExpAttention: Module {
             _ = cache.update(keys: keys, values: values)
             output = expandedDimensions(
                 Qwen4ExpSparseAttention.attention(
-                    queries: queries[0], keys: cache.keys![0], values: cache.values![0],
+                    queries: queries[0], keys: cache.keys!.squeezed(axis: 0),
+                    values: cache.values!.squeezed(axis: 0),
                     indices: MLX.where(selection.valid, selection.tokens, Int32(-1))[0],
-                    scale: scale),
+                    scale: scale, logicalKeyCount: cache.offset),
                 axis: 0)
         } else {
             // Selected physical columns already exclude padding and future keys.
@@ -1071,7 +1393,8 @@ private final class Qwen4ExpGatedDeltaNet: Module {
                 convWeight: conv1d.weight,
                 parameters: [projected[1], projected[2], projected[3], aLog, dtBias, norm.weight],
                 keyHeads: numKeyHeads, valueHeads: numValueHeads, keyHeadDim: keyHeadDim,
-                valueHeadDim: valueHeadDim, sigmoidGate: norm.sigmoidGate)
+                valueHeadDim: valueHeadDim, sigmoidGate: norm.sigmoidGate,
+                allowBatch: Qwen4ServingOptions.current.gdn)
         {
             let (y, newConvState, state) = qwen4ExpGatedDeltaNetDecode(
                 qkv: projected[0], z: projected[1], b: projected[2], a: projected[3],
@@ -1195,7 +1518,19 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         let logits = projection(x.asType(.float32))
         let indices: MLXArray
         let topLogits: MLXArray
-        if !training, Device.defaultDevice().deviceType == .gpu,
+        let packed: Qwen4ExpBatchRoutes?
+        if !training, Qwen4ServingOptions.current.moe, shardingGroup == nil,
+            type(of: switchMLP) == SwitchGLU.self, switchMLP.activationProduct != nil,
+            switchMLP.upProj is QuantizedSwitchLinear,
+            shouldSortExpertRoutes(routeCount: x.dim(0) * topK, quantized: true)
+        {
+            packed = Qwen4ExpBatchRoutes.pack(logits, k: topK)
+        } else {
+            packed = nil
+        }
+        if let packed {
+            (indices, topLogits) = (packed.selected, packed.scores)
+        } else if !training, Device.defaultDevice().deviceType == .gpu,
             supportsFusedRouterTopK(logits, k: topK)
         {
             (indices, topLogits) = fusedRouterTopK(
@@ -1216,11 +1551,16 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
             sharedGate = sharedExpertGate(x)
         }
 
-        // Prefill sorts the routes; unsorted routes, as in decoding, are their own order.
-        let sorted =
-            shouldSortExpertRoutes(
-                routeCount: indices.size, quantized: switchMLP.upProj is QuantizedSwitchLinear)
-            ? switchMLP.sortedExpertOutputs(x, indices) : nil
+        let sorted: (output: MLXArray, inverseOrder: MLXArray)?
+        if let packed {
+            sorted = packed.project(x, using: switchMLP)
+        } else if shouldSortExpertRoutes(
+            routeCount: indices.size, quantized: switchMLP.upProj is QuantizedSwitchLinear)
+        {
+            sorted = switchMLP.sortedExpertOutputs(x, indices)
+        } else {
+            sorted = nil
+        }
         let routed = sorted?.output ?? switchMLP(x, indices)
         let order = sorted?.inverseOrder ?? MLXArray.arange(0, indices.size, dtype: .uint32)
 
@@ -1382,10 +1722,18 @@ private final class Qwen4ExpGatedResidual: Module {
                 useCombine ? down[lowrank...].reshaped(prefix + [hc]) : nil
             )
         }
-        let normed = hcNorm(hyper)
+        let batched =
+            !training && Qwen4ServingOptions.current.hyperConnection
+            && Qwen4ExpBatchHC.supports(hyper, weight: hcNorm.weight, streams: hc)
+        let normed =
+            batched
+            ? Qwen4ExpBatchHC.norm(hyper, weight: hcNorm.weight, eps: hcNorm.eps) : hcNorm(hyper)
         let down = inputMixWeightDown(normed)
         let up = inputMixWeightUp(fusions.lowrankGate(down[.ellipsis, ..<lowrank]))
-        let mixed = fusions.mix(up.reshaped(prefix + [hc, d]), normed.reshaped(prefix + [hc, d]))
+        let mixed =
+            batched && up.dtype == normed.dtype
+            ? Qwen4ExpBatchHC.mix(up, normed: normed)
+            : fusions.mix(up.reshaped(prefix + [hc, d]), normed.reshaped(prefix + [hc, d]))
         guard useCombine else { return (mixed, nil) }
         return (mixed, down[.ellipsis, lowrank...])
     }
@@ -1746,7 +2094,9 @@ private final class Qwen4ExpDecoderLayer: Module {
     // MARK: Compiled decoding
 
     private var fusionState: [Bool] {
-        [linearAttn?.isFused ?? false, selfAttn?.isFused ?? false] + mlp.fusionState
+        let options = Qwen4ServingOptions.current
+        return [linearAttn?.isFused ?? false, selfAttn?.isFused ?? false]
+            + mlp.fusionState + [options.gdn, options.hyperConnection, options.moe]
     }
     private var fusedModules: [Module] {
         (linearAttn?.fusedModules ?? []) + (selfAttn?.fusedModules ?? []) + mlp.fusedModules
@@ -1916,6 +2266,16 @@ package final class Qwen4ExpModelInner: Module {
         _ ids: MLXArray, embeddings: MLXArray? = nil, cache: [KVCache]?,
         positions: MLXArray? = nil
     ) -> MLXArray {
+        mix(forwardStreams(ids, embeddings: embeddings, cache: cache, positions: positions))
+    }
+
+    package func mix(_ h: MLXArray) -> MLXArray { hyperConnectionMixer(h).mixed }
+
+    // The MTP head consumes the pre-mixer residual streams.
+    package func forwardStreams(
+        _ ids: MLXArray, embeddings: MLXArray? = nil, cache: [KVCache]?,
+        positions: MLXArray? = nil
+    ) -> MLXArray {
         var h = embeddings ?? embedTokens(ids)
 
         // Each kind of layer shares the mask of its first layer.
@@ -1930,7 +2290,7 @@ package final class Qwen4ExpModelInner: Module {
             h = layer(
                 h, mask: mask, convMask: convMask, cache: cache?[i], ids: ids, rotary: rotary)
         }
-        return hyperConnectionMixer(h).mixed
+        return h
     }
 
     private func rotary(positions: MLXArray?, batch: Int, length: Int, cache: [KVCache]?)
@@ -2151,9 +2511,6 @@ extension Qwen4ExpModelInner {
 
     /// The model name of a checkpoint tensor or layer, or `nil` to drop it.
     private static func checkpointName(_ name: String, vision: Bool) -> String? {
-        if name.hasPrefix("mtp.") || name.hasPrefix("model.mtp.") {
-            return nil
-        }
         for prefix in ["model.visual.", "model.vision_tower.", "visual.", "vision_tower."]
         where name.hasPrefix(prefix) {
             return vision ? "vision_tower." + name.dropFirst(prefix.count) : nil
@@ -2164,6 +2521,9 @@ extension Qwen4ExpModelInner {
             name = "model." + name.dropFirst("model.language_model.".count)
         } else if name.hasPrefix("language_model.") {
             name.removeFirst("language_model.".count)
+        }
+        if name.hasPrefix("mtp.") || name.hasPrefix("model.mtp.") {
+            return nil
         }
         // Rename the n-gram shards to `shards.{i}`, as mlx-vlm saves them.
         return name.replacing(/\.ngram_embedding\.shard_(\d+)(?=\.|$)/) {
@@ -2197,7 +2557,7 @@ extension Qwen4ExpModelInner {
 
     /// Give the layers `destinations` the one quantization the layers `sources` share,
     /// in place of the sources' own settings.
-    private static func moveQuantization(
+    fileprivate static func moveQuantization(
         _ checkpoint: inout ModelCheckpoint, from sources: [String], to destinations: [String]
     ) throws {
         guard var settings = checkpoint.perLayerQuantization, let first = sources.first else {
@@ -2220,7 +2580,7 @@ extension Qwen4ExpModelInner {
 
     /// Concatenate the layers `parts` into `target` along the output axis, with their
     /// scales and biases when quantized.
-    private static func mergeLinears(
+    fileprivate static func mergeLinears(
         _ weights: inout [String: MLXArray], _ parts: [String], target: String
     ) {
         for name in ["weight", "scales", "biases"] {
@@ -2253,5 +2613,142 @@ extension Qwen4ExpModelInner {
             start = end
         }
         return tables
+    }
+}
+
+// MARK: - Optional Qwen4 multi-token prediction
+
+/// Qwen4's one-layer residual multi-token head. Load separately from the target
+/// with the head checkpoint's own per-layer quantization settings.
+public final class Qwen4MTPHead: Module, BaseLanguageModel {
+    @ModuleInfo(key: "mtp") private var predictor: Qwen4MTPBlock
+    private let deltaNorms: Bool
+    package let width: Int
+    package let streams: Int
+    package let vocabulary: Int
+
+    /// Set deltaNorms for checkpoints storing zero-centered norm weights.
+    public init(_ configuration: Qwen4ExpConfiguration, deltaNorms: Bool) {
+        let args = configuration.text
+        width = args.hiddenSize
+        streams = args.hcCount
+        vocabulary = args.vocabularySize
+        self.deltaNorms = deltaNorms
+        _predictor.wrappedValue = Qwen4MTPBlock(args)
+        super.init()
+    }
+
+    public var excludedCheckpointNamespaces: [String] {
+        [
+            "model.layers", "model.embed_tokens", "lm_head", "vision_tower", "model.visual",
+            "language_model.model.layers", "language_model.model.embed_tokens",
+            "model.language_model.layers", "model.language_model.embed_tokens",
+        ]
+    }
+
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var checkpoint = try checkpoint.mapNames { key in
+            for prefix in [
+                "language_model.", "model.", "model.language_model.", "language_model.model.",
+            ]
+            where key.hasPrefix(prefix + "mtp.") {
+                return String(key.dropFirst(prefix.count))
+            }
+            return key.hasPrefix("mtp.") ? key : nil
+        }
+        var weights = checkpoint.weights
+        guard weights["mtp.fc_hidden.weight"] != nil,
+            weights["mtp.fc_embedding.weight"] != nil
+        else { throw ModelFactoryError.invalidConfiguration("Missing Qwen4 residual MTP head") }
+        for key in weights.keys.sorted() {
+            if deltaNorms,
+                key.hasSuffix("norm.weight") || key.hasSuffix("layernorm.weight")
+                    || key.hasSuffix("pre_fc_norm_embedding.weight")
+                    || key.hasSuffix("pre_fc_norm_hidden.weight")
+            {
+                let w = weights[key]!
+                weights[key] = w + MLXArray(1, dtype: w.dtype)
+            }
+            if key.hasSuffix("block_inject_weight.weight") {
+                let prefix = key.dropLast("block_inject_weight.weight".count)
+                let down = "\(prefix)input_mix_weight_down"
+                let inject = "\(prefix)block_inject_weight"
+                try Qwen4ExpModelInner.moveQuantization(
+                    &checkpoint, from: [down, inject], to: [down])
+                Qwen4ExpModelInner.mergeLinears(&weights, [down, inject], target: down)
+            }
+        }
+        checkpoint.weights = weights
+        return checkpoint
+    }
+
+    package func newHistory() -> CacheList {
+        CacheList(KVCacheSimple(), Qwen4ExpIndexerKeyCache())
+    }
+
+    /// A chain sees prior draft rows but can never overwrite accepted history.
+    /// For split input the immutable prefix stays shared and only the short tail forks.
+    package func draftHistory(_ history: CacheList, scratch: Bool) -> CacheList {
+        if scratch, let kv = history[0] as? KVCacheSimple,
+            let indexer = history[1] as? Qwen4ExpIndexerKeyCache,
+            kv.offset > predictor.budget, kv.offset == indexer.offset,
+            let view = kv.currentKeyValues(),
+            view.keys.dtype == .bfloat16 || view.keys.dtype == .float16,
+            let shared = indexer.sharedPrefixCopy(widenPooled: false)
+        {
+            let prefix = Qwen4KVPrefix(keys: view.keys, values: view.values)
+            return CacheList(Qwen4SplitKV(prefix: prefix), shared)
+        }
+        return history.copy() as! CacheList
+    }
+
+    package func advance(
+        _ ids: MLXArray, embeddings: MLXArray, previous: MLXArray,
+        cache: CacheList
+    ) -> MLXArray {
+        predictor(ids, embeddings: embeddings, previous: previous, cache: cache)
+    }
+
+    package func mix(_ stream: MLXArray) -> MLXArray { predictor.mixer(stream).mixed }
+}
+
+private final class Qwen4MTPBlock: Module {
+    @ModuleInfo(key: "pre_fc_norm_embedding") var embeddingNorm: Qwen4ExpRMSNorm
+    @ModuleInfo(key: "pre_fc_norm_hidden") var hiddenNorm: Qwen4ExpRMSNorm
+    @ModuleInfo(key: "fc_embedding") var embeddingProjection: Linear
+    @ModuleInfo(key: "fc_hidden") var hiddenProjection: Linear
+    @ModuleInfo(key: "hyper_connection_mixer") var mixer: Qwen4ExpGatedResidual
+    let layers: [Qwen4ExpDecoderLayer]
+    let width: Int
+    let budget: Int
+
+    init(_ args: Qwen4ExpTextConfiguration) {
+        var layer = args
+        layer.pleLayerIds = []
+        layer.layerTypes = ["full_attention"]
+        layer.hiddenLayers = 1
+        let d = args.hiddenSize
+        width = d
+        budget = args.indexerBudget
+        _embeddingNorm.wrappedValue = Qwen4ExpRMSNorm(dimensions: d, eps: args.rmsNormEps)
+        _hiddenNorm.wrappedValue = Qwen4ExpRMSNorm(
+            dimensions: d * args.hcCount, eps: args.rmsNormEps)
+        _embeddingProjection.wrappedValue = Linear(d, d, bias: false)
+        _hiddenProjection.wrappedValue = Linear(d, d, bias: false)
+        _mixer.wrappedValue = Qwen4ExpGatedResidual(layer, useCombine: false)
+        layers = [Qwen4ExpDecoderLayer(layer, layerIndex: 0)]
+        super.init()
+    }
+
+    func callAsFunction(
+        _ ids: MLXArray, embeddings: MLXArray, previous: MLXArray,
+        cache: CacheList
+    ) -> MLXArray {
+        let x = embeddingProjection(embeddingNorm(embeddings))
+        let h = hiddenProjection(hiddenNorm(previous).reshaped(ids.dim(0), ids.dim(1), -1, width))
+        let input = (h + x[0..., 0..., .newAxis, 0...]).reshaped(previous.shape)
+        let mask = createAttentionMask(h: input, cache: cache[0])
+        return layers[0](
+            input, mask: mask, convMask: nil, cache: cache, ids: ids, rotary: .mtp)
     }
 }

@@ -73,6 +73,10 @@ final class KVCacheTypeRegistry: @unchecked Sendable {
     ///
     /// - Throws: if the cache, or a `CacheList` child, has no name or uses another type's name.
     func serializedClassName(for cache: any KVCache) throws -> String {
+        // A split reader exports one dense history in the same format as its private tail.
+        if let row = cache as? Qwen4SplitKV {
+            return try serializedClassName(for: row.tail)
+        }
         let cacheType = Swift.type(of: cache)
         guard let name = cacheType.serializedClassName else {
             throw KVCacheError(
