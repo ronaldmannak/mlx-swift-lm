@@ -113,6 +113,17 @@ final class DeepseekV41EngramTests: XCTestCase {
         }
     }
 
+    func testImageBoundaryStopsHashesInCurrentAndPreviousChunks() throws {
+        let config = try configuration()
+        let grams = try DeepseekV41Ngrams(config, layer: 1, tokenMap: Array(0 ..< config.vocabSize))
+        let text = MLXArray([Int32(3), 4]).reshaped(1, 2)
+        let fresh = grams.indices(tokens: text, history: nil)
+        let history = MLXArray([Int32(5), 6, -1]).reshaped(1, 3)
+        XCTAssertEqual(grams.indices(tokens: text, history: history), fresh)
+        let whole = grams.indices(tokens: concatenated([history, text], axis: 1), history: nil)
+        XCTAssertEqual(Array(whole.suffix(fresh.count)), fresh)
+    }
+
     func testMappedAffineRowsAndStreamGates() throws {
         try withCheckpoint { config, directory in
             let layer = DeepseekV41Engram(config, layer: 1)
@@ -123,6 +134,10 @@ final class DeepseekV41EngramTests: XCTestCase {
             let x = MLXArray([1, 1, -1, -1, 1, 1, -1, -1] as [Float], [2, 1, 2, 2])
             let tokens = MLXArray([5, 4] as [Int32], [2, 1])
             let output = layer(x, tokens: tokens, history: nil).asArray(Float.self)
+            let masked = layer(
+                x, tokens: tokens, history: nil, imageMask: MLXArray([true, false]).reshaped(2, 1))
+            XCTAssertEqual(masked[0].asArray(Float.self), x[0].asArray(Float.self))
+            XCTAssertEqual(masked[1].asArray(Float.self), Array(output.suffix(4)))
             let gate: Float = 1 / (1 + exp(-sqrt(sqrt(Float(2)))))
             for i in 0 ..< 2 {
                 let value = Float(i + 1)

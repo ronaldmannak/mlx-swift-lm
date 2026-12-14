@@ -10,6 +10,8 @@ final class DeepseekV41Router: Module {
     @ParameterInfo(key: "weight") var weight: MLXArray
     @ParameterInfo(key: "e_score_correction_bias") var correctionBias: MLXArray
 
+    @ParameterInfo(key: "bias_vl") var imageBias: MLXArray?
+
     private let topK: Int
     private let temperature: Float
     private let scoring: String
@@ -19,6 +21,8 @@ final class DeepseekV41Router: Module {
     init(_ args: DeepseekV41Configuration) {
         _weight.wrappedValue = MLXArray.zeros([args.nRoutedExperts, args.hiddenSize])
         _correctionBias.wrappedValue = MLXArray.zeros([args.nRoutedExperts])
+        _imageBias.wrappedValue = args.imageTokenId.map { _ in MLXArray.zeros([args.nRoutedExperts])
+        }
         topK = args.numExpertsPerTok
         temperature = args.gateTemp
         scoring = args.scoringFunc
@@ -27,7 +31,7 @@ final class DeepseekV41Router: Module {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray) -> (MLXArray, MLXArray) {
+    func callAsFunction(_ x: MLXArray, imageMask: MLXArray? = nil) -> (MLXArray, MLXArray) {
         let logits = x.asType(.float32).matmul(weight.asType(.float32).T) / temperature
         let scores: MLXArray
         switch scoring {
@@ -37,8 +41,14 @@ final class DeepseekV41Router: Module {
         }
 
         // The correction bias affects selection only.
+        let bias: MLXArray
+        if let imageMask, let imageBias {
+            bias = MLX.where(imageMask.reshaped(-1, 1), imageBias, correctionBias)
+        } else {
+            bias = correctionBias
+        }
         let selected = stopGradient(
-            argPartition(-(scores + correctionBias), kth: topK - 1, axis: -1)[.ellipsis, ..<topK])
+            argPartition(-(scores + bias), kth: topK - 1, axis: -1)[.ellipsis, ..<topK])
         var weights = takeAlong(scores, selected, axis: -1)
         if normalize && topK > 1 {
             weights = weights / (weights.sum(axis: -1, keepDims: true) + 1e-20)
@@ -99,7 +109,7 @@ private final class DeepseekV41SharedExpert: Module {
     }
 }
 
-final class DeepseekV41MoE: Module, UnaryLayer {
+final class DeepseekV41MoE: Module {
     @ModuleInfo(key: "gate") var gate: DeepseekV41Router
     @ModuleInfo(key: "experts") private var experts: DeepseekV41Experts
     @ModuleInfo(key: "shared_experts") private var sharedExperts: DeepseekV41SharedExpert
@@ -116,10 +126,10 @@ final class DeepseekV41MoE: Module, UnaryLayer {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    func callAsFunction(_ x: MLXArray, imageMask: MLXArray? = nil) -> MLXArray {
         let input = training ? reduceGradients?(x) ?? x : x
         let flat = input.reshaped(-1, x.dim(-1))
-        let (indices, weights) = gate(flat)
+        let (indices, weights) = gate(flat, imageMask: imageMask)
         let partial = experts(flat, indices, weights) + sharedExperts(flat).asType(.float32)
         // Each rank has part of every expert. Reduce once, before adding the residual.
         let output = shardingGroup.map { MLXDistributed.allSum(partial, group: $0) } ?? partial

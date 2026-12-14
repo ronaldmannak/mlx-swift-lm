@@ -31,7 +31,7 @@ private final class DeepseekV41Layer: Module {
 
     func callAsFunction(
         _ streams: MLXArray, pre: MLXArray, cache: DeepseekV41BatchCache,
-        shared: inout [DeepseekV41Shared]
+        shared: inout [DeepseekV41Shared], imageMask: MLXArray? = nil
     ) -> (MLXArray, MLXArray) {
         // V4.1 staggers the pre-mix by one sublayer. The current attention
         // mix feeds the MLP, then the MLP mix feeds the following layer.
@@ -49,7 +49,7 @@ private final class DeepseekV41Layer: Module {
         let result = outputs.count == 1 ? outputs[0] : concatenated(outputs)
         let residual = HC.expand(result, streams, attnPost, attnComb)
         let (ffnPre, ffnPost, ffnComb) = ffnHC(residual)
-        let transformed = mlp(postNorm(HC.collapse(residual, attnPre)))
+        let transformed = mlp(postNorm(HC.collapse(residual, attnPre)), imageMask: imageMask)
         return (HC.expand(transformed, residual, ffnPost, ffnComb), ffnPre)
     }
 }
@@ -68,7 +68,10 @@ private final class DeepseekV41Backbone: Module {
         norm = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
     }
 
-    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+    func callAsFunction(
+        _ inputs: MLXArray, cache: [KVCache]?, embeddings: MLXArray? = nil,
+        imageMask: MLXArray? = nil
+    ) -> MLXArray {
         let caches: [DeepseekV41BatchCache]
         if let cache, !cache.isEmpty {
             guard let entries = cache as? [DeepseekV41BatchCache], entries.count == layers.count
@@ -84,6 +87,10 @@ private final class DeepseekV41Backbone: Module {
 
         // Only the first cache owns the token tail. Both Engram layers see
         // the same history, including when a chunk spans a compression boundary.
+        // Mark image positions in the cached tail so hashes stop at a span even
+        // when the next chunk starts with text.
+        let ids =
+            imageMask.map { MLX.where($0, MLXArray(Int32(-1)), inputs.asType(.int32)) } ?? inputs
         var history: MLXArray?
         if !args.engramLayerIds.isEmpty {
             let width = args.engramMaxNgramSize - 1
@@ -93,8 +100,8 @@ private final class DeepseekV41Backbone: Module {
                     run.history
                     ?? MLXArray.full(
                         [run.count, width],
-                        values: MLXArray(args.engramPadTokenId).asType(inputs.dtype))
-                let next = concatenated([old, inputs[start ..< start + run.count]], axis: 1)
+                        values: MLXArray(args.engramPadTokenId).asType(ids.dtype))
+                let next = concatenated([old, ids[start ..< start + run.count]], axis: 1)
                 run.history = next[0..., length...]
                 start += run.count
                 return old
@@ -104,15 +111,16 @@ private final class DeepseekV41Backbone: Module {
 
         var shared = caches[0].runs.map { _ in DeepseekV41Shared() }
         var streams = broadcast(
-            embedTokens(inputs).expandedDimensions(axis: 2),
+            (embeddings ?? embedTokens(inputs)).expandedDimensions(axis: 2),
             to: [batch, length, args.hcMult, args.hiddenSize])
         var pre = MLXArray.zeros([batch, length, args.hcMult])
         pre[.ellipsis, 0] = MLXArray(Float(1))
         for (i, layer) in layers.enumerated() {
             if let engram = layer.engram {
-                streams = engram(streams, tokens: inputs, history: history)
+                streams = engram(streams, tokens: ids, history: history, imageMask: imageMask)
             }
-            (streams, pre) = layer(streams, pre: pre, cache: caches[i], shared: &shared)
+            (streams, pre) = layer(
+                streams, pre: pre, cache: caches[i], shared: &shared, imageMask: imageMask)
         }
         return norm(HC.collapse(streams, pre))
     }
@@ -139,6 +147,19 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         lmHead(model(inputs, cache: cache))
+    }
+
+    package var embeddingDType: DType { model.embedTokens(MLXArray([Int32(0)])).dtype }
+
+    package func multimodalLogits(
+        tokens: MLXArray, input: TensorParallelImageInput, cache: [KVCache]?
+    ) -> MLXArray {
+        let embeddings = model.embedTokens(tokens)
+        input.insert(into: embeddings)
+        let mask = MLXArray.zeros(tokens.shape, dtype: .bool)
+        if !input.indices.isEmpty { mask[0, MLXArray(input.indices)] = MLXArray(true) }
+        let hidden = model(tokens, cache: cache, embeddings: embeddings, imageMask: mask)
+        return lmHead(hidden[0..., (-1)..., 0...])
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {

@@ -1,8 +1,8 @@
-# DeepSeek V4.1 Flash text inference
+# DeepSeek V4.1 Flash
 
 `MLXLLM` registers `deepseek_v41` and `deepseek_v41_text` with the same decoder.
 It accepts a flat configuration or the original nested `text_config`.
-The target checkpoint is [mlx-community/DeepSeek-V4.1-Flash-MLX-4bit](https://huggingface.co/mlx-community/DeepSeek-V4.1-Flash-MLX-4bit).
+The loader supports [MLX Community 2-bit](https://huggingface.co/mlx-community/DeepSeek-V4.1-Flash-MLX-2bit) and [mlx-community/DeepSeek-V4.1-Flash-MLX-4bit](https://huggingface.co/mlx-community/DeepSeek-V4.1-Flash-MLX-4bit).
 Its routed experts use 4-bit affine weights. Attention and shared experts include
 8-bit projections. The loader checks the packed dimensions of each projection.
 
@@ -31,8 +31,24 @@ func loadFlash(
 
 The default chat fallback implements ordinary text turns for checkpoints without
 a chat template. A supplied template takes precedence. This port does not include
-image input, DSpark/MTP, the DSML tool protocol, or raw DeepSeek FP4/FP8, JANG,
+DSpark/MTP, the DSML tool protocol, or raw DeepSeek FP4/FP8, JANG,
 GGUF or oMLX-specific bundles.
+
+## Image prompts
+
+For images, import `MLXVLM` and use `VLMModelFactory.shared` on the same
+checkpoint. The processor uses the geometry in `config.json` when no standalone
+processor file is present. Supply images on their own chat turns, for example
+`UserInput(prompt: "Describe this page", images: [.url(pageURL)])`.
+Each image contributes a start row, downsampled patches in reading order,
+a separator after every row, and an end row. Image positions use their own
+expert routing bias and break Engram history. The encoder runs once per image
+even when prefill chunks split a span.
+
+The vision tower follows [Nativ's Swift implementation](https://github.com/Neywa-Labs/nativ-sdk-swift/blob/5fe52afa21f5c12d3fcd5bcb7c930ebdf0a53a1f/Sources/NativSDK/Models/DeepSeekV41Vision.swift).
+Small numerical fixtures cover the tower, padding and projection. Both MLX
+Community layouts have been checked against tensor headers. Full-size generation
+and Core Image pixel parity with Pillow remain unverified.
 
 ## Serving
 

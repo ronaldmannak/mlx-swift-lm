@@ -83,17 +83,21 @@ struct DeepseekV41Ngrams {
         indices.reserveCapacity(batch * length * primes.count)
         for row in 0 ..< batch {
             for position in 0 ..< length {
-                var hash = tokenMap[Int(ids[row * length + position])] * multipliers[0]
+                let current = ids[row * length + position]
+                var blocked = current < 0
+                var hash = (blocked ? padding : tokenMap[Int(current)]) * multipliers[0]
                 for lag in 1 ..< multipliers.count {
                     let offset = position - lag
-                    let id: Int
+                    let source: Int32
                     if offset >= 0 {
-                        id = tokenMap[Int(ids[row * length + offset])]
+                        source = ids[row * length + offset]
                     } else if previous + offset >= 0 {
-                        id = tokenMap[Int(prefix[(row + 1) * previous + offset])]
+                        source = prefix[(row + 1) * previous + offset]
                     } else {
-                        id = padding
+                        source = -1
                     }
+                    blocked = blocked || source < 0
+                    let id = blocked ? padding : tokenMap[Int(source)]
                     hash ^= id * multipliers[lag]
                     for head in 0 ..< heads {
                         let column = (lag - 1) * heads + head
@@ -235,7 +239,9 @@ final class DeepseekV41Engram: Module {
         table = try EngramTable(config, layer: layer, directory: directory)
     }
 
-    func callAsFunction(_ x: MLXArray, tokens: MLXArray, history: MLXArray?) -> MLXArray {
+    func callAsFunction(
+        _ x: MLXArray, tokens: MLXArray, history: MLXArray?, imageMask: MLXArray? = nil
+    ) -> MLXArray {
         guard let table else { preconditionFailure("Load the DeepSeek-V4.1 Engram tables first") }
         let embeddings = table.lookup(tokens: tokens, history: history).asType(x.dtype)
         let kv = wkv(deepseekV41RoundFP8(embeddings)).asType(.float32)
@@ -250,7 +256,10 @@ final class DeepseekV41Engram: Module {
         let kNorm = rsqrt(square(key).mean(axis: -1) + config.rmsNormEps)
         let score = dot * hNorm * kNorm / sqrt(Float(config.hiddenSize))
         let magnitude = sqrt(maximum(abs(score), 1e-6))
-        let gate = sigmoid(MLX.where(score .>= 0, magnitude, -magnitude))
+        var gate = sigmoid(MLX.where(score .>= 0, magnitude, -magnitude))
+        if let imageMask {
+            gate = MLX.where(imageMask.expandedDimensions(axis: -1), MLXArray(Float(0)), gate)
+        }
         return (h + gate.expandedDimensions(axis: -1) * value).asType(x.dtype)
     }
 }

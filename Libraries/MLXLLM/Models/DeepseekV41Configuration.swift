@@ -25,8 +25,9 @@ public struct DeepseekV41Configuration: Codable, Sendable {
         }
     }
 
-    let vocabSize: Int
-    let hiddenSize: Int
+    package let vocabSize: Int
+    package let hiddenSize: Int
+    package let imageTokenId: Int?
     let numHiddenLayers: Int
     let numAttentionHeads: Int
     let headDim: Int
@@ -71,6 +72,7 @@ public struct DeepseekV41Configuration: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case vocabSize = "vocab_size"
+        case imageTokenId = "image_token_id"
         case hiddenSize = "hidden_size"
         case numHiddenLayers = "num_hidden_layers"
         case numAttentionHeads = "num_attention_heads"
@@ -114,10 +116,14 @@ public struct DeepseekV41Configuration: Codable, Sendable {
         case engramPadTokenId = "engram_pad_token_id"
         case engramCompressedVocabSize = "engram_compressed_vocab_size"
     }
-    private enum Wrapper: String, CodingKey { case textConfig = "text_config" }
+    private enum Wrapper: String, CodingKey {
+        case textConfig = "text_config"
+        case imageTokenId = "image_token_id"
+    }
 
     public init(from decoder: Decoder) throws {
         let root = try decoder.container(keyedBy: Wrapper.self)
+        imageTokenId = try root.decodeIfPresent(Int.self, forKey: .imageTokenId)
         let c =
             try root.contains(.textConfig)
             ? root.nestedContainer(keyedBy: CodingKeys.self, forKey: .textConfig)

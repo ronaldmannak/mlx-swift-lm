@@ -59,6 +59,8 @@ added there.
 
 This is set up to load models from Hugging Face, e.g. https://huggingface.co/mlx-community
 
+For [DeepSeek V4.1 Flash](../../docs/deepseek-v41-flash.md), load the complete MLX checkpoint with the VLM factory.
+
 The following models have been tried:
 
 - mlx-community/paligemma-3b-mix-448-8bit
