@@ -64,9 +64,40 @@ final class DeepseekV41ProcessorTests: XCTestCase {
         XCTAssertEqual(try tokens(input), expected.utf8.map(Int.init))
     }
 
+    func testPrimingWithMarkerAfterThinkingStart() throws {
+        let processor = DeepseekV41Processor(
+            tokenizer: ChatTokenizer(), messageGenerator: DefaultMessageGenerator())
+        let config = ModelConfiguration(id: "v41", reasoningConfig: .deepseekV41)
+        for messages: [Message] in [
+            [["role": "user", "content": "B", "task": "action"]],
+            [["role": "user", "content": "A"], ["role": "latest_reminder", "content": "Now"]],
+        ] {
+            for enabled in [true, false] {
+                let input = try processor.prepare(
+                    input: UserInput(
+                        messages: messages,
+                        additionalContext: ["enable_thinking": enabled]))
+                XCTAssertEqual(
+                    promptPrimesReasoning(
+                        input: input, modelConfiguration: config,
+                        tokenizer: ChatTokenizer()), enabled)
+            }
+        }
+    }
+
     func testTemplateTakesPrecedence() throws {
         let input = UserInput(prompt: "A", additionalContext: ["template": 42])
         XCTAssertEqual(try tokens(input), [42])
+    }
+
+    func testNativeToolsAndThinkingOverridePlainChatTemplate() throws {
+        let input = UserInput(
+            prompt: "A", tools: [["type": "function", "function": ["name": "lookup"]]],
+            additionalContext: ["template": 42, "enable_thinking": true, "reasoning_effort": "low"])
+        let prompt = String(decoding: try tokens(input).map(UInt8.init), as: UTF8.self)
+        XCTAssertTrue(prompt.hasPrefix("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 "))
+        XCTAssertTrue(prompt.contains("### Available Tool Schemas\n\n{\"name\": \"lookup\"}"))
+        XCTAssertTrue(prompt.hasSuffix("<｜User｜>A<｜Assistant｜><think>"))
     }
 
     func testUnsupportedInputsDoNotSilentlyLoseContent() {

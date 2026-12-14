@@ -107,6 +107,10 @@ public class ToolCallProcessor {
         self.validationPolicy = toolCallPolicy.validation
         self.format = format
         self.parser = format.createParser()
+        // Qualify names identically for rendering, authorization and schema checks.
+        let tools =
+            format == .dsmlV41
+            ? tools?.compactMap { try? DeepseekV41Chat.qualifiedTool($0) } : tools
         self.tools = tools
         self.allowedToolNames = tools.map { tools in
             Set(
@@ -127,6 +131,11 @@ public class ToolCallProcessor {
 
     // MARK: - Computed Properties
 
+    var collectingDSML: Bool {
+        format == .dsmlV41
+            && (state == .collectingToolCall || recoveryScanner?.collectingNativeFrame == true)
+    }
+
     var canEndForSteering: Bool {
         state == .normal && toolCallBuffer.isEmpty && orderedOutputQueue.isEmpty
             && toolCalls.isEmpty && rejectedToolCallCount == 0
@@ -141,13 +150,6 @@ public class ToolCallProcessor {
     /// The first character of the start tag for quick detection.
     private var startTagFirstChar: Character? {
         parser.startTag?.first
-    }
-
-    /// Whether the selected format frames calls with `<tool_call>` tags and
-    /// therefore closes frames only after a structurally complete payload.
-    private var usesStructuralToolCallFrame: Bool {
-        parser.startTag == ToolCallFrameScanner.startTag
-            && parser.endTag == ToolCallFrameScanner.endTag
     }
 
     // MARK: - Public Methods
@@ -783,25 +785,20 @@ public class ToolCallProcessor {
                         appendedByteCount: chunk.utf8.count)
             else { return leadingToken }
 
-            // `<tool_call>` frames close only after a structurally complete
-            // payload, so a literal close marker inside a JSON string argument
-            // cannot truncate the frame and expose its suffix as new input.
-            // Other dialects keep the first textual close their parsers use.
-            let frameEnd =
-                usesStructuralToolCallFrame
-                ? ToolCallFrameScanner.frameEnd(in: toolCallBuffer)
-                : toolCallBuffer.range(of: endTag).map(\.upperBound)
-
-            if let frameEnd {
+            if let frameEnd = format.nativeFrameEnd(in: toolCallBuffer, endTag: endTag) {
                 let bufferedToolCall = String(toolCallBuffer[..<frameEnd])
                 let trailingToken = String(toolCallBuffer[frameEnd...])
 
-                // Parse the tool call using the parser.
-                if let toolCall = parser.parse(content: bufferedToolCall, tools: tools) {
+                // DSML groups parallel invocations in one atomic frame.
+                let calls =
+                    format == .dsmlV41
+                    ? parser.parseEOS(bufferedToolCall, tools: tools)
+                    : parser.parse(content: bufferedToolCall, tools: tools).map { [$0] } ?? []
+                if !calls.isEmpty {
                     if !leadingTokenWasRecorded {
                         recordResponse(leadingToken ?? "")
                     }
-                    appendToolCall(toolCall, rawText: bufferedToolCall)
+                    _ = appendToolCalls(calls, rawText: bufferedToolCall)
                     state = .normal
                     toolCallBuffer = ""
 
@@ -1048,7 +1045,9 @@ public class ToolCallProcessor {
             return false
         }
 
-        let call = ToolArgumentNormalization.normalize(call, tools: tools)
+        // DSML explicitly distinguishes strings from JSON, even for "1" or "true".
+        let call =
+            format == .dsmlV41 ? call : ToolArgumentNormalization.normalize(call, tools: tools)
         if validationPolicy == .strict,
             case .invalid(let violations) = ToolSchemaValidator.validate(
                 arguments: call.function.arguments,

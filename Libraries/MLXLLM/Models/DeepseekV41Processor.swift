@@ -1,7 +1,10 @@
-// Text-only mode of DeepSeek-V4.1-Flash's encode_messages(..., thinking_mode="chat").
-
 import MLX
 import MLXLMCommon
+
+extension DeepseekV41Model {
+    public var toolCallFormat: ToolCallFormat? { .dsmlV41 }
+    public var reasoningConfig: ReasoningConfig? { .deepseekV41 }
+}
 
 package struct DeepseekV41Processor: UserInputProcessor {
     let tokenizer: any Tokenizer
@@ -16,77 +19,45 @@ package struct DeepseekV41Processor: UserInputProcessor {
         guard input.images.isEmpty, input.videos.isEmpty, input.audios.isEmpty else {
             throw DeepseekV41Error("The text decoder does not accept media")
         }
-        return LMInput(
-            tokens: MLXArray(
-                try encode(
-                    input: input, messages: messageGenerator.generate(from: input),
-                    allowImages: false)))
+        let messages = messageGenerator.generate(from: input)
+        let (tokens, primed) = try encode(input: input, messages: messages, allowImages: false)
+        var result = LMInput(tokens: MLXArray(tokens))
+        result.reasoningPrimed = primed
+        return result
     }
 
-    package func encode(input: UserInput, messages: [Message], allowImages: Bool) throws -> [Int] {
-        do {
-            return try tokenizer.applyChatTemplate(
-                messages: messages, tools: input.tools, additionalContext: input.additionalContext)
-        } catch TokenizerError.missingChatTemplate {
-            if let tools = input.tools, !tools.isEmpty {
-                throw DeepseekV41Error("Tool use requires a chat template")
+    package func encode(input: UserInput, messages: [Message], allowImages: Bool) throws -> (
+        [Int], Bool?
+    ) {
+        let prompt = try DeepseekV41Chat.prompt(
+            messages: messages, tools: input.tools, additionalContext: input.additionalContext,
+            allowImages: allowImages)
+        // Retain custom tokenizer templates for plain chat. Native DSML, image
+        // placement and reasoning controls must agree with the response decoder.
+        let controls = [
+            "enable_thinking", "thinking_mode", "reasoning_effort", "drop_thinking",
+            "preserve_thinking", "response_format",
+        ]
+        let native =
+            allowImages || input.tools?.isEmpty == false
+            || controls.contains { input.additionalContext?[$0] != nil }
+            || messages.contains { message in
+                message["role"] as? String == "tool" || message["tools"] != nil
+                    || message["tool_calls"] != nil || message["reasoning_content"] != nil
+                    || message["response_format"] != nil || message["task"] != nil
+                    || message["wo_eos"] != nil || message["role"] as? String == "latest_reminder"
             }
-            let prompt = try chatPrompt(messages, allowImages: allowImages)
-            return tokenizer.encode(text: prompt, addSpecialTokens: false)
-        }
-    }
-
-    private func chatPrompt(_ messages: [Message], allowImages: Bool) throws -> String {
-        var prompt = "<｜begin▁of▁sentence｜>"
-        for (index, message) in messages.enumerated() {
-            guard let role = message["role"] as? String else {
-                throw DeepseekV41Error("Missing message role")
-            }
-            if role == "tool" || message["tool_calls"] != nil || message["tools"] != nil {
-                throw DeepseekV41Error("Tool messages require a chat template")
-            }
-            let content = try text(
-                message["content_blocks"] ?? message["content"], allowImages: allowImages)
-            guard allowImages || !content.contains("<｜deepseek_image｜>") else {
-                throw DeepseekV41Error("The text decoder does not accept image placeholders")
-            }
-
-            switch role {
-            case "system":
-                prompt += "<｜System｜>" + content
-            case "user":
-                // Adjacent user messages form a single turn.
-                let continuation = index > 0 && messages[index - 1]["role"] as? String == "user"
-                prompt += (continuation ? "\n\n" : "<｜User｜>") + content
-            case "assistant":
-                prompt += content + "<｜end▁of▁sentence｜>"
-            default:
-                throw DeepseekV41Error("Unsupported message role \(role)")
-            }
-            if role == "user" || (role == "system" && index > 0),
-                index + 1 == messages.count || messages[index + 1]["role"] as? String == "assistant"
-            {
-                prompt += "<｜Assistant｜></think>"
+        if !native {
+            do {
+                return (
+                    try tokenizer.applyChatTemplate(
+                        messages: messages, tools: input.tools,
+                        additionalContext: input.additionalContext), nil
+                )
+            } catch TokenizerError.missingChatTemplate {
+                // Upstream checkpoints ship encoding.py in place of a Jinja template.
             }
         }
-        return prompt
-    }
-
-    private func text(_ content: (any Sendable)?, allowImages: Bool) throws -> String {
-        if let string = content as? String { return string }
-        guard let blocks = content as? [Message] else {
-            throw DeepseekV41Error("Expected text message content")
-        }
-        return try blocks.map { block in
-            if allowImages, let type = block["type"] as? String,
-                type == "image" || type == "image_url"
-            {
-                return "<｜deepseek_image｜>"
-            }
-            guard block["type"] as? String == "text", let text = block["text"] as? String else {
-                throw DeepseekV41Error("Only text content blocks are supported")
-            }
-            return text
-        }.joined(separator: "\n\n")
+        return (tokenizer.encode(text: prompt.text, addSpecialTokens: false), prompt.primed)
     }
 }

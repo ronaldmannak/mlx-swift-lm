@@ -137,6 +137,10 @@ public struct LMInput {
     public let audio: ProcessedAudio?
     public let multimodalTokenTypes: MLXArray?
 
+    /// Native renderers know whether the prompt opens a thought even when a
+    /// task marker or a reminder follows its delimiter.
+    package var reasoningPrimed: Bool?
+
     /// Representation of tokenized input text.
     public struct Text {
 

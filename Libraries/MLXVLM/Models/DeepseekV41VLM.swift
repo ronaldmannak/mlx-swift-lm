@@ -43,6 +43,8 @@ public final class DeepseekV41VLM: Module, VLMModel, KVCacheDimensionProvider,
     @ParameterInfo(key: "image_newline") var imageNewline: MLXArray
 
     public var vocabularySize: Int { languageModel.vocabularySize }
+    public var toolCallFormat: ToolCallFormat? { languageModel.toolCallFormat }
+    public var reasoningConfig: ReasoningConfig? { languageModel.reasoningConfig }
     public var kvHeads: [Int] { languageModel.kvHeads }
     public var loraLayers: [Module] { languageModel.loraLayers }
 
@@ -210,24 +212,27 @@ extension DeepseekV41VLM: PreparedInputSplitting {
             input.text.mask == nil || input.text.mask?.shape == tokens.shape
         else { return nil }
         let text = input.text[.ellipsis, prefixTokenCount...]
+        func suffix(_ image: LMInput.ProcessedImage? = nil) -> LMInput {
+            var result = LMInput(text: text, image: image)
+            result.reasoningPrimed = input.reasoningPrimed
+            return result
+        }
         if input.image == nil {
             guard !(tokens .== config.vision.imageTokenId).any().item(Bool.self) else { return nil }
-            return LMInput(text: text)
+            return suffix()
         }
         guard let (pixels, frames, indices) = try? imageLayout(input) else { return nil }
         var next = 0
         var patch = 0
         for (index, frame) in frames.enumerated() {
             if indices[next] >= prefixTokenCount {
-                return LMInput(
-                    text: text,
-                    image: .init(pixels: pixels[patch...], frames: Array(frames[index...])))
+                return suffix(.init(pixels: pixels[patch...], frames: Array(frames[index...])))
             }
             next += config.vision.tokenCount(frame)
             guard indices[next - 1] < prefixTokenCount else { return nil }
             patch += frame.product
         }
-        return LMInput(text: text)
+        return suffix()
     }
 }
 

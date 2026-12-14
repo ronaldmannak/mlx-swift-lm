@@ -252,6 +252,9 @@ struct ToolCallFormatInferenceTests {
         defer { TokenizerFixture.remove(directory) }
 
         #expect(
+            ToolCallFormat.resolved(forTokenizerDirectory: directory, modelFormat: .dsmlV41)
+                == .dsmlV41)
+        #expect(
             ToolCallFormat.resolved(
                 forTokenizerDirectory: directory, modelFormat: .llama3) == .xmlFunction)
     }

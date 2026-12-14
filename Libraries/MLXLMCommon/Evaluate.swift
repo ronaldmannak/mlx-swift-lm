@@ -2777,6 +2777,7 @@ public func promptPrimesReasoning(
     input: LMInput, modelConfiguration: ModelConfiguration, tokenizer: Tokenizer
 ) -> Bool {
     guard let config = modelConfiguration.reasoningConfig else { return false }
+    if let primed = input.reasoningPrimed { return primed }
     // Flatten first. VLM processors emit `[1, N]`, and a range subscript slices axis 0,
     // so slicing the unflattened array would take the batch axis, not the tokens.
     let tokens = input.text.tokens.flattened()
