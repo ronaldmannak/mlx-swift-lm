@@ -69,6 +69,19 @@ func decode(_ model: any LanguageModel, batched: Bool) throws -> [MLXArray] {
     return outputs
 }
 
+func parityReport(whole: [MLXArray], sharded: [MLXArray], gateRows: Int) -> [String: Any] {
+    // Split matmuls sum in another order, so compare relative to the logits' scale.
+    let scale = whole.map { abs($0).max().item(Float.self) }.max() ?? 1
+    let difference =
+        zip(sharded, whole).map { abs($0 - $1).max().item(Float.self) }.max() ?? .infinity
+    return [
+        "relativeDifference": difference / scale,
+        "tokens": sharded.map { argMax($0).item(Int.self) },
+        "wholeTokens": whole.map { argMax($0).item(Int.self) },
+        "gateRows": gateRows,
+    ]
+}
+
 func runParity() async throws {
     var report: [String: Any] = try ["rank": group.rank, "size": group.size]
     for architecture in ["dense", "moe", "deepseek_v41"] {
@@ -94,19 +107,12 @@ func runParity() async throws {
             let gateRows =
                 shardedModel.parameters().flattened().first { $0.0 == gateKey }?
                 .1.dim(dense ? 0 : 1) ?? 0
-            // Split matmuls sum in another order, so compare relative to the logits' scale.
-            let scale = whole.map { abs($0).max().item(Float.self) }.max() ?? 1
-            let difference =
-                zip(sharded, whole).map { abs($0 - $1).max().item(Float.self) }.max() ?? .infinity
-            report["\(architecture), \(precision.rawValue)"] = [
-                "relativeDifference": difference / scale,
-                "tokens": sharded.map { argMax($0).item(Int.self) },
-                "wholeTokens": whole.map { argMax($0).item(Int.self) },
-                "gateRows": gateRows,
-            ]
+            report["\(architecture), \(precision.rawValue)"] = parityReport(
+                whole: whole, sharded: sharded, gateRows: gateRows)
         }
     }
 
+    report["deepseek_v41, image"] = try await deepseekImageParity(group: group)
     let json = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
     print(String(decoding: json, as: UTF8.self))
 }

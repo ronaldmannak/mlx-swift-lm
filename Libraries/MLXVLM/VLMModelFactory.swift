@@ -559,7 +559,8 @@ public final class VLMModelFactory: GenericModelFactory {
         }
 
         let processor: any UserInputProcessor
-        if configuration.tensorParallelGroup != nil {
+        // DeepSeek uses its native chat renderer even for text-only distributed turns.
+        if configuration.tensorParallelGroup != nil, !(model is DeepseekV41VLM) {
             processor = LLMUserInputProcessor(
                 tokenizer: tokenizer,
                 messageGenerator: mutableConfiguration.messageGenerator
