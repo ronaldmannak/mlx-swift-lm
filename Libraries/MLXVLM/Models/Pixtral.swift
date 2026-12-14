@@ -294,15 +294,9 @@ internal enum PixtralVision {
                 sin: positionEmbeddings.sin
             )
 
-            // Scaled dot product attention
-            var attnWeights = MLX.matmul(queries, keys.transposed(0, 1, 3, 2)) * scale
-
-            if let mask {
-                attnWeights = attnWeights + mask
-            }
-
-            attnWeights = softmax(attnWeights, axis: -1)
-            let output = MLX.matmul(attnWeights, values)
+            let output = MLXFast.scaledDotProductAttention(
+                queries: queries, keys: keys, values: values, scale: scale,
+                mask: mask.map { .array($0) } ?? .none)
 
             return oProj(output.transposed(0, 2, 1, 3).reshaped(B, L, -1))
         }
@@ -424,11 +418,14 @@ internal enum PixtralVision {
             // Generate block attention mask (supports multiple images in batch)
             let patchesPerImage = patchHeight * patchWidth
 
-            let mask = PixtralVision.generateBlockAttentionMask(
-                patchCounts: Array(repeating: patchesPerImage, count: batch),
-                batchSize: batch,
-                dtype: patchEmbeds.dtype
-            )
+            let mask =
+                batch == 1
+                ? nil
+                : PixtralVision.generateBlockAttentionMask(
+                    patchCounts: Array(repeating: patchesPerImage, count: batch),
+                    batchSize: batch,
+                    dtype: patchEmbeds.dtype
+                )
 
             var encoderStates: [MLXArray]? = outputHiddenStates ? [patchEmbeds] : nil
             var h = patchEmbeds

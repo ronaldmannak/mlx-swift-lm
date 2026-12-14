@@ -4,28 +4,47 @@ import MLXLLM
 import MLXLMCommon
 import MLXNN
 
-/// Bidirectional Ministral3 encoder for Nemotron-3-Embed.
+/// Bidirectional Ministral3 encoder for Nemotron 3 and 3.5 Embed.
 final class NemotronEncoder: Module, EmbeddingModel {
     let model: Mistral3TextModelInner
     let vocabularySize: Int
     var poolingStrategy: Pooling.Strategy? { .mean }
 
-    init(data: Data) throws {
+    let multimodal: Bool
+    var maxPositionEmbeddings: Int? { multimodal ? 32_768 : nil }
+    var excludedCheckpointNamespaces: [String] {
+        multimodal ? ["vision_tower", "multi_modal_projector"] : []
+    }
+
+    init(data: Data, multimodal: Bool = false) throws {
         struct Config: Decodable {
             let is_causal: Bool
             let vocab_size: Int
+            let model_type: String?
         }
         struct Wrapper: Decodable {
             let textConfig: Config?
+            let architectures: [String]?
+            let isCausal: Bool?
+            let pooling: String?
             enum CodingKeys: String, CodingKey {
                 case textConfig = "text_config"
+                case architectures, pooling
+                case isCausal = "is_causal"
             }
         }
         let decoder = JSONDecoder.json5()
-        // Read the same configuration as Mistral3TextConfiguration.
-        let config =
-            try decoder.decode(Wrapper.self, from: data).textConfig
-            ?? decoder.decode(Config.self, from: data)
+        self.multimodal = multimodal
+        let wrapper = try decoder.decode(Wrapper.self, from: data)
+        if multimodal {
+            guard wrapper.architectures == ["Mistral3Model"], wrapper.isCausal == false,
+                wrapper.pooling == "avg", wrapper.textConfig?.model_type == "ministral3"
+            else {
+                throw DecodingError.dataCorrupted(
+                    .init(codingPath: [], debugDescription: "Expected Nemotron 3.5 Embed"))
+            }
+        }
+        let config = try wrapper.textConfig ?? decoder.decode(Config.self, from: data)
         let args = try decoder.decode(Mistral3TextConfiguration.self, from: data)
         guard !config.is_causal, args.supportsFullAttentionEncoder else {
             throw DecodingError.dataCorrupted(
@@ -45,19 +64,27 @@ final class NemotronEncoder: Module, EmbeddingModel {
         return EmbeddingModelOutput(hiddenStates: h, pooledOutput: nil)
     }
 
+    private static let textMapping = CheckpointNameMapping([
+        .excludePrefix("lm_head"), .replacePrefix("", with: "model"),
+    ])
+    private static let multimodalMapping = CheckpointNameMapping([
+        .excludePrefix("vision_tower"), .excludePrefix("multi_modal_projector"),
+        .replacePrefix("language_model", with: "model"),
+    ])
+
+    private func backboneName(_ name: String) -> String? {
+        if name.hasPrefix("model.") { return name }
+        return (multimodal ? Self.multimodalMapping : Self.textMapping).mapName(name)
+    }
+
     func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
-        let mapping = CheckpointNameMapping([
-            .excludePrefix("lm_head"), .replacePrefix("", with: "model"),
-        ])
-        return try checkpoint.mapNames { name in
-            name.hasPrefix("model.") ? name : mapping.mapName(name)
-        }
+        try checkpoint.mapNames(backboneName)
     }
 
     func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var out = [String: MLXArray]()
-        for (key, value) in weights where !key.hasPrefix("lm_head.") {
-            out[key.hasPrefix("model.") ? key : "model." + key] = value
+        for (key, value) in weights {
+            if let name = backboneName(key) { out[name] = value }
         }
         return out
     }

@@ -16,7 +16,12 @@ struct RetrievalEncoderTests {
     }
 
     @Test func qwen3RegistryKeepsLastTokenPooling() async throws {
+        #expect(EmbedderRegistry.shared.contains(id: "microsoft/harrier-oss-v1-0.6b"))
         let model = try await decoder("qwen3")
+        let checkpoint = try model.sanitize(weights: [
+            "embed_tokens.weight": MLXArray.zeros([24, 16])
+        ])
+        #expect(checkpoint["model.embed_tokens.weight"]?.shape == [24, 16])
         #expect(model.poolingStrategy == .last)
     }
 

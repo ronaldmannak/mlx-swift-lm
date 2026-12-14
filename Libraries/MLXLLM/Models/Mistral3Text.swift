@@ -217,8 +217,17 @@ public class Mistral3TextModelInner: Module {
         super.init()
     }
 
-    package func bidirectionalStates(_ inputs: MLXArray, mask: MLXArray) -> MLXArray {
-        callAsFunction(inputs, encoderMask: mask)
+    package func bidirectionalStates(
+        _ inputs: MLXArray, mask: MLXArray, imageFeatures: MLXArray? = nil,
+        imagePositions: [Int] = []
+    ) -> MLXArray {
+        var embeddings: MLXArray?
+        if let imageFeatures {
+            let tokens = embedTokens(inputs)
+            tokens[0, MLXArray(imagePositions)] = imageFeatures.asType(tokens.dtype)
+            embeddings = tokens
+        }
+        return callAsFunction(inputs, inputEmbeddings: embeddings, encoderMask: mask)
     }
 
     func callAsFunction(

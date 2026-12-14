@@ -35,6 +35,7 @@ public enum EmbedderTypeRegistry {
 
         "nomic_bert": create(NomicBertConfiguration.self) { NomicBertModel($0, pooler: false) },
         "mistral_contrastive": create(ClipstralConfig.self) { ClipstralTextEncoder($0) },
+        "mistral3": { try NemotronEncoder(data: $0, multimodal: true) },
         "ministral3": { try NemotronEncoder(data: $0) },
         "qwen3_5": { try WeMMEncoder(data: $0) },
         // Youtu uses the same causal decoder and Q/K normalization as Qwen3.
@@ -97,6 +98,11 @@ public class EmbedderRegistry: AbstractModelRegistry, @unchecked Sendable {
     public static let qwen3_embedding = ModelConfiguration(
         id: "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ")
 
+    public static let harrier_oss_v1_06b = ModelConfiguration(
+        id: "microsoft/harrier-oss-v1-0.6b")
+    public static let nemotron_35_embed_1b = ModelConfiguration(
+        id: "nvidia/Nemotron-3.5-Embed-1B-BF16")
+
     /// EmbeddingGemma 2 with text, vision, and audio weights in bfloat16.
     public static let embeddinggemma2 = ModelConfiguration(
         id: "mlx-community/embeddinggemma-2-bf16")
@@ -138,6 +144,8 @@ public class EmbedderRegistry: AbstractModelRegistry, @unchecked Sendable {
             bge_reranker_v2_m3,
             mixedbread_large,
             qwen3_embedding,
+            harrier_oss_v1_06b,
+            nemotron_35_embed_1b,
             embeddinggemma2,
             lfm2_embedding_350m,
             lfm2_embedding_350m_4bit,
