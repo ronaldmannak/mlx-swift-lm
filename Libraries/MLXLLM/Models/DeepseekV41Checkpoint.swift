@@ -26,7 +26,7 @@ extension DeepseekV41Model {
         }
         switch root {
         case "head": parts[0] = "lm_head"
-        case "embed": parts[0] = "model.embed_tokens"
+        case "embed", "embed_tokens": parts[0] = "model.embed_tokens"
         case "norm": parts[0] = "model.norm"
         case "layers":
             guard parts.count >= 3 else { return raw }
