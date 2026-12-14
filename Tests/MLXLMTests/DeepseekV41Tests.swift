@@ -119,6 +119,26 @@ final class DeepseekV41Tests: XCTestCase {
         }
     }
 
+    func testCommunityEmbeddingNames() throws {
+        let model = try model()
+        let table = MLXArray.ones([128, 64])
+        let plain = try model.sanitize(weights: ["embed.weight": table])
+        XCTAssertEqual(plain["model.embed_tokens.weight"]?.shape, table.shape)
+
+        let (weight, scales, biases) = quantized(table, groupSize: 64, bits: 2)
+        let checkpoint = try model.prepareCheckpoint(
+            .init(weights: [
+                "language_model.embed_tokens.weight": weight,
+                "language_model.embed_tokens.scales": scales,
+                "language_model.embed_tokens.biases": try XCTUnwrap(biases),
+            ]))
+        let path = "model.embed_tokens"
+        XCTAssertEqual(checkpoint.weights[path + ".weight"]?.shape, [128, 4])
+        XCTAssertEqual(checkpoint.weights[path + ".scales"]?.shape, [128, 1])
+        XCTAssertEqual(checkpoint.weights[path + ".biases"]?.shape, [128, 1])
+        XCTAssertEqual(checkpoint.perLayerQuantization?.quantization(layer: path)?.bits, 2)
+    }
+
     func testCheckpointMapsMixedPrecisionAndRejectsIncompleteExperts() throws {
         let model = try model()
         var source: [String: MLXArray] = [
