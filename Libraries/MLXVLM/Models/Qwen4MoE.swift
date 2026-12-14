@@ -59,7 +59,11 @@ private final class Qwen4MoEVision: Module {
     }
 }
 
-extension Qwen4MoE: Qwen4NGramModel {
+extension Qwen4MoE: Qwen4GroupedPrefillModel {
+    package func acceptsGroupedText(_ tokens: [Int]) -> Bool {
+        !tokens.contains { $0 == config.imageTokenId || $0 == config.videoTokenId }
+    }
+
     package var qwen4Backbone: Qwen4ExpModelInner { model }
 }
 

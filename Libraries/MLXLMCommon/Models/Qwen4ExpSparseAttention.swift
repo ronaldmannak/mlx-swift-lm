@@ -1,13 +1,12 @@
 // Copyright © 2026 Apple Inc.
 //
 // Port of the fused sparse prefill attention of mlx-lm (mlx_lm/kernels/sparse_attention.py,
-// ml-explore/mlx-lm 9e1accb7), the GQA layout that Qwen4 QSA uses. The Metal source is
-// unchanged, so both runtimes compute the same thing.
+// ml-explore/mlx-lm 9e1accb7), adapted for Qwen4 GQA and split prefix/tail storage.
 
 import Foundation
 import MLX
 
-/// Attention of each query over its own selected key rows, in one Metal kernel, without a
+/// Attention of each query over its own selected key rows without a
 /// gathered `[L, picks, ...]` copy of the keys.
 ///
 /// One threadgroup per (query, group of the heads that read one kv head) runs an online
@@ -45,9 +44,12 @@ package enum Qwen4ExpSparseAttention {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var kernels = [String: MLXFast.MLXFastKernel]()
 
-    private static func kernel(_ variant: Variant) -> MLXFast.MLXFastKernel {
+    private static func kernel(_ variant: Variant, split: Bool, ranges: Bool = false)
+        -> MLXFast.MLXFastKernel
+    {
         lock.withLock {
-            if let kernel = kernels[variant.name] { return kernel }
+            let name = variant.name + (split ? "_split" : "") + (ranges ? "_range" : "")
+            if let kernel = kernels[name] { return kernel }
             func unroll(_ count: Int) -> String {
                 #"_Pragma("clang loop unroll_count(\#(count))")"#
             }
@@ -55,17 +57,23 @@ package enum Qwen4ExpSparseAttention {
                 kernelSource
                 .replacingOccurrences(of: "QK_UNROLL", with: unroll(variant.qkUnroll))
                 .replacingOccurrences(of: "PV_UNROLL", with: unroll(variant.pvUnroll))
+            let header =
+                (split ? "#define QSA_SPLIT\n" : "")
+                + (ranges ? "#define QSA_RANGE\n" : "") + rowHeader + "\n"
             let kernel = MLXFast.metalKernel(
-                name: "sparse_gqa_\(variant.name)_u\(variant.qkUnroll)_\(variant.pvUnroll)",
-                inputNames: ["q", "q_pe", "kv", "k_pe", "v", "idx", "scale"],
+                name: "sparse_gqa_\(name)_u\(variant.qkUnroll)_\(variant.pvUnroll)",
+                inputNames: ranges
+                    ? ["scores", "v", "idx", "scale", "keysUsed"]
+                    : ["q", "kv", "v", "idx", "scale"] + (split ? ["pk", "pv"] : []),
                 outputNames: ["out"], source: source,
-                header: sharedHeader + "\n" + variant.header + "\n")
-            kernels[variant.name] = kernel
+                header: header + sharedHeader + "\n" + variant.header + "\n",
+                ensureRowContiguous: !split && !ranges)
+            kernels[name] = kernel
             return kernel
         }
     }
 
-    /// Whether ``attention(queries:keys:values:indices:scale:)`` runs for these sizes.
+    /// Whether ``attention(queries:keys:values:indices:scale:logicalKeyCount:)`` runs for these sizes.
     static func supports(heads: Int, kvHeads: Int, dimensions: Int, dtype: DType) -> Bool {
         defaultVariant != nil && Device.defaultDevice().deviceType == .gpu
             && (dtype == .bfloat16 || dtype == .float16)
@@ -85,20 +93,63 @@ package enum Qwen4ExpSparseAttention {
         return heads > 0 && heads % (kvHeads * group) == 0 ? group : nil
     }
 
+    // MLX-Serve 20c93352, src/plugins/qwen4_exp/qsa/gather.zig. Only the
+    // one-segment NAX prefill is eligible. At 2,048 selected tokens plus the
+    // query's partial block the padded position list fits in 4.5 KiB of threadgroup memory.
+    static func usesRangePrefill(
+        queries: MLXArray, keys: MLXArray, picks: Int, split: Bool, logicalKeyCount: Int? = nil
+    ) -> Bool {
+        Qwen4ServingOptions.current.rangePrefill && !split
+            && defaultVariant?.name == tensorOps.name && Device.defaultDevice().deviceType == .gpu
+            && queries.dtype == .bfloat16 && queries.dim(0) == 16 && queries.dim(2) == 256
+            && keys.dim(0) == 2 && (logicalKeyCount ?? keys.dim(1)) >= 32768
+            && queries.dim(1) >= 512
+            && (1 ... 2052).contains(picks)
+    }
+
+    // Partition only independent dot products. Four local softmax states would
+    // change the maxima, rescaling points and P.V rounding after compaction.
+    private static let rangeScores = MLXFast.metalKernel(
+        name: "qwen4_range_scores", inputNames: ["q", "kv", "idx", "keysUsed"],
+        outputNames: ["scores"], source: rangeScoreSource,
+        header: rowHeader + "\n" + sharedHeader + "\n" + tensorOpsHeader + "\n",
+        ensureRowContiguous: false)
+
     /// The attention `[heads, L, d]` of `queries` `[heads, L, d]` over the rows `indices`
     /// `[L, picks]` (int32; entries outside `[0, N)` are skipped) of `keys` and `values`
     /// `[kvHeads, N, d]`. Query head `h` reads kv head `h / (heads / kvHeads)`.
     static func attention(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, indices: MLXArray, scale: Float
+        queries: MLXArray, keys: MLXArray, values: MLXArray, indices: MLXArray, scale: Float,
+        logicalKeyCount: Int? = nil
+    ) -> MLXArray {
+        attention(
+            queries: queries, prefix: nil, keys: keys, values: values, indices: indices,
+            scale: scale, logicalKeyCount: logicalKeyCount)
+    }
+
+    /// Each logical pick addresses the immutable prefix or the private suffix. One softmax
+    /// covers all picks, in the same order as a contiguous cache.
+    static func attention(
+        queries: MLXArray, prefixKeys: MLXArray, prefixValues: MLXArray, keys: MLXArray,
+        values: MLXArray, indices: MLXArray, scale: Float
+    ) -> MLXArray {
+        attention(
+            queries: queries, prefix: (prefixKeys, prefixValues), keys: keys, values: values,
+            indices: indices, scale: scale)
+    }
+
+    private static func attention(
+        queries: MLXArray, prefix: (MLXArray, MLXArray)?, keys: MLXArray, values: MLXArray,
+        indices: MLXArray, scale: Float, logicalKeyCount: Int? = nil
     ) -> MLXArray {
         let (heads, length, dimensions) = (queries.dim(0), queries.dim(1), queries.dim(2))
         let kvHeads = keys.dim(0)
         let variant = defaultVariant!
         let group = group(heads: heads, kvHeads: kvHeads)!
         let wn = simdgroups(dimensions)!
-        // The kernel does not read the rope inputs. A one-element input becomes a scalar in
-        // the kernel: use 64.
-        let unused = MLXArray.zeros([64], dtype: queries.dtype)
+        let ranges = usesRangePrefill(
+            queries: queries, keys: keys, picks: indices.dim(-1), split: prefix != nil,
+            logicalKeyCount: logicalKeyCount)
         var indices = indices.asType(.int32)
         let block = 32 * wn
         if indices.dim(-1) % block != 0 {
@@ -106,31 +157,167 @@ package enum Qwen4ExpSparseAttention {
             indices = concatenated(
                 [indices, MLXArray.full([length, pad], values: MLXArray(Int32(-1)))], axis: -1)
         }
-        return kernel(variant)(
-            [
-                queries, unused, keys.reshaped(-1, dimensions), unused,
-                values.reshaped(-1, dimensions), indices, MLXArray([scale]),
-            ],
-            template: [
-                ("T", queries.dtype), ("R", dimensions), ("RP", 0), ("TOPK", indices.dim(-1)),
-                ("WN", wn), ("G", group), ("KVH", kvHeads), ("SEPV", true),
-            ],
+        let template: [(String, any KernelTemplateArg)] = [
+            ("T", queries.dtype), ("R", dimensions), ("TOPK", indices.dim(-1)),
+            ("WN", wn), ("G", group), ("KVH", kvHeads),
+        ]
+        if ranges {
+            let used = MLXArray([Int32(logicalKeyCount ?? keys.dim(1))])
+            let rangeKernel = kernel(variant, split: false, ranges: true)
+            func run(_ q: MLXArray, _ picks: MLXArray) -> MLXArray {
+                let count = q.dim(1)
+                let picks = contiguous(picks)
+                let scores = rangeScores(
+                    [contiguous(q), keys, picks, used],
+                    template: template, grid: (block * count * kvHeads * 4, 1, 1),
+                    threadGroup: (block, 1, 1),
+                    outputShapes: [[heads, count, picks.dim(-1)]], outputDTypes: [.float32])[0]
+                return rangeKernel(
+                    [scores, values, picks, MLXArray([scale]), used],
+                    template: template, grid: (block, count * kvHeads, 1),
+                    threadGroup: (block, 1, 1),
+                    outputShapes: [[heads, count, dimensions]], outputDTypes: [queries.dtype])[0]
+            }
+            // At most 72 MiB of FP32 scores per dispatch, even with padded picks.
+            let limit = 512
+            if length <= limit { return run(queries, indices) }
+            let parts = stride(from: 0, to: length, by: limit).map { start in
+                let rows = start ..< min(start + limit, length)
+                return run(queries[0..., rows, 0...], indices[rows])
+            }
+            return concatenated(parts, axis: 1)
+        }
+        // Only queries and picks need to be contiguous. Cache views can have slack after
+        // each head, so letting MLX pack all the inputs would duplicate the prefix.
+        let inputs: [MLXArray]
+        if let (pk, pv) = prefix {
+            inputs = [
+                contiguous(queries), keys, values, contiguous(indices), MLXArray([scale]), pk, pv,
+            ]
+        } else {
+            inputs = [queries, keys, values, indices, MLXArray([scale])]
+        }
+        return kernel(variant, split: prefix != nil)(
+            inputs, template: template,
             grid: (32 * wn, length * (heads / group), 1),
             threadGroup: (32 * wn, 1, 1),
             outputShapes: [[heads, length, dimensions]],
             outputDTypes: [queries.dtype])[0]
     }
+
+    private static let gatherKernel = MLXFast.metalKernel(
+        name: "qwen4_gather_split_kv", inputNames: ["pk", "pv", "k", "v", "idx"],
+        outputNames: ["outK", "outV"],
+        source: #"""
+            const int c = thread_position_in_grid.x;
+            const int pick = thread_position_in_grid.y;
+            const int head = thread_position_in_grid.z;
+            const int n = pk_shape[1];
+            const int r = idx[pick * idx_strides[1]];
+            const int row = uint(r) < uint(n + k_shape[1]) ? r : 0;
+            const long dst = (long(head) * idx_shape[1] + pick) * k_shape[2] + c;
+            outK[dst] = smla_row(pk, pk_strides, k, k_strides, n, head, row, c).base[0];
+            outV[dst] = smla_row(pv, pv_strides, v, v_strides, n, head, row, c).base[0];
+            """#,
+        header: rowHeader, ensureRowContiguous: false)
+
+    /// One decode query. Gather the selected K/V pairs together, leaving masking and
+    /// batched attention to the existing SDPA call.
+    static func gather(
+        prefixKeys: MLXArray, prefixValues: MLXArray, keys: MLXArray, values: MLXArray,
+        indices: MLXArray
+    ) -> (MLXArray, MLXArray) {
+        let (heads, picks, dimensions) = (keys.dim(0), indices.dim(1), keys.dim(2))
+        let shape = [heads, picks, dimensions]
+        let result = gatherKernel(
+            [prefixKeys, prefixValues, keys, values, indices.asType(.int32)],
+            grid: (dimensions, picks, heads), threadGroup: (min(256, dimensions), 1, 1),
+            outputShapes: [shape, shape], outputDTypes: [keys.dtype, values.dtype])
+        return (result[0], result[1])
+    }
+
+    private static let gatherBatchKernel = MLXFast.metalKernel(
+        name: "qwen4_gather_shared_batch_kv", inputNames: ["pk", "pv", "k", "v", "idx", "pad"],
+        outputNames: ["outK", "outV"],
+        source: #"""
+            const int c = thread_position_in_grid.x * VALUES;
+            const int pick = thread_position_in_grid.y;
+            const int bh = thread_position_in_grid.z;
+            const int b = bh / KVH;
+            const int h = bh % KVH;
+            const int n = pk_shape[2];
+            const int r = idx[b * idx_strides[0] + pick * idx_strides[2]];
+            const int left = pad[b * pad_strides[0]];
+            const int row = uint(r) >= uint(n + k_shape[2] - left) ? 0 : (r < n ? r : r + left);
+            const long dst = (long(bh) * idx_shape[2] + pick) * k_shape[3] + c;
+            const auto kr = smla_row(pk, pk_strides + 1, k + b * k_strides[0], k_strides + 1,
+                                     n, h, row, c);
+            const auto vr = smla_row(pv, pv_strides + 1, v + b * v_strides[0], v_strides + 1,
+                                     n, h, row, c);
+            #pragma unroll
+            for (int i = 0; i < VALUES; ++i) {
+                outK[dst + i] = kr.read(i);
+                outV[dst + i] = vr.read(i);
+            }
+            """#,
+        header: rowHeader, ensureRowContiguous: false)
+
+    /// One shared prefix [1, H, L, D] and left-padded tails [B, H, T, D].
+    /// Logical picks [B, 1, K] address the unpadded histories. Write directly to the
+    /// [B, H, K, D] layout expected by batched SDPA.
+    static func gatherBatch(
+        prefixKeys: MLXArray, prefixValues: MLXArray, keys: MLXArray, values: MLXArray,
+        indices: MLXArray, leftPadding: MLXArray
+    ) -> (MLXArray, MLXArray) {
+        let (batch, heads, dimensions) = (keys.dim(0), keys.dim(1), keys.dim(3))
+        let picks = indices.dim(2)
+        let shape = [batch, heads, picks, dimensions]
+        // A single SIMD group covers one 256-wide row, including strided cache views.
+        let elements = dimensions == 256 ? 8 : 1
+        let threads = dimensions / elements
+        let result = gatherBatchKernel(
+            [
+                prefixKeys, prefixValues, keys, values, indices.asType(.int32),
+                leftPadding.asType(.int32),
+            ],
+            template: [("KVH", heads), ("VALUES", elements)],
+            grid: (threads, picks, batch * heads),
+            threadGroup: (min(256, threads), elements == 8 ? 4 : 1, 1),
+            outputShapes: [shape, shape], outputDTypes: [keys.dtype, values.dtype])
+        return (result[0], result[1])
+    }
 }
 
 // MARK: - Metal source
 
+private let rowHeader = #"""
+    #include <metal_stdlib>
+    using namespace metal;
+
+    template <typename T>
+    struct SmlaRow {
+      const device T* base;
+      long stride;
+      METAL_FUNC T read(long index) const { return base[index * stride]; }
+    };
+
+    template <typename T>
+    METAL_FUNC SmlaRow<T> smla_row(
+        const device T* prefix, const constant int64_t* ps,
+        const device T* tail, const constant int64_t* ts,
+        int prefix_length, long head, long row, long col) {
+      if (row < prefix_length) {
+        return {prefix + head * ps[0] + row * ps[1] + col * ps[2], ps[2]};
+      }
+      return {tail + head * ts[0] + (row - prefix_length) * ts[1] + col * ts[2], ts[2]};
+    }
+    """#
+
 // Shared by both variants. A variant defines SmlaFrag: the fragment size and lane layout,
 // which rows and columns of the cache a lane loads for Q.K^T, and the matrix products.
 private let sharedHeader = #"""
-    #include <metal_stdlib>
     #include <metal_simdgroup>
     #include <metal_simdgroup_matrix>
-    using namespace metal;
 
     #define SMLA_UNROLL _Pragma("clang loop unroll(full)")
     #define SMLA_CONST static constant constexpr const
@@ -180,7 +367,7 @@ private let sharedHeader = #"""
     METAL_FUNC void smla_score_step(
         thread SmlaTile<F, 32>& s,
         const thread metal::array<const device T*, 2>& q,
-        const thread metal::array<const device T*, F::kKeys>& k,
+        const thread metal::array<SmlaRow<T>, F::kKeys>& k,
         int c) {
       vec<T, F::kQVals> qv[2];
       vec<T, F::kKVals> kv[F::kKeys];
@@ -188,7 +375,7 @@ private let sharedHeader = #"""
         SMLA_UNROLL for (short j = 0; j < F::kQVals; j++) qv[i][j] = q[i][c + j];
       }
       SMLA_UNROLL for (short n = 0; n < F::kKeys; n++) {
-        SMLA_UNROLL for (short j = 0; j < F::kKVals; j++) kv[n][j] = k[n][c + j];
+        SMLA_UNROLL for (short j = 0; j < F::kKVals; j++) kv[n][j] = k[n].read(c + j);
       }
       F::score(s, qv, kv);
     }
@@ -379,12 +566,82 @@ private let simdgroupMatrixHeader = #"""
     };
     """#
 
-// Inputs: q [H, L, R], q_pe [H, L, RP], kv [KVH * N, R], k_pe [KVH * N, RP], v [KVH * N, R],
-// idx [L, TOPK] (entries outside [0, N) are skipped), scale [1]. Output: out [H, L, R].
-// Each group of G heads (the tile rows; rows G .. 15 are not used) reads one kv head of N
-// rows. The values are the rows of v if SEPV, else the rows of kv (MLA). RP is 0 without a
-// rope part. The latent part of Q.K^T is unrolled by QK_UNROLL (full unrolling hoists all its
-// loads and spills), the P.V key loop by PV_UNROLL.
+// Traverse all queries of one KV head and address range together. Compact
+// original positions so duplicate or unsorted picks scatter to distinct slots.
+private let rangeScoreSource = #"""
+      using F = SmlaFrag;
+      using ScoreTile = SmlaTile<F, 32>;
+      constexpr int BLK = 32 * WN;
+      const ushort lane = thread_index_in_simdgroup;
+      const short g = simdgroup_index_in_threadgroup;
+      const int tile = threadgroup_position_in_grid.x;
+      const int L = q_shape[1];
+      const int qi = tile % L;
+      const uint slice = (tile / L) % 4;
+      const long kvh = (tile / L) / 4;
+      const short2 sc = smla_coord<F>(lane);
+      const short fn = sc.x, fm = sc.y;
+      threadgroup ushort positions[TOPK];
+      threadgroup int counts[WN];
+      const device int* source = idx + long(qi) * TOPK;
+      const uint used = min(uint(kv_shape[1]), uint(keysUsed[0]));
+      const uint blocks = (used + 3) / 4;
+      const uint lo = (slice * blocks / 4) * 4;
+      const uint hi = min(used, ((slice + 1) * blocks / 4) * 4);
+      const int start = g * (TOPK / WN) + lane;
+      const int end = (g + 1) * (TOPK / WN);
+      int count = 0;
+      for (int i = start; i < end; i += 32) {
+        const uint id = uint(source[i]);
+        count += int(id >= lo && id < hi);
+      }
+      count = simd_sum(count);
+      if (lane == 0) counts[g] = count;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      int slots = 0;
+      int base = 0;
+      SMLA_UNROLL for (short w = 0; w < WN; ++w) {
+        if (w < g) base += counts[w];
+        slots += counts[w];
+      }
+      for (int i = start; i < end; i += 32) {
+        const uint id = uint(source[i]);
+        const int keep = int(id >= lo && id < hi);
+        const int dst = base + simd_prefix_exclusive_sum(keep);
+        if (keep) positions[dst] = ushort(i);
+        base += simd_sum(keep);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      const long head = kvh * G + fm;
+      const long row = head * L + qi;
+      metal::array<const device T*, 2> qrow;
+      qrow[0] = q + row * R + F::q_offset(fn);
+      qrow[1] = qrow[0];
+      for (int k0 = 32 * g; k0 < slots; k0 += BLK) {
+        metal::array<SmlaRow<T>, F::kKeys> kr;
+        SMLA_UNROLL for (short n = 0; n < F::kKeys; n++) {
+          const int j = k0 + F::key(n, fn, fm);
+          const long r = j < slots ? source[positions[j]] : 0;
+          const long base = kvh * kv_strides[0] + r * kv_strides[1];
+          kr[n] = SmlaRow<T>{kv + base + F::k_offset(fn, fm) * kv_strides[2], kv_strides[2]};
+        }
+        ScoreTile s;
+        s.f[0][0] = 0;
+        s.f[0][1] = 0;
+        #pragma clang loop unroll_count(4)
+        for (int c = 0; c < R; c += F::kStep) {
+          smla_score_step<F, T>(s, qrow, kr, c);
+        }
+        SMLA_UNROLL for (short c = 0; c < ScoreTile::kCols; ++c) {
+          const int j = k0 + ScoreTile::col(c, fn);
+          if (j < slots) scores[row * TOPK + positions[j]] = s.at(0, c);
+        }
+      }
+    """#
+
+// q [H, L, R], kv and v [KVH, suffix, R], optional pk and pv [KVH, prefix, R].
+// idx [L, TOPK] addresses the combined rows. Out-of-range picks are masked.
 private let kernelSource = #"""
       using F = SmlaFrag;
       using ScoreTile = SmlaTile<F, 32>;
@@ -397,25 +654,34 @@ private let kernelSource = #"""
 
       const ushort lane = thread_index_in_simdgroup;
       const short g = simdgroup_index_in_threadgroup;
-      const int L = q_shape[1];
-      const uint N = uint(kv_shape[0]) / KVH;
+      const int L = idx_shape[0];
+    #ifdef QSA_SPLIT
+      const uint N = pk_shape[1] + kv_shape[1];
+    #elif defined(QSA_RANGE)
+      const uint N = min(uint(v_shape[1]), uint(keysUsed[0]));
+    #else
+      const uint N = kv_shape[1];
+    #endif
+    #ifdef QSA_RANGE
+      constexpr int nhg = KVH;
+    #else
       const int nhg = q_shape[0] / G;
+    #endif
       const int tgid = threadgroup_position_in_grid.y;
       const int qi = tgid / nhg;
       const int h0 = (tgid % nhg) * G;
+      const long kvh = (tgid % nhg) * KVH / nhg;
       const short2 sc = smla_coord<F>(lane);
       const short fn = sc.x, fm = sc.y;
-      // The first row of the group's kv head.
-      const long kvh = long((tgid % nhg) * KVH / nhg) * N;
-      const device T* vh = (SEPV ? v : kv) + kvh * R;
 
-      metal::array<const device T*, 2> qrow, prow;
+    #ifndef QSA_RANGE
+      metal::array<const device T*, 2> qrow;
       SMLA_UNROLL for (short i = 0; i < 2; i++) {
         const short hr = fm + 8 * i;
         const long row = (long)(h0 + (hr < G ? hr : 0)) * L + qi;
         qrow[i] = q + row * R + F::q_offset(fn);
-        prow[i] = q_pe + row * RP + F::q_offset(fn);
       }
+    #endif
       // Online softmax state for the lane's 2 heads, carried over all blocks: the unnormalized
       // output o (each block adds its picks' P.V, after rescaling o to the new row max), the
       // row max m (of the scores in log2 units) and the row sum l. Set once, here.
@@ -429,16 +695,32 @@ private let kernelSource = #"""
       threadgroup float2 mbuf[WN * 32];
       threadgroup float2 lbuf[WN * 32];
       const device int* ip = idx + (long)qi * TOPK;
+      constexpr int limit = TOPK;
       const float sl2 = scale[0] * M_LOG2E_F;
 
-      for (int kb = 0; kb < TOPK; kb += BLK) {
+      for (int kb = 0; kb < limit; kb += BLK) {
         const int k0 = kb + 32 * g;
-        metal::array<const device T*, F::kKeys> kr, kpr;
+    #ifdef QSA_RANGE
+        // Qwen4 uses eight heads per KV head. Only the first eight rows of
+        // the 16-row tile are live. No score was written for a masked pick.
+        ScoreTile s;
+        const device float* src = scores + (long(h0 + fm) * L + qi) * TOPK;
+        SMLA_UNROLL for (short c = 0; c < ScoreTile::kCols; ++c) {
+          const int j = k0 + ScoreTile::col(c, fn);
+          const float score = uint(ip[j]) < N ? src[j] : 0.f;
+          s.at(0, c) = score;
+          s.at(1, c) = 0.f;
+        }
+    #else
+        metal::array<SmlaRow<T>, F::kKeys> kr;
         SMLA_UNROLL for (short n = 0; n < F::kKeys; n++) {
           const int r = ip[k0 + F::key(n, fn, fm)];
-          const long row = kvh + (uint(r) < N ? r : 0);
-          kr[n] = kv + row * R + F::k_offset(fn, fm);
-          kpr[n] = k_pe + row * RP + F::k_offset(fn, fm);
+          const long row = uint(r) < N ? r : 0;
+    #ifdef QSA_SPLIT
+          kr[n] = smla_row(pk, pk_strides, kv, kv_strides, pk_shape[1], kvh, row, F::k_offset(fn, fm));
+    #else
+          kr[n] = SmlaRow<T>{kv + (kvh * N + row) * R + F::k_offset(fn, fm), 1};
+    #endif
         }
         // s holds only this block's scores, so it starts at zero in every block (the steps
         // below add into it, one step of dims at a time).
@@ -449,10 +731,8 @@ private let kernelSource = #"""
         QK_UNROLL for (int c = 0; c < R; c += F::kStep) {
           smla_score_step<F, T>(s, qrow, kr, c);
         }
-        SMLA_UNROLL for (int c = 0; c < RP; c += F::kStep) {
-          smla_score_step<F, T>(s, prow, kpr, c);
-        }
 
+    #endif
         bool valid[ScoreTile::kCols];
         SMLA_UNROLL for (short c = 0; c < ScoreTile::kCols; c++) {
           valid[c] = uint(ip[k0 + ScoreTile::col(c, fn)]) < N;
@@ -503,16 +783,24 @@ private let kernelSource = #"""
             const threadgroup float* pr = pbuf + (t * TM + i) * FE + lane * FV;
             SMLA_UNROLL for (short e = 0; e < FV; e++) p[i][e] = pr[e];
           }
-          const device T* vr[F::kRows];
+          SmlaRow<T> vr[F::kRows];
           SMLA_UNROLL for (short i = 0; i < F::kRows; i++) {
             const int r = ip[kb + t * F::kSize + fm + 8 * i];
-            vr[i] = vh + (uint(r) < N ? long(r) : 0) * R + g * LATW;
+            const long row = uint(r) < N ? r : 0;
+    #ifdef QSA_SPLIT
+            vr[i] = smla_row(pv, pv_strides, v, v_strides, pk_shape[1], kvh, row, g * LATW);
+    #elif defined(QSA_RANGE)
+            const long vbase = kvh * v_strides[0] + row * v_strides[1];
+            vr[i] = SmlaRow<T>{v + vbase + g * LATW * v_strides[2], v_strides[2]};
+    #else
+            vr[i] = SmlaRow<T>{v + (kvh * N + row) * R + g * LATW, 1};
+    #endif
           }
           SMLA_UNROLL for (short c0 = 0; c0 < OutTile::kCols; c0 += 8) {
             typename F::template frag<T> v[8 / F::kCols];
             SMLA_UNROLL for (short c = 0; c < 8; c++) {
               SMLA_UNROLL for (short i = 0; i < F::kRows; i++) {
-                v[c / F::kCols][i * F::kCols + c % F::kCols] = vr[i][F::out_col(c0 + c, fn)];
+                v[c / F::kCols][i * F::kCols + c % F::kCols] = vr[i].read(F::out_col(c0 + c, fn));
               }
             }
             F::accumulate(o.f, c0 / F::kCols, p, v);

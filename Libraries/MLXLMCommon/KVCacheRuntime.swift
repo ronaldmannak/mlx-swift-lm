@@ -286,7 +286,8 @@ extension KVCacheLeaf {
                 state: requested == .fullPrecision ? .active : .skipped,
                 resolvedStrategy: .fullPrecision,
                 reason: requested == .fullPrecision ? nil : .slidingWindow)
-        case .unsupported where cache is BatchKVCache:
+        case .unsupported
+        where cache is BatchKVCache || cache is Qwen4SplitKV || cache is Qwen4SplitBatch:
             return status(
                 state: requested == .fullPrecision ? .active : .skipped,
                 resolvedStrategy: .fullPrecision,

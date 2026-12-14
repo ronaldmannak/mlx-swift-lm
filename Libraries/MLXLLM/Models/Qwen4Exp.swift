@@ -79,7 +79,8 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 }
 
-extension Qwen4ExpModel: Qwen4NGramModel {
+extension Qwen4ExpModel: Qwen4GroupedPrefillModel {
+    package func acceptsGroupedText(_ tokens: [Int]) -> Bool { true }
     package var qwen4Backbone: Qwen4ExpModelInner { model }
 }
 
@@ -122,4 +123,12 @@ extension Qwen4ExpModel: ModelComponentsProviding {
 extension Qwen4ExpModel {
     public var toolCallFormat: ToolCallFormat? { .xmlFunction }
     public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
+}
+
+extension Qwen4ExpModel {
+    func mtpProjection(_ hidden: MLXArray, lastOnly: Bool = false) -> MLXArray {
+        let projection: Module = lmHead ?? model.embedTokens
+        return logits(
+            lastOnly ? quantizedVocabularyProjectionInput(hidden, projection: projection) : hidden)
+    }
 }

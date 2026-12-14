@@ -12,7 +12,7 @@ final class TokenLoopHandlerTests: XCTestCase {
         var reportsLogProbabilities = true
         var tokenCount = 0
         var maxTokens: Int? { tokens.count }
-        var promptPrefillTime: Double { 0 }
+        var promptPrefillTime: Double = 0
 
         var lastLogProbabilities: DeferredTokenLogProbabilities? {
             guard reportsLogProbabilities, tokenCount > 0 else { return nil }
@@ -80,6 +80,11 @@ final class TokenLoopHandlerTests: XCTestCase {
         func infoEvent(_ info: GenerateCompletionInfo) -> String {
             "count:\(info.generationTokenCount)"
         }
+    }
+
+    func testFirstTokenWaitFollowsSeparatePrefill() {
+        let iterator: any TokenIteratorProtocol = Iterator(tokens: [65], promptPrefillTime: 2)
+        XCTAssertEqual(iterator.promptTime(firstTokenWait: 0.25), 2.25)
     }
 
     func testRawCompositionKeepsTokenAndProbabilityEventsAligned() async {
