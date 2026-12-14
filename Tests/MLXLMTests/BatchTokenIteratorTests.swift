@@ -2314,6 +2314,9 @@ private final class InPlaceChunkModel: Module, ResumablePrefillModel {
     func prefillChunk(_ prompt: LMInput.Text, range: Range<Int>, cache: [KVCache]) {
         if let keys = cache[0].innerState().first {
             eval(keys)
+            // Metal may still retain the marker's inputs after eval returns.
+            // Wait for completion so only a retained view can prevent reuse.
+            Stream.defaultStream.synchronize()
             keyBuffers.append(
                 keys.asData(access: .noCopy).data.withUnsafeBytes {
                     Int(bitPattern: $0.baseAddress)

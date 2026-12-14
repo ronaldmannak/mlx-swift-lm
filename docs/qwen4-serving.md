@@ -117,7 +117,7 @@ Every scratch proposal matched the ordinary draft. At 1M, scratch reduced peak t
 
 ## Validation
 
-The release benchmark built with Xcode. The selected fork tests passed (436 Swift Testing and 38 XCTest), as did 75 companion PicoCore tests against the local fork. An existing in-place cache buffer test failed once during concurrent workloads and passed on two subsequent full selected runs. No changes were made to that test.
+The release benchmark built with Xcode. The selected fork tests passed (436 Swift Testing and 38 XCTest), as did 75 companion PicoCore tests against the local fork. The in-place cache buffer test intermittently saw an extra allocation under load. The test model now waits for Metal completion before recording buffer addresses. The pointer equality check and production prefill pipeline are unchanged.
 
 AI assistance was used to implement and test these paths, inspect the upstream source, and prepare this report.
 
