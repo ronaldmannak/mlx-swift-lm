@@ -96,6 +96,7 @@ public enum VLMTypeRegistry {
         "qwen3_5_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
         "qwen3_8": create(Qwen35Configuration.self, Qwen35.init),
         "qwen3_8_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
+        "deepseek_v41": create(DeepseekV41VLMConfiguration.self, DeepseekV41VLM.init),
         "qwen4_moe": create(Qwen4MoEConfiguration.self, Qwen4MoE.init),
         "prism_hadamard_qwen35": createPrismHadamardQwen35Model,
         "idefics3": create(Idefics3Configuration.self, Idefics3.init),
@@ -137,6 +138,8 @@ public enum VLMProcessorTypeRegistry {
             Qwen3VLProcessorConfiguration.self, Qwen3VLProcessor.init),
         "Qwen3_8_VLProcessor": create(
             Qwen3VLProcessorConfiguration.self, Qwen3VLProcessor.init),
+        "DeepseekV41Processor": create(
+            DeepseekV41VisionConfiguration.self, DeepseekV41ImageProcessor.init),
         "Idefics3Processor": create(
             Idefics3ProcessorConfiguration.self, Idefics3Processor.init),
         "Gemma3Processor": create(
