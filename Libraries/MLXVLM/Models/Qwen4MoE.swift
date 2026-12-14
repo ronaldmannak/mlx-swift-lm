@@ -67,7 +67,7 @@ extension Qwen4MoE: Qwen4GroupedPrefillModel {
     package var qwen4Backbone: Qwen4ExpModelInner { model }
 }
 
-public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider {
+public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider, Qwen4ChunkedPrefill {
     @ModuleInfo(key: "vision_tower") private var visionModel: Qwen3VLVision.VisionModel?
     @ModuleInfo(key: "model") var model: Qwen4ExpModelInner
     @ModuleInfo(key: "lm_head") private var lmHead: Linear?
@@ -164,6 +164,13 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider {
     public func prepare(
         _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
     ) throws -> PrepareResult {
+        try prepare(input, cache: cache, state: state, prefill: prefill, didPrefill: { _ in })
+    }
+
+    package func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters,
+        didPrefill: (Int) -> Void
+    ) throws -> PrepareResult {
         guard input.audio == nil else {
             throw VLMError.processing("Qwen4 MoE does not support audio input")
         }
@@ -179,7 +186,8 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider {
             if text.tokens.ndim == 2, text.tokens.dim(0) == 1 {
                 text = LMInput.Text(tokens: text.tokens[0], mask: text.mask?[0])
             }
-            return try prepareText(text, cache: cache, state: state, prefill: prefill)
+            return try prepareText(
+                text, cache: cache, state: state, prefill: prefill, didPrefill: didPrefill)
         }
 
         let tokens =
@@ -240,7 +248,7 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider {
     /// A text prompt, in chunks as an `LLMModel` prefills it.
     private func prepareText(
         _ text: LMInput.Text, cache: [KVCache], state: LMOutput.State?,
-        prefill: PrefillParameters
+        prefill: PrefillParameters, didPrefill: (Int) -> Void
     ) throws -> PrepareResult {
         let stepSize = prefill.resolvedStepSize()
         let total = text.tokens.size
@@ -256,6 +264,7 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider {
                     text[.newAxis, range], cache: cache.isEmpty ? nil : cache, state: state)
                 state = output.state
                 asyncEval(cache)
+                didPrefill(range.upperBound)
             }
             if processed > 0 {
                 eval(cache)

@@ -512,6 +512,7 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
     private var keys: MLXArray?
     var keyLayout: MLXArray? { prefixKeys ?? keys }
     var sharedPrefixLength: Int { prefixKeys?.dim(1) ?? 0 }
+    var privateStorageBytes: Int { (keys?.nbytes ?? 0) + (pooled?.nbytes ?? 0) }
     private var sharedBlocks: Int { prefixPooled?.dim(1) ?? 0 }
     // `[B, T, 3]` int32 (t, h, w) positions, from the first image on.
     private var positions: MLXArray?

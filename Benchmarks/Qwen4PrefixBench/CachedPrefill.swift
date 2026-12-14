@@ -17,43 +17,72 @@ private final class RecordingSampler: LogitSampler {
     }
 }
 
-private struct Completion {
+struct Completion {
     let ids: [Int]
     let logits: [Data]
     let dtype: DType
     let prefill: Double
     let first: Double
     let elapsed: Double
+    let active: Int
     let peak: Int
     let progress: [Int]
+    let cached: Int
+    let snapshot: Qwen4SharedPrefix?
+
+    var logitsSHA256: String {
+        var hash = SHA256()
+        for row in logits { hash.update(data: row) }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
 }
 
-private func complete(
-    _ model: Qwen4ExpModel, _ prefix: Qwen4SharedPrefix, _ prompt: [Int], _ steps: Int
+func complete(
+    _ model: Qwen4ExpModel, _ prefix: Qwen4SharedPrefix, _ prompt: [Int], _ steps: Int,
+    captureContinuation: Bool = false
 ) throws -> Completion {
     let sampler = RecordingSampler()
-    let hit = Mutex<Int?>(nil)
+    let hits = Mutex<[Int]>([])
     var batch = BatchTokenIterator(
         model: model, sampler: sampler, maxTokens: steps,
-        prefill: .init(stepSize: 512, prefix: { count in hit.withLock { $0 = count } }),
+        prefill: .init(stepSize: 512, prefix: { count in hits.withLock { $0.append(count) } }),
         cacheEvaluationPolicy: .attentionDependencies)
     var ids = [Int]()
     var progress = [Int]()
     var first = 0.0
     var prefill = 0.0
+    var snapshot: Qwen4SharedPrefix?
+    let active = Memory.activeMemory
     Memory.peakMemory = 0
     let start = now()
     let id = batch.insert(prompt: prompt, cache: prefix.makeCache())
-    while let events = try batch.next() {
+    let captureIDs: Set<Int> = captureContinuation ? [id] : []
+    while let step = try batch.next(capturingPromptCachesFor: captureIDs, finalCachesFor: []) {
+        for row in step.promptCaches {
+            let expected = prefix.tokenCount + prompt.count
+            guard captureContinuation, row.id == id, snapshot == nil,
+                row.processedPositionCount == expected,
+                let saved = row.qwen4Continuation, saved.tokenCount == expected - 512
+            else { throw BenchError.badCheckpoint }
+            // Charge lazy snapshot work to the turn that creates it.
+            eval(saved.makeCache().flatMap { $0.innerState() })
+            snapshot = saved
+        }
         let t = now() - start
-        for event in events {
+        for event in step.events {
+            guard event.id == id else { throw BenchError.incompleteBatch }
             switch event {
             case .prefill(_, let count, let total):
                 guard total == prompt.count, count > (progress.last ?? 0), count <= total else {
                     throw BenchError.incompleteBatch
                 }
                 progress.append(count)
-                if count == total { prefill = t }
+                if count == total {
+                    guard !captureContinuation || snapshot != nil else {
+                        throw BenchError.badCheckpoint
+                    }
+                    prefill = t
+                }
             case .token(_, let token):
                 if ids.isEmpty { first = t }
                 ids.append(token)
@@ -66,28 +95,42 @@ private func complete(
     batch.synchronizeGeneration()
     let elapsed = now() - start
     let peak = Memory.peakMemory
-    guard hit.withLock({ $0 }) == prefix.tokenCount, prefill > 0, first >= prefill,
+    let reported = hits.withLock { $0 }
+    guard reported == [prefix.tokenCount], prefill > 0, first >= prefill,
         ids.count == steps, sampler.draws.count >= steps, let dtype = sampler.draws.first?.dtype,
         sampler.draws.allSatisfy({ $0.shape == [1, model.vocabularySize] && $0.dtype == dtype })
     else { throw BenchError.incompleteBatch }
     let logits = sampler.draws.map { $0.asData().data }
     return Completion(
         ids: ids, logits: logits, dtype: dtype, prefill: prefill, first: first,
-        elapsed: elapsed, peak: peak, progress: progress)
+        elapsed: elapsed, active: active, peak: peak, progress: progress, cached: reported[0],
+        snapshot: snapshot)
 }
 
 // A separate untimed pass projects every suffix position. Normal prefill elides most of these.
-private func checkAllPositions(
+func checkAllPositions(
     _ model: Qwen4ExpModel, _ prefix: Qwen4SharedPrefix, _ suffix: [Int],
-    baseline: Qwen4ServingOptions, candidate: Qwen4ServingOptions
+    baseline: Qwen4ServingOptions, candidate: Qwen4ServingOptions,
+    resumingFrom checkpoint: Qwen4SharedPrefix? = nil
 ) throws -> Int {
     let left = prefix.makeCache()
-    let right = prefix.makeCache()
+    let right = (checkpoint ?? prefix).makeCache()
+    let skipped = (checkpoint ?? prefix).tokenCount - prefix.tokenCount
     let input = LMInput.Text(tokens: MLXArray(suffix.map(Int32.init)))
     var ranges = model.prefillChunks(for: input, prefill: .init(stepSize: 512))
     ranges.append((ranges.last?.upperBound ?? 0) ..< suffix.count)
     var count = 0
     for range in ranges {
+        // Recompute the skipped history only on the fixed-root side. Compare
+        // every position evaluated on the resumed side, including replay.
+        if range.upperBound <= skipped {
+            Qwen4ServingOptions.$current.withValue(baseline) {
+                model.prefillChunk(input, range: range, cache: left)
+            }
+            eval(left)
+            continue
+        }
+        guard range.lowerBound >= skipped else { throw BenchError.badCheckpoint }
         let x = input.tokens[range].reshaped(1, -1)
         let a = Qwen4ServingOptions.$current.withValue(baseline) { model(x, cache: left) }
         eval(a, left)
@@ -147,14 +190,12 @@ func benchmarkCached(
                 if reference == nil { reference = result }
                 let ref = reference!
                 let match = ref.logits == result.logits && ref.dtype == result.dtype
-                var hash = SHA256()
-                for row in result.logits { hash.update(data: row) }
                 try emit([
                     "prefix": prefix.tokenCount, "suffix": size, "round": round,
                     "nax": enabled, "ids": result.ids, "identical_ids": ref.ids == result.ids,
                     "identical_logits": match, "logit_dtype": String(describing: result.dtype),
                     "logit_rows": result.logits.count, "vocabulary": model.vocabularySize,
-                    "logits_sha256": hash.finalize().map { String(format: "%02x", $0) }.joined(),
+                    "logits_sha256": result.logitsSHA256,
                     "progress": result.progress, "prefill_s": result.prefill,
                     "first_s": result.first, "elapsed_s": result.elapsed, "peak_bytes": result.peak,
                 ])
