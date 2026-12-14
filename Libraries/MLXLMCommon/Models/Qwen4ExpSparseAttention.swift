@@ -107,6 +107,100 @@ package enum Qwen4ExpSparseAttention {
             && (1 ... 2052).contains(picks)
     }
 
+    // Qwen4 adaptation of oMLX #6050. Accumulate the four heads before writing a score.
+    private static let permitsTF32 = {
+        guard let value = ProcessInfo.processInfo.environment["MLX_ENABLE_TF32"] else {
+            return true
+        }
+        return value == "1"
+    }()
+
+    static func supportsIndexer(queries: MLXArray, keys: MLXArray, ratio: Int) -> Bool {
+        Qwen4ServingOptions.current.naxPrefillScoring && permitsTF32
+            && defaultVariant?.name == tensorOps.name && Device.defaultDevice().deviceType == .gpu
+            && ratio == 4 && queries.dtype == .bfloat16 && keys.dtype == .bfloat16
+            && queries.ndim == 4 && queries.dim(0) == 1 && queries.dim(1) == 4
+            && queries.dim(2) >= 32 && queries.dim(3) == 128
+            && keys.ndim == 3 && keys.dim(0) == 1 && keys.dim(1) > 0 && keys.dim(2) == 128
+    }
+
+    /// One causal FP32 score per query and complete four-token block.
+    static func indexerScores(queries: MLXArray, keys: MLXArray, offset: Int) -> MLXArray {
+        let rows = queries.dim(2)
+        let blocks = keys.dim(1)
+        #if QWEN4_HTTP_BENCH
+        _ = traceScoring
+        #endif
+        return indexerKernel(
+            [queries, keys, MLXArray([Int32(offset)]), MLXArray([Float(128).squareRoot()])],
+            template: [("T", DType.bfloat16)],
+            grid: ((blocks + 63) / 64 * 128, (rows + 63) / 64, 1),
+            threadGroup: (128, 1, 1),
+            outputShapes: [[1, rows, blocks]], outputDTypes: [.float32])[0]
+    }
+
+    #if QWEN4_HTTP_BENCH
+    private static let traceScoring: Void = print("QWEN4_HTTP NAX indexer active")
+    #endif
+
+    private static let indexerKernel = MLXFast.metalKernel(
+        name: "qwen4_indexer_scores", inputNames: ["q", "bank", "offset", "divisor"],
+        outputNames: ["scores"],
+        source: #"""
+            using F = SmlaFrag;
+            using Tile = SmlaTile<F, 32>;
+            const int rows = q_shape[2], blocks = bank_shape[1];
+            const int sg = simdgroup_index_in_threadgroup;
+            const int row = int(threadgroup_position_in_grid.y) * 64 + (sg / 2) * 32;
+            const int col = int(threadgroup_position_in_grid.x) * 64 + (sg % 2) * 32;
+            if (row >= rows || col >= blocks) return;
+
+            // Two 16 x 32 tiles share the same keys. Clamp partial loads, mask writes below.
+            const short2 pos = smla_coord<F>(thread_index_in_simdgroup);
+            const short fn = pos.x, fm = pos.y;
+            Tile sum[2] = {};
+            if (col < (offset[0] + min(row + 32, rows)) / 4) {
+              metal::array<SmlaRow<T>, 4> k;
+              SMLA_UNROLL for (short n = 0; n < 4; ++n) {
+                int p = min(col + F::key(n, fn, fm), blocks - 1);
+                k[n] = {bank + long(p) * 128 + fn, 1};
+              }
+              for (short h = 0; h < 4; ++h) {
+                Tile dot[2] = {};
+                SMLA_UNROLL for (short t = 0; t < 2; ++t) {
+                  metal::array<const device T*, 2> a;
+                  SMLA_UNROLL for (short i = 0; i < 2; ++i) {
+                    int s = min(row + 16 * t + fm + 8 * i, rows - 1);
+                    a[i] = q + (h * rows + s) * 128 + fn;
+                  }
+                  SMLA_UNROLL for (short d = 0; d < 128; d += 16) {
+                    smla_score_step<F, T>(dot[t], a, k, d);
+                  }
+                  SMLA_UNROLL for (short i = 0; i < 2; ++i) {
+                    SMLA_UNROLL for (short j = 0; j < Tile::kCols; ++j) {
+                      const float x = dot[t].at(i, j);
+                      sum[t].at(i, j) += x <= 0.f ? 0.f : x;
+                    }
+                  }
+                }
+              }
+            }
+            SMLA_UNROLL for (short t = 0; t < 2; ++t) {
+              SMLA_UNROLL for (short i = 0; i < 2; ++i) {
+                const int s = row + 16 * t + fm + 8 * i;
+                if (s >= rows) continue;
+                const int visible = (offset[0] + s + 1) / 4;
+                SMLA_UNROLL for (short j = 0; j < Tile::kCols; ++j) {
+                  const int p = col + Tile::col(j, fn);
+                  if (p < blocks) {
+                    scores[long(s) * blocks + p] = p < visible ? sum[t].at(i, j) / divisor[0] : -INFINITY;
+                  }
+                }
+              }
+            }
+            """#,
+        header: rowHeader + "\n" + sharedHeader + "\n" + tensorOpsHeader + "\n")
+
     // Partition only independent dot products. Four local softmax states would
     // change the maxima, rescaling points and P.V rounding after compaction.
     private static let rangeScores = MLXFast.metalKernel(
