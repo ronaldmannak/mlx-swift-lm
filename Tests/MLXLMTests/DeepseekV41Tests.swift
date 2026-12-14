@@ -1,0 +1,162 @@
+// Copyright © 2026 Apple Inc.
+
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+import XCTest
+
+@testable import MLXLLM
+
+final class DeepseekV41Tests: XCTestCase {
+    // Keep the source and consumer pattern, both compression ratios,
+    // candidate selection, and a short sliding window.
+    private let config = """
+        {
+            "model_type":"deepseek_v41_text", "vocab_size":128, "hidden_size":64,
+            "num_hidden_layers":6, "num_attention_heads":4, "head_dim":32,
+            "q_lora_rank":32, "qk_rope_head_dim":8, "o_groups":2, "o_lora_rank":32,
+            "moe_intermediate_size":64, "n_routed_experts":8, "num_experts_per_tok":2,
+            "sliding_window":4, "compress_ratios":[0,2,2,2,1,1],
+            "kv_source_layer_ids":[1,4], "index_source_layer_ids":[1,2,4,5],
+            "index_n_heads":4, "index_head_dim":32, "index_topk":3,
+            "candidate_source_layer_id":4, "candidate_topk_blocks":2, "candidate_block_size":2
+        }
+        """
+
+    private func model() throws -> DeepseekV41Model {
+        MLXRandom.seed(415)
+        let args = try JSONDecoder().decode(DeepseekV41Configuration.self, from: Data(config.utf8))
+        let model = DeepseekV41Model(args)
+        var weights: [String: MLXArray] = [:]
+        for (name, tensor) in model.parameters().flattened().sorted(by: { $0.0 < $1.0 })
+        where name.hasSuffix(".gate.weight") || name.hasSuffix("_hc.fn") || name.hasSuffix(".sinks")
+        {
+            weights[name] = MLXRandom.uniform(low: -0.04, high: 0.04, tensor.shape)
+        }
+        try model.update(parameters: .unflattened(weights), verify: [.noUnusedKeys])
+        model.train(false)
+        return model
+    }
+
+    func testRegistryAndConfiguration() async throws {
+        let nested = #"{"model_type":"deepseek_v41","text_config":\#(config)}"#
+        for (type, json) in [("deepseek_v41", nested), ("deepseek_v41_text", config)] {
+            let model = try await LLMTypeRegistry.shared.createModel(
+                configuration: Data(json.utf8), modelType: type)
+            XCTAssertTrue(model is DeepseekV41Model)
+            XCTAssertTrue(model is BatchDecodableModel)
+            XCTAssertTrue(model is ResumablePrefillModel)
+            XCTAssertTrue(model is TensorParallelModel)
+            XCTAssertThrowsError(try model.newCache(parameters: .init(maxKVSize: 1024)))
+        }
+        for invalid in [
+            config.replacingOccurrences(of: "[1,4]", with: "[1]"),
+            config.replacingOccurrences(of: #""o_groups":2"#, with: #""o_groups":3"#),
+            config.replacingOccurrences(of: #""head_dim":32"#, with: #""head_dim":5"#),
+        ] {
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(
+                    DeepseekV41Configuration.self, from: Data(invalid.utf8)))
+        }
+    }
+
+    func testCompressedSourcesAndChunkedForward() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try model()
+            let tokens = MLXArray(Int32(1) ... Int32(32)).reshaped(2, 16)
+            let whole = model(tokens, cache: nil)
+            let cache = try model.newCache(parameters: nil)
+            let prefix = model(tokens[0..., ..<7], cache: cache)
+            let owner = try XCTUnwrap(cache[1] as? DeepseekV41BatchCache)
+            XCTAssertEqual(owner.runs[0].window?.shape, [2, 4, 32])
+            XCTAssertEqual(owner.runs[0].pendingKV?.shape, [2, 1, 32])
+            XCTAssertEqual(owner.runs[0].compressKV?.shape, [2, 3, 32])
+            let consumer = try XCTUnwrap(cache[3] as? DeepseekV41BatchCache)
+            XCTAssertNil(consumer.runs[0].compressKV)
+            let snapshot = cache.map { $0.copy() }
+            let middle = model(tokens[0..., 7 ..< 15], cache: cache)
+            let last = model(tokens[0..., 15...], cache: cache)
+            let chunks = concatenated([prefix, middle, last], axis: 1)
+            XCTAssertLessThan(abs(chunks - whole).max().item(Float.self), 1e-4)
+            XCTAssertTrue(cache.allSatisfy { $0.offset == 16 && !$0.isTrimmable })
+            XCTAssertTrue(snapshot.allSatisfy { $0.offset == 7 })
+            XCTAssertNil(owner.runs[0].pendingKV)
+            XCTAssertEqual(owner.runs[0].indexK?.shape, [2, 8, 32])
+            let replay = model(tokens[0..., 7...], cache: snapshot)
+            XCTAssertLessThan(abs(replay - whole[0..., 7...]).max().item(Float.self), 1e-4)
+        }
+    }
+
+    func testContinuousAdmissionAndRemoval() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try model()
+            let prompts = [[1, 5, 7], [11, 12, 13, 16, 19, 20], [22, 34, 9, 12]]
+            func run(_ inputs: [[Int]]) throws -> [[Int]] {
+                var iterator = BatchTokenIterator(
+                    model: model, maxTokens: 5, prefill: .init(stepSize: 3))
+                var ids = iterator.insert(prompts: [inputs[0]])
+                var generated: [Int: [Int]] = [:]
+                var step = 0
+                while let events = try iterator.next() {
+                    for event in events {
+                        switch event {
+                        case .token(let id, let token): generated[id, default: []].append(token)
+                        case .failed(_, let error): throw error
+                        default: break
+                        }
+                    }
+                    step += 1
+                    if step == 1 && inputs.count > 1 {
+                        ids += iterator.insert(prompts: Array(inputs.dropFirst()))
+                    }
+                }
+                return ids.map { generated[$0] ?? [] }
+            }
+            let batch = try run(prompts)
+            XCTAssertEqual(batch.map(\.count), [5, 5, 5])
+            XCTAssertEqual(batch, try prompts.map { try run([$0])[0] })
+        }
+    }
+
+    func testCheckpointMapsMixedPrecisionAndRejectsIncompleteExperts() throws {
+        let model = try model()
+        var source: [String: MLXArray] = [
+            "layers.0.hc_attn_fn": .zeros([24, 256]),
+            "layers.0.ffn.gate.bias_vl": .zeros([8]),
+            "layers.1.engram.embed.weight": .zeros([1]),
+            "language_model.layers.1.attn.compressor.norm.weight": .ones([32]),
+            "layers.1.attn.indexer.wk.weight": .ones([32, 32]),
+            "layers.1.engram.q_weight": .ones([4, 64]),
+            "mtp.0.head.weight": .ones([2, 2]),
+        ]
+        func insert(_ key: String, _ tensor: MLXArray, bits: Int) {
+            let (packed, scales, biases) = quantized(tensor, groupSize: 32, bits: bits)
+            source[key + ".weight"] = packed
+            source[key + ".scales"] = scales
+            source[key + ".biases"] = biases
+        }
+        insert("layers.1.attn.wo_a", MLXArray.ones([64, 64]), bits: 8)
+        for i in 0 ..< 8 {
+            insert("layers.1.ffn.experts.\(i).w1", MLXArray.ones([64, 64]) * Float(i), bits: 4)
+        }
+        let prepared = try model.prepareCheckpoint(
+            .init(
+                weights: source,
+                perLayerQuantization:
+                    .init(quantization: .init(groupSize: 32, bits: 4), perLayerQuantization: [:])))
+        let a = "model.layers.1.self_attn.o_a_proj"
+        let b = "model.layers.1.mlp.experts.switch_mlp.gate_proj"
+        XCTAssertEqual(prepared.weights[a + ".weight"]?.shape, [2, 32, 16])
+        XCTAssertEqual(prepared.weights[b + ".weight"]?.shape, [8, 64, 8])
+        XCTAssertEqual(prepared.perLayerQuantization?.quantization(layer: a)?.bits, 8)
+        XCTAssertEqual(prepared.perLayerQuantization?.quantization(layer: b)?.bits, 4)
+        XCTAssertNotNil(prepared.weights["model.layers.0.attn_hc.fn"])
+        XCTAssertNotNil(prepared.weights["model.layers.1.self_attn.compressor.kv_norm.weight"])
+        XCTAssertNotNil(prepared.weights["model.layers.1.self_attn.indexer.k_proj.weight"])
+        XCTAssertNotNil(prepared.weights["model.layers.1.engram.q_weight"])
+        XCTAssertEqual(prepared.weights.count, 10)
+        source.removeValue(forKey: "layers.1.ffn.experts.2.w1.weight")
+        XCTAssertThrowsError(try model.prepareCheckpoint(.init(weights: source)))
+    }
+}

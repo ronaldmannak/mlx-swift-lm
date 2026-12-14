@@ -84,6 +84,8 @@ public enum LLMTypeRegistry {
         "internlm2": create(InternLM2Configuration.self, InternLM2Model.init),
         "deepseek_v2": create(DeepseekV2Configuration.self, DeepseekV2Model.init),
         "deepseek_v3": create(DeepseekV3Configuration.self, DeepseekV3Model.init),
+        "deepseek_v41": create(DeepseekV41Configuration.self, DeepseekV41Model.init),
+        "deepseek_v41_text": create(DeepseekV41Configuration.self, DeepseekV41Model.init),
         "granite": create(GraniteConfiguration.self, GraniteModel.init),
         "helium": create(HeliumConfiguration.self, HeliumModel.init),
         "granitemoehybrid": create(
@@ -844,8 +846,12 @@ public final class LLMModelFactory: GenericModelFactory {
         // Kept so a caller can tell the model holds a share.
         modelConfig.tensorParallelGroup = configuration.tensorParallelGroup
 
-        let processor = LLMUserInputProcessor(
-            tokenizer: tokenizer, messageGenerator: messageGenerator)
+        let processor: any UserInputProcessor =
+            if model is DeepseekV41Model {
+                DeepseekV41Processor(tokenizer: tokenizer, messageGenerator: messageGenerator)
+            } else {
+                LLMUserInputProcessor(tokenizer: tokenizer, messageGenerator: messageGenerator)
+            }
 
         return .init(
             configuration: modelConfig, model: model, processor: processor,

@@ -1,0 +1,84 @@
+# DeepSeek V4.1 Flash text inference
+
+`MLXLLM` registers `deepseek_v41` and `deepseek_v41_text` with the same decoder.
+It accepts a flat configuration or the original nested `text_config`.
+The target checkpoint is [mlx-community/DeepSeek-V4.1-Flash-MLX-4bit](https://huggingface.co/mlx-community/DeepSeek-V4.1-Flash-MLX-4bit).
+Its routed experts use 4-bit affine weights. Attention and shared experts include
+8-bit projections. The loader checks the packed dimensions of each projection.
+
+Use the LLM factory with the complete local MLX checkpoint, including
+`engram_token_map.json`, `model.safetensors.index.json`, and all indexed shards.
+Keep these files unchanged while the model is loaded. Each rank maps the Engram
+tables and reads the selected rows on demand. The tables are external to
+`model.parameters()`, so saving just the parameters omits part of the model.
+
+```swift
+import Foundation
+import MLX
+import MLXLLM
+import MLXLMCommon
+
+func loadFlash(
+    at directory: URL, downloader: any Downloader, tokenizerLoader: any TokenizerLoader,
+    group: MLXDistributed.Group? = nil
+) async throws -> ModelContainer {
+    var configuration = ModelConfiguration(directory: directory)
+    configuration.tensorParallelGroup = group
+    return try await LLMModelFactory.shared.loadContainer(
+        from: downloader, using: tokenizerLoader, configuration: configuration)
+}
+```
+
+The default chat fallback implements ordinary text turns for checkpoints without
+a chat template. A supplied template takes precedence. This port does not include
+image input, DSpark/MTP, the DSML tool protocol, or raw DeepSeek FP4/FP8, JANG,
+GGUF or oMLX-specific bundles.
+
+## Serving
+
+Use `BatchTokenIterator` for continuous batching. Rows own their token histories,
+sliding windows, partial compression groups and index keys. Attention runs
+together for adjacent rows at the same position. Rows at different positions
+run attention separately and share the rest of the batched decoder. A bounded
+KV cache is incompatible with the historical compressed keys. The cache cannot
+rewind or serialize to disk.
+
+For tensor parallelism, pass the same initialized MLX group to the factory
+on each rank. Feed identical token batches on all ranks, including admission
+and removal order. Each rank keeps whole output groups, their query heads,
+and a slice of every routed and shared expert. The indexers and compressed
+KV sources stay replicated. Head count, output groups, expert widths and
+quantization groups must divide cleanly across ranks.
+
+The following estimates use the published MLX Community 4-bit tensor headers.
+They cover resident text weights only. Each rank also maps roughly 114 GiB of
+Engram data. Allow additional memory for the active mapped pages, temporary
+weight assembly, activations and caches.
+
+| Ranks | Text weights per rank |
+| ---: | ---: |
+| 1 | 326.4 GiB |
+| 2 | 165.0 GiB |
+| 4 | 84.3 GiB |
+
+Eight ranks would split a 64-value quantization group in the 2,304-wide
+expert down projections. The loader rejects that layout.
+
+## Verification
+
+The `DeepseekV41` tests use small models to exercise cache boundaries,
+staggered admission, Engram reads, expert routing, and prompt formatting.
+Run `sh Tests/ShardedDecodeParity/run.sh /path/to/ShardedDecodeParity` after
+building the package in Xcode. The runner compares two local MLX ring ranks
+against a whole model, including loading a mixed 4/8-bit checkpoint.
+Different matrix shapes can change floating-point rounding and sparse top-k
+selection.
+
+The two-rank test passed on Metal. A separate four-rank fixture with four
+output groups and an expert width of 128 passed on CPU. Four processes sharing
+a single GPU hit a Metal command buffer timeout. Full-checkpoint inference and
+multi-host performance still need validation.
+
+The implementation follows [MLX-LM's text decoder](https://github.com/ml-explore/mlx-lm/tree/ba37bdb78c9990b248a22a3b9994eb30722ace08/mlx_lm/models/deepseek_v41),
+[MLX-VLM's Engram implementation](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/deepseek_v41/engram.py),
+and [DeepSeek's prompt encoding](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/encoding/encoding.py).
