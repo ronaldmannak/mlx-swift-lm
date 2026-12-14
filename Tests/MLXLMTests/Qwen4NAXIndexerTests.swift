@@ -84,4 +84,108 @@ struct Qwen4NAXIndexerTests {
         }
         #expect(actual == expected)
     }
+
+    @Test func cachedEligibility() {
+        let q = MLXArray.zeros([1, 4, 512, 128], dtype: .bfloat16)
+        let keys = MLXArray.zeros([1, 128, 128], dtype: .bfloat16)
+        let prefix = MLXArray.zeros([1, 4097, 128], dtype: .float32)
+        func supported(_ bank: MLXArray, _ tail: MLXArray) -> Bool {
+            Qwen4ExpSparseAttention.supportsIndexer(
+                queries: q, keys: tail, ratio: 4, prefix: bank)
+        }
+        #expect(supported(prefix, keys) == canTestIndexer)
+        #expect(!supported(prefix.asType(.float16), keys))
+        #expect(!supported(prefix, keys.asType(.float32)))
+        #expect(!supported(prefix, keys[0..., ..<63, 0...]))
+        #expect(!supported(prefix[0..., ..<63, 0...], keys))
+        #expect(!supported(prefix[0..., 0..., ..<64], keys))
+        var options = Qwen4ServingOptions()
+        options.naxPrefillScoring = false
+        Qwen4ServingOptions.$current.withValue(options) {
+            #expect(!supported(prefix, keys))
+        }
+    }
+
+    @Test(.enabled(if: canTestIndexer))
+    func cachedScoresRespectBothBlockBoundaries() throws {
+        for remainder in 0 ..< 4 {
+            // The prefix ends mid-tile. Its incomplete block belongs to the private bank.
+            let offset = (4097 + remainder) * 4 + remainder
+            let rows = 511
+            let raw = MLXRandom.normal([1, offset + rows, 128], key: MLXRandom.key(19))
+                .asType(.bfloat16)
+            func pool(_ x: MLXArray, _ first: Int, _ positions: MLXArray?) -> MLXArray {
+                x.reshaped(1, -1, 4, 128).mean(axis: 2).asType(.bfloat16)
+            }
+            let source = Qwen4ExpIndexerKeyCache()
+            _ = source.append(raw[0..., ..<offset, 0...], positions: nil)
+            _ = source.pooledSegments(ratio: 4, pool: pool)
+            let frozen = try #require(source.sharedPrefixCopy())
+            let row = frozen.copyRow()
+            _ = row.append(raw[0..., offset..., 0...], positions: nil)
+            let segments = row.pooledSegments(ratio: 4, pool: pool)
+            try #require(segments.count == 2)
+            let prefix = segments[0]
+            let tail = segments[1].asType(.float32)
+            #expect(prefix.dim(1) == offset / 4)
+            #expect(tail.dim(1) == (offset + rows) / 4 - offset / 4)
+            let q = MLXRandom.normal([1, rows, 4, 128], key: MLXRandom.key(20))
+                .asType(.bfloat16).swappedAxes(1, 2)
+            let scores = Qwen4ExpSparseAttention.indexerScores(
+                queries: q, keys: tail, offset: offset, prefix: prefix)
+            let dots = [prefix, tail].map {
+                let k = expandedDimensions($0, axis: 1).swappedAxes(-1, -2)
+                return maximum(matmul(q.asType(.float32), k), 0).sum(axis: 1)
+            }
+            let ref = concatenated(dots, axis: -1) / Float(128).squareRoot()
+            let positions = MLXArray.arange(0, rows, dtype: .int32) + Int32(offset)
+            let valid =
+                MLXArray.arange(0, (offset + rows) / 4, dtype: .int32)
+                .< expandedDimensions(floorDivide(positions + 1, 4), axis: 1)
+            let expected = MLX.where(valid, ref, MLXArray(-Float.infinity))
+            #expect(arrayEqual(scores, expected).item(Bool.self))
+            #expect(
+                arrayEqual(Qwen4TopBlocks.select(scores), Qwen4TopBlocks.select(expected)).item(
+                    Bool.self))
+            let last = Qwen4ExpSparseAttention.indexerScores(
+                queries: contiguous(q)[0..., 0..., (-1)..., 0...], keys: tail,
+                offset: offset + rows - 1, prefix: prefix)
+            #expect(arrayEqual(last, expected[0..., (-1)..., 0...]).item(Bool.self))
+            #expect(frozen.offset == offset)
+        }
+    }
+
+    @Test(.enabled(if: canTestIndexer))
+    func cachedLastRowMatchesSingleRowReference() {
+        // At this width the original 128 MiB cap leaves one row after two 255-row slices.
+        let prefix = MLXRandom.normal([1, 32768, 128], key: MLXRandom.key(51))
+            .asType(.bfloat16).asType(.float32)
+        let tail = MLXRandom.normal([1, 127, 128], key: MLXRandom.key(52))
+            .asType(.bfloat16).asType(.float32)
+        let q = MLXRandom.normal([1, 4, 511, 128], key: MLXRandom.key(53))
+            .asType(.bfloat16)[0..., 0..., (-1)..., 0...]
+        let scores = Qwen4ExpSparseAttention.indexerScores(
+            queries: q, keys: tail, offset: 131072 + 510, prefix: prefix)
+        let parts = [prefix, tail].map {
+            let keys = expandedDimensions($0, axis: 1).swappedAxes(-1, -2)
+            return maximum(matmul(q.asType(.float32), keys), 0).sum(axis: 1)
+        }
+        let expected = concatenated(parts, axis: -1) / Float(128).squareRoot()
+        #expect(arrayEqual(scores, expected).item(Bool.self))
+        #expect(
+            arrayEqual(Qwen4TopBlocks.select(scores), Qwen4TopBlocks.select(expected)).item(
+                Bool.self))
+    }
+
+    @Test(.enabled(if: canTestIndexer))
+    func tiedScoresKeepChronologicalOrderAcrossBanks() {
+        let prefix = MLXArray.zeros([1, 489, 128], dtype: .float32)
+        let tail = MLXArray.zeros([1, 4096, 128], dtype: .float32)
+        let q = MLXArray.ones([1, 4, 33, 128], dtype: .bfloat16)
+        let scores = Qwen4ExpSparseAttention.indexerScores(
+            queries: q, keys: tail, offset: (489 + 4096) * 4 - 33, prefix: prefix)
+        let picked = Qwen4TopBlocks.select(scores)
+        let expected = broadcast(MLXArray.arange(0, 512, dtype: .int32), to: [1, 33, 512])
+        #expect(arrayEqual(picked, expected).item(Bool.self))
+    }
 }

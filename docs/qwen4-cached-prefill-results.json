@@ -1,0 +1,1746 @@
+{
+  "model": "Qwen4-35B-A3B-4bit",
+  "revision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
+  "base": "aa0d8693b70bd36553c14d80119de0cd199daf61",
+  "system": "M5 Max, 128 GB, macOS 27.2.1",
+  "description": "See qwen4-cached-prefill.md for setup. One copy of the verified common IDs, sampler logit digest and progress sequence per case. Timings in seconds. Round -1 is excluded from medians.",
+  "matched": {
+    "generated_ids": 1920,
+    "sampler_logits_including_lookahead": 486707200,
+    "all_suffix_logits": 15765340160
+  },
+  "reported": [
+    {
+      "full_prefill_logits": 127139840,
+      "prefix": 32768,
+      "prefix_bytes": 861454344,
+      "suffix": 512,
+      "suffix_sha256": "284d0aad3f93f4daebc2e308c9448fb425a0337a671c54cbdd65be41a8347d9e",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.17609189584618434,
+          "first_s": 0.18937452079262584,
+          "elapsed_s": 0.6870974375051446,
+          "peak_bytes": 33217636072.0,
+          "tok_s": 2907.5727621629458
+        },
+        "nax": {
+          "prefill_s": 0.16821633325889707,
+          "first_s": 0.17909416666952893,
+          "elapsed_s": 0.6765735832741484,
+          "peak_bytes": 33127040722.0,
+          "tok_s": 3043.6996817187487
+        }
+      },
+      "speedup": 1.046818061211489,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 919, 314, 279, 3046, 3055, 279, 181474, 10629, 13, 11751, 16545, 430, 9338, 579, 4788, 321, 12387, 3990, 11, 321, 369, 2046, 310, 57902, 1680, 430],
+      "progress": [512],
+      "logits_sha256": "6b3444f29afc76b832ff71863e54f1c9bc15be923839f97ff536990c8844f86f",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 0.7163404166931286, "first_s": 0.2222095417091623, "nax": false, "peak_bytes": 33217561248, "prefill_s": 0.18762991670519114, "round": -1, "splitDispatches": 0},
+        {"elapsed_s": 0.6741877499734983, "first_s": 0.1804692082805559, "nax": true, "peak_bytes": 33127007956, "prefill_s": 0.16971837496384978, "round": -1, "splitDispatches": 10},
+        {"elapsed_s": 0.6867648749612272, "first_s": 0.1898439999204129, "nax": false, "peak_bytes": 33217644264, "prefill_s": 0.17639995831996202, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 0.6747319583082572, "first_s": 0.17914091667626053, "nax": true, "peak_bytes": 33127024340, "prefill_s": 0.16824154159985483, "round": 0, "splitDispatches": 10},
+        {"elapsed_s": 0.6784152082400396, "first_s": 0.17904741666279733, "nax": true, "peak_bytes": 33127057104, "prefill_s": 0.1681911249179393, "round": 1, "splitDispatches": 10},
+        {"elapsed_s": 0.6874300000490621, "first_s": 0.1889050416648388, "nax": false, "peak_bytes": 33217627880, "prefill_s": 0.17578383337240666, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 254279680,
+      "prefix": 32768,
+      "prefix_bytes": 861454344,
+      "suffix": 1024,
+      "suffix_sha256": "d191fe0a85896dcf1d4280c6947871a6be293f961fa3b0fd5bca63795ae38f80",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.33583406248362735,
+          "first_s": 0.34778200002619997,
+          "elapsed_s": 0.8436385208042338,
+          "peak_bytes": 33236961611.0,
+          "tok_s": 3049.124893487903
+        },
+        "nax": {
+          "prefill_s": 0.3236494166776538,
+          "first_s": 0.33658562501659617,
+          "elapsed_s": 0.8309117291937582,
+          "peak_bytes": 33145459499.0,
+          "tok_s": 3163.917335342757
+        }
+      },
+      "speedup": 1.0376476680571594,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 919, 314, 279, 3046, 3055, 279, 181474, 10629, 13, 11751, 16545, 430, 9338, 579, 4788, 321, 12387, 3990, 11, 321, 369, 2046, 310, 57902, 1680, 430],
+      "progress": [512, 1023, 1024],
+      "logits_sha256": "1abfa6eea4bc268dd386fbac3e6ddae81b9f171979ce13bdcad7f1b566b9d036",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 0.8444577916525304, "first_s": 0.34997229173313826, "nax": false, "peak_bytes": 33236970825, "prefill_s": 0.3380614999914542, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 0.831703208386898, "first_s": 0.33732870838139206, "nax": true, "peak_bytes": 33145460009, "prefill_s": 0.3245380000444129, "round": 0, "splitDispatches": 20},
+        {"elapsed_s": 0.8301202500006184, "first_s": 0.3358425416518003, "nax": true, "peak_bytes": 33145458989, "prefill_s": 0.32276083331089467, "round": 1, "splitDispatches": 20},
+        {"elapsed_s": 0.8428192499559373, "first_s": 0.34559170831926167, "nax": false, "peak_bytes": 33236952397, "prefill_s": 0.3336066249758005, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 508559360,
+      "prefix": 32768,
+      "prefix_bytes": 861454344,
+      "suffix": 2048,
+      "suffix_sha256": "89d7db7db7adfed41f150b9b7b5d8c2ddb658e2103da37036bb236f498302a02",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.6553597708698362,
+          "first_s": 0.6671568125602789,
+          "elapsed_s": 1.1410729583585635,
+          "peak_bytes": 33266005309.0,
+          "tok_s": 3125.0010925781435
+        },
+        "nax": {
+          "prefill_s": 0.6344576666597277,
+          "first_s": 0.6475085416459478,
+          "elapsed_s": 1.1187851250288077,
+          "peak_bytes": 33171449174.0,
+          "tok_s": 3227.95374320598
+        }
+      },
+      "speedup": 1.032944836682569,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 13, 11751, 16545, 430, 9338, 579, 4788, 321, 12387, 3990, 11, 321, 369, 2046, 310, 57902, 1680, 430, 279, 242476, 300],
+      "progress": [512, 1024, 1536, 2047, 2048],
+      "logits_sha256": "ebd9f69c693b441a46f528372f216eaa3a0a5f9ed81eac72c19325a86bec90c3",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 1.1512855000328273, "first_s": 0.6717116250656545, "nax": false, "peak_bytes": 33266038093, "prefill_s": 0.6600001667393371, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 1.116656208410859, "first_s": 0.6452924166806042, "nax": true, "peak_bytes": 33171467057, "prefill_s": 0.6324950000271201, "round": 0, "splitDispatches": 40},
+        {"elapsed_s": 1.1209140416467562, "first_s": 0.6497246666112915, "nax": true, "peak_bytes": 33171431291, "prefill_s": 0.6364203332923353, "round": 1, "splitDispatches": 40},
+        {"elapsed_s": 1.1308604166842997, "first_s": 0.6626020000549033, "nax": false, "peak_bytes": 33265972525, "prefill_s": 0.6507193750003353, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 1017118720,
+      "prefix": 32768,
+      "prefix_bytes": 861454344,
+      "suffix": 4096,
+      "suffix_sha256": "dd2e2547e3d128837ad4c92f57777c7f071a2517d91954ae1faec12cc85d0258",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 1.304611666710116,
+          "first_s": 1.3163942499668337,
+          "elapsed_s": 1.7971023749560118,
+          "peak_bytes": 33326158643.0,
+          "tok_s": 3139.631588861246
+        },
+        "nax": {
+          "prefill_s": 1.2798373541445471,
+          "first_s": 1.292233562504407,
+          "elapsed_s": 1.764217104180716,
+          "peak_bytes": 33226164927.0,
+          "tok_s": 3200.406666312531
+        }
+      },
+      "speedup": 1.0193573913789444,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 29099, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 11, 321, 16545, 430, 9338, 579, 4788, 11, 12387, 11, 321, 6739, 3990, 13, 271, 7, 2592, 488, 998, 15193, 364],
+      "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4095, 4096],
+      "logits_sha256": "f9bf281861fe709e11976881ddf6a12e94284606ed741cf193b3647eea9e3d95",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 1.8154742500046268, "first_s": 1.3233560000080615, "nax": false, "peak_bytes": 33326206229, "prefill_s": 1.3116816250840202, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 1.7619579583406448, "first_s": 1.2945906666573137, "nax": true, "peak_bytes": 33226164877, "prefill_s": 1.282198291621171, "round": 0, "splitDispatches": 80},
+        {"elapsed_s": 1.7664762500207871, "first_s": 1.2898764583515003, "nax": true, "peak_bytes": 33226164977, "prefill_s": 1.2774764166679233, "round": 1, "splitDispatches": 80},
+        {"elapsed_s": 1.7787304999073967, "first_s": 1.309432499925606, "nax": false, "peak_bytes": 33326111057, "prefill_s": 1.2975417083362117, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 2034237440,
+      "prefix": 32768,
+      "prefix_bytes": 861454344,
+      "suffix": 8192,
+      "suffix_sha256": "915b9b0bd319c6b90e17c01b6330680eeefbc2385eff19ea19cd85748605ad9f",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 2.605975562473759,
+          "first_s": 2.618604374991264,
+          "elapsed_s": 3.0926870625116862,
+          "peak_bytes": 33391461723.0,
+          "tok_s": 3143.5444437643264
+        },
+        "nax": {
+          "prefill_s": 2.6666107708588243,
+          "first_s": 2.682200124952942,
+          "elapsed_s": 3.3025711041409522,
+          "peak_bytes": 33335465281.0,
+          "tok_s": 3072.0643933203783
+        }
+      },
+      "speedup": 0.9772613202317725,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 919, 314, 279, 3046, 3055, 279, 181474, 10629, 13, 11751, 369, 1048, 264, 3478, 3521, 3990, 364, 1880, 11, 10829, 11, 33847, 11, 321, 7431, 11],
+      "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8191, 8192],
+      "logits_sha256": "bfffb06fa4f56563c3e592045b93c1763caaf84cf6d039a6becb1785c87ae4f0",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 3.0982444166438654, "first_s": 2.6189137083711103, "nax": false, "peak_bytes": 33391477051, "prefill_s": 2.606322083272971, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 3.547946958336979, "first_s": 2.8178412083070725, "nax": true, "peak_bytes": 33335447873, "prefill_s": 2.7997709583723918, "round": 0, "splitDispatches": 160},
+        {"elapsed_s": 3.0571952499449253, "first_s": 2.5465590415988117, "nax": true, "peak_bytes": 33335482689, "prefill_s": 2.5334505833452567, "round": 1, "splitDispatches": 160},
+        {"elapsed_s": 3.087129708379507, "first_s": 2.618295041611418, "nax": false, "peak_bytes": 33391446395, "prefill_s": 2.605629041674547, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 127139840,
+      "prefix": 131072,
+      "prefix_bytes": 3252207624,
+      "suffix": 512,
+      "suffix_sha256": "284d0aad3f93f4daebc2e308c9448fb425a0337a671c54cbdd65be41a8347d9e",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.22644918749574572,
+          "first_s": 0.23838987498311326,
+          "elapsed_s": 0.7656898333225399,
+          "peak_bytes": 35818376116.0,
+          "tok_s": 2260.9928773077136
+        },
+        "nax": {
+          "prefill_s": 0.18053431250154972,
+          "first_s": 0.19222866668133065,
+          "elapsed_s": 0.7149091250030324,
+          "peak_bytes": 35643625162.0,
+          "tok_s": 2836.025977031956
+        }
+      },
+      "speedup": 1.254327691827568,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 29099, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 11, 321, 16545, 430, 9338, 579, 4788, 11, 12387, 11, 321, 6739, 3990, 13, 46676, 364, 57902, 1680, 430, 279, 242476],
+      "progress": [512],
+      "logits_sha256": "aac576f3286b440208d41e389968e291498a6f10e4cca43a85f23a74771b9c80",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 0.7910390833858401, "first_s": 0.2697508333949372, "nax": false, "peak_bytes": 35818390400, "prefill_s": 0.2396199166541919, "round": -1, "splitDispatches": 0},
+        {"elapsed_s": 0.7141019166447222, "first_s": 0.19367258332204074, "nax": true, "peak_bytes": 35643606740, "prefill_s": 0.1818019583588466, "round": -1, "splitDispatches": 10},
+        {"elapsed_s": 0.7645243332954124, "first_s": 0.24075145833194256, "nax": false, "peak_bytes": 35818375096, "prefill_s": 0.22870208334643394, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 0.7155705416807905, "first_s": 0.19324708334170282, "nax": true, "peak_bytes": 35643608776, "prefill_s": 0.18160666665062308, "round": 0, "splitDispatches": 10},
+        {"elapsed_s": 0.7142477083252743, "first_s": 0.19121025002095848, "nax": true, "peak_bytes": 35643641548, "prefill_s": 0.17946195835247636, "round": 1, "splitDispatches": 10},
+        {"elapsed_s": 0.7668553333496675, "first_s": 0.23602829163428396, "nax": false, "peak_bytes": 35818377136, "prefill_s": 0.2241962916450575, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 254279680,
+      "prefix": 131072,
+      "prefix_bytes": 3252207624,
+      "suffix": 1024,
+      "suffix_sha256": "d191fe0a85896dcf1d4280c6947871a6be293f961fa3b0fd5bca63795ae38f80",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.43463174998760223,
+          "first_s": 0.44610929168993607,
+          "elapsed_s": 0.9700686458381824,
+          "peak_bytes": 35837495309.0,
+          "tok_s": 2356.017479232038
+        },
+        "nax": {
+          "prefill_s": 0.34064572921488434,
+          "first_s": 0.35284350003348663,
+          "elapsed_s": 0.8772414792329073,
+          "peak_bytes": 35661797870.0,
+          "tok_s": 3006.055594356346
+        }
+      },
+      "speedup": 1.275905472202266,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 29099, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 13, 29780, 1602, 279, 4788, 3990, 1892, 2046, 310, 279, 27118, 58356, 7639, 29308, 11, 279, 4893, 11401, 11, 321, 279],
+      "progress": [512, 1023, 1024],
+      "logits_sha256": "79ed96052ac8c635f604a4c502a676b08f84194f65c35b27cc5c50a0dd1d27a6",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 0.9770552499685436, "first_s": 0.45112304168287665, "nax": false, "peak_bytes": 35837496331, "prefill_s": 0.43972566665615886, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 0.8784082917263731, "first_s": 0.35393508337438107, "nax": true, "peak_bytes": 35661732367, "prefill_s": 0.34161270840559155, "round": 0, "splitDispatches": 20},
+        {"elapsed_s": 0.8760746667394415, "first_s": 0.3517519166925922, "nax": true, "peak_bytes": 35661863373, "prefill_s": 0.33967875002417713, "round": 1, "splitDispatches": 20},
+        {"elapsed_s": 0.9630820417078212, "first_s": 0.4410955416969955, "nax": false, "peak_bytes": 35837494287, "prefill_s": 0.4295378333190456, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 508559360,
+      "prefix": 131072,
+      "prefix_bytes": 3252207624,
+      "suffix": 2048,
+      "suffix_sha256": "89d7db7db7adfed41f150b9b7b5d8c2ddb658e2103da37036bb236f498302a02",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.8371274583623745,
+          "first_s": 0.8485674791736528,
+          "elapsed_s": 1.3706802083179355,
+          "peak_bytes": 35866614963.0,
+          "tok_s": 2446.46138355847
+        },
+        "nax": {
+          "prefill_s": 0.6751474167103879,
+          "first_s": 0.6882921458454803,
+          "elapsed_s": 1.2126157708698884,
+          "peak_bytes": 35687950637.0,
+          "tok_s": 3033.411591765762
+        }
+      },
+      "speedup": 1.2399180351473813,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 7, 13007, 11, 1066, 748, 488, 1366, 1892, 279, 1248, 886, 314, 5587, 303, 678, 1876, 7701, 310, 599, 978, 264, 47739, 466, 7132, 36412, 1414, 11, 10451, 264, 2880, 2195, 5352, 1412, 466, 449, 4621, 310, 15094, 2414],
+      "progress": [512, 1024, 1536, 2047, 2048],
+      "logits_sha256": "d3cce26df622dd11097e015424d09fed72ff77120672821d131ecfe096dfe1cc",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 1.3732705833390355, "first_s": 0.8513446249999106, "nax": false, "peak_bytes": 35866613939, "prefill_s": 0.8400967917405069, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 1.214172000065446, "first_s": 0.689659500028938, "nax": true, "peak_bytes": 35687949613, "prefill_s": 0.6762294167419896, "round": 0, "splitDispatches": 40},
+        {"elapsed_s": 1.2110595416743308, "first_s": 0.6869247916620225, "nax": true, "peak_bytes": 35687951661, "prefill_s": 0.6740654166787863, "round": 1, "splitDispatches": 40},
+        {"elapsed_s": 1.3680898332968354, "first_s": 0.8457903333473951, "nax": false, "peak_bytes": 35866615987, "prefill_s": 0.834158124984242, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 1017118720,
+      "prefix": 131072,
+      "prefix_bytes": 3252207624,
+      "suffix": 4096,
+      "suffix_sha256": "dd2e2547e3d128837ad4c92f57777c7f071a2517d91954ae1faec12cc85d0258",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 1.6642105625360273,
+          "first_s": 1.6757997291861102,
+          "elapsed_s": 2.199197166657541,
+          "peak_bytes": 35926996970.0,
+          "tok_s": 2461.227017907074
+        },
+        "nax": {
+          "prefill_s": 1.3337603333056904,
+          "first_s": 1.3460133749758825,
+          "elapsed_s": 1.8713153332937509,
+          "peak_bytes": 35742641991.0,
+          "tok_s": 3071.0165070272933
+        }
+      },
+      "speedup": 1.2477583273235637,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 11362, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 11, 321, 424, 682, 978, 279, 4788, 321, 12387, 3990, 314, 9338, 364, 22892, 13, 64532, 57902, 1017, 2830, 279, 242476],
+      "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4095, 4096],
+      "logits_sha256": "84307c8f1de9c8a438751b442978b3f42cf0ab2341964eb1cbf2351c8501e5f3",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 2.2089794166386127, "first_s": 1.6856183749623597, "nax": false, "peak_bytes": 35926988762, "prefill_s": 1.6738963749958202, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 1.8642690832493827, "first_s": 1.3417346249334514, "nax": true, "peak_bytes": 35742598481, "prefill_s": 1.3294559583300725, "round": 0, "splitDispatches": 80},
+        {"elapsed_s": 1.878361583338119, "first_s": 1.3502921250183135, "nax": true, "peak_bytes": 35742685501, "prefill_s": 1.3380647082813084, "round": 1, "splitDispatches": 80},
+        {"elapsed_s": 2.189414916676469, "first_s": 1.6659810834098607, "nax": false, "peak_bytes": 35927005178, "prefill_s": 1.6545247500762343, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 2034237440,
+      "prefix": 131072,
+      "prefix_bytes": 3252207624,
+      "suffix": 8192,
+      "suffix_sha256": "915b9b0bd319c6b90e17c01b6330680eeefbc2385eff19ea19cd85748605ad9f",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 3.333789145865012,
+          "first_s": 3.346161291701719,
+          "elapsed_s": 3.876277500006836,
+          "peak_bytes": 36049288139.0,
+          "tok_s": 2457.263984484669
+        },
+        "nax": {
+          "prefill_s": 2.6452815000666305,
+          "first_s": 2.658299458329566,
+          "elapsed_s": 3.1840616458212025,
+          "peak_bytes": 35797925219.0,
+          "tok_s": 3096.834873639594
+        }
+      },
+      "speedup": 1.2602776474946198,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 29099, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 11, 321, 16545, 430, 9338, 579, 4788, 11, 12387, 11, 321, 6739, 3990, 13, 248046, 198, 248044, 2, 220, 16, 13],
+      "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8191, 8192],
+      "logits_sha256": "ccc9be166190cf284b248a9258079d8c8349d3cd8267b3a169f83fdbf4486a04",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 3.8968887916998938, "first_s": 3.3650177917443216, "nax": false, "peak_bytes": 36049279947, "prefill_s": 3.352453041705303, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 3.181372958351858, "first_s": 2.655480624991469, "nax": true, "peak_bytes": 35797825943, "prefill_s": 2.64209283341188, "round": 0, "splitDispatches": 160},
+        {"elapsed_s": 3.186750333290547, "first_s": 2.6611182916676626, "nax": true, "peak_bytes": 35798024495, "prefill_s": 2.6484701667213812, "round": 1, "splitDispatches": 160},
+        {"elapsed_s": 3.855666208313778, "first_s": 3.3273047916591167, "nax": false, "peak_bytes": 36049296331, "prefill_s": 3.315125250024721, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 127139840,
+      "prefix": 524288,
+      "prefix_bytes": 12815220744,
+      "suffix": 512,
+      "suffix_sha256": "284d0aad3f93f4daebc2e308c9448fb425a0337a671c54cbdd65be41a8347d9e",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.5642311666742899,
+          "first_s": 0.5787476249970496,
+          "elapsed_s": 1.1996807291870937,
+          "peak_bytes": 46164146958.0,
+          "tok_s": 907.4294903237045
+        },
+        "nax": {
+          "prefill_s": 0.23806212499039248,
+          "first_s": 0.25170383328804746,
+          "elapsed_s": 0.8687211874639615,
+          "peak_bytes": 45570013538.0,
+          "tok_s": 2150.699108565308
+        }
+      },
+      "speedup": 2.370100521857732,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 13, 11751, 682, 978, 9338, 579, 6511, 2394, 220, 24, 23, 22, 9343, 11, 321, 16545, 430, 279, 6777, 579, 4788],
+      "progress": [512],
+      "logits_sha256": "cf9b0b8aad48a99964cb729f4c738b2fdcfa76080d50e41ea1496d76895f9a5d",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 1.2630481666419655, "first_s": 0.6300109167350456, "nax": false, "peak_bytes": 46164145870, "prefill_s": 0.5981862500775605, "round": -1, "splitDispatches": 0},
+        {"elapsed_s": 0.8791090416489169, "first_s": 0.26379533333238214, "nax": true, "peak_bytes": 45570013538, "prefill_s": 0.2501082083908841, "round": -1, "splitDispatches": 10},
+        {"elapsed_s": 1.2089868750190362, "first_s": 0.5902874583844095, "nax": false, "peak_bytes": 46164146958, "prefill_s": 0.5758140833349898, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 0.8727572916541249, "first_s": 0.2536085832398385, "nax": true, "peak_bytes": 45570013538, "prefill_s": 0.24022599996533245, "round": 0, "splitDispatches": 10},
+        {"elapsed_s": 0.8646850832737982, "first_s": 0.24979908333625644, "nax": true, "peak_bytes": 45570013538, "prefill_s": 0.2358982500154525, "round": 1, "splitDispatches": 10},
+        {"elapsed_s": 1.1903745833551511, "first_s": 0.5672077916096896, "nax": false, "peak_bytes": 46164146958, "prefill_s": 0.5526482500135899, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 254279680,
+      "prefix": 524288,
+      "prefix_bytes": 12815220744,
+      "suffix": 1024,
+      "suffix_sha256": "d191fe0a85896dcf1d4280c6947871a6be293f961fa3b0fd5bca63795ae38f80",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.9375636458280496,
+          "first_s": 0.9495220625540242,
+          "elapsed_s": 1.4886085000471212,
+          "peak_bytes": 46164166406.0,
+          "tok_s": 1092.192518936259
+        },
+        "nax": {
+          "prefill_s": 0.40058452083030716,
+          "first_s": 0.41253687493735924,
+          "elapsed_s": 0.9536059791571461,
+          "peak_bytes": 45589082330.0,
+          "tok_s": 2556.2645253429046
+        }
+      },
+      "speedup": 2.3404889532044946,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 13, 11751, 16545, 430, 9338, 579, 4788, 11, 12387, 11, 321, 6739, 3990, 11, 321, 369, 2046, 310, 57902, 1680, 430],
+      "progress": [512, 1023, 1024],
+      "logits_sha256": "c16c499e3187fff5fe073355316782ef4d479f8586384b4c57b25d891771153b",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 1.5495359166525304, "first_s": 1.009410750004463, "nax": false, "peak_bytes": 46164149006, "prefill_s": 0.9974332082783803, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 0.9507472916739061, "first_s": 0.41242091660387814, "nax": true, "peak_bytes": 45589082328, "prefill_s": 0.40046033333055675, "round": 0, "splitDispatches": 20},
+        {"elapsed_s": 0.956464666640386, "first_s": 0.41265283327084035, "nax": true, "peak_bytes": 45589082332, "prefill_s": 0.40070870833005756, "round": 1, "splitDispatches": 20},
+        {"elapsed_s": 1.427681083441712, "first_s": 0.8896333751035854, "nax": false, "peak_bytes": 46164183806, "prefill_s": 0.8776940833777189, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 508559360,
+      "prefix": 524288,
+      "prefix_bytes": 12815220744,
+      "suffix": 2048,
+      "suffix_sha256": "89d7db7db7adfed41f150b9b7b5d8c2ddb658e2103da37036bb236f498302a02",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 1.8093523958232254,
+          "first_s": 1.82145731250057,
+          "elapsed_s": 2.3602356041083112,
+          "peak_bytes": 46178600572.0,
+          "tok_s": 1131.896696700807
+        },
+        "nax": {
+          "prefill_s": 0.7798812916735187,
+          "first_s": 0.7918584583094344,
+          "elapsed_s": 1.3369161041337065,
+          "peak_bytes": 45613126890.0,
+          "tok_s": 2626.0406831984287
+        }
+      },
+      "speedup": 2.320035645348797,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 13, 11751, 16545, 430, 9338, 579, 4788, 11, 12387, 11, 321, 6739, 3990, 11, 321, 369, 2046, 310, 57902, 1680, 430],
+      "progress": [512, 1024, 1536, 2047, 2048],
+      "logits_sha256": "c387563402c64696da5d540a26ac476aaa44755d9daf82835b4b5e643bcf1f31",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 2.383397499914281, "first_s": 1.8444200833328068, "nax": false, "peak_bytes": 46178615934, "prefill_s": 1.832280374947004, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 1.3414927083067596, "first_s": 0.7917921666521579, "nax": true, "peak_bytes": 45613119724, "prefill_s": 0.7797455833060667, "round": 0, "splitDispatches": 40},
+        {"elapsed_s": 1.3323394999606535, "first_s": 0.7919247499667108, "nax": true, "peak_bytes": 45613134056, "prefill_s": 0.7800170000409707, "round": 1, "splitDispatches": 40},
+        {"elapsed_s": 2.3370737083023414, "first_s": 1.7984945416683331, "nax": false, "peak_bytes": 46178585210, "prefill_s": 1.7864244166994467, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 1017118720,
+      "prefix": 524288,
+      "prefix_bytes": 12815220744,
+      "suffix": 4096,
+      "suffix_sha256": "dd2e2547e3d128837ad4c92f57777c7f071a2517d91954ae1faec12cc85d0258",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 3.659876312420238,
+          "first_s": 3.6721760416403413,
+          "elapsed_s": 4.2089764582924545,
+          "peak_bytes": 46232381052.0,
+          "tok_s": 1119.1635045424139
+        },
+        "nax": {
+          "prefill_s": 1.560873812471982,
+          "first_s": 1.5730925000389107,
+          "elapsed_s": 2.1103391666547395,
+          "peak_bytes": 45663848187.5,
+          "tok_s": 2624.1711323948066
+        }
+      },
+      "speedup": 2.344761173630064,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 29099, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 13, 29780, 1602, 279, 4788, 321, 12387, 3990, 314, 9338, 11, 11751, 369, 2046, 310, 57902, 1680, 430, 279, 242476, 300],
+      "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4095, 4096],
+      "logits_sha256": "87de914a4ddb2d94224da09da0531e5c8993157a2b35660ab17bb5d2b9b51503",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 4.1728609999408945, "first_s": 3.6356637083226815, "nax": false, "peak_bytes": 46232380030, "prefill_s": 3.6233529582386836, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 2.1073623333359137, "first_s": 1.5705862500471994, "nax": true, "peak_bytes": 45663848192, "prefill_s": 1.558352041640319, "round": 0, "splitDispatches": 80},
+        {"elapsed_s": 2.1133159999735653, "first_s": 1.5755987500306219, "nax": true, "peak_bytes": 45663848183, "prefill_s": 1.5633955833036453, "round": 1, "splitDispatches": 80},
+        {"elapsed_s": 4.245091916644014, "first_s": 3.708688374958001, "nax": false, "peak_bytes": 46232382074, "prefill_s": 3.696399666601792, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 2034237440,
+      "prefix": 524288,
+      "prefix_bytes": 12815220744,
+      "suffix": 8192,
+      "suffix_sha256": "915b9b0bd319c6b90e17c01b6330680eeefbc2385eff19ea19cd85748605ad9f",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 7.096990104182623,
+          "first_s": 7.109807833330706,
+          "elapsed_s": 7.647596333350521,
+          "peak_bytes": 46339606140.0,
+          "tok_s": 1154.292154806871
+        },
+        "nax": {
+          "prefill_s": 3.090506833337713,
+          "first_s": 3.1033157916390337,
+          "elapsed_s": 3.641973687452264,
+          "peak_bytes": 45764593944.0,
+          "tok_s": 2650.6979087157465
+        }
+      },
+      "speedup": 2.2963838900553255,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 919, 314, 279, 3046, 3055, 279, 181474, 10629, 13, 11751, 369, 3750, 364, 57902, 1680, 430, 279, 242476, 300, 21262, 11, 279, 9440, 46890, 15849, 11],
+      "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8191, 8192],
+      "logits_sha256": "cd80c5d095341a0d1bc99dbd125352ad45769ab3988e2986d287c73ebd5d315e",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 7.698465374996886, "first_s": 7.161261999979615, "nax": false, "peak_bytes": 46339613310, "prefill_s": 7.148418625001796, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 3.6448766249231994, "first_s": 3.1052758749574423, "nax": true, "peak_bytes": 45764593944, "prefill_s": 3.0923554999753833, "round": 0, "splitDispatches": 160},
+        {"elapsed_s": 3.639070749981329, "first_s": 3.101355708320625, "nax": true, "peak_bytes": 45764593944, "prefill_s": 3.088658166700043, "round": 1, "splitDispatches": 160},
+        {"elapsed_s": 7.5967272917041555, "first_s": 7.058353666681796, "nax": false, "peak_bytes": 46339598970, "prefill_s": 7.045561583363451, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 127139840,
+      "prefix": 1000000,
+      "prefix_bytes": 24388960264,
+      "suffix": 512,
+      "suffix_sha256": "284d0aad3f93f4daebc2e308c9448fb425a0337a671c54cbdd65be41a8347d9e",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.8104114791494794,
+          "first_s": 0.8249881666852161,
+          "elapsed_s": 1.4444123333669268,
+          "peak_bytes": 58916540712.0,
+          "tok_s": 631.7778229614171
+        },
+        "nax": {
+          "prefill_s": 0.2796743334038183,
+          "first_s": 0.2937063333229162,
+          "elapsed_s": 0.9140530417207628,
+          "peak_bytes": 57676552546.0,
+          "tok_s": 1830.7007073857205
+        }
+      },
+      "speedup": 2.8976970081102733,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 919, 314, 279, 3046, 3055, 279, 181474, 10629, 13, 11751, 369, 3750, 364, 57902, 1680, 430, 279, 242476, 300, 21262, 11, 279, 9440, 46890, 15849, 11],
+      "progress": [512],
+      "logits_sha256": "d6bba204ede30eff8b3025240d99f466d85d6b99644ad939ded26613dd93fb2e",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 1.4702076667454094, "first_s": 0.8520194584270939, "nax": false, "peak_bytes": 58916537820, "prefill_s": 0.8185569166671485, "round": -1, "splitDispatches": 0},
+        {"elapsed_s": 0.9900572916958481, "first_s": 0.2951486250385642, "nax": true, "peak_bytes": 57676552762, "prefill_s": 0.28054137504659593, "round": -1, "splitDispatches": 10},
+        {"elapsed_s": 1.461416708305478, "first_s": 0.8384999166009948, "nax": false, "peak_bytes": 58916540712, "prefill_s": 0.8236481249332428, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 0.9139780834084377, "first_s": 0.2929629583377391, "nax": true, "peak_bytes": 57676585554, "prefill_s": 0.27899458340834826, "round": 0, "splitDispatches": 10},
+        {"elapsed_s": 0.914128000033088, "first_s": 0.29444970830809325, "nax": true, "peak_bytes": 57676519538, "prefill_s": 0.28035408339928836, "round": 1, "splitDispatches": 10},
+        {"elapsed_s": 1.4274079584283754, "first_s": 0.8114764167694375, "nax": false, "peak_bytes": 58916540712, "prefill_s": 0.797174833365716, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 254279680,
+      "prefix": 1000000,
+      "prefix_bytes": 24388960264,
+      "suffix": 1024,
+      "suffix_sha256": "d191fe0a85896dcf1d4280c6947871a6be293f961fa3b0fd5bca63795ae38f80",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 1.4793663958553225,
+          "first_s": 1.4926769166486338,
+          "elapsed_s": 2.1093699166667648,
+          "peak_bytes": 58959514624.0,
+          "tok_s": 692.1882252218902
+        },
+        "nax": {
+          "prefill_s": 0.529355354141444,
+          "first_s": 0.542656354198698,
+          "elapsed_s": 1.168868291657418,
+          "peak_bytes": 57692347058.0,
+          "tok_s": 1934.4283419231965
+        }
+      },
+      "speedup": 2.7946565275696353,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 11, 321, 16545, 430, 9338, 579, 4788, 11, 12387, 11, 321, 6739, 3990, 13, 248046, 198, 248044, 1719, 6511, 314, 9338],
+      "progress": [512, 1023, 1024],
+      "logits_sha256": "a9c9045407239c3cf7b71f73da0ed29042b92afa2b127279d73fe5ec7fa481b8",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 2.102819374995306, "first_s": 1.486410208279267, "nax": false, "peak_bytes": 58959522816, "prefill_s": 1.4729785833042115, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 1.153546041692607, "first_s": 0.528207708382979, "nax": true, "peak_bytes": 57692347058, "prefill_s": 0.5149757500039414, "round": 0, "splitDispatches": 20},
+        {"elapsed_s": 1.184190541622229, "first_s": 0.5571050000144169, "nax": true, "peak_bytes": 57692347058, "prefill_s": 0.5437349582789466, "round": 1, "splitDispatches": 20},
+        {"elapsed_s": 2.1159204583382234, "first_s": 1.4989436250180006, "nax": false, "peak_bytes": 58959506432, "prefill_s": 1.4857542084064335, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 508559360,
+      "prefix": 1000000,
+      "prefix_bytes": 24388960264,
+      "suffix": 2048,
+      "suffix_sha256": "89d7db7db7adfed41f150b9b7b5d8c2ddb658e2103da37036bb236f498302a02",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 2.905341583362315,
+          "first_s": 2.9186691875220276,
+          "elapsed_s": 3.5442168750450946,
+          "peak_bytes": 58985348096.0,
+          "tok_s": 704.9085077390025
+        },
+        "nax": {
+          "prefill_s": 1.0138752708444372,
+          "first_s": 1.0275426666485146,
+          "elapsed_s": 1.6469446458504535,
+          "peak_bytes": 57718524602.0,
+          "tok_s": 2019.972336729606
+        }
+      },
+      "speedup": 2.8655808726279632,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 919, 314, 279, 3046, 3055, 279, 181474, 10629, 13, 11751, 369, 3750, 364, 57902, 1680, 430, 279, 242476, 300, 21262, 11, 279, 9440, 46890, 15849, 11],
+      "progress": [512, 1024, 1536, 2047, 2048],
+      "logits_sha256": "f2064b767946d2e8d7e58e18b733bac9a8fe90f94362f7c75931654a1469d0fb",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 3.542488208389841, "first_s": 2.9184363749809563, "nax": false, "peak_bytes": 58985348096, "prefill_s": 2.9051419167080894, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 1.6456452499842271, "first_s": 1.0251574999419972, "nax": true, "peak_bytes": 57718500026, "prefill_s": 1.0114595416234806, "round": 0, "splitDispatches": 40},
+        {"elapsed_s": 1.64824404171668, "first_s": 1.029927833355032, "nax": true, "peak_bytes": 57718549178, "prefill_s": 1.0162910000653937, "round": 1, "splitDispatches": 40},
+        {"elapsed_s": 3.5459455417003483, "first_s": 2.918902000063099, "nax": false, "peak_bytes": 58985348096, "prefill_s": 2.9055412500165403, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 1017118720,
+      "prefix": 1000000,
+      "prefix_bytes": 24388960264,
+      "suffix": 4096,
+      "suffix_sha256": "dd2e2547e3d128837ad4c92f57777c7f071a2517d91954ae1faec12cc85d0258",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 5.823606166755781,
+          "first_s": 5.837458083406091,
+          "elapsed_s": 6.457181791716721,
+          "peak_bytes": 59039663386.0,
+          "tok_s": 703.344265170631
+        },
+        "nax": {
+          "prefill_s": 2.024899979121983,
+          "first_s": 2.038767270860262,
+          "elapsed_s": 2.660785770858638,
+          "peak_bytes": 57772378790.0,
+          "tok_s": 2022.8159623845058
+        }
+      },
+      "speedup": 2.875996951356064,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 29099, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 13, 29780, 1602, 279, 4788, 321, 12387, 3990, 314, 9338, 11, 424, 579, 3750, 364, 57902, 1040, 279, 242476, 300, 21262],
+      "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4095, 4096],
+      "logits_sha256": "96f927de817abf98fd5aaef67c36e13e8c2c79c18ecb5c1f443ee82e1a8eaced",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 6.46075754170306, "first_s": 5.841532916761935, "nax": false, "peak_bytes": 59039654172, "prefill_s": 5.827905083424412, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 2.6573358749737963, "first_s": 2.038404874969274, "nax": true, "peak_bytes": 57772346021, "prefill_s": 2.0246920832432806, "round": 0, "splitDispatches": 80},
+        {"elapsed_s": 2.6642356667434797, "first_s": 2.0391296667512506, "nax": true, "peak_bytes": 57772411559, "prefill_s": 2.0251078750006855, "round": 1, "splitDispatches": 80},
+        {"elapsed_s": 6.4536060417303815, "first_s": 5.833383250050247, "nax": false, "peak_bytes": 59039672600, "prefill_s": 5.819307250087149, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    },
+    {
+      "full_prefill_logits": 2034237440,
+      "prefix": 1000000,
+      "prefix_bytes": 24388960264,
+      "suffix": 8192,
+      "suffix_sha256": "915b9b0bd319c6b90e17c01b6330680eeefbc2385eff19ea19cd85748605ad9f",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 11.979901645798236,
+          "first_s": 11.994832562515512,
+          "elapsed_s": 12.651787645823788,
+          "peak_bytes": 59147321628.0,
+          "tok_s": 683.8119579114589
+        },
+        "nax": {
+          "prefill_s": 4.035995249985717,
+          "first_s": 4.050232041627169,
+          "elapsed_s": 4.67805572913494,
+          "peak_bytes": 57879784358.5,
+          "tok_s": 2029.734797143032
+        }
+      },
+      "speedup": 2.968264555276826,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 919, 314, 279, 3046, 3055, 279, 181474, 10629, 13, 11751, 369, 3750, 364, 57902, 1680, 430, 279, 242476, 300, 21262, 11, 279, 9440, 46890, 15849, 11],
+      "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8191, 8192],
+      "logits_sha256": "df92733b48f2e112e2e0960d448093bf4aaef9928e4f5e1cd6568fd0ca843844",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 12.614927624934353, "first_s": 11.958750874968246, "nax": false, "peak_bytes": 59147313436, "prefill_s": 11.944092499907129, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 4.689358541625552, "first_s": 4.058746583294123, "nax": true, "peak_bytes": 57879776422, "prefill_s": 4.044551958329976, "round": 0, "splitDispatches": 160},
+        {"elapsed_s": 4.666752916644327, "first_s": 4.041717499960214, "nax": true, "peak_bytes": 57879792295, "prefill_s": 4.027438541641459, "round": 1, "splitDispatches": 160},
+        {"elapsed_s": 12.688647666713223, "first_s": 12.030914250062779, "nax": false, "peak_bytes": 59147329820, "prefill_s": 12.015710791689344, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "repeat"
+    }
+  ],
+  "original_before_repeat": [
+    {
+      "full_prefill_logits": 127139840,
+      "prefix": 32768,
+      "prefix_bytes": 861454344,
+      "suffix": 512,
+      "suffix_sha256": "284d0aad3f93f4daebc2e308c9448fb425a0337a671c54cbdd65be41a8347d9e",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.17541283328318968,
+          "first_s": 0.1883079582476057,
+          "elapsed_s": 0.6817611457663588,
+          "peak_bytes": 33217636072.0,
+          "tok_s": 2918.8286308186916
+        },
+        "nax": {
+          "prefill_s": 0.16726918751373887,
+          "first_s": 0.1784192708437331,
+          "elapsed_s": 0.6690063333371654,
+          "peak_bytes": 33127057106.0,
+          "tok_s": 3060.9343394936154
+        }
+      },
+      "speedup": 1.0486858691101248,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 919, 314, 279, 3046, 3055, 279, 181474, 10629, 13, 11751, 16545, 430, 9338, 579, 4788, 321, 12387, 3990, 11, 321, 369, 2046, 310, 57902, 1680, 430],
+      "progress": [512],
+      "logits_sha256": "6b3444f29afc76b832ff71863e54f1c9bc15be923839f97ff536990c8844f86f",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 0.7078822082839906, "first_s": 0.21734024991746992, "nax": false, "peak_bytes": 33217561248, "prefill_s": 0.1841489999787882, "round": -1, "splitDispatches": 0},
+        {"elapsed_s": 0.6738042084034532, "first_s": 0.18040841666515917, "nax": true, "peak_bytes": 33127024340, "prefill_s": 0.1691959584131837, "round": -1, "splitDispatches": 10},
+        {"elapsed_s": 0.6805398749420419, "first_s": 0.18847954156808555, "nax": false, "peak_bytes": 33217660648, "prefill_s": 0.17564066662453115, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 0.6698308333288878, "first_s": 0.17889570840634406, "nax": true, "peak_bytes": 33127073492, "prefill_s": 0.16758500004652888, "round": 0, "splitDispatches": 10},
+        {"elapsed_s": 0.668181833345443, "first_s": 0.17794283328112215, "nax": true, "peak_bytes": 33127040720, "prefill_s": 0.16695337498094887, "round": 1, "splitDispatches": 10},
+        {"elapsed_s": 0.6829824165906757, "first_s": 0.18813637492712587, "nax": false, "peak_bytes": 33217611496, "prefill_s": 0.17518499994184822, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 254279680,
+      "prefix": 32768,
+      "prefix_bytes": 861454344,
+      "suffix": 1024,
+      "suffix_sha256": "d191fe0a85896dcf1d4280c6947871a6be293f961fa3b0fd5bca63795ae38f80",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.33546954166376963,
+          "first_s": 0.34746254165656865,
+          "elapsed_s": 0.843498770846054,
+          "peak_bytes": 33236986173.0,
+          "tok_s": 3052.438069105905
+        },
+        "nax": {
+          "prefill_s": 0.3238510833471082,
+          "first_s": 0.335890416696202,
+          "elapsed_s": 0.8468263542163186,
+          "peak_bytes": 33145417317.0,
+          "tok_s": 3161.947119078994
+        }
+      },
+      "speedup": 1.0358759285180732,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 919, 314, 279, 3046, 3055, 279, 181474, 10629, 13, 11751, 16545, 430, 9338, 579, 4788, 321, 12387, 3990, 11, 321, 369, 2046, 310, 57902, 1680, 430],
+      "progress": [512, 1023, 1024],
+      "logits_sha256": "1abfa6eea4bc268dd386fbac3e6ddae81b9f171979ce13bdcad7f1b566b9d036",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 0.8491717083379626, "first_s": 0.34911562502384186, "nax": false, "peak_bytes": 33236968781, "prefill_s": 0.336894916719757, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 0.864978083409369, "first_s": 0.334063500049524, "nax": true, "peak_bytes": 33145458067, "prefill_s": 0.32264875003602356, "round": 0, "splitDispatches": 20},
+        {"elapsed_s": 0.8286746250232682, "first_s": 0.33771733334288, "nax": true, "peak_bytes": 33145376567, "prefill_s": 0.3250534166581929, "round": 1, "splitDispatches": 20},
+        {"elapsed_s": 0.8378258333541453, "first_s": 0.34580945828929543, "nax": false, "peak_bytes": 33237003565, "prefill_s": 0.33404416660778224, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 508559360,
+      "prefix": 32768,
+      "prefix_bytes": 861454344,
+      "suffix": 2048,
+      "suffix_sha256": "89d7db7db7adfed41f150b9b7b5d8c2ddb658e2103da37036bb236f498302a02",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.6558267083601095,
+          "first_s": 0.6684738541953266,
+          "elapsed_s": 1.1623151041567326,
+          "peak_bytes": 33265965391.0,
+          "tok_s": 3122.7761448157717
+        },
+        "nax": {
+          "prefill_s": 0.6362586250179447,
+          "first_s": 0.648941166640725,
+          "elapsed_s": 1.1425698958337307,
+          "peak_bytes": 33171515185.0,
+          "tok_s": 3218.8168764584357
+        }
+      },
+      "speedup": 1.0307549203621607,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 13, 11751, 16545, 430, 9338, 579, 4788, 321, 12387, 3990, 11, 321, 369, 2046, 310, 57902, 1680, 430, 279, 242476, 300],
+      "progress": [512, 1024, 1536, 2047, 2048],
+      "logits_sha256": "ebd9f69c693b441a46f528372f216eaa3a0a5f9ed81eac72c19325a86bec90c3",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 1.1653265833156183, "first_s": 0.6711385833332315, "nax": false, "peak_bytes": 33265907029, "prefill_s": 0.6582843749783933, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 1.1449588333489373, "first_s": 0.6502663749270141, "nax": true, "peak_bytes": 33171499759, "prefill_s": 0.6377377916360274, "round": 0, "splitDispatches": 40},
+        {"elapsed_s": 1.140180958318524, "first_s": 0.6476159583544359, "nax": true, "peak_bytes": 33171530611, "prefill_s": 0.634779458399862, "round": 1, "splitDispatches": 40},
+        {"elapsed_s": 1.1593036249978468, "first_s": 0.6658091250574216, "nax": false, "peak_bytes": 33266023753, "prefill_s": 0.6533690417418256, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 1017118720,
+      "prefix": 32768,
+      "prefix_bytes": 861454344,
+      "suffix": 4096,
+      "suffix_sha256": "dd2e2547e3d128837ad4c92f57777c7f071a2517d91954ae1faec12cc85d0258",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 1.3100240000057966,
+          "first_s": 1.321782874991186,
+          "elapsed_s": 1.8138539999490604,
+          "peak_bytes": 33326108997.0,
+          "tok_s": 3126.6602749124263
+        },
+        "nax": {
+          "prefill_s": 1.2648633333155885,
+          "first_s": 1.2771816041204147,
+          "elapsed_s": 1.7625414374633692,
+          "peak_bytes": 33226190016.0,
+          "tok_s": 3238.294519347911
+        }
+      },
+      "speedup": 1.0357039891193844,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 29099, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 11, 321, 16545, 430, 9338, 579, 4788, 11, 12387, 11, 321, 6739, 3990, 13, 271, 7, 2592, 488, 998, 15193, 364],
+      "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4095, 4096],
+      "logits_sha256": "f9bf281861fe709e11976881ddf6a12e94284606ed741cf193b3647eea9e3d95",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 1.8129247915931046, "first_s": 1.320283249951899, "nax": false, "peak_bytes": 33326091605, "prefill_s": 1.308778041624464, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 1.7737795416032895, "first_s": 1.284217166597955, "nax": true, "peak_bytes": 33226148723, "prefill_s": 1.2720546249765903, "round": 0, "splitDispatches": 80},
+        {"elapsed_s": 1.751303333323449, "first_s": 1.2701460416428745, "nax": true, "peak_bytes": 33226231309, "prefill_s": 1.2576720416545868, "round": 1, "splitDispatches": 80},
+        {"elapsed_s": 1.8147832083050162, "first_s": 1.3232825000304729, "nax": false, "peak_bytes": 33326126389, "prefill_s": 1.311269958387129, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 2034237440,
+      "prefix": 32768,
+      "prefix_bytes": 861454344,
+      "suffix": 8192,
+      "suffix_sha256": "915b9b0bd319c6b90e17c01b6330680eeefbc2385eff19ea19cd85748605ad9f",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 2.7926286666770466,
+          "first_s": 2.807546291674953,
+          "elapsed_s": 3.4982561041833833,
+          "peak_bytes": 33391460699.0,
+          "tok_s": 2933.4369075812983
+        },
+        "nax": {
+          "prefill_s": 2.5175034791463986,
+          "first_s": 2.5302164999884553,
+          "elapsed_s": 3.029301750008017,
+          "peak_bytes": 33335514909.0,
+          "tok_s": 3254.017350068423
+        }
+      },
+      "speedup": 1.1092849284259714,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 919, 314, 279, 3046, 3055, 279, 181474, 10629, 13, 11751, 369, 1048, 264, 3478, 3521, 3990, 364, 1880, 11, 10829, 11, 33847, 11, 321, 7431, 11],
+      "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8191, 8192],
+      "logits_sha256": "bfffb06fa4f56563c3e592045b93c1763caaf84cf6d039a6becb1785c87ae4f0",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 3.1114882917609066, "first_s": 2.6123565000016242, "nax": false, "peak_bytes": 33391460667, "prefill_s": 2.5997244167374447, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 3.0246302500599995, "first_s": 2.5280817500315607, "nax": true, "peak_bytes": 33335497025, "prefill_s": 2.514735125005245, "round": 0, "splitDispatches": 160},
+        {"elapsed_s": 3.033973249956034, "first_s": 2.53235124994535, "nax": true, "peak_bytes": 33335532793, "prefill_s": 2.520271833287552, "round": 1, "splitDispatches": 160},
+        {"elapsed_s": 3.88502391660586, "first_s": 3.0027360833482817, "nax": false, "peak_bytes": 33391460731, "prefill_s": 2.9855329166166484, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 127139840,
+      "prefix": 131072,
+      "prefix_bytes": 3252207624,
+      "suffix": 512,
+      "suffix_sha256": "284d0aad3f93f4daebc2e308c9448fb425a0337a671c54cbdd65be41a8347d9e",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.21604287496302277,
+          "first_s": 0.22873114584945142,
+          "elapsed_s": 0.7553597291116603,
+          "peak_bytes": 35818393520.0,
+          "tok_s": 2369.8999566064485
+        },
+        "nax": {
+          "prefill_s": 0.17963822913588956,
+          "first_s": 0.19127710413886234,
+          "elapsed_s": 0.7155710416845977,
+          "peak_bytes": 35643608782.0,
+          "tok_s": 2850.172830487498
+        }
+      },
+      "speedup": 1.2026553367969046,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 29099, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 11, 321, 16545, 430, 9338, 579, 4788, 11, 12387, 11, 321, 6739, 3990, 13, 46676, 364, 57902, 1680, 430, 279, 242476],
+      "progress": [512],
+      "logits_sha256": "aac576f3286b440208d41e389968e291498a6f10e4cca43a85f23a74771b9c80",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 0.7786601666593924, "first_s": 0.25464804167859256, "nax": false, "peak_bytes": 35818390400, "prefill_s": 0.22252979164477438, "round": -1, "splitDispatches": 0},
+        {"elapsed_s": 0.7138500832952559, "first_s": 0.1909794582752511, "nax": true, "peak_bytes": 35643625168, "prefill_s": 0.17909500002861023, "round": -1, "splitDispatches": 10},
+        {"elapsed_s": 0.7548861666582525, "first_s": 0.22886437503620982, "nax": false, "peak_bytes": 35818393520, "prefill_s": 0.2160857500275597, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 0.715307041653432, "first_s": 0.19144833332393318, "nax": true, "peak_bytes": 35643625168, "prefill_s": 0.17983304162044078, "round": 0, "splitDispatches": 10},
+        {"elapsed_s": 0.7158350417157635, "first_s": 0.1911058749537915, "nax": true, "peak_bytes": 35643592396, "prefill_s": 0.17944341665133834, "round": 1, "splitDispatches": 10},
+        {"elapsed_s": 0.7558332915650681, "first_s": 0.22859791666269302, "nax": false, "peak_bytes": 35818393520, "prefill_s": 0.21599999989848584, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 254279680,
+      "prefix": 131072,
+      "prefix_bytes": 3252207624,
+      "suffix": 1024,
+      "suffix_sha256": "d191fe0a85896dcf1d4280c6947871a6be293f961fa3b0fd5bca63795ae38f80",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.4021806457894854,
+          "first_s": 0.41352308326167986,
+          "elapsed_s": 0.9368539166171104,
+          "peak_bytes": 35837518867.0,
+          "tok_s": 2546.119537875513
+        },
+        "nax": {
+          "prefill_s": 0.3400653124554083,
+          "first_s": 0.3515666249440983,
+          "elapsed_s": 0.8782360207987949,
+          "peak_bytes": 35661799207.0,
+          "tok_s": 3011.1862706793245
+        }
+      },
+      "speedup": 1.1826570692717215,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 29099, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 13, 29780, 1602, 279, 4788, 3990, 1892, 2046, 310, 279, 27118, 58356, 7639, 29308, 11, 279, 4893, 11401, 11, 321, 279],
+      "progress": [512, 1023, 1024],
+      "logits_sha256": "79ed96052ac8c635f604a4c502a676b08f84194f65c35b27cc5c50a0dd1d27a6",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 0.9400707916356623, "first_s": 0.41734449996147305, "nax": false, "peak_bytes": 35837510679, "prefill_s": 0.40607654163613915, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 0.8811280833324417, "first_s": 0.3522503332933411, "nax": true, "peak_bytes": 35661797741, "prefill_s": 0.34075237496290356, "round": 0, "splitDispatches": 20},
+        {"elapsed_s": 0.8753439582651481, "first_s": 0.3508829165948555, "nax": true, "peak_bytes": 35661800673, "prefill_s": 0.339378249947913, "round": 1, "splitDispatches": 20},
+        {"elapsed_s": 0.9336370415985584, "first_s": 0.40970166656188667, "nax": false, "peak_bytes": 35837527055, "prefill_s": 0.3982847499428317, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 508559360,
+      "prefix": 131072,
+      "prefix_bytes": 3252207624,
+      "suffix": 2048,
+      "suffix_sha256": "89d7db7db7adfed41f150b9b7b5d8c2ddb658e2103da37036bb236f498302a02",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.7941761041874997,
+          "first_s": 0.8054590416722931,
+          "elapsed_s": 1.3345670625567436,
+          "peak_bytes": 35866614963.0,
+          "tok_s": 2578.773132560131
+        },
+        "nax": {
+          "prefill_s": 0.6573320000316016,
+          "first_s": 0.6690351458382793,
+          "elapsed_s": 1.1967992916470394,
+          "peak_bytes": 35688015151.0,
+          "tok_s": 3115.6249808339485
+        }
+      },
+      "speedup": 1.2081811080995892,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 7, 13007, 11, 1066, 748, 488, 1366, 1892, 279, 1248, 886, 314, 5587, 303, 678, 1876, 7701, 310, 599, 978, 264, 47739, 466, 7132, 36412, 1414, 11, 10451, 264, 2880, 2195, 5352, 1412, 466, 449, 4621, 310, 15094, 2414],
+      "progress": [512, 1024, 1536, 2047, 2048],
+      "logits_sha256": "d3cce26df622dd11097e015424d09fed72ff77120672821d131ecfe096dfe1cc",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 1.323191500036046, "first_s": 0.7957325415918604, "nax": false, "peak_bytes": 35866613939, "prefill_s": 0.7844139583176002, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 1.194608583347872, "first_s": 0.6676225833361968, "nax": true, "peak_bytes": 35687997745, "prefill_s": 0.6560575000476092, "round": 0, "splitDispatches": 40},
+        {"elapsed_s": 1.1989899999462068, "first_s": 0.6704477083403617, "nax": true, "peak_bytes": 35688032557, "prefill_s": 0.6586065000155941, "round": 1, "splitDispatches": 40},
+        {"elapsed_s": 1.3459426250774413, "first_s": 0.8151855417527258, "nax": false, "peak_bytes": 35866615987, "prefill_s": 0.8039382500573993, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 1017118720,
+      "prefix": 131072,
+      "prefix_bytes": 3252207624,
+      "suffix": 4096,
+      "suffix_sha256": "dd2e2547e3d128837ad4c92f57777c7f071a2517d91954ae1faec12cc85d0258",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 1.5593742083292454,
+          "first_s": 1.57105820835568,
+          "elapsed_s": 2.1033212083857507,
+          "peak_bytes": 35926988762.0,
+          "tok_s": 2626.6947203061427
+        },
+        "nax": {
+          "prefill_s": 1.3099784791120328,
+          "first_s": 1.321745895780623,
+          "elapsed_s": 1.855422833294142,
+          "peak_bytes": 35743198469.0,
+          "tok_s": 3126.7689243081827
+        }
+      },
+      "speedup": 1.1903815468680563,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 11362, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 11, 321, 424, 682, 978, 279, 4788, 321, 12387, 3990, 314, 9338, 364, 22892, 13, 64532, 57902, 1017, 2830, 279, 242476],
+      "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4095, 4096],
+      "logits_sha256": "84307c8f1de9c8a438751b442978b3f42cf0ab2341964eb1cbf2351c8501e5f3",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 2.1046144167194143, "first_s": 1.5712501250673085, "nax": false, "peak_bytes": 35926988762, "prefill_s": 1.5597080000443384, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 1.8590227082604542, "first_s": 1.3221531249582767, "nax": true, "peak_bytes": 35742684445, "prefill_s": 1.310481624910608, "round": 0, "splitDispatches": 80},
+        {"elapsed_s": 1.8518229583278298, "first_s": 1.3213386666029692, "nax": true, "peak_bytes": 35743712493, "prefill_s": 1.3094753333134577, "round": 1, "splitDispatches": 80},
+        {"elapsed_s": 2.102028000052087, "first_s": 1.5708662916440517, "nax": false, "peak_bytes": 35926988762, "prefill_s": 1.5590404166141525, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 2034237440,
+      "prefix": 131072,
+      "prefix_bytes": 3252207624,
+      "suffix": 8192,
+      "suffix_sha256": "915b9b0bd319c6b90e17c01b6330680eeefbc2385eff19ea19cd85748605ad9f",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 3.1433555416879244,
+          "first_s": 3.1558156249811873,
+          "elapsed_s": 3.6840215416741557,
+          "peak_bytes": 36049312715.0,
+          "tok_s": 2606.132170337004
+        },
+        "nax": {
+          "prefill_s": 2.9641055208048783,
+          "first_s": 2.9766148957423866,
+          "elapsed_s": 3.511377687449567,
+          "peak_bytes": 35797967147.0,
+          "tok_s": 2763.7342673871913
+        }
+      },
+      "speedup": 1.0604735626396904,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 29099, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 11, 321, 16545, 430, 9338, 579, 4788, 11, 12387, 11, 321, 6739, 3990, 13, 248046, 198, 248044, 2, 220, 16, 13],
+      "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8191, 8192],
+      "logits_sha256": "ccc9be166190cf284b248a9258079d8c8349d3cd8267b3a169f83fdbf4486a04",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 3.6662845832761377, "first_s": 3.137024208321236, "nax": false, "peak_bytes": 36049312715, "prefill_s": 3.124376874999143, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 3.8964342082617804, "first_s": 3.35937616659794, "nax": true, "peak_bytes": 35797958955, "prefill_s": 3.346732333302498, "round": 0, "splitDispatches": 160},
+        {"elapsed_s": 3.1263211666373536, "first_s": 2.593853624886833, "nax": true, "peak_bytes": 35797975339, "prefill_s": 2.581478708307259, "round": 1, "splitDispatches": 160},
+        {"elapsed_s": 3.7017585000721738, "first_s": 3.1746070416411385, "nax": false, "peak_bytes": 36049312715, "prefill_s": 3.1623342083767056, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 127139840,
+      "prefix": 524288,
+      "prefix_bytes": 12815220744,
+      "suffix": 512,
+      "suffix_sha256": "284d0aad3f93f4daebc2e308c9448fb425a0337a671c54cbdd65be41a8347d9e",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.6571075416868553,
+          "first_s": 0.6753782916930504,
+          "elapsed_s": 1.4038735416834243,
+          "peak_bytes": 46164146958.0,
+          "tok_s": 779.1723082125174
+        },
+        "nax": {
+          "prefill_s": 0.2840145416557789,
+          "first_s": 0.29999916662927717,
+          "elapsed_s": 0.982042562449351,
+          "peak_bytes": 45570013538.0,
+          "tok_s": 1802.7245964769504
+        }
+      },
+      "speedup": 2.3136404842371037,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 13, 11751, 682, 978, 9338, 579, 6511, 2394, 220, 24, 23, 22, 9343, 11, 321, 16545, 430, 279, 6777, 579, 4788],
+      "progress": [512],
+      "logits_sha256": "cf9b0b8aad48a99964cb729f4c738b2fdcfa76080d50e41ea1496d76895f9a5d",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 1.434759416617453, "first_s": 0.697249291697517, "nax": false, "peak_bytes": 46164145870, "prefill_s": 0.6608982916222885, "round": -1, "splitDispatches": 0},
+        {"elapsed_s": 0.9889342499664053, "first_s": 0.3086358750006184, "nax": true, "peak_bytes": 45570013538, "prefill_s": 0.29384433338418603, "round": -1, "splitDispatches": 10},
+        {"elapsed_s": 1.4757815833436325, "first_s": 0.6739196666749194, "nax": false, "peak_bytes": 46164146958, "prefill_s": 0.6522353333421052, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 0.9969585832441226, "first_s": 0.3054575416026637, "nax": true, "peak_bytes": 45570013538, "prefill_s": 0.2908450833056122, "round": 0, "splitDispatches": 10},
+        {"elapsed_s": 0.9671265416545793, "first_s": 0.29454079165589064, "nax": true, "peak_bytes": 45570013538, "prefill_s": 0.27718400000594556, "round": 1, "splitDispatches": 10},
+        {"elapsed_s": 1.331965500023216, "first_s": 0.6768369167111814, "nax": false, "peak_bytes": 46164146958, "prefill_s": 0.6619797500316054, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 254279680,
+      "prefix": 524288,
+      "prefix_bytes": 12815220744,
+      "suffix": 1024,
+      "suffix_sha256": "d191fe0a85896dcf1d4280c6947871a6be293f961fa3b0fd5bca63795ae38f80",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 1.0376987916533835,
+          "first_s": 1.0500763957970776,
+          "elapsed_s": 1.6198820208082907,
+          "peak_bytes": 46164182794.0,
+          "tok_s": 986.7988748145722
+        },
+        "nax": {
+          "prefill_s": 0.4162092708866112,
+          "first_s": 0.42876833339687437,
+          "elapsed_s": 1.007064979232382,
+          "peak_bytes": 45589135592.0,
+          "tok_s": 2460.300794882992
+        }
+      },
+      "speedup": 2.4932140253456443,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 13, 11751, 16545, 430, 9338, 579, 4788, 11, 12387, 11, 321, 6739, 3990, 11, 321, 369, 2046, 310, 57902, 1680, 430],
+      "progress": [512, 1023, 1024],
+      "logits_sha256": "c16c499e3187fff5fe073355316782ef4d479f8586384b4c57b25d891771153b",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 1.6699917083606124, "first_s": 1.1030141666997224, "nax": false, "peak_bytes": 46164149006, "prefill_s": 1.0903977083507925, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 1.002161500044167, "first_s": 0.42421670840121806, "nax": true, "peak_bytes": 45589127400, "prefill_s": 0.41173783340491354, "round": 0, "splitDispatches": 20},
+        {"elapsed_s": 1.011968458420597, "first_s": 0.4333199583925307, "nax": true, "peak_bytes": 45589143784, "prefill_s": 0.42068070836830884, "round": 1, "splitDispatches": 20},
+        {"elapsed_s": 1.569772333255969, "first_s": 0.9971386248944327, "nax": false, "peak_bytes": 46164216582, "prefill_s": 0.9849998749559745, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 508559360,
+      "prefix": 524288,
+      "prefix_bytes": 12815220744,
+      "suffix": 2048,
+      "suffix_sha256": "89d7db7db7adfed41f150b9b7b5d8c2ddb658e2103da37036bb236f498302a02",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 2.0052548750536516,
+          "first_s": 2.0177099166903645,
+          "elapsed_s": 2.590433645818848,
+          "peak_bytes": 46178567804.0,
+          "tok_s": 1021.3165545577864
+        },
+        "nax": {
+          "prefill_s": 0.810646333382465,
+          "first_s": 0.8272861250443384,
+          "elapsed_s": 1.431644520838745,
+          "peak_bytes": 45613142252.0,
+          "tok_s": 2526.379156560927
+        }
+      },
+      "speedup": 2.473649472620963,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 13, 11751, 16545, 430, 9338, 579, 4788, 11, 12387, 11, 321, 6739, 3990, 11, 321, 369, 2046, 310, 57902, 1680, 430],
+      "progress": [512, 1024, 1536, 2047, 2048],
+      "logits_sha256": "c387563402c64696da5d540a26ac476aaa44755d9daf82835b4b5e643bcf1f31",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 2.5754184166435152, "first_s": 2.003089458332397, "nax": false, "peak_bytes": 46178552442, "prefill_s": 1.9907292500138283, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 1.4692512083565816, "first_s": 0.8318030834197998, "nax": true, "peak_bytes": 45613150444, "prefill_s": 0.8109948750352487, "round": 0, "splitDispatches": 40},
+        {"elapsed_s": 1.3940378333209082, "first_s": 0.822769166668877, "nax": true, "peak_bytes": 45613134060, "prefill_s": 0.8102977917296812, "round": 1, "splitDispatches": 40},
+        {"elapsed_s": 2.605448874994181, "first_s": 2.032330375048332, "nax": false, "peak_bytes": 46178583166, "prefill_s": 2.019780500093475, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 1017118720,
+      "prefix": 524288,
+      "prefix_bytes": 12815220744,
+      "suffix": 4096,
+      "suffix_sha256": "dd2e2547e3d128837ad4c92f57777c7f071a2517d91954ae1faec12cc85d0258",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 3.848557749995962,
+          "first_s": 3.861204458284192,
+          "elapsed_s": 4.438934020814486,
+          "peak_bytes": 46232405628.0,
+          "tok_s": 1064.2947997868287
+        },
+        "nax": {
+          "prefill_s": 1.599983687454369,
+          "first_s": 1.6126528750173748,
+          "elapsed_s": 2.186082062427886,
+          "peak_bytes": 45663888371.5,
+          "tok_s": 2560.0261003391115
+        }
+      },
+      "speedup": 2.4053731173466866,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 29099, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 13, 29780, 1602, 279, 4788, 321, 12387, 3990, 314, 9338, 11, 11751, 369, 2046, 310, 57902, 1680, 430, 279, 242476, 300],
+      "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4095, 4096],
+      "logits_sha256": "87de914a4ddb2d94224da09da0531e5c8993157a2b35660ab17bb5d2b9b51503",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 4.437173791695386, "first_s": 3.8548899999586865, "nax": false, "peak_bytes": 46232429182, "prefill_s": 3.8422521667089313, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 2.1794087915914133, "first_s": 1.6056266666855663, "nax": true, "peak_bytes": 45663896309, "prefill_s": 1.5931131249526516, "round": 0, "splitDispatches": 80},
+        {"elapsed_s": 2.1927553332643583, "first_s": 1.6196790833491832, "nax": true, "peak_bytes": 45663880434, "prefill_s": 1.6068542499560863, "round": 1, "splitDispatches": 80},
+        {"elapsed_s": 4.4406942499335855, "first_s": 3.867518916609697, "nax": false, "peak_bytes": 46232382074, "prefill_s": 3.8548633332829922, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 2034237440,
+      "prefix": 524288,
+      "prefix_bytes": 12815220744,
+      "suffix": 8192,
+      "suffix_sha256": "915b9b0bd319c6b90e17c01b6330680eeefbc2385eff19ea19cd85748605ad9f",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 7.837274479155894,
+          "first_s": 7.850734250037931,
+          "elapsed_s": 8.436455374991056,
+          "peak_bytes": 46339637886.0,
+          "tok_s": 1045.2613369338458
+        },
+        "nax": {
+          "prefill_s": 3.2310010625515133,
+          "first_s": 3.2444387708674185,
+          "elapsed_s": 3.8478000625036657,
+          "peak_bytes": 45764633838.0,
+          "tok_s": 2535.43711110104
+        }
+      },
+      "speedup": 2.4256489946700355,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 919, 314, 279, 3046, 3055, 279, 181474, 10629, 13, 11751, 369, 3750, 364, 57902, 1680, 430, 279, 242476, 300, 21262, 11, 279, 9440, 46890, 15849, 11],
+      "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8191, 8192],
+      "logits_sha256": "cd80c5d095341a0d1bc99dbd125352ad45769ab3988e2986d287c73ebd5d315e",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 8.216411874978803, "first_s": 7.6380852500442415, "nax": false, "peak_bytes": 46339629694, "prefill_s": 7.624578708317131, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 3.807102125021629, "first_s": 3.224277541739866, "nax": true, "peak_bytes": 45764643052, "prefill_s": 3.211351291742176, "round": 0, "splitDispatches": 160},
+        {"elapsed_s": 3.8884979999857023, "first_s": 3.264599999994971, "nax": true, "peak_bytes": 45764624624, "prefill_s": 3.250650833360851, "round": 1, "splitDispatches": 160},
+        {"elapsed_s": 8.656498875003308, "first_s": 8.06338325003162, "nax": false, "peak_bytes": 46339646078, "prefill_s": 8.049970249994658, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 127139840,
+      "prefix": 1000000,
+      "prefix_bytes": 24388960264,
+      "suffix": 512,
+      "suffix_sha256": "284d0aad3f93f4daebc2e308c9448fb425a0337a671c54cbdd65be41a8347d9e",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 1.126361895876471,
+          "first_s": 1.1977466458338313,
+          "elapsed_s": 2.0103546875179745,
+          "peak_bytes": 58916570148.0,
+          "tok_s": 454.5608315359342
+        },
+        "nax": {
+          "prefill_s": 0.3650252291117795,
+          "first_s": 0.381885479146149,
+          "elapsed_s": 1.0882272916496731,
+          "peak_bytes": 57676519434.0,
+          "tok_s": 1402.6427741607233
+        }
+      },
+      "speedup": 3.085709715509971,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 919, 314, 279, 3046, 3055, 279, 181474, 10629, 13, 11751, 369, 3750, 364, 57902, 1680, 430, 279, 242476, 300, 21262, 11, 279, 9440, 46890, 15849, 11],
+      "progress": [512],
+      "logits_sha256": "d6bba204ede30eff8b3025240d99f466d85d6b99644ad939ded26613dd93fb2e",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 4.240519750048406, "first_s": 3.4098952083149925, "nax": false, "peak_bytes": 58916554204, "prefill_s": 2.6294183334102854, "round": -1, "splitDispatches": 0},
+        {"elapsed_s": 1.0344795832643285, "first_s": 0.3616613333579153, "nax": true, "peak_bytes": 57676552202, "prefill_s": 0.3456569166155532, "round": -1, "splitDispatches": 10},
+        {"elapsed_s": 1.8285376667045057, "first_s": 1.0182274166727439, "nax": false, "peak_bytes": 58916557096, "prefill_s": 1.0019093333976343, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 1.1049519166117534, "first_s": 0.40554895834065974, "nax": true, "peak_bytes": 57676486178, "prefill_s": 0.38827749993652105, "round": 0, "splitDispatches": 10},
+        {"elapsed_s": 1.0715026666875929, "first_s": 0.3582219999516383, "nax": true, "peak_bytes": 57676552690, "prefill_s": 0.3417729582870379, "round": 1, "splitDispatches": 10},
+        {"elapsed_s": 2.1921717083314434, "first_s": 1.3772658749949187, "nax": false, "peak_bytes": 58916583200, "prefill_s": 1.2508144583553076, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 254279680,
+      "prefix": 1000000,
+      "prefix_bytes": 24388960264,
+      "suffix": 1024,
+      "suffix_sha256": "d191fe0a85896dcf1d4280c6947871a6be293f961fa3b0fd5bca63795ae38f80",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 1.9369048958760686,
+          "first_s": 1.9534755000495352,
+          "elapsed_s": 2.756719854194671,
+          "peak_bytes": 58959531008.0,
+          "tok_s": 528.6785129100731
+        },
+        "nax": {
+          "prefill_s": 0.614018875057809,
+          "first_s": 0.6294810000108555,
+          "elapsed_s": 1.33121789584402,
+          "peak_bytes": 57692348044.5,
+          "tok_s": 1667.7011759672564
+        }
+      },
+      "speedup": 3.1544712622941953,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 11, 321, 16545, 430, 9338, 579, 4788, 11, 12387, 11, 321, 6739, 3990, 13, 248046, 198, 248044, 1719, 6511, 314, 9338],
+      "progress": [512, 1023, 1024],
+      "logits_sha256": "a9c9045407239c3cf7b71f73da0ed29042b92afa2b127279d73fe5ec7fa481b8",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 2.9453465833794326, "first_s": 2.025504833436571, "nax": false, "peak_bytes": 58959539200, "prefill_s": 2.007191708427854, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 1.405932291643694, "first_s": 0.6599791666958481, "nax": true, "peak_bytes": 57692380289, "prefill_s": 0.6430562083842233, "round": 0, "splitDispatches": 20},
+        {"elapsed_s": 1.2565035000443459, "first_s": 0.5989828333258629, "nax": true, "peak_bytes": 57692315800, "prefill_s": 0.5849815417313948, "round": 1, "splitDispatches": 20},
+        {"elapsed_s": 2.5680931250099093, "first_s": 1.8814461666624993, "nax": false, "peak_bytes": 58959522816, "prefill_s": 1.8666180833242834, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 508559360,
+      "prefix": 1000000,
+      "prefix_bytes": 24388960264,
+      "suffix": 2048,
+      "suffix_sha256": "89d7db7db7adfed41f150b9b7b5d8c2ddb658e2103da37036bb236f498302a02",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 3.8113045624340884,
+          "first_s": 3.8259936457616277,
+          "elapsed_s": 4.547412354091648,
+          "peak_bytes": 58985356288.5,
+          "tok_s": 537.3488175639382
+        },
+        "nax": {
+          "prefill_s": 1.265445374941919,
+          "first_s": 1.2805409166612662,
+          "elapsed_s": 2.794007624965161,
+          "peak_bytes": 57718510485.0,
+          "tok_s": 1618.40253285844
+        }
+      },
+      "speedup": 3.0118285924503208,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 919, 314, 279, 3046, 3055, 279, 181474, 10629, 13, 11751, 369, 3750, 364, 57902, 1680, 430, 279, 242476, 300, 21262, 11, 279, 9440, 46890, 15849, 11],
+      "progress": [512, 1024, 1536, 2047, 2048],
+      "logits_sha256": "f2064b767946d2e8d7e58e18b733bac9a8fe90f94362f7c75931654a1469d0fb",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 4.487284874892794, "first_s": 3.8155779999215156, "nax": false, "peak_bytes": 58985348096, "prefill_s": 3.8011435832595453, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 3.618126791669056, "first_s": 1.267605166649446, "nax": true, "peak_bytes": 57718550177, "prefill_s": 1.2514671665849164, "round": 0, "splitDispatches": 40},
+        {"elapsed_s": 1.9698884582612664, "first_s": 1.2934766666730866, "nax": true, "peak_bytes": 57718470793, "prefill_s": 1.2794235832989216, "round": 1, "splitDispatches": 40},
+        {"elapsed_s": 4.607539833290502, "first_s": 3.83640929160174, "nax": false, "peak_bytes": 58985364481, "prefill_s": 3.8214655416086316, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 1017118720,
+      "prefix": 1000000,
+      "prefix_bytes": 24388960264,
+      "suffix": 4096,
+      "suffix_sha256": "dd2e2547e3d128837ad4c92f57777c7f071a2517d91954ae1faec12cc85d0258",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 7.598554083320778,
+          "first_s": 7.61472406249959,
+          "elapsed_s": 8.322441312484443,
+          "peak_bytes": 59039671578.0,
+          "tok_s": 539.049923852083
+        },
+        "nax": {
+          "prefill_s": 2.447742958262097,
+          "first_s": 2.463058208290022,
+          "elapsed_s": 3.1358657499658875,
+          "peak_bytes": 57772535193.0,
+          "tok_s": 1673.378320290693
+        }
+      },
+      "speedup": 3.1043104659632106,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 29099, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 13, 29780, 1602, 279, 4788, 321, 12387, 3990, 314, 9338, 11, 424, 579, 3750, 364, 57902, 1040, 279, 242476, 300, 21262],
+      "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4095, 4096],
+      "logits_sha256": "96f927de817abf98fd5aaef67c36e13e8c2c79c18ecb5c1f443ee82e1a8eaced",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 8.294533416628838, "first_s": 7.560811333358288, "nax": false, "peak_bytes": 59039670556, "prefill_s": 7.543717083288357, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 2.9989293749677017, "first_s": 2.332187083316967, "nax": true, "peak_bytes": 57772428961, "prefill_s": 2.3176097499672323, "round": 0, "splitDispatches": 80},
+        {"elapsed_s": 3.2728021249640733, "first_s": 2.593929333263077, "nax": true, "peak_bytes": 57772641425, "prefill_s": 2.577876166556962, "round": 1, "splitDispatches": 80},
+        {"elapsed_s": 8.350349208340049, "first_s": 7.668636791640893, "nax": false, "peak_bytes": 59039672600, "prefill_s": 7.653391083353199, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    },
+    {
+      "full_prefill_logits": 2034237440,
+      "prefix": 1000000,
+      "prefix_bytes": 24388960264,
+      "suffix": 8192,
+      "suffix_sha256": "915b9b0bd319c6b90e17c01b6330680eeefbc2385eff19ea19cd85748605ad9f",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 14.537794875039253,
+          "first_s": 14.553280395863112,
+          "elapsed_s": 15.246177562512457,
+          "peak_bytes": 59147339034.5,
+          "tok_s": 563.4967387017751
+        },
+        "nax": {
+          "prefill_s": 4.388608062523417,
+          "first_s": 4.402817333349958,
+          "elapsed_s": 5.029117916652467,
+          "peak_bytes": 57879825063.0,
+          "tok_s": 1866.6510846470214
+        }
+      },
+      "speedup": 3.3126209194174723,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 919, 314, 279, 3046, 3055, 279, 181474, 10629, 13, 11751, 369, 3750, 364, 57902, 1680, 430, 279, 242476, 300, 21262, 11, 279, 9440, 46890, 15849, 11],
+      "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8191, 8192],
+      "logits_sha256": "df92733b48f2e112e2e0960d448093bf4aaef9928e4f5e1cd6568fd0ca843844",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 15.48554666666314, "first_s": 14.752069500042126, "nax": false, "peak_bytes": 59147331865, "prefill_s": 14.735710000037216, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 4.9953756666509435, "first_s": 4.36917750001885, "nax": true, "peak_bytes": 57879825063, "prefill_s": 4.3551050833193585, "round": 0, "splitDispatches": 160},
+        {"elapsed_s": 5.062860166653991, "first_s": 4.436457166681066, "nax": true, "peak_bytes": 57879825063, "prefill_s": 4.422111041727476, "round": 1, "splitDispatches": 160},
+        {"elapsed_s": 15.006808458361775, "first_s": 14.354491291684099, "nax": false, "peak_bytes": 59147346204, "prefill_s": 14.339879750041291, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "grid"
+    }
+  ],
+  "exploratory_no_warmup": [
+    {
+      "full_prefill_logits": 127139840,
+      "prefix": 32768,
+      "prefix_bytes": 861454344,
+      "suffix": 512,
+      "suffix_sha256": "284d0aad3f93f4daebc2e308c9448fb425a0337a671c54cbdd65be41a8347d9e",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.1906778541742824,
+          "first_s": 0.7110827500000596,
+          "elapsed_s": 1.5164803124498576,
+          "peak_bytes": 33217596604.0,
+          "tok_s": 2685.1571317349963
+        },
+        "nax": {
+          "prefill_s": 0.18750668747816235,
+          "first_s": 0.20356225001160055,
+          "elapsed_s": 0.9131527499994263,
+          "peak_bytes": 33127034570.0,
+          "tok_s": 2730.5692766804877
+        }
+      },
+      "speedup": 1.0169122858430817,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 919, 314, 279, 3046, 3055, 279, 181474, 10629, 13, 11751, 16545, 430, 9338, 579, 4788, 321, 12387, 3990, 11, 321, 369, 2046, 310, 57902, 1680, 430],
+      "progress": [512],
+      "logits_sha256": "6b3444f29afc76b832ff71863e54f1c9bc15be923839f97ff536990c8844f86f",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 2.1744849999668077, "first_s": 1.2223428749712184, "nax": false, "peak_bytes": 33217563288, "prefill_s": 0.19810625002719462, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 0.9399616667069495, "first_s": 0.2166389583144337, "nax": true, "peak_bytes": 33127009996, "prefill_s": 0.19990195834543556, "round": 0, "splitDispatches": 10},
+        {"elapsed_s": 0.8863438332919031, "first_s": 0.19048554170876741, "nax": true, "peak_bytes": 33127059144, "prefill_s": 0.17511141661088914, "round": 1, "splitDispatches": 10},
+        {"elapsed_s": 0.8584756249329075, "first_s": 0.1998226250289008, "nax": false, "peak_bytes": 33217629920, "prefill_s": 0.18324945832137018, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "measured"
+    },
+    {
+      "full_prefill_logits": 254279680,
+      "prefix": 32768,
+      "prefix_bytes": 861454344,
+      "suffix": 1024,
+      "suffix_sha256": "d191fe0a85896dcf1d4280c6947871a6be293f961fa3b0fd5bca63795ae38f80",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.3504585208138451,
+          "first_s": 0.36523614585166797,
+          "elapsed_s": 1.0356626667198725,
+          "peak_bytes": 33236960589.0,
+          "tok_s": 2921.886440717826
+        },
+        "nax": {
+          "prefill_s": 0.35687666665762663,
+          "first_s": 0.37239397916710004,
+          "elapsed_s": 1.1910172499483451,
+          "peak_bytes": 33145430627.0,
+          "tok_s": 2869.3386137861044
+        }
+      },
+      "speedup": 0.9820157874038348,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 919, 314, 279, 3046, 3055, 279, 181474, 10629, 13, 11751, 16545, 430, 9338, 579, 4788, 321, 12387, 3990, 11, 321, 369, 2046, 310, 57902, 1680, 430],
+      "progress": [512, 1023, 1024],
+      "logits_sha256": "1abfa6eea4bc268dd386fbac3e6ddae81b9f171979ce13bdcad7f1b566b9d036",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 1.0460064583458006, "first_s": 0.36683595832437277, "nax": false, "peak_bytes": 33236920649, "prefill_s": 0.35210495826322585, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 1.295329124899581, "first_s": 0.353607083321549, "nax": true, "peak_bytes": 33145430465, "prefill_s": 0.33894791663624346, "round": 0, "splitDispatches": 20},
+        {"elapsed_s": 1.0867053749971092, "first_s": 0.3911808750126511, "nax": true, "peak_bytes": 33145430789, "prefill_s": 0.3748054166790098, "round": 1, "splitDispatches": 20},
+        {"elapsed_s": 1.0253188750939444, "first_s": 0.3636363333789632, "nax": false, "peak_bytes": 33237000529, "prefill_s": 0.34881208336446434, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "measured"
+    },
+    {
+      "full_prefill_logits": 508559360,
+      "prefix": 32768,
+      "prefix_bytes": 861454344,
+      "suffix": 2048,
+      "suffix_sha256": "89d7db7db7adfed41f150b9b7b5d8c2ddb658e2103da37036bb236f498302a02",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 0.6850958125432953,
+          "first_s": 0.7011329167289659,
+          "elapsed_s": 1.771191000007093,
+          "peak_bytes": 33265939759.0,
+          "tok_s": 2989.362892756806
+        },
+        "nax": {
+          "prefill_s": 0.719334687513765,
+          "first_s": 0.7415539374342188,
+          "elapsed_s": 1.502396208292339,
+          "peak_bytes": 33165266394.5,
+          "tok_s": 2847.0752704537276
+        }
+      },
+      "speedup": 0.95240202430831,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 13, 11751, 16545, 430, 9338, 579, 4788, 321, 12387, 3990, 11, 321, 369, 2046, 310, 57902, 1680, 430, 279, 242476, 300],
+      "progress": [512, 1024, 1536, 2047, 2048],
+      "logits_sha256": "ebd9f69c693b441a46f528372f216eaa3a0a5f9ed81eac72c19325a86bec90c3",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 2.1860776250250638, "first_s": 0.7016954167047516, "nax": false, "peak_bytes": 33265987889, "prefill_s": 0.6827392500126734, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 1.537338791647926, "first_s": 0.7841770832892507, "nax": true, "peak_bytes": 33158950612, "prefill_s": 0.7592617500340566, "round": 0, "splitDispatches": 40},
+        {"elapsed_s": 1.467453624936752, "first_s": 0.6989307915791869, "nax": true, "peak_bytes": 33171582177, "prefill_s": 0.6794076249934733, "round": 1, "splitDispatches": 40},
+        {"elapsed_s": 1.3563043749891222, "first_s": 0.7005704167531803, "nax": false, "peak_bytes": 33265891629, "prefill_s": 0.6874523750739172, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "measured"
+    },
+    {
+      "full_prefill_logits": 1017118720,
+      "prefix": 32768,
+      "prefix_bytes": 861454344,
+      "suffix": 4096,
+      "suffix_sha256": "dd2e2547e3d128837ad4c92f57777c7f071a2517d91954ae1faec12cc85d0258",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 1.4056877708644606,
+          "first_s": 1.4236666041542776,
+          "elapsed_s": 2.6249485416919924,
+          "peak_bytes": 33326052129.0,
+          "tok_s": 2913.876100295778
+        },
+        "nax": {
+          "prefill_s": 1.348673750006128,
+          "first_s": 1.3659600833780132,
+          "elapsed_s": 2.1345771666965447,
+          "peak_bytes": 33226207399.0,
+          "tok_s": 3037.057702043499
+        }
+      },
+      "speedup": 1.0422741384697918,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 29099, 303, 279, 9897, 81183, 5364, 3055, 279, 181474, 10629, 11, 321, 16545, 430, 9338, 579, 4788, 11, 12387, 11, 321, 6739, 3990, 13, 271, 7, 2592, 488, 998, 15193, 364],
+      "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4095, 4096],
+      "logits_sha256": "f9bf281861fe709e11976881ddf6a12e94284606ed741cf193b3647eea9e3d95",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 3.0934654583688825, "first_s": 1.4582533750217408, "nax": false, "peak_bytes": 33326044465, "prefill_s": 1.44011829176452, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 2.219972416642122, "first_s": 1.3991652083350345, "nax": true, "peak_bytes": 33226214917, "prefill_s": 1.3823946666670963, "round": 0, "splitDispatches": 80},
+        {"elapsed_s": 2.0491819167509675, "first_s": 1.332754958420992, "nax": true, "peak_bytes": 33226199881, "prefill_s": 1.3149528333451599, "round": 1, "splitDispatches": 80},
+        {"elapsed_s": 2.1564316250151023, "first_s": 1.3890798332868144, "nax": false, "peak_bytes": 33326059793, "prefill_s": 1.3712572499644011, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "measured"
+    },
+    {
+      "full_prefill_logits": 2034237440,
+      "prefix": 32768,
+      "prefix_bytes": 861454344,
+      "suffix": 8192,
+      "suffix_sha256": "915b9b0bd319c6b90e17c01b6330680eeefbc2385eff19ea19cd85748605ad9f",
+      "metrics": {
+        "baseline": {
+          "prefill_s": 2.753372354141902,
+          "first_s": 2.7683126666233875,
+          "elapsed_s": 3.446554083318915,
+          "peak_bytes": 33391380837.0,
+          "tok_s": 2975.26049743209
+        },
+        "nax": {
+          "prefill_s": 2.5920461458154023,
+          "first_s": 2.6085867292131297,
+          "elapsed_s": 3.34640914585907,
+          "peak_bytes": 33335410999.0,
+          "tok_s": 3160.4375613548236
+        }
+      },
+      "speedup": 1.062238941458255,
+      "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 919, 314, 279, 3046, 3055, 279, 181474, 10629, 13, 11751, 369, 1048, 264, 3478, 3521, 3990, 364, 1880, 11, 10829, 11, 33847, 11, 321, 7431, 11],
+      "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8191, 8192],
+      "logits_sha256": "bfffb06fa4f56563c3e592045b93c1763caaf84cf6d039a6becb1785c87ae4f0",
+      "logit_dtype": "bfloat16",
+      "vocabulary": 248320,
+      "logit_rows": 49,
+      "trials": [
+        {"elapsed_s": 3.438466166611761, "first_s": 2.713872749940492, "nax": false, "peak_bytes": 33391297943, "prefill_s": 2.6985067916102707, "round": 0, "splitDispatches": 0},
+        {"elapsed_s": 3.358186083380133, "first_s": 2.610798583365977, "nax": true, "peak_bytes": 33335336285, "prefill_s": 2.5932927082758397, "round": 0, "splitDispatches": 160},
+        {"elapsed_s": 3.3346322083380073, "first_s": 2.6063748750602826, "nax": true, "peak_bytes": 33335485713, "prefill_s": 2.590799583354965, "round": 1, "splitDispatches": 160},
+        {"elapsed_s": 3.4546420000260696, "first_s": 2.8227525833062828, "nax": false, "peak_bytes": 33391463731, "prefill_s": 2.8082379166735336, "round": 1, "splitDispatches": 0}
+      ],
+      "source": "measured"
+    }
+  ],
+  "six_pair_check": {
+    "full_prefill_logits": 2034237440,
+    "prefix": 32768,
+    "prefix_bytes": 861454344,
+    "suffix": 8192,
+    "suffix_sha256": "915b9b0bd319c6b90e17c01b6330680eeefbc2385eff19ea19cd85748605ad9f",
+    "metrics": {
+      "baseline": {
+        "prefill_s": 2.596062208293006,
+        "first_s": 2.6088762499275617,
+        "elapsed_s": 3.0811997083364986,
+        "peak_bytes": 33391485227.0,
+        "tok_s": 3155.548420153808
+      },
+      "nax": {
+        "prefill_s": 2.5451843749615364,
+        "first_s": 2.5583533333265223,
+        "elapsed_s": 3.032717229158152,
+        "peak_bytes": 33335407953.0,
+        "tok_s": 3218.627334266815
+      }
+    },
+    "speedup": 1.0199898419273608,
+    "ids": [760, 6511, 314, 9338, 369, 2972, 57590, 159034, 271, 2064, 579, 279, 3046, 579, 7526, 3177, 11, 7172, 303, 279, 9897, 81183, 919, 314, 279, 3046, 3055, 279, 181474, 10629, 13, 11751, 369, 1048, 264, 3478, 3521, 3990, 364, 1880, 11, 10829, 11, 33847, 11, 321, 7431, 11],
+    "progress": [512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8191, 8192],
+    "logits_sha256": "bfffb06fa4f56563c3e592045b93c1763caaf84cf6d039a6becb1785c87ae4f0",
+    "logit_dtype": "bfloat16",
+    "vocabulary": 248320,
+    "logit_rows": 49,
+    "trials": [
+      {"elapsed_s": 3.08579662500415, "first_s": 2.612061708350666, "nax": false, "peak_bytes": 33391446391, "prefill_s": 2.598689916660078, "round": -1, "splitDispatches": 0},
+      {"elapsed_s": 3.0359817083226517, "first_s": 2.5635930832941085, "nax": true, "peak_bytes": 33335385433, "prefill_s": 2.550464666681364, "round": -1, "splitDispatches": 160},
+      {"elapsed_s": 3.085448291618377, "first_s": 2.613187583279796, "nax": false, "peak_bytes": 33391493435, "prefill_s": 2.6003270416986197, "round": 0, "splitDispatches": 0},
+      {"elapsed_s": 3.032396166701801, "first_s": 2.560127791715786, "nax": true, "peak_bytes": 33335398725, "prefill_s": 2.5472327083116397, "round": 0, "splitDispatches": 160},
+      {"elapsed_s": 3.035048249992542, "first_s": 2.56193879165221, "nax": true, "peak_bytes": 33335417185, "prefill_s": 2.5484240415971726, "round": 1, "splitDispatches": 160},
+      {"elapsed_s": 3.073507041670382, "first_s": 2.5996819166466594, "nax": false, "peak_bytes": 33391493435, "prefill_s": 2.587277708342299, "round": 1, "splitDispatches": 0},
+      {"elapsed_s": 3.081631458364427, "first_s": 2.6079009999521077, "nax": false, "peak_bytes": 33391348087, "prefill_s": 2.5949758333154023, "round": 2, "splitDispatches": 0},
+      {"elapsed_s": 3.010277000023052, "first_s": 2.53906137496233, "nax": true, "peak_bytes": 33335497025, "prefill_s": 2.525980749982409, "round": 2, "splitDispatches": 160},
+      {"elapsed_s": 3.035310333245434, "first_s": 2.5565788749372587, "nax": true, "peak_bytes": 33335400765, "prefill_s": 2.543136041611433, "round": 3, "splitDispatches": 160},
+      {"elapsed_s": 3.080105624976568, "first_s": 2.6073915417073295, "nax": false, "peak_bytes": 33391460667, "prefill_s": 2.594571250025183, "round": 3, "splitDispatches": 0},
+      {"elapsed_s": 3.0871352499816567, "first_s": 2.6140998750925064, "nax": false, "peak_bytes": 33391493403, "prefill_s": 2.601610541692935, "round": 4, "splitDispatches": 0},
+      {"elapsed_s": 3.0330382916145027, "first_s": 2.5610628332942724, "nax": true, "peak_bytes": 33335400801, "prefill_s": 2.5480270832777023, "round": 4, "splitDispatches": 160},
+      {"elapsed_s": 3.0235194166889414, "first_s": 2.551563583314419, "nax": true, "peak_bytes": 33335415105, "prefill_s": 2.538230291684158, "round": 5, "splitDispatches": 160},
+      {"elapsed_s": 3.08076795830857, "first_s": 2.609851499903016, "nax": false, "peak_bytes": 33391477051, "prefill_s": 2.5971485832706094, "round": 5, "splitDispatches": 0}
+    ],
+    "source": "variance"
+  }
+}

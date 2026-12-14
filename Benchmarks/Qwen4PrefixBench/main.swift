@@ -6,13 +6,13 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 
-private enum BenchError: Error {
+enum BenchError: Error {
     case usage, badCheckpoint, incompleteBatch, variantDrift
     case cacheMismatch(position: Int, layer: Int, tensor: Int)
     case mismatch(round: Int, row: Int, token: Int, expected: Int, actual: Int)
 }
 
-private func now() -> Double { ProcessInfo.processInfo.systemUptime }
+func now() -> Double { ProcessInfo.processInfo.systemUptime }
 
 private func measure(
     model: Qwen4ExpModel, rows: Int, steps: Int, firstRow: Int = 0, makeCache: () -> [KVCache]
@@ -278,6 +278,11 @@ private func runBenchmark() throws {
     fflush(nil)
     let prefix = mode == "stock" ? nil : Qwen4SharedPrefix(cache: cache, tokenCount: length)
     guard mode == "stock" || prefix != nil else { throw BenchError.badCheckpoint }
+    if let sizes = env["QWEN4_BENCH_CACHED_SUFFIXES"] {
+        guard mode == "shared", rows == 1, let prefix else { throw BenchError.usage }
+        try benchmarkCached(model, prefix: prefix, sizes: sizes, steps: steps, rounds: rounds)
+        return
+    }
     // Compare identical batch shapes, using at most one ordinary KV copy.
     // Never include serial control times in batched throughput.
     if env["QWEN4_BENCH_SERIAL"] == "1" {
@@ -404,7 +409,7 @@ private func digest(_ tokens: [[Int]]) throws -> String {
     return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
 }
 
-private func emit(_ record: [String: Any]) throws {
+func emit(_ record: [String: Any]) throws {
     print(
         String(
             decoding: try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]),
