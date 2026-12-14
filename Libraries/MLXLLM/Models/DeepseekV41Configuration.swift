@@ -36,8 +36,8 @@ public struct DeepseekV41Configuration: Codable, Sendable {
     let oGroups: Int
     let oLoraRank: Int
     let moeIntermediateSize: Int
-    let nRoutedExperts: Int
-    let numExpertsPerTok: Int
+    private(set) var nRoutedExperts: Int
+    private(set) var numExpertsPerTok: Int
     let scoringFunc: String
     let gateTemp: Float
     let normTopkProb: Bool
@@ -116,6 +116,13 @@ public struct DeepseekV41Configuration: Codable, Sendable {
         case engramPadTokenId = "engram_pad_token_id"
         case engramCompressedVocabSize = "engram_compressed_vocab_size"
     }
+    func draftConfiguration(experts: Int, active: Int) -> Self {
+        var draft = self
+        draft.nRoutedExperts = experts
+        draft.numExpertsPerTok = active
+        return draft
+    }
+
     private enum Wrapper: String, CodingKey {
         case textConfig = "text_config"
         case imageTokenId = "image_token_id"

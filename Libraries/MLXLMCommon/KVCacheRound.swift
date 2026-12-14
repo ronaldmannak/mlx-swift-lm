@@ -174,6 +174,11 @@ struct RotatingRestorePoint: KVCacheLeafRestorePoint {
     }
 }
 
+/// Model-specific caches can stage their auxiliary state along with the attention rows.
+package protocol KVCacheRoundProviding: KVCache {
+    func makeRoundStrategy(slot: Int, maximumPositions: Int) -> (any KVCacheRoundStrategy)?
+}
+
 /// Chooses a strategy per leaf, or refuses.
 ///
 /// Deliberately not a requirement on ``KVCache`` itself: that protocol is public, so a `package`
@@ -189,6 +194,9 @@ enum KVCacheRoundStrategyFactory {
         // Recurrent state has no rewindable position and no staged form, and deliberately does
         // not participate in the shared timeline at all.
         guard leaf.isAttentionCache else { return nil }
+        if let custom = leaf.cache as? any KVCacheRoundProviding {
+            return custom.makeRoundStrategy(slot: slot, maximumPositions: maximumPositions)
+        }
 
         switch leaf.kind {
         case .rotating(let rotating):
