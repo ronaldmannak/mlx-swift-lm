@@ -364,6 +364,35 @@ final class Inkling2Experts: Module {
         upCap = args.upSoftcap
     }
 
+    /// Evaluate short NVFP4 verify blocks in expert order and return the original route order.
+    func orderedVerify(_ x: MLXArray, indices: MLXArray) -> MLXArray? {
+        guard inkling2UsesKernels(), !training, x.dtype == .bfloat16,
+            x.ndim == 3, x.dim(0) == 1, (2 ... 4).contains(x.dim(1)),
+            indices.ndim == 3, indices.dim(0) == 1, indices.dim(1) == x.dim(1),
+            indices.dim(2) > 0,
+            let gateUp = Inkling2FusedExpertTensors(gateUpProjection, inputDimensions: x.dim(2)),
+            let down = Inkling2FusedExpertTensors(
+                downProjection, inputDimensions: gateUp.weight.dim(1) / 2),
+            gateUp.weight.dim(0) == down.weight.dim(0),
+            down.weight.dim(1) == x.dim(2),
+            gateUp.supportsOrderedVerify(pairs: indices.size, inputDimensions: x.dim(2)),
+            down.supportsOrderedVerify(
+                pairs: indices.size, inputDimensions: gateUp.weight.dim(1) / 2)
+        else { return nil }
+
+        let routes = indices.flattened().asType(.uint32)
+        let order = argSort(routes)
+        let gateUpRows = inkling2OrderedExpertProjection(
+            x, experts: gateUp, routes: routes, order: order, pairsPerInput: indices.dim(2))
+        let activated = softcappedSwiGLU(
+            gate: gateUpRows[.ellipsis, .stride(from: 0, by: 2)],
+            up: gateUpRows[.ellipsis, .stride(from: 1, by: 2)],
+            gateCap: gateCap, upCap: upCap)
+        let projected = inkling2OrderedExpertProjection(
+            activated, experts: down, routes: routes, order: order, pairsPerInput: 1)
+        return projected.reshaped(indices.shape + [x.dim(2)])
+    }
+
     /// `[..., k, D]` expert outputs for `x` `[..., D]` and `indices` `[..., k]`.
     func callAsFunction(_ x: MLXArray, indices: MLXArray) -> MLXArray {
         var x = expandedDimensions(x, axes: [-2, -3])
@@ -447,9 +476,12 @@ final class Inkling2SparseMoE: Module {
         _experts.wrappedValue = Inkling2Experts(args)
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    func callAsFunction(_ x: MLXArray, orderedVerify: Bool = false) -> MLXArray {
         let (indices, weights) = router(x)
-        let outputs = experts(x, indices: indices)
+        let outputs =
+            (orderedVerify && shardingGroup == nil && inkling2OrderedVerifyExpertsEnabled
+                ? experts.orderedVerify(x, indices: indices) : nil)
+            ?? experts(x, indices: indices)
         guard let shardingGroup else {
             return combine(outputs, weights: weights, dtype: x.dtype)
         }
@@ -1292,7 +1324,7 @@ package final class Inkling2DecoderLayer: Module {
     private func feedForward(
         _ x: MLXArray, normedInput: MLXArray, attention h: MLXArray, blocks: MLXArray?,
         messages: Inkling2Messages?, states: (MLXArray?, MLXArray?), mask: MLXArray?,
-        lengths: MLXArray?, keepWindows: Bool = false
+        lengths: MLXArray?, keepWindows: Bool = false, orderedVerify: Bool = false
     ) -> (MLXArray, MLXArray?, MLXArray, MLXArray) {
         let dtype = x.dtype
         var blocks = blocks
@@ -1344,7 +1376,7 @@ package final class Inkling2DecoderLayer: Module {
             return (fused.0, blocks, attentionState, fused.1)
         }
         let (out, mlpState) = postMLPConvolution(
-            mlp(expertInput),
+            mlp(expertInput, orderedVerify: orderedVerify),
             state: states.1, mask: mask,
             lengths: lengths, keepWindow: keepWindows)
         return ((residual + out.asType(.float32)).asType(dtype), blocks, attentionState, mlpState)
@@ -1465,7 +1497,7 @@ package final class Inkling2DecoderLayer: Module {
             arguments[0], normedInput: arguments[1],
             attention: attention.output(arguments[2], gate: arguments[3]), blocks: blocks,
             messages: messages, states: (arguments[4], arguments[5]), mask: nil, lengths: nil,
-            keepWindows: keepWindows)
+            keepWindows: keepWindows, orderedVerify: keepWindows)
         return [out, newBlocks!, attentionState, mlpState]
     }
 

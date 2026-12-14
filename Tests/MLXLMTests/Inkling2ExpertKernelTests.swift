@@ -125,6 +125,38 @@ struct Inkling2ExpertKernelTests {
         }
     }
 
+    @Test("Ordered verification experts retain stock output bits", arguments: [2, 3, 4])
+    func orderedVerifyMatchesStock(width: Int) throws {
+        try Device.withDefaultDevice(.gpu) {
+            MLXRandom.seed(824)
+            let model = try model()
+            let x = MLXRandom.normal([1, width, 128]).asType(.bfloat16)
+            // Expert 0 appears in every token, in different positions in the route order.
+            let routes: [UInt32] = [4, 0, 2, 1, 3, 0, 2, 0, 5, 3, 0, 1]
+            let indices = MLXArray(Array(routes.prefix(width * 3))).reshaped(1, width, 3)
+            let actual = try #require(model.experts.orderedVerify(x, indices: indices))
+            let expected = model.experts(x, indices: indices)
+
+            try #require(actual.shape == [1, width, 3, 128])
+            try #require(actual.dtype == .bfloat16 && actual.dtype == expected.dtype)
+            #expect(
+                arrayEqual(actual.view(dtype: .uint16), expected.view(dtype: .uint16))
+                    .item(Bool.self))
+        }
+    }
+
+    @Test("Ordered verification experts fall back for float32 input")
+    func orderedVerifyFallsBackForFloat32() throws {
+        try Device.withDefaultDevice(.gpu) {
+            MLXRandom.seed(825)
+            let model = try model()
+            let x = MLXArray.ones([1, 4, 128], dtype: .float32)
+            let routes: [UInt32] = [4, 0, 2, 1, 3, 0, 2, 0, 5, 3, 0, 1]
+            let indices = MLXArray(routes).reshaped(1, 4, 3)
+            #expect(model.experts.orderedVerify(x, indices: indices) == nil)
+        }
+    }
+
     @Test("Float16 activations retain float32 convolution precision")
     func mixedPrecisionConvolution() throws {
         try parity(
