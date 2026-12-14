@@ -180,6 +180,7 @@ public struct BatchTokenIterator {
         let cache: [KVCache]
         let prompt: LMInput.Text
         let chunks: [Range<Int>]
+        let media: MediaPrefill?
         var next = 0
         /// The last chunk's marker, waited on after the next chunk is submitted, so at most two
         /// chunks are in flight. Not the cache arrays themselves: a cache that writes in place
@@ -369,8 +370,8 @@ public struct BatchTokenIterator {
         return ids
     }
 
-    /// Queues full model inputs, such as prompts with images; each is prefilled whole on the
-    /// next ``next()``, through the model's `prepare`, into a fresh cache.
+    /// Queues full model inputs, such as prompts with images, into fresh caches.
+    /// Models with resumable media prefill advance one chunk per scheduled step.
     ///
     /// The rows of a ``BatchedGenerationStateProviding`` model decode together with the state
     /// their prefill leaves, such as Qwen VL's image positions. For other models a row whose
@@ -682,14 +683,22 @@ public struct BatchTokenIterator {
                 let rowCache = try rowCache(for: item, joining: [], admittedState: nil)
                 item.row.promptPositionCount = promptPositionCount(for: item, cache: rowCache)
                 let prompt = LMInput.Text(tokens: MLXArray(item.prompt.map { Int32($0) }))
+                let media = try (model as? any ResumableMediaPrefillModel)?.mediaPrefill(
+                    item.input ?? LMInput(text: prompt), prefill: prefill)
                 resume = Resume(
                     cache: rowCache, prompt: prompt,
-                    chunks: model.prefillChunks(for: prompt, prefill: prefill))
+                    chunks: media?.chunks ?? model.prefillChunks(for: prompt, prefill: prefill),
+                    media: media)
+                item.input = nil
             }
             if resume.next < resume.chunks.count {
                 let range = resume.chunks[resume.next]
                 try autoreleasepool {
-                    model.prefillChunk(resume.prompt, range: range, cache: resume.cache)
+                    if let media = resume.media {
+                        _ = media.forward(range, resume.cache)
+                    } else {
+                        model.prefillChunk(resume.prompt, range: range, cache: resume.cache)
+                    }
                     // Submit this chunk, even for a model that leaves its cache writes lazy,
                     // then wait for the previous one: the CPU builds the next chunk's graph
                     // while the GPU evaluates this one, with at most two chunks in flight.
@@ -706,9 +715,15 @@ public struct BatchTokenIterator {
                 return [.prefill(id: id, processed: range.upperBound, total: total)]
             }
             // The remainder the chunks leave, as the model's `prepare` leaves it.
-            let remainder = resume.prompt[(resume.chunks.last?.upperBound ?? 0)...]
-            let output = model.nextTokenLogits(
-                remainder[text: .newAxis], cache: resume.cache, state: nil)
+            let start = resume.chunks.last?.upperBound ?? 0
+            let output: LMOutput
+            if let media = resume.media {
+                output = media.forward(start ..< total, resume.cache)
+            } else {
+                let remainder = resume.prompt[start...]
+                output = model.nextTokenLogits(
+                    remainder[text: .newAxis], cache: resume.cache, state: nil)
+            }
             prefill.progress?(total, total)
             let (row, rowState) = try joinable(
                 item, cache: resume.cache, output: output, joining: [],
@@ -1235,4 +1250,20 @@ public func batchGenerate(
         }
     }
     return ids.map { results[$0] ?? [] }
+}
+
+/// A pending row owns its projected features until it joins the batch or is removed.
+package struct MediaPrefill {
+    let chunks: [Range<Int>]
+    package let forward: (Range<Int>, [KVCache]) -> LMOutput
+
+    package init(chunks: [Range<Int>], forward: @escaping (Range<Int>, [KVCache]) -> LMOutput) {
+        self.chunks = chunks
+        self.forward = forward
+    }
+}
+
+package protocol ResumableMediaPrefillModel: ResumablePrefillModel {
+    /// Return nil for an ordinary text prompt.
+    func mediaPrefill(_ input: LMInput, prefill: PrefillParameters) throws -> MediaPrefill?
 }

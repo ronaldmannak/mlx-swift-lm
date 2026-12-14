@@ -153,4 +153,95 @@ final class DeepseekV41VLMTests: XCTestCase {
         XCTAssertEqual(selected[0].asArray(Int.self).sorted(), [0, 1])
         XCTAssertEqual(selected[1].asArray(Int.self).sorted(), [2, 3])
     }
+
+    func testContinuousMediaAdmission() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try makeModel()
+            let prefill = PrefillParameters(stepSize: 3)
+            let original = prompt()
+            let imageLast = LMInput(text: original.text[..<12], image: original.image)
+            let text = LMInput(tokens: MLXArray([2, 5, 10, 13]))
+            func run(_ input: LMInput, count: Int) throws -> [Int] {
+                var single = BatchTokenIterator(model: model, maxTokens: count, prefill: prefill)
+                single.insert(input: input)
+                var tokens = [Int]()
+                while let events = try single.next() {
+                    for event in events {
+                        if case .token(_, let token) = event { tokens.append(token) }
+                        if case .failed(_, let error) = event { throw error }
+                    }
+                }
+                return tokens
+            }
+            var batch = BatchTokenIterator(model: model, maxTokens: 12, prefill: prefill)
+            let a = batch.insert(input: text)
+            var b: Int?
+            var c: Int?
+            var generated = [Int: [Int]]()
+            var progress = [Int]()
+            var interleaved = false
+            while let events = try batch.next() {
+                var decodedText = false
+                for event in events {
+                    switch event {
+                    case .token(let id, let token):
+                        generated[id, default: []].append(token)
+                        if id == a { decodedText = true }
+                    case .prefill(let id, let processed, let total) where id == b:
+                        progress.append(processed)
+                        if processed < total && decodedText { interleaved = true }
+                    case .failed(_, let error): throw error
+                    default: break
+                    }
+                }
+                if b == nil && generated[a] != nil {
+                    b = batch.insert(input: imageLast, maxTokens: 3)
+                    c = batch.insert(input: prompt(-1), maxTokens: 4)
+                }
+            }
+            XCTAssertTrue(interleaved)
+            XCTAssertGreaterThan(progress.count, 2)
+            XCTAssertEqual(progress.last, 12)
+            XCTAssertEqual(generated[a], try run(text, count: 12))
+            let imageTokens = try XCTUnwrap(generated[try XCTUnwrap(b)])
+            XCTAssertEqual(imageTokens, try run(imageLast, count: 3))
+            let single = try logits(model, imageLast, step: 3)
+            XCTAssertEqual(imageTokens.first, single.argMax(axis: -1).item(Int.self))
+            XCTAssertEqual(generated[try XCTUnwrap(c)], try run(prompt(-1), count: 4))
+        }
+    }
+
+    func testPartialImageCancellationAndMalformedAdmission() throws {
+        let model = try makeModel()
+        var batch = BatchTokenIterator(model: model, maxTokens: 2, prefill: .init(stepSize: 3))
+        let cancelled = batch.insert(input: prompt())
+        _ = try batch.next()
+        batch.remove([cancelled])
+        let bad = batch.insert(input: LMInput(tokens: MLXArray([1, 127, 3])))
+        let good = batch.insert(input: prompt(-1))
+        var failed = [Int]()
+        var decoded = [Int]()
+        while let events = try batch.next() {
+            for event in events {
+                if case .failed(let id, _) = event { failed.append(id) }
+                if case .token(let id, _) = event { decoded.append(id) }
+            }
+        }
+        XCTAssertEqual(failed, [bad])
+        XCTAssertEqual(decoded, [good, good])
+    }
+
+    func testSplitAtWholeImagesOnly() throws {
+        let model = try makeModel()
+        let input = prompt()
+        XCTAssertNil(model.splitPreparedInput(input, droppingFirst: 3))
+        XCTAssertNil(model.splitPreparedInput(input, droppingFirst: 9))
+        let suffix = try XCTUnwrap(model.splitPreparedInput(input, droppingFirst: 6))
+        XCTAssertEqual(suffix.text.tokens.shape, [7])
+        XCTAssertEqual(suffix.image?.pixels.shape, [1, 12])
+        XCTAssertEqual(try model.encodeImages(suffix).indices, [2, 3, 4, 5])
+        let tail = try XCTUnwrap(model.splitPreparedInput(input, droppingFirst: 12))
+        XCTAssertNil(tail.image)
+        XCTAssertEqual(tail.text.tokens.asArray(Int.self), [4])
+    }
 }
