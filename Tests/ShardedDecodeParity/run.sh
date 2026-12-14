@@ -1,7 +1,8 @@
 #!/bin/sh
 # PicoMLX fork only. Runs two ranks of ShardedDecodeParity over MLX's ring backend on this
-# Mac and checks that a sharded Qwen 3.5 (dense and mixture-of-experts, float and 4-bit)
-# decodes like the whole model, with each rank holding half of every split weight.
+# Mac and checks Qwen 3.5 and batched DeepSeek V4.1 in float and 4-bit. DeepSeek
+# also loads a synthetic checkpoint with 4-bit routed experts and 8-bit projections.
+# Each rank must decode like the whole model and hold half the gate projection rows.
 #
 # Pass a local Qwen4-35B-A3B-4bit checkpoint to exercise the factory's sharded loader.
 # Usage: sh Tests/ShardedDecodeParity/run.sh <path to the built ShardedDecodeParity> [checkpoint]
@@ -10,6 +11,8 @@ set -eu
 runner="$1"
 checkpoint="${2:-}"
 work="$(mktemp -d)"
+export MLX_TEST_CHECKPOINT_DIR="$work"
+export LLVM_PROFILE_FILE="${LLVM_PROFILE_FILE:-$work/%p.profraw}"
 first=""
 second=""
 cleanup() {
@@ -66,10 +69,12 @@ python3 -I - "$work/rank0.json" "$work/rank1.json" <<'PY'
 import json, sys
 
 reports = [json.load(open(path)) for path in sys.argv[1:]]
-expected_rows = {"dense": 64, "moe": 32}
+expected_rows = {"dense": 64, "moe": 32, "deepseek_v41": 32}
 failures = []
 for report in reports:
     assert report["size"] == 2, report
+    for precision in ("float", "4-bit", "mixed 4/8-bit"):
+        assert len(report[f"deepseek_v41, {precision}"]["tokens"]) == 18, report
     for key, result in report.items():
         if key in ("rank", "size"):
             continue

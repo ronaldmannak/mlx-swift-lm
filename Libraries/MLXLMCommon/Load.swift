@@ -4,6 +4,11 @@ import Foundation
 import MLX
 import MLXNN
 
+/// Models with disk-backed tables open them once, before loading resident weights.
+package protocol CheckpointSidecarLoading {
+    func loadCheckpointSidecars(directory: URL) throws
+}
+
 // MARK: - Concurrent weight loading
 
 // MLX's safetensors loader is lazy: `loadArraysAndMetadata` reads only the header, and a
@@ -435,6 +440,7 @@ public func loadWeights(
     // There is nothing to install, and realizing the initial parameters would allocate the
     // whole model.
     guard weightFileSelection != .none else { return }
+    try (model as? CheckpointSidecarLoading)?.loadCheckpointSidecars(directory: modelDirectory)
     let additionalFiles = (model as? any AdditionalWeightFilesProviding)?.additionalWeightFiles
     let weightURLs = try safetensorWeightURLs(
         in: modelDirectory,
@@ -591,6 +597,7 @@ private func loadShardedWeightsOnThisThread(
     qwen4NGramPolicy: Qwen4NGramPolicy
 ) throws {
     guard weightFileSelection != .none else { return }
+    try (model as? CheckpointSidecarLoading)?.loadCheckpointSidecars(directory: modelDirectory)
     let additionalFiles = (model as? any AdditionalWeightFilesProviding)?.additionalWeightFiles
     let weightURLs = try safetensorWeightURLs(
         in: modelDirectory, selection: weightFileSelection, additionalFiles: additionalFiles ?? [])

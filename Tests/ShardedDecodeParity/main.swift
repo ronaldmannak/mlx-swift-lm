@@ -2,7 +2,7 @@
 
 // One rank of `ShardedDecodeParityTests`. Two of these, started with MLX_RANK 0 and 1 and
 // the same MLX_HOSTFILE, form a group over MLX's ring backend. Each decodes the same seeded
-// Qwen 3.5, whole and sharded, and prints what it found as JSON.
+// Qwen 3.5 and DeepSeek V4.1 models, whole and sharded, and prints its results as JSON.
 
 import Foundation
 import MLX
@@ -46,47 +46,69 @@ func makeModel(experts: Int, quantized: Bool, sharded: Bool) throws -> Qwen35Tex
     return model
 }
 
-/// Last-position logits after a prompt and after each of eight decode steps, feeding each
-/// step's argmax back.
-func decode(_ model: Qwen35TextModel) throws -> [MLXArray] {
-    let cache = try model.newCache(parameters: nil)
-    var tokens: [Int32] = [3, 17, 42, 8, 29, 51]
-    var outputs: [MLXArray] = []
-    for _ in 0 ..< 9 {
-        let logits = model(MLXArray(tokens).reshaped(1, -1), cache: cache)[0, -1].asType(.float32)
+/// Prefill separately, then feed the argmax back for eight steps. Two rows close their
+/// compressed groups on alternate steps, exercising sharding and batching together.
+func decode(_ model: any LanguageModel, batched: Bool) throws -> [MLXArray] {
+    var prompts: [[Int32]] = [[3, 17, 42, 8, 29, 51]]
+    if batched { prompts.append([7, 18, 32]) }
+    let rows = try prompts.map { _ in try model.newCache(parameters: nil) }
+    var outputs = zip(prompts, rows).map { tokens, row in
+        model(MLXArray(tokens).reshaped(1, -1), cache: row)[0, -1].asType(.float32)
+    }
+    eval(outputs)
+    let cache: [KVCache] =
+        batched
+        ? try rows[0].indices.map { i in try mergeCaches(rows.map { $0[i] }) }
+        : rows[0]
+    for _ in 0 ..< 8 {
+        let next = outputs.suffix(prompts.count).map { Int32(argMax($0).item(Int.self)) }
+        let logits = model(MLXArray(next).reshaped(-1, 1), cache: cache).asType(.float32)
         eval(logits)
-        outputs.append(logits)
-        tokens = [Int32(argMax(logits).item(Int.self))]
+        outputs += prompts.indices.map { logits[$0, -1] }
     }
     return outputs
 }
 
-var report: [String: Any] = try ["rank": group.rank, "size": group.size]
-for experts in [0, 4] {
-    for quantized in [false, true] {
-        let whole = try decode(makeModel(experts: experts, quantized: quantized, sharded: false))
-        let shardedModel = try makeModel(experts: experts, quantized: quantized, sharded: true)
-        let sharded = try decode(shardedModel)
-        // This rank's rows of the first layer's gate projection: half of the whole.
-        let gateKey =
-            experts > 0
-            ? "model.layers.0.mlp.switch_mlp.gate_proj.weight"
-            : "model.layers.0.mlp.gate_proj.weight"
-        let gateRows =
-            shardedModel.parameters().flattened().first { $0.0 == gateKey }?
-            .1.dim(experts > 0 ? 1 : 0) ?? 0
-        // Split matmuls sum in another order, so compare relative to the logits' scale.
-        let scale = whole.map { abs($0).max().item(Float.self) }.max() ?? 1
-        let difference =
-            zip(sharded, whole).map { abs($0 - $1).max().item(Float.self) }.max() ?? .infinity
-        report["\(experts > 0 ? "moe" : "dense"), \(quantized ? "4-bit" : "float")"] = [
-            "relativeDifference": difference / scale,
-            "tokens": sharded.map { argMax($0).item(Int.self) },
-            "wholeTokens": whole.map { argMax($0).item(Int.self) },
-            "gateRows": gateRows,
-        ]
+func runParity() async throws {
+    var report: [String: Any] = try ["rank": group.rank, "size": group.size]
+    for architecture in ["dense", "moe", "deepseek_v41"] {
+        let deepseek = architecture == "deepseek_v41"
+        let dense = architecture == "dense"
+        let precisions: [FixturePrecision] =
+            deepseek ? [.float, .fourBit, .mixed] : [.float, .fourBit]
+        for precision in precisions {
+            func make(sharded: Bool) async throws -> any LanguageModel {
+                if deepseek {
+                    return try await makeDeepseek(
+                        precision: precision, group: sharded ? group : nil)
+                }
+                return try makeModel(
+                    experts: dense ? 0 : 4, quantized: precision == .fourBit, sharded: sharded)
+            }
+            let whole = try await decode(make(sharded: false), batched: deepseek)
+            let shardedModel = try await make(sharded: true)
+            let sharded = try decode(shardedModel, batched: deepseek)
+            // This rank's rows of the first layer's gate projection: half of the whole.
+            let prefix = dense ? "" : deepseek ? "experts.switch_mlp." : "switch_mlp."
+            let gateKey = "model.layers.0.mlp.\(prefix)gate_proj.weight"
+            let gateRows =
+                shardedModel.parameters().flattened().first { $0.0 == gateKey }?
+                .1.dim(dense ? 0 : 1) ?? 0
+            // Split matmuls sum in another order, so compare relative to the logits' scale.
+            let scale = whole.map { abs($0).max().item(Float.self) }.max() ?? 1
+            let difference =
+                zip(sharded, whole).map { abs($0 - $1).max().item(Float.self) }.max() ?? .infinity
+            report["\(architecture), \(precision.rawValue)"] = [
+                "relativeDifference": difference / scale,
+                "tokens": sharded.map { argMax($0).item(Int.self) },
+                "wholeTokens": whole.map { argMax($0).item(Int.self) },
+                "gateRows": gateRows,
+            ]
+        }
     }
+
+    let json = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
+    print(String(decoding: json, as: UTF8.self))
 }
 
-let json = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
-print(String(decoding: json, as: UTF8.self))
+try await runParity()

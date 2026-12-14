@@ -1,0 +1,113 @@
+// Copyright © 2026 Apple Inc.
+
+import Foundation
+import MLX
+import MLXNN
+import XCTest
+
+@testable import MLXLLM
+
+final class DeepseekV41MoETests: XCTestCase {
+    private func configuration() throws -> DeepseekV41Configuration {
+        try JSONDecoder().decode(
+            DeepseekV41Configuration.self,
+            from: Data(
+                """
+                {
+                    "vocab_size": 128, "hidden_size": 64, "num_hidden_layers": 1,
+                    "num_attention_heads": 4, "head_dim": 32, "q_lora_rank": 32,
+                    "qk_rope_head_dim": 8, "o_groups": 2, "o_lora_rank": 32,
+                    "moe_intermediate_size": 64, "n_routed_experts": 4,
+                    "num_experts_per_tok": 2, "gate_temp": 2, "swiglu_limit": 1
+                }
+                """.utf8))
+    }
+
+    func testCorrectionChangesSelectionButNotWeights() throws {
+        let gate = DeepseekV41Router(try configuration())
+        let values = MLXArray([Float(-4), 0, 2, 4]).reshaped(4, 1)
+        try gate.update(
+            parameters: ModuleParameters.unflattened([
+                "weight": values * MLXArray.ones([4, 64]),
+                "e_score_correction_bias": MLXArray([Float(2), 0, 0, 0]),
+            ]), verify: [.all])
+
+        let (indices, weights) = gate(MLXArray.ones([1, 64], dtype: .bfloat16) / 64)
+        let actual = zip(indices.asArray(Int32.self), weights.asArray(Float.self))
+            .sorted { $0.0 < $1.0 }
+        XCTAssertEqual(actual.map(\.0), [0, 3])
+        let low = sqrt(log1p(exp(Float(-2))))
+        let high = sqrt(log1p(exp(Float(2))))
+        XCTAssertEqual(weights.dtype, .float32)
+        XCTAssertEqual(actual[0].1, 1.5 * low / (low + high), accuracy: 1e-6)
+        XCTAssertEqual(actual[1].1, 1.5 * high / (low + high), accuracy: 1e-6)
+    }
+
+    func testGateHasOnlyUpperClampAndUpHasBothClamps() throws {
+        // Keep the sorted matrix multiplies in float32 for the analytic comparison.
+        try Device.withDefaultDevice(.cpu) {
+            let moe = DeepseekV41MoE(try configuration())
+            var updates: [String: MLXArray] = [:]
+            for (key, value) in moe.parameters().flattened() where key.hasSuffix("_proj.weight") {
+                let routed = key.hasPrefix("experts.")
+                let coefficient: Float
+                if key.hasSuffix("down_proj.weight") {
+                    coefficient = 1
+                } else if key.hasSuffix("gate_proj.weight") {
+                    coefficient = routed ? 4 : -4
+                } else {
+                    coefficient = routed ? -8 : 8
+                }
+                updates[key] = MLXArray.ones(value.shape) * (coefficient / 64)
+            }
+            try moe.update(
+                parameters: ModuleParameters.unflattened(updates), verify: [.noUnusedKeys])
+            // Routed experts get silu(1) * -1, the shared expert gets silu(-4) * 1.
+            let expected: Float = -1.5 / (1 + exp(Float(-1))) - 4 / (1 + exp(Float(4)))
+            for length in [1, 33] {
+                let output = moe(MLXArray.ones([1, length, 64]))
+                XCTAssertLessThan(abs(output - expected).max().item(Float.self), 1e-5)
+            }
+        }
+    }
+
+    func testSinkhornMatchesDifferentiablePath() throws {
+        let connection = DeepseekV41HyperConnection(try configuration())
+        let base = ((MLXArray(0 ..< 24) * 7) % 13).asType(.float32) / 4
+        try connection.update(
+            parameters: ModuleParameters.unflattened(["base": base]), verify: [.noUnusedKeys])
+        let streams = MLXArray.ones([1, 257, 4, 64], dtype: .bfloat16)
+        let expected = connection(streams).2
+        connection.train(false)
+        let actual = connection(streams).2
+        XCTAssertLessThan(abs(expected - actual).max().item(Float.self), 1e-5)
+        for axis in [-1, -2] {
+            XCTAssertLessThan(abs(actual.sum(axis: axis) - 1).max().item(Float.self), 1e-4)
+        }
+    }
+
+    func testHyperConnectionMixesFromSourceIntoDestination() {
+        let streams = MLXArray([Float(1), 2, 3, 4]).reshaped(1, 1, 4, 1).asType(.bfloat16)
+        let pre = MLXArray([Float(0), 1, 0, 0]).reshaped(1, 1, 4)
+        let post = MLXArray([Float(0), 1, 2, 3]).reshaped(1, 1, 4)
+        let comb = MLXArray([Float(0), 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0])
+            .reshaped(1, 1, 4, 4)
+        let x = DeepseekV41HyperConnection.collapse(streams, pre)
+        let result = DeepseekV41HyperConnection.expand(x, streams, post, comb)
+        XCTAssertEqual(result.dtype, .bfloat16)
+        XCTAssertEqual(result.asArray(Float.self), [4, 3, 6, 9])
+    }
+
+    func testShardingRequiresWholeQuantizationGroups() throws {
+        let moe = DeepseekV41MoE(try configuration())
+        XCTAssertThrowsError(try moe.validateSharding(size: 3))
+        try moe.validateSharding(size: 2)
+        quantize(model: moe, groupSize: 64, bits: 4)
+        XCTAssertThrowsError(try moe.validateSharding(size: 2)) {
+            XCTAssertEqual(
+                $0 as? ShardingError,
+                .quantizationGroup(inputDimensions: 64, groupSize: 64, across: 2))
+        }
+        try moe.validateSharding(size: 1)
+    }
+}

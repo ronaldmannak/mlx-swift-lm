@@ -1,0 +1,194 @@
+// Copyright © 2026 Apple Inc.
+//
+// Port of ml-explore/mlx-lm's deepseek_v41 text decoder (ba37bdb7).
+// https://github.com/ml-explore/mlx-lm/tree/ba37bdb7/mlx_lm/models/deepseek_v41
+
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+
+private typealias HC = DeepseekV41HyperConnection
+
+private final class DeepseekV41Layer: Module {
+    @ModuleInfo(key: "input_layernorm") var inputNorm: RMSNorm
+    @ModuleInfo(key: "post_attention_layernorm") var postNorm: RMSNorm
+    @ModuleInfo(key: "self_attn") var attention: DeepseekV41Attention
+    @ModuleInfo(key: "attn_hc") var attentionHC: HC
+    @ModuleInfo(key: "ffn_hc") var ffnHC: HC
+    let mlp: DeepseekV41MoE
+    let engram: DeepseekV41Engram?
+
+    init(_ args: DeepseekV41Configuration, layer: Int) {
+        _inputNorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        _postNorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        _attention.wrappedValue = DeepseekV41Attention(args, layer: layer)
+        _attentionHC.wrappedValue = HC(args)
+        _ffnHC.wrappedValue = HC(args)
+        mlp = DeepseekV41MoE(args)
+        engram = args.engramLayerIds.contains(layer) ? DeepseekV41Engram(args, layer: layer) : nil
+    }
+
+    func callAsFunction(
+        _ streams: MLXArray, pre: MLXArray, cache: DeepseekV41BatchCache,
+        shared: inout [DeepseekV41Shared]
+    ) -> (MLXArray, MLXArray) {
+        // V4.1 staggers the pre-mix by one sublayer. The current attention
+        // mix feeds the MLP, then the MLP mix feeds the following layer.
+        let (attnPre, attnPost, attnComb) = attentionHC(streams)
+        let h = inputNorm(HC.collapse(streams, pre))
+        var start = 0
+        var outputs = [MLXArray]()
+        for (i, run) in cache.runs.enumerated() {
+            let end = start + run.count
+            let rows = run.count == h.dim(0) ? h : h[start ..< end]
+            outputs.append(attention(rows, cache: run, shared: &shared[i]))
+            start = end
+        }
+        cache.refreshOffset()
+        let result = outputs.count == 1 ? outputs[0] : concatenated(outputs)
+        let residual = HC.expand(result, streams, attnPost, attnComb)
+        let (ffnPre, ffnPost, ffnComb) = ffnHC(residual)
+        let transformed = mlp(postNorm(HC.collapse(residual, attnPre)))
+        return (HC.expand(transformed, residual, ffnPost, ffnComb), ffnPre)
+    }
+}
+
+private final class DeepseekV41Backbone: Module {
+    @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
+    let layers: [DeepseekV41Layer]
+    let norm: RMSNorm
+    let args: DeepseekV41Configuration
+
+    init(_ args: DeepseekV41Configuration) {
+        self.args = args
+        _embedTokens.wrappedValue = Embedding(
+            embeddingCount: args.vocabSize, dimensions: args.hiddenSize)
+        layers = (0 ..< args.numHiddenLayers).map { DeepseekV41Layer(args, layer: $0) }
+        norm = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+    }
+
+    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        let caches: [DeepseekV41BatchCache]
+        if let cache, !cache.isEmpty {
+            guard let entries = cache as? [DeepseekV41BatchCache], entries.count == layers.count
+            else {
+                preconditionFailure("DeepSeek V4.1 needs its per-layer caches")
+            }
+            caches = entries
+        } else {
+            caches = layers.indices.map { DeepseekV41BatchCache(layer: $0) }
+        }
+        let (batch, length) = (inputs.dim(0), inputs.dim(1))
+        for entry in caches { entry.setBatchSize(batch) }
+
+        // Only the first cache owns the token tail. Both Engram layers see
+        // the same history, including when a chunk spans a compression boundary.
+        var history: MLXArray?
+        if !args.engramLayerIds.isEmpty {
+            let width = args.engramMaxNgramSize - 1
+            var start = 0
+            let previous = caches[0].runs.map { run in
+                let old =
+                    run.history
+                    ?? MLXArray.full(
+                        [run.count, width],
+                        values: MLXArray(args.engramPadTokenId).asType(inputs.dtype))
+                let next = concatenated([old, inputs[start ..< start + run.count]], axis: 1)
+                run.history = next[0..., length...]
+                start += run.count
+                return old
+            }
+            history = previous.count == 1 ? previous[0] : concatenated(previous)
+        }
+
+        var shared = caches[0].runs.map { _ in DeepseekV41Shared() }
+        var streams = broadcast(
+            embedTokens(inputs).expandedDimensions(axis: 2),
+            to: [batch, length, args.hcMult, args.hiddenSize])
+        var pre = MLXArray.zeros([batch, length, args.hcMult])
+        pre[.ellipsis, 0] = MLXArray(Float(1))
+        for (i, layer) in layers.enumerated() {
+            if let engram = layer.engram {
+                streams = engram(streams, tokens: inputs, history: history)
+            }
+            (streams, pre) = layer(streams, pre: pre, cache: caches[i], shared: &shared)
+        }
+        return norm(HC.collapse(streams, pre))
+    }
+}
+
+/// DeepSeek-V4.1-Flash for text inference with MLX-format weights.
+public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
+    BatchDecodableModel, ResumablePrefillModel, TensorParallelModel, CheckpointSidecarLoading
+{
+    public let vocabularySize: Int
+    public let kvHeads: [Int]
+    let configuration: DeepseekV41Configuration
+    private let model: DeepseekV41Backbone
+    @ModuleInfo(key: "lm_head") private var lmHead: Linear
+    public var loraLayers: [Module] { model.layers }
+
+    public init(_ args: DeepseekV41Configuration) {
+        configuration = args
+        vocabularySize = args.vocabSize
+        kvHeads = Array(repeating: 1, count: args.numHiddenLayers)
+        model = DeepseekV41Backbone(args)
+        _lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabSize, bias: false)
+    }
+
+    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        lmHead(model(inputs, cache: cache))
+    }
+
+    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+        if let capacity = try parameters?.effectiveKVCacheCapacity() {
+            throw KVCacheConfigurationError.incompatibleCapacity(
+                expected: capacity.maxTokens, count: model.layers.count)
+        }
+        return model.layers.indices.map { DeepseekV41BatchCache(layer: $0) }
+    }
+
+    package func loadCheckpointSidecars(directory: URL) throws {
+        for layer in model.layers {
+            try layer.engram?.load(directory: directory)
+        }
+    }
+
+    /// A rank owns whole attention output groups and a slice of each expert.
+    /// The KV and index sources, Engram lookups and stream mixing stay replicated.
+    public func shard(group: MLXDistributed.Group) throws {
+        try validateShardable(self)
+        let size = try group.size
+        let rank = try group.rank
+        try requireDivisible(
+            [
+                "attention heads": configuration.numAttentionHeads,
+                "attention output groups": configuration.oGroups,
+            ], by: size)
+        let width = configuration.oGroups * configuration.oLoraRank
+        for layer in model.layers {
+            try layer.mlp.validateSharding(size: size)
+            if let q = layer.attention.oBProj as? any Quantized,
+                !(width / size).isMultiple(of: q.groupSize)
+            {
+                throw ShardingError.quantizationGroup(
+                    inputDimensions: width, groupSize: q.groupSize, across: size)
+            }
+        }
+        for layer in model.layers {
+            let attention = layer.attention
+            try attention.shardLinears(
+                allToSharded: ["q_b_proj"], shardedToAll: ["o_b_proj"], group: group)
+            try shardInPlace(attention.oAProj, predicate: { _, _ in (0, .count(1)) }, group: group)
+            attention.numHeads /= size
+            attention.oGroups /= size
+            let start = rank * attention.numHeads
+            try attention.update(
+                parameters: .unflattened([
+                    "sinks": attention.sinks[start ..< start + attention.numHeads]
+                ]), verify: [.noUnusedKeys])
+            try layer.mlp.shard(group)
+        }
+    }
+}

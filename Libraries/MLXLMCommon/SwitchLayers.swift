@@ -115,13 +115,22 @@ func shouldSortExpertRoutes(routeCount: Int, quantized: Bool) -> Bool {
 open class SwitchGLU: Module {
     @ModuleInfo(key: "gate_proj") var gateProj: SwitchLinear
     @ModuleInfo(key: "up_proj") var upProj: SwitchLinear
-    @ModuleInfo(key: "down_proj") var downProj: SwitchLinear
+    @ModuleInfo(key: "down_proj") package var downProj: SwitchLinear
 
     let inputDims: Int
     let hiddenDims: Int
     let numExperts: Int
     let activation: (MLXArray) -> MLXArray
-    let activationProduct: (@Sendable (MLXArray, MLXArray) -> MLXArray)?
+    private(set) var activationProduct: (@Sendable (MLXArray, MLXArray) -> MLXArray)?
+
+    /// Models with clamps on both projections need the pair before multiplication.
+    package convenience init(
+        inputDims: Int, hiddenDims: Int, numExperts: Int,
+        activationProduct: @escaping @Sendable (MLXArray, MLXArray) -> MLXArray
+    ) {
+        self.init(inputDims: inputDims, hiddenDims: hiddenDims, numExperts: numExperts)
+        self.activationProduct = activationProduct
+    }
 
     public init(
         inputDims: Int,
