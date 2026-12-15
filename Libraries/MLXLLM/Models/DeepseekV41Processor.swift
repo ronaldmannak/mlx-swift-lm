@@ -43,6 +43,7 @@ package struct DeepseekV41Processor: UserInputProcessor {
                     || message["tool_calls"] != nil || message["reasoning_content"] != nil
                     || message["response_format"] != nil || message["task"] != nil
                     || message["wo_eos"] != nil || message["role"] as? String == "latest_reminder"
+                    || Self.requiresNativeContent(message)
             }
         if !native {
             do {
@@ -59,5 +60,18 @@ package struct DeepseekV41Processor: UserInputProcessor {
             messages: messages, tools: input.tools, additionalContext: input.additionalContext,
             allowImages: allowImages)
         return (tokenizer.encode(text: prompt.text, addSpecialTokens: false), prompt.primed)
+    }
+
+    private static func requiresNativeContent(_ message: Message) -> Bool {
+        let content = message["content_blocks"] ?? message["content"]
+        if let text = content as? String { return text.contains(DeepseekV41Chat.image) }
+        guard let blocks = content as? [Message] else { return false }
+        return blocks.contains { block in
+            switch block["type"] as? String {
+            case "image", "image_url", "tool_result": true
+            case "text": (block["text"] as? String)?.contains(DeepseekV41Chat.image) == true
+            default: false
+            }
+        }
     }
 }

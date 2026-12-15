@@ -100,6 +100,21 @@ final class DeepseekV41ProcessorTests: XCTestCase {
         XCTAssertThrowsError(try tokens(UserInput(messages: messages)))
     }
 
+    func testCustomTemplateCannotHideImageOrToolResultBlocks() throws {
+        let template: Message = ["template": 42]
+        for message: Message in [
+            ["role": "user", "content": "A<｜deepseek_image｜>"],
+            ["role": "user", "content": [["type": "text", "text": "<｜deepseek_image｜>"]]],
+            ["role": "user", "content": [["type": "image"]]],
+            ["role": "user", "content_blocks": [["type": "image_url"]]],
+            ["role": "user", "content": [["type": "tool_result", "content": "unmatched"]]],
+        ] {
+            XCTAssertThrowsError(
+                try tokens(UserInput(messages: [message], additionalContext: template)),
+                "Unexpectedly accepted \(message)")
+        }
+    }
+
     func testNativeToolsAndThinkingOverridePlainChatTemplate() throws {
         let input = UserInput(
             prompt: "A", tools: [["type": "function", "function": ["name": "lookup"]]],
