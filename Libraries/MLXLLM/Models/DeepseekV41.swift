@@ -10,12 +10,12 @@ import MLXNN
 
 private typealias HC = DeepseekV41HyperConnection
 
-private final class DeepseekV41Layer: Module {
+final class DeepseekV41Layer: Module {
     @ModuleInfo(key: "input_layernorm") var inputNorm: RMSNorm
     @ModuleInfo(key: "post_attention_layernorm") var postNorm: RMSNorm
     @ModuleInfo(key: "self_attn") var attention: DeepseekV41Attention
-    @ModuleInfo(key: "attn_hc") var attentionHC: HC
-    @ModuleInfo(key: "ffn_hc") var ffnHC: HC
+    @ModuleInfo(key: "attn_hc") var attentionHC: DeepseekV41HyperConnection
+    @ModuleInfo(key: "ffn_hc") var ffnHC: DeepseekV41HyperConnection
     let mlp: DeepseekV41MoE
     let engram: DeepseekV41Engram?
 
@@ -33,20 +33,29 @@ private final class DeepseekV41Layer: Module {
         _ streams: MLXArray, pre: MLXArray, cache: DeepseekV41BatchCache,
         shared: inout [DeepseekV41Shared], imageMask: MLXArray? = nil
     ) -> (MLXArray, MLXArray) {
+        forward(streams, pre: pre, imageMask: imageMask) { h in
+            var start = 0
+            var outputs = [MLXArray]()
+            for (i, run) in cache.runs.enumerated() {
+                let end = start + run.count
+                let rows = run.count == h.dim(0) ? h : h[start ..< end]
+                outputs.append(attention(rows, cache: run, shared: &shared[i]))
+                start = end
+            }
+            cache.refreshOffset()
+            return outputs.count == 1 ? outputs[0] : concatenated(outputs)
+        }
+    }
+
+    func forward(
+        _ streams: MLXArray, pre: MLXArray, imageMask: MLXArray? = nil,
+        attend: (MLXArray) -> MLXArray
+    ) -> (MLXArray, MLXArray) {
         // V4.1 staggers the pre-mix by one sublayer. The current attention
         // mix feeds the MLP, then the MLP mix feeds the following layer.
         let (attnPre, attnPost, attnComb) = attentionHC(streams)
         let h = inputNorm(HC.collapse(streams, pre))
-        var start = 0
-        var outputs = [MLXArray]()
-        for (i, run) in cache.runs.enumerated() {
-            let end = start + run.count
-            let rows = run.count == h.dim(0) ? h : h[start ..< end]
-            outputs.append(attention(rows, cache: run, shared: &shared[i]))
-            start = end
-        }
-        cache.refreshOffset()
-        let result = outputs.count == 1 ? outputs[0] : concatenated(outputs)
+        let result = attend(h)
         let residual = HC.expand(result, streams, attnPost, attnComb)
         let (ffnPre, ffnPost, ffnComb) = ffnHC(residual)
         let transformed = mlp(postNorm(HC.collapse(residual, attnPre)), imageMask: imageMask)
@@ -70,7 +79,8 @@ private final class DeepseekV41Backbone: Module {
 
     func callAsFunction(
         _ inputs: MLXArray, cache: [KVCache]?, embeddings: MLXArray? = nil,
-        imageMask: MLXArray? = nil
+        imageMask: MLXArray? = nil,
+        capture: ((Int, MLXArray) -> Void)? = nil
     ) -> MLXArray {
         let caches: [DeepseekV41BatchCache]
         if let cache, !cache.isEmpty {
@@ -102,6 +112,7 @@ private final class DeepseekV41Backbone: Module {
                         [run.count, width],
                         values: MLXArray(args.engramPadTokenId).asType(ids.dtype))
                 let next = concatenated([old, ids[start ..< start + run.count]], axis: 1)
+                run.staging?.recordHistory(next, added: length)
                 run.history = next[0..., length...]
                 start += run.count
                 return old
@@ -119,6 +130,7 @@ private final class DeepseekV41Backbone: Module {
             if let engram = layer.engram {
                 streams = engram(streams, tokens: ids, history: history, imageMask: imageMask)
             }
+            capture?(i, streams)
             (streams, pre) = layer(
                 streams, pre: pre, cache: caches[i], shared: &shared, imageMask: imageMask)
         }
@@ -160,6 +172,33 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
         if !input.indices.isEmpty { mask[0, MLXArray(input.indices)] = MLXArray(true) }
         let hidden = model(tokens, cache: cache, embeddings: embeddings, imageMask: mask)
         return lmHead(hidden[0..., (-1)..., 0...])
+    }
+
+    func draftEmbedding(_ tokens: MLXArray) -> MLXArray { model.embedTokens(tokens) }
+    func draftLogits(_ hidden: MLXArray) -> MLXArray { lmHead(hidden) }
+
+    public func callAsFunction(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        guard var state, state[mtpEmitFlagKey] == true else {
+            return LMOutput(logits: self(input.tokens, cache: cache))
+        }
+        let ids = state[mtpTargetLayerIdsKey] ?? []
+        let requested = Set(ids)
+        precondition(requested.allSatisfy { model.layers.indices.contains($0) })
+        var features = [Int: MLXArray]()
+        let hidden = model(input.tokens, cache: cache) { layer, streams in
+            // DSpark reads the mean across HC streams just before attention.
+            if requested.contains(layer) {
+                features[layer] = streams.asType(.float32).mean(axis: 2).asType(streams.dtype)
+            }
+        }
+        state[mtpLastHiddenStatesKey] =
+            ids.isEmpty ? hidden : concatenated(ids.map { features[$0]! }, axis: -1)
+        state[mtpSharedKVStatesKey] = [:]
+        state[mtpSharedKVOffsetsKey] = [:]
+        state[mtpSharedKVSourceIndicesKey] = [:]
+        return LMOutput(logits: lmHead(hidden), state: state)
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {

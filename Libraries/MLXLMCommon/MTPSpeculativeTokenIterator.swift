@@ -293,7 +293,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         let prefillStart = Date.timeIntervalSinceReferenceDate
         var mtpPrefill = parameters.prefill
-        if drafter.requiresPromptPrefill || continuationToResume != nil {
+        if (drafter.requiresPromptPrefill && !(drafter is any WindowedMTPDrafterModel))
+            || continuationToResume != nil
+        {
             // The target must expose one hidden row per prompt token so a
             // private MTP cache can be filled or resumed over the suffix.
             // Until model-specific chunk aggregation is available, use the
@@ -353,9 +355,42 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         let incomingPrefillState: LMOutput.State? =
             needsFullPromptHidden ? prefillState : persistentState
-        switch try mainModel.prepare(
-            input, cache: mainCache, state: incomingPrefillState, prefill: prefill)
+        let prepared: PrepareResult
+        let window = (drafter as? any WindowedMTPDrafterModel)?.promptWindowSize
+        var windowFeatures = [MLXArray]()
+        if let window, window > 0, input.text.tokens.ndim == 1,
+            input.image == nil, input.audio == nil, input.video == nil,
+            continuationToResume == nil, let target = mainModel as? any ResumablePrefillModel
         {
+            // Follow the caller's chunk size even when it is smaller than the
+            // draft window. Only keep target features inside that final window.
+            let start = Swift.max(0, inputLength - window)
+            let cache = mainCache
+            var processed = 0
+            if inputLength > prefill.resolvedStepSize() {
+                processed = try prefill.forEachChunk(total: inputLength, reserving: 1) { range in
+                    if range.upperBound <= start {
+                        target.prefillChunk(input.text, range: range, cache: cache)
+                    } else {
+                        let output = target(
+                            input.text[.newAxis, range], cache: cache, state: prefillState)
+                        if let hidden = output.state?[mtpLastHiddenStatesKey] {
+                            let skip = Swift.max(0, start - range.lowerBound)
+                            let rows = hidden[0..., skip..., 0...]
+                            windowFeatures.append(rows)
+                            asyncEval(rows)
+                        }
+                        asyncEval(cache)
+                    }
+                }
+                if processed > 0 { eval(cache) }
+            }
+            prepared = .tokens(input.text[processed...])
+        } else {
+            prepared = try mainModel.prepare(
+                input, cache: mainCache, state: incomingPrefillState, prefill: prefill)
+        }
+        switch prepared {
         case .tokens(let tokens):
             let remainingLength = tokens.cacheSequenceLength
             precondition(
@@ -373,6 +408,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             processor?.didSample(token: token)
             y = .init(tokens: token)
             mainState = result.state
+            if !windowFeatures.isEmpty, let tail = mainState?[mtpLastHiddenStatesKey] {
+                mainState?[mtpLastHiddenStatesKey] = concatenated(windowFeatures + [tail], axis: 1)
+            }
             // Prefill emits too, and a multi-token prefill presents a sliding layer more than its
             // window just as a verify pass does. Nothing was rejected here, so only the head
             // clamp applies -- but a snapshot that cannot be placed against the entries at all is
@@ -505,7 +543,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
                 var currentDrafterState = drafterState,
                 let targetHidden = mainState?[mtpLastHiddenStatesKey],
-                targetHidden.dim(1) >= promptLength
+                targetHidden.dim(1) >= Swift.min(promptLength, window ?? promptLength)
             else {
                 switchToPassthrough(
                     reason:

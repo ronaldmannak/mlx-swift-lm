@@ -14,6 +14,7 @@ final class DeepseekV41Cache {
     var pendingGate: MLXArray?
     var history: MLXArray?
     var count = 1
+    var staging: DeepseekV41StagedRows?
 
     var slots: [MLXArray?] {
         get { [window, compressKV, indexK, pendingKV, pendingGate, history] }
@@ -47,7 +48,7 @@ final class DeepseekV41Cache {
 /// attention splits into runs. The decoder mixes streams and routes experts
 /// across the entire batch. A partial compression group must never be padded.
 final class DeepseekV41BatchCache: BaseKVCache, BatchableKVCache {
-    private let layer: Int
+    let layer: Int
     private(set) var runs: [DeepseekV41Cache]
 
     init(layer: Int, runs: [DeepseekV41Cache] = [DeepseekV41Cache()]) {

@@ -221,6 +221,12 @@ public protocol StatefulMTPDrafterModel: MTPDrafterModel {
     )
 }
 
+/// A drafter that only reads the final window of a text prompt. Earlier tokens
+/// can be processed by the target's ordinary resumable prefill.
+package protocol WindowedMTPDrafterModel: StatefulMTPDrafterModel {
+    var promptWindowSize: Int { get }
+}
+
 /// Optional capability for stateful MTP drafters whose private state can be
 /// normalized at a generation boundary and resumed from a later prompt suffix.
 ///

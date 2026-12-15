@@ -3,8 +3,9 @@
 `MLXLLM` registers `deepseek_v41` and `deepseek_v41_text` with the same decoder.
 It accepts a flat configuration or the original nested `text_config`.
 The loader supports [MLX Community 2-bit](https://huggingface.co/mlx-community/DeepSeek-V4.1-Flash-MLX-2bit) and [mlx-community/DeepSeek-V4.1-Flash-MLX-4bit](https://huggingface.co/mlx-community/DeepSeek-V4.1-Flash-MLX-4bit).
-Its routed experts use 4-bit affine weights. Attention and shared experts include
-8-bit projections. The loader checks the packed dimensions of each projection.
+The 2-bit release uses affine projections. The 4-bit release uses 4-bit routed
+experts and includes 8-bit attention and shared expert projections. The loader
+checks the packed dimensions of each projection.
 
 Use the LLM factory with the complete local MLX checkpoint, including
 `engram_token_map.json`, `model.safetensors.index.json`, and all indexed shards.
@@ -107,6 +108,20 @@ weight assembly, activations and caches.
 
 Eight ranks would split a 64-value quantization group in the 2,304-wide
 expert down projections. The loader rejects that layout.
+
+## DSpark speculative decoding
+
+Use the [standalone MLX Community drafter](https://huggingface.co/mlx-community/DeepSeek-V4.1-Flash-DSpark-drafter)
+with a matching text target. The regular decoder skips embedded `mtp.*` tensors.
+Call `await DeepseekV41DSparkRegistration.register()` before loading the drafter
+with `MTPDrafterModelFactory.shared`. Use temperature zero and a block size of
+six for one anchor and up to five proposals. The target verifies each block.
+Rejection or early termination restores the accepted prefix, including Engram
+history and partially compressed attention groups.
+
+This path supports single-request greedy text decoding. Keep the ordinary decoder
+for image prompts, continuous batches and distributed generation. Performance and
+acceptance rates on the full checkpoints remain unmeasured.
 
 ## Verification
 

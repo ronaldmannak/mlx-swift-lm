@@ -15,13 +15,13 @@ extension DeepseekV41Model {
         return excluded + excluded.map { "language_model." + $0 } + excluded.map { "model." + $0 }
     }
 
-    private func checkpointName(_ raw: String) -> String? {
+    static func checkpointName(_ raw: String, imageBias: Bool = false) -> String? {
         var parts = raw.split(separator: ".").map(String.init)
         if parts.first == "language_model" { parts.removeFirst() }
         guard let root = parts.first else { return nil }
         if ["vision", "aligner", "mtp", "dspark"].contains(root) || root.hasPrefix("image_")
             || raw.contains(".engram.embed.")
-            || (configuration.imageTokenId == nil && raw.hasSuffix(".gate.bias_vl"))
+            || (!imageBias && raw.hasSuffix(".gate.bias_vl"))
         {
             return nil
         }
@@ -94,10 +94,22 @@ extension DeepseekV41Model {
         func isVision(_ key: String) -> Bool {
             key.hasPrefix("vision.") || key.hasPrefix("aligner.") || key.hasPrefix("image_")
         }
-        var result = try checkpoint.mapNames { name in
+        let mapped = try checkpoint.mapNames { name in
             if visionRoot != nil, isVision(name) { return name }
-            return checkpointName(name)
+            return Self.checkpointName(name, imageBias: configuration.imageTokenId != nil)
         }
+        var result = try Self.stackDecoderWeights(mapped, configuration: configuration)
+        if visionRoot != nil {
+            result = try result.mapNames { isVision($0) ? $0 : "language_model." + $0 }
+        }
+        try Self.resolveQuantization(&result, root: visionRoot ?? self)
+        return result
+    }
+
+    static func stackDecoderWeights(
+        _ checkpoint: ModelCheckpoint, configuration: DeepseekV41Configuration
+    ) throws -> ModelCheckpoint {
+        var result = checkpoint
         var clean = [String: MLXArray]()
         var experts = [String: [Int: MLXArray]]()
         for (name, value) in result.weights {
@@ -131,16 +143,12 @@ extension DeepseekV41Model {
             clean[path] = stacked(ordered)
         }
         result.weights = clean
-        if visionRoot != nil {
-            result = try result.mapNames { isVision($0) ? $0 : "language_model." + $0 }
-        }
-        try resolveQuantization(&result, root: visionRoot ?? self)
         return result
     }
 
     /// MLX Community's 4-bit release stores 8-bit attention, shared experts and
     /// Engram projections. Infer each affine layer from the actual packed widths.
-    private func resolveQuantization(_ checkpoint: inout ModelCheckpoint, root: Module) throws {
+    static func resolveQuantization(_ checkpoint: inout ModelCheckpoint, root: Module) throws {
         let weights = checkpoint.weights
         guard weights.keys.contains(where: { $0.hasSuffix(".scales") }) else { return }
         let shapes = Dictionary(

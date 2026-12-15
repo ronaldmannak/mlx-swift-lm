@@ -81,6 +81,28 @@ The returned `LoRAModelMetadata.defaultKeys` come from the registered model arch
 not from safetensors names. This accounts for models that rename or reshape checkpoint weights
 while loading.
 
+### DeepSeek V4.1 Flash DSpark speculative decoding
+
+For greedy text generation, pair a DeepSeek V4.1 Flash target with
+[the standalone DSpark drafter](https://huggingface.co/mlx-community/DeepSeek-V4.1-Flash-DSpark-drafter).
+Load the target as an LLM and prepare its prompt normally. Register the drafter before loading it.
+
+```swift
+await DeepseekV41DSparkRegistration.register()
+let draft = try await MTPDrafterModelFactory.shared.load(
+    from: draftDirectory, using: tokenizerLoader)
+let stream = try generate(
+    input: input,
+    parameters: GenerateParameters(maxTokens: 256, temperature: 0),
+    context: target,
+    mtpDrafter: draft.model,
+    blockSize: 6)
+```
+
+A verification block contains one target token and up to five proposals. Each
+draft stage keeps only the last 128 verified positions. The drafter uses
+the target's token embeddings and output projection.
+
 ### LFM2.5 DSpark speculative decoding
 
 Liquid AI's DSpark checkpoints are block drafters rather than standalone

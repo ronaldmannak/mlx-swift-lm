@@ -117,6 +117,7 @@ private final class DeepseekV41Compressor: Module {
         let h = x.asType(.float32)
         let values = appending(kvProj(h), to: cache.pendingKV)
         let gates = appending(gateProj(h), to: cache.pendingGate)
+        cache.staging?.recordPending(values, gates, added: x.dim(1))
         let end = values.dim(1) - values.dim(1) % ratio
         cache.pendingKV = end == values.dim(1) ? nil : values[0..., end...]
         cache.pendingGate = end == values.dim(1) ? nil : gates[0..., end...]
@@ -319,6 +320,7 @@ final class DeepseekV41Attention: Module {
         let queries = rope(q, offset: offset)
         let kv = deepseekV41RoundFP8(rope(kvNorm(kvProj(x)), offset: offset))
         let window = appending(kv, to: cache.window)
+        cache.staging?.recordWindow(window, added: length, limit: windowSize, ratio: ratio)
         cache.window = window[0..., max(0, window.dim(1) - windowSize)...]
         if ratio > 0 {
             compress(x, cache: cache, shared: &shared)
@@ -327,7 +329,31 @@ final class DeepseekV41Attention: Module {
         cache.offset += length
 
         let attended = attend(queries, window: window, shared: shared)
-        let output = rope(attended, offset: offset, inverse: true)
+        return project(attended, offset: offset)
+    }
+
+    func draftKeys(_ hidden: MLXArray, offset: Int) -> MLXArray {
+        deepseekV41RoundFP8(rope(kvNorm(kvProj(hidden)), offset: offset))
+    }
+
+    func draft(_ x: MLXArray, context: MLXArray, offset: Int) -> MLXArray {
+        // The whole noise block is visible to each query. Only target rows persist.
+        let q = qBProj(qANorm(qAProj(x))).reshaped(x.dim(0), x.dim(1), numHeads, headDim)
+        let queries = rope(q, offset: offset).swappedAxes(1, 2).asType(.float32)
+        let block = draftKeys(x, offset: offset)
+        let keys = concatenated([context, block], axis: 1).expandedDimensions(axis: 1)
+            .asType(.float32)
+        let attended = MLXFast.scaledDotProductAttention(
+            queries: queries, keys: keys, values: keys,
+            scale: 1 / sqrt(Float(headDim)), mask: .none, sinks: sinks.asType(.float32))
+        return project(attended.swappedAxes(1, 2).asType(q.dtype), offset: offset, draft: true)
+    }
+
+    private func project(_ attended: MLXArray, offset: Int, draft: Bool = false) -> MLXArray {
+        let batch = attended.dim(0)
+        let length = attended.dim(1)
+        let rotated = rope(attended, offset: offset, inverse: true)
+        let output = draft ? deepseekV41RoundFP8(rotated) : rotated
         let groups = MLXArray(0 ..< oGroups)[.newAxis]
         let projected = oAProj(output.reshaped(batch * length, oGroups, 1, -1), groups)
         return oBProj(projected.reshaped(batch, length, -1))
