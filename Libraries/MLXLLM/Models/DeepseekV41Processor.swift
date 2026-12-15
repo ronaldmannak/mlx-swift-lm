@@ -29,9 +29,6 @@ package struct DeepseekV41Processor: UserInputProcessor {
     package func encode(input: UserInput, messages: [Message], allowImages: Bool) throws -> (
         [Int], Bool?
     ) {
-        let prompt = try DeepseekV41Chat.prompt(
-            messages: messages, tools: input.tools, additionalContext: input.additionalContext,
-            allowImages: allowImages)
         // Retain custom tokenizer templates for plain chat. Native DSML, image
         // placement and reasoning controls must agree with the response decoder.
         let controls = [
@@ -58,6 +55,9 @@ package struct DeepseekV41Processor: UserInputProcessor {
                 // Upstream checkpoints ship encoding.py in place of a Jinja template.
             }
         }
+        let prompt = try DeepseekV41Chat.prompt(
+            messages: messages, tools: input.tools, additionalContext: input.additionalContext,
+            allowImages: allowImages)
         return (tokenizer.encode(text: prompt.text, addSpecialTokens: false), prompt.primed)
     }
 }

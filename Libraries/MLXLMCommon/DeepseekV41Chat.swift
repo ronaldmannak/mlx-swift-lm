@@ -187,7 +187,7 @@ package enum DeepseekV41Chat {
                     "Tool definitions belong to system messages and calls to assistant messages")
             }
             if role == "user" || role == "tool", turns.last?.role == "user",
-                turns.last?.message["task"] == nil
+                turns.last?.message["task"] == nil, message["task"] == nil
             {
                 turns[turns.count - 1].parts.append(contentsOf: parts)
                 continue

@@ -90,6 +90,16 @@ final class DeepseekV41ProcessorTests: XCTestCase {
         XCTAssertEqual(try tokens(input), [42])
     }
 
+    func testCustomTemplateHandlesDeveloperRoleBeforeNativeValidation() throws {
+        let messages: [Message] = [
+            ["role": "developer", "content": "Answer briefly."],
+            ["role": "user", "content": "A"],
+        ]
+        XCTAssertEqual(
+            try tokens(UserInput(messages: messages, additionalContext: ["template": 42])), [42])
+        XCTAssertThrowsError(try tokens(UserInput(messages: messages)))
+    }
+
     func testNativeToolsAndThinkingOverridePlainChatTemplate() throws {
         let input = UserInput(
             prompt: "A", tools: [["type": "function", "function": ["name": "lookup"]]],

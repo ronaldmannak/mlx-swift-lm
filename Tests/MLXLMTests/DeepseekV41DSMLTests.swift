@@ -235,6 +235,18 @@ final class DeepseekV41DSMLTests: XCTestCase {
                 "<tool_result>text</tool_result>\n\n<tool_result><｜deepseek_image｜></tool_result>"))
     }
 
+    func testTaskAfterUserContextKeepsItsOwnTurn() throws {
+        let context: Message = ["role": "user", "content": "Context"]
+        let title: Message = ["role": "user", "content": "A", "task": "title"]
+        XCTAssertEqual(
+            try DeepseekV41Chat.render(messages: [context, title]),
+            "<｜begin▁of▁sentence｜><｜User｜>Context<｜User｜>A<｜title｜>")
+        XCTAssertThrowsError(
+            try DeepseekV41Chat.render(messages: [
+                context, ["role": "user", "content": "A", "task": "unknown"],
+            ]))
+    }
+
     func testQuickTasksAndInvalidControls() throws {
         let question: Message = ["role": "user", "content": "A", "task": "title"]
         XCTAssertEqual(
