@@ -81,10 +81,6 @@ private final class DeepseekV41Experts: Module {
 
     func callAsFunction(_ x: MLXArray, _ indices: MLXArray, _ weights: MLXArray) -> MLXArray {
         let outputs = switchMLP(x, indices).asType(.float32)
-        if indices.dim(-1) == 1 {
-            // A single route has no reduction axis on the CPU backend.
-            return outputs.squeezed(axis: -2) * weights
-        }
         return weightedExpertSum(outputs, weights)
     }
 }
