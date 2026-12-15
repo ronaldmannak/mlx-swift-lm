@@ -163,6 +163,13 @@ public struct PrefillParameters: Sendable {
         let ranges = chunkRanges(
             total: total, reserving: reserving, defaultStepSize: defaultStepSize,
             maximumStepSize: maximumStepSize)
+        return try forEachChunk(in: ranges, total: total, body)
+    }
+
+    /// Drive an explicit continuation of an already balanced prompt.
+    package func forEachChunk(
+        in ranges: [Range<Int>], total: Int, _ body: (Range<Int>) -> Void
+    ) throws -> Int {
         for range in ranges {
             try Task.checkCancellation()
             autoreleasepool {

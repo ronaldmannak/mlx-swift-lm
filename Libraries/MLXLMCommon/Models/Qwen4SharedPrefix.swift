@@ -30,6 +30,8 @@ public final class Qwen4SharedPrefix {
     /// Positions in the immutable bank. A continuation retains that same bank.
     public let rootTokenCount: Int
     private let chunkWidth: Int?
+    /// Full forward width for this continuation, or nil for the original prompt.
+    public var continuationWidth: Int? { chunkWidth }
     /// Private tail and recurrent buffers retained in addition to the root.
     public let continuationBytes: Int
     /// Storage for this checkpoint, including the shared QSA indexer.
@@ -56,21 +58,60 @@ public final class Qwen4SharedPrefix {
             && prefill.chunkLength(forChunking: remaining - 1) == chunkWidth
     }
 
-    /// Capture only at the end of a run of equal-width forwards. The last
-    /// partial chunk and the logits token will be replayed on the next turn.
+    /// BatchTokenIterator can preserve the original forward boundaries even
+    /// when balancing the remaining input alone would choose a different width.
+    public func canResumeInBatch(promptTokenCount: Int, prefill: PrefillParameters) -> Bool {
+        guard promptTokenCount > tokenCount else { return false }
+        guard let chunkWidth else { return true }
+        return Self.balancedWidth(total: promptTokenCount - rootTokenCount, prefill: prefill)
+            == chunkWidth
+    }
+
+    private static func balancedWidth(total: Int, prefill: PrefillParameters) -> Int? {
+        guard prefill.chunking == .balanced, total > prefill.resolvedStepSize() else { return nil }
+        return prefill.chunkLength(forChunking: total - 1)
+    }
+
+    private static func splitLayer(_ cache: [KVCache]) -> Qwen4SplitKV? {
+        for case let list as CacheList in cache where list.children.count == 2 {
+            return list[0] as? Qwen4SplitKV
+        }
+        return nil
+    }
+
+    /// The omitted history consists of whole equal-width chunks. Keep the
+    /// terminal logits token separate, including for a short remaining input.
+    package static func remainingChunks(
+        cache: [KVCache], total: Int, prefill: PrefillParameters
+    ) -> [Range<Int>]? {
+        guard let split = splitLayer(cache), let checkpoint = split.checkpoint,
+            checkpoint.positions == split.offset, let width = checkpoint.width,
+            balancedWidth(total: split.tail.offset + total, prefill: prefill) == width
+        else { return nil }
+        return stride(from: 0, to: total - 1, by: width).map { $0 ..< min($0 + width, total - 1) }
+    }
+
+    /// Keep the last full forward. A single short forward can itself become
+    /// a first chunk when a later prompt grows beyond the step size.
     static func continuation(
         cache: [KVCache], start: Int, processed: Int, total: Int, prefill: PrefillParameters
     ) -> Qwen4SharedPrefix? {
-        guard prefill.chunking == .balanced, total > prefill.resolvedStepSize(),
-            let width = prefill.chunkLength(forChunking: total - 1),
-            processed == (total - 1) / width * width
+        guard prefill.chunking == .balanced, let split = splitLayer(cache),
+            let bank = split.prefix, split.checkpoint?.positions == start
         else { return nil }
-        guard
-            let saved = Qwen4SharedPrefix(
-                cache: cache, tokenCount: start + processed, chunkWidth: width, start: start),
-            prefill.chunkLength(forChunking: start - saved.rootTokenCount + total - 1) == width
-        else { return nil }
-        return saved
+        let skipped = start - bank.keys.dim(2)
+        let width: Int
+        if skipped == 0, total <= prefill.resolvedStepSize() {
+            guard total > prefill.resolvedStepSize() / 2, processed == total else { return nil }
+            width = total
+        } else {
+            guard let full = balancedWidth(total: skipped + total, prefill: prefill),
+                processed > 0, processed == (total - 1) / full * full
+            else { return nil }
+            width = full
+        }
+        return Qwen4SharedPrefix(
+            cache: cache, tokenCount: start + processed, chunkWidth: width, start: start)
     }
 
     private init?(cache: [KVCache], tokenCount: Int, chunkWidth: Int?, start: Int? = nil) {
