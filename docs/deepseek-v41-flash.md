@@ -52,7 +52,12 @@ and Core Image pixel parity with Pillow remain unverified.
 
 ## Serving
 
-Use `BatchTokenIterator` for continuous batching. Rows own their token histories,
+Use `BatchTokenIterator` for continuous batching. Submit prepared image prompts
+with `insert(input:)` or `insert(inputs:)` so their pixels stay associated with
+the right row. A queued image prompt encodes its images once, then processes
+one decoder chunk per scheduled step while active requests keep generating.
+Only reuse a cached prefix at a boundary outside an image span.
+ Rows own their token histories,
 sliding windows, partial compression groups and index keys. Attention runs
 together for adjacent rows at the same position. Rows at different positions
 run attention separately and share the rest of the batched decoder. A bounded

@@ -96,7 +96,9 @@ public final class DeepseekV41VLM: Module, VLMModel, KVCacheDimensionProvider,
             .asType(languageModel.embeddingDType)
     }
 
-    func encodeImages(_ input: LMInput) throws -> TensorParallelImageInput {
+    private func imageLayout(_ input: LMInput) throws -> (
+        pixels: MLXArray, frames: [THW], indices: [Int]
+    ) {
         let tokens = input.text.tokens
         guard input.audio == nil, input.video == nil, input.text.masksNothing,
             tokens.ndim == 1 || (tokens.ndim == 2 && tokens.dim(0) == 1),
@@ -125,7 +127,12 @@ public final class DeepseekV41VLM: Module, VLMModel, KVCacheDimensionProvider,
         guard next == indices.count, patch == pixels.dim(0) else {
             throw VLMError.processing("Unexpected DeepSeek image placeholders or patches")
         }
-        patch = 0
+        return (pixels, frames, indices)
+    }
+
+    func encodeImages(_ input: LMInput) throws -> TensorParallelImageInput {
+        let (pixels, frames, indices) = try imageLayout(input)
+        var patch = 0
         let spans = frames.map { frame in
             defer { patch += frame.product }
             return imageRows(pixels[patch ..< patch + frame.product], frame: frame)
@@ -136,36 +143,90 @@ public final class DeepseekV41VLM: Module, VLMModel, KVCacheDimensionProvider,
     public func prepare(
         _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
     ) throws -> PrepareResult {
-        guard input.audio == nil, input.video == nil else {
-            throw VLMError.processing("DeepSeek V4.1 supports images and text")
-        }
-        var tokens = input.text.tokens
-        if tokens.ndim == 2, tokens.dim(0) == 1 { tokens = tokens[0] }
-        guard input.image != nil else {
-            guard !(tokens .== config.vision.imageTokenId).any().item(Bool.self) else {
-                throw VLMError.processing("Missing image for DeepSeek image tokens")
-            }
+        guard let media = try mediaPrefill(input, prefill: prefill) else {
+            let tokens = input.text.tokens.reshaped(-1)
             return try languageModel.prepare(
-                LMInput(tokens: tokens, mask: input.text.mask),
+                LMInput(tokens: tokens),
                 cache: cache, state: state, prefill: prefill)
         }
-        let encoded = try encodeImages(input)
-        let total = tokens.size
-        func forward(_ range: Range<Int>) -> MLXArray {
-            languageModel.multimodalLogits(
-                tokens: tokens[.newAxis, range],
-                input: encoded.slice(range), cache: cache.isEmpty ? nil : cache)
-        }
+        let total = input.text.tokens.size
         var consumed = 0
         if !cache.isEmpty {
             consumed = try prefill.forEachChunk(total: total, reserving: 1) { range in
-                _ = forward(range)
+                _ = media.forward(range, cache)
                 asyncEval(cache)
             }
             if consumed > 0 { eval(cache) }
         }
-        let logits = forward(consumed ..< total)
+        let output = media.forward(consumed ..< total, cache)
         prefill.progress?(total, total)
-        return .logits(LMOutput(logits: logits))
+        return .logits(output)
+    }
+}
+
+extension DeepseekV41VLM: BatchDecodableModel, ResumableMediaPrefillModel {
+    public func prefillChunks(for prompt: LMInput.Text, prefill: PrefillParameters) -> [Range<Int>]
+    {
+        languageModel.prefillChunks(for: prompt, prefill: prefill)
+    }
+
+    public func prefillChunk(_ prompt: LMInput.Text, range: Range<Int>, cache: [KVCache]) {
+        languageModel.prefillChunk(prompt, range: range, cache: cache)
+    }
+
+    package func mediaPrefill(_ input: LMInput, prefill: PrefillParameters) throws -> MediaPrefill?
+    {
+        let ids = input.text.tokens
+        guard input.audio == nil, input.video == nil, input.text.masksNothing,
+            ids.ndim == 1 || (ids.ndim == 2 && ids.dim(0) == 1)
+        else { throw VLMError.processing("Expected one unpadded DeepSeek text or image prompt") }
+        guard input.image != nil else {
+            guard !(ids .== config.vision.imageTokenId).any().item(Bool.self) else {
+                throw VLMError.processing("Missing image for DeepSeek image tokens")
+            }
+            return nil
+        }
+        let encoded = try encodeImages(input)
+        let tokens = ids.reshaped(-1)
+        let chunks = prefill.chunkRanges(total: tokens.size, reserving: 1)
+        return MediaPrefill(chunks: chunks) { [languageModel] range, cache in
+            LMOutput(
+                logits: languageModel.multimodalLogits(
+                    tokens: tokens[.newAxis, range],
+                    input: encoded.slice(range), cache: cache.isEmpty ? nil : cache))
+        }
+    }
+}
+
+extension DeepseekV41VLM: PreparedInputSplitting {
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        let tokens = input.text.tokens
+        guard (0 ..< tokens.size).contains(prefixTokenCount), input.audio == nil,
+            input.video == nil, input.multimodalTokenTypes == nil,
+            input.image?.positionIds == nil, input.text.masksNothing,
+            tokens.ndim == 1 || (tokens.ndim == 2 && tokens.dim(0) == 1),
+            input.text.mask == nil || input.text.mask?.shape == tokens.shape
+        else { return nil }
+        let text = input.text[.ellipsis, prefixTokenCount...]
+        if input.image == nil {
+            guard !(tokens .== config.vision.imageTokenId).any().item(Bool.self) else { return nil }
+            return LMInput(text: text)
+        }
+        guard let (pixels, frames, indices) = try? imageLayout(input) else { return nil }
+        var next = 0
+        var patch = 0
+        for (index, frame) in frames.enumerated() {
+            if indices[next] >= prefixTokenCount {
+                return LMInput(
+                    text: text,
+                    image: .init(pixels: pixels[patch...], frames: Array(frames[index...])))
+            }
+            next += config.vision.tokenCount(frame)
+            guard indices[next - 1] < prefixTokenCount else { return nil }
+            patch += frame.product
+        }
+        return LMInput(text: text)
     }
 }
