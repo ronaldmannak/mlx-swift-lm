@@ -67,6 +67,13 @@ mixes residual streams with matrix multiplication and uses sorted quantized
 expert kernels. Attention tiles target at most 512 MiB of gathered float32
 keys per tile. Allow additional memory for scores, outputs and active experts.
 
+On Apple silicon, batched prefill uses Metal for BF16 blocks of 32 values.
+For the 1214 layout, the kernels gather sparse 512-wide keys into the FP32
+tile, combine the mask with attention sinks, and fuse the SwiGLU activation,
+router weighting and FP8 rounding. The six-expert reduction restores route
+order as it sums. MLX still handles the matrix products and precise softmax.
+CPU inference and unsupported layouts keep the corresponding MLX operations.
+
 Changing the matrix shapes can change rounding and the greedy continuation.
 Keep the default when comparing token IDs to the original streamed decoder.
 The option is independent of DSpark. Decode and short verification blocks

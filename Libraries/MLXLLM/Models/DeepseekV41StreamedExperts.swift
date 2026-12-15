@@ -274,6 +274,8 @@ final class DeepseekV41StreamedExperts {
         if routes.count <= window {
             return projectRoutes(x, routes, weights).sum(axis: -2)
         }
+        let sorted = useBatchedPrefill(length: x.dim(0))
+        let metal = sorted && k == 6 && DeepseekV41Metal.canRound(x)
         let order = routes.indices.sorted { routes[$0] < routes[$1] }
         var inverse = Array(repeating: Int32(0), count: order.count)
         var results = [MLXArray]()
@@ -296,7 +298,7 @@ final class DeepseekV41StreamedExperts {
             // Each input row now has one expert, and the remapped IDs are nondecreasing.
             let output = projectRoutes(
                 inputs, group.map { routes[$0] }, scores,
-                sorted: useBatchedPrefill(length: x.dim(0)))
+                sorted: sorted, metal: metal)
             // Load the next group while MLX evaluates this one. Wait before submitting
             // another so that at most one previous group's packed tensors stay in flight.
             if let previous = results.last { eval(previous) }
@@ -308,12 +310,17 @@ final class DeepseekV41StreamedExperts {
             results.append(output)
             start = end
         }
-        return concatenated(results)[MLXArray(inverse)]
-            .reshaped(x.dim(0), k, x.dim(-1)).sum(axis: -2)
+        let rows = concatenated(results)
+        let permutation = MLXArray(inverse)
+        if metal {
+            return DeepseekV41Metal.sum(rows, inverse: permutation, k: k)
+        }
+        return rows[permutation].reshaped(x.dim(0), k, x.dim(-1)).sum(axis: -2)
     }
 
     private func projectRoutes(
-        _ x: MLXArray, _ routes: [Int32], _ weights: MLXArray, sorted: Bool = false
+        _ x: MLXArray, _ routes: [Int32], _ weights: MLXArray, sorted: Bool = false,
+        metal: Bool = false
     ) -> MLXArray {
         var slots = [Int: Int32]()
         var unique = [Int]()
@@ -334,9 +341,17 @@ final class DeepseekV41StreamedExperts {
                 transpose: true, groupSize: 64, bits: 2, sortedIndices: sorted)
         }
         let input = MLX.expandedDimensions(x, axes: [-2, -3])
-        let hidden = clampedSwiGLU(project(input, \.gate), project(input, \.up), limit: limit)
-        let weighted = hidden * weights[.ellipsis, .newAxis, .newAxis]
-        let down = project(deepseekV41RoundFP8(weighted.asType(x.dtype)), \.down)
-        return down.squeezed(axis: -2).asType(.float32)
+        let gate = project(input, \.gate)
+        let up = project(input, \.up)
+        let activation: MLXArray
+        if metal && weights.dtype == .float32 && DeepseekV41Metal.canRound(gate) {
+            activation = DeepseekV41Metal.weighted(gate, up: up, scores: weights, limit: limit)
+        } else {
+            let hidden = clampedSwiGLU(gate, up, limit: limit)
+            let weighted = hidden * weights[.ellipsis, .newAxis, .newAxis]
+            activation = deepseekV41RoundFP8(weighted.asType(x.dtype))
+        }
+        let down = project(activation, \.down).squeezed(axis: -2)
+        return metal ? down : down.asType(.float32)
     }
 }

@@ -302,18 +302,30 @@ final class DeepseekV41Attention: Module {
         }
         // Bound the gathered float32 rows to roughly 512 MiB per tile.
         let step = max(1, (1 << 27) / (batch * positions.dim(-1) * headDim))
+        let metal =
+            keys.dtype == .bfloat16 && positions.dtype == .int32
+            && headDim == 512 && DeepseekV41Metal.available
         let tiles = stride(from: 0, to: length, by: step).map { start in
             let range = start ..< min(start + step, length)
             let count = batch * range.count
-            let rows = gather(keys, indices: positions[0..., range])
-            let kv = rows.reshaped(count, -1, headDim).asType(.float32)
+            let rows = positions[0..., range]
+            let kv =
+                metal
+                ? DeepseekV41Metal.gather(keys, positions: rows)
+                : gather(keys, indices: rows).reshaped(count, -1, headDim).asType(.float32)
             let q = queries[0..., range].reshaped(count, numHeads, headDim).asType(.float32)
             let scores = matmul(q * (1 / sqrt(Float(headDim))), kv.swappedAxes(-1, -2))
             let mask = valid[0..., range].reshaped(count, 1, -1)
-            let masked = which(mask, scores, -Float.greatestFiniteMagnitude)
-            let sink = broadcast(
-                sinks.asType(.float32).reshaped(1, numHeads, 1), to: [count, numHeads, 1])
-            let p = softmax(concatenated([sink, masked], axis: -1), axis: -1, precise: true)
+            let logits: MLXArray
+            if metal {
+                logits = DeepseekV41Metal.mask(scores, valid: mask, sinks: sinks.asType(.float32))
+            } else {
+                let masked = which(mask, scores, -Float.greatestFiniteMagnitude)
+                let sink = broadcast(
+                    sinks.asType(.float32).reshaped(1, numHeads, 1), to: [count, numHeads, 1])
+                logits = concatenated([sink, masked], axis: -1)
+            }
+            let p = softmax(logits, axis: -1, precise: true)
             let output = matmul(p[0..., 0..., 1...], kv).reshaped(
                 batch, range.count, numHeads, headDim
             ).asType(queries.dtype)
@@ -353,18 +365,27 @@ final class DeepseekV41Attention: Module {
         return result.reshaped(queries.shape).asType(queries.dtype)
     }
 
+    private func rounded(_ x: MLXArray, length: Int) -> MLXArray {
+        if batchedPrefill && length >= DeepseekV41StreamedExperts.minimumBatchedLength
+            && DeepseekV41Metal.canRound(x)
+        {
+            return DeepseekV41Metal.round(x)
+        }
+        return deepseekV41RoundFP8(x)
+    }
+
     func callAsFunction(
         _ x: MLXArray, cache: DeepseekV41Cache, shared: inout DeepseekV41Shared
     ) -> MLXArray {
         let batch = x.dim(0)
         let length = x.dim(1)
         let offset = cache.offset
-        let input = roundsInputs ? deepseekV41RoundFP8(x) : x
+        let input = roundsInputs ? rounded(x, length: length) : x
         let normalized = qANorm(qAProj(input))
-        let residual = roundsInputs ? deepseekV41RoundFP8(normalized) : normalized
+        let residual = roundsInputs ? rounded(normalized, length: length) : normalized
         let q = qBProj(residual).reshaped(batch, length, numHeads, headDim)
         let queries = rope(q, offset: offset)
-        let kv = deepseekV41RoundFP8(rope(kvNorm(kvProj(input)), offset: offset))
+        let kv = rounded(rope(kvNorm(kvProj(input)), offset: offset), length: length)
         let window = appending(kv, to: cache.window)
         cache.staging?.recordWindow(window, added: length, limit: windowSize, ratio: ratio)
         cache.window = window[0..., max(0, window.dim(1) - windowSize)...]
@@ -399,7 +420,7 @@ final class DeepseekV41Attention: Module {
         let batch = attended.dim(0)
         let length = attended.dim(1)
         let rotated = rope(attended, offset: offset, inverse: true)
-        let output = draft || roundsInputs ? deepseekV41RoundFP8(rotated) : rotated
+        let output = draft || roundsInputs ? rounded(rotated, length: length) : rotated
         let groups = MLXArray(0 ..< oGroups)
         let projected: MLXArray
         if batchedPrefill && length >= DeepseekV41StreamedExperts.minimumBatchedLength {
@@ -409,6 +430,6 @@ final class DeepseekV41Attention: Module {
             projected = oAProj(output.reshaped(batch * length, oGroups, 1, -1), groups[.newAxis])
         }
         let hidden = projected.reshaped(batch, length, -1)
-        return oBProj(roundsInputs ? deepseekV41RoundFP8(hidden) : hidden)
+        return oBProj(roundsInputs ? rounded(hidden, length: length) : hidden)
     }
 }

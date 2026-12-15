@@ -227,6 +227,48 @@ final class DeepseekV41MoETests: XCTestCase {
             try DeepseekV41Model(config, streamingExpertsAt: directory, expertCacheBytes: 0))
     }
 
+    func testMetalBlockRoundingAndExpertScores() throws {
+        try XCTSkipUnless(DeepseekV41Metal.available)
+        XCTAssertFalse(DeepseekV41Metal.canRound(MLXArray.zeros([8, 31], dtype: .bfloat16)))
+        XCTAssertFalse(DeepseekV41Metal.canRound(MLXArray.zeros([8, 32])))
+        try Device.withDefaultDevice(.cpu) {
+            XCTAssertFalse(DeepseekV41Metal.canRound(MLXArray.zeros([8, 32], dtype: .bfloat16)))
+        }
+        // Halfway cases, subnormals and peaks straddling the E4M3 scale boundary.
+        let peaks: [Float] = [0, 0.00001, 0.0001, 224, 446, 448, 450, 896, 900]
+        let rows = peaks.flatMap { peak -> [Float] in
+            var row: [Float] = [peak, -peak, 1.0625, -1.1875, 1.3125, -1.4375]
+            row += (0 ..< 26).map { Float($0 - 13) / 1024 }
+            return row
+        }
+        let x = MLXArray(rows, [peaks.count, 32]).asType(.bfloat16)
+        XCTAssertEqual(
+            DeepseekV41Metal.round(x).asArray(Float.self),
+            deepseekV41RoundFP8(x).asArray(Float.self))
+
+        MLXRandom.seed(1214)
+        let gate = MLXRandom.uniform(low: -16, high: 16, [257, 1, 1, 64]).asType(.bfloat16)
+        let up = MLXRandom.uniform(low: -16, high: 16, gate.shape).asType(.bfloat16)
+        let scores = MLXRandom.uniform(low: 0, high: 1, [257, 1])
+        for limit: Float in [0, 10] {
+            let product = clampedSwiGLU(gate, up, limit: limit) * scores.reshaped(-1, 1, 1, 1)
+            let expected = deepseekV41RoundFP8(product.asType(.bfloat16))
+            let actual = DeepseekV41Metal.weighted(gate, up: up, scores: scores, limit: limit)
+            XCTAssertEqual(abs(expected - actual).max().item(Float.self), 0)
+        }
+    }
+
+    func testMetalReductionRestoresRouteOrder() throws {
+        try XCTSkipUnless(DeepseekV41Metal.available)
+        let count = 137 * 6
+        let order = MLXArray((0 ..< count).map { Int32(($0 * 31) % count) })
+        let rows = MLXRandom.uniform(low: -1, high: 1, [count, 1, 64]).asType(.bfloat16)
+        let expected = rows.asType(.float32)[order].reshaped(137, 6, 64).sum(axis: -2)
+        let actual = DeepseekV41Metal.sum(rows, inverse: order, k: 6)
+        XCTAssertEqual(actual.dtype, .float32)
+        XCTAssertEqual(abs(expected - actual).max().item(Float.self), 0)
+    }
+
     func testSinkhornMatchesDifferentiablePath() throws {
         let connection = DeepseekV41HyperConnection(try configuration())
         let base = ((MLXArray(0 ..< 24) * 7) % 13).asType(.float32) / 4
