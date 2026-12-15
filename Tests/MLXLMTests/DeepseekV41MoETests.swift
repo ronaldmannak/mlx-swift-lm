@@ -2,6 +2,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 import MLXNN
 import XCTest
 
@@ -109,6 +110,98 @@ final class DeepseekV41MoETests: XCTestCase {
             let error = abs(actual - tiled(expected, repetitions: [copies, 1])).max()
             XCTAssertLessThan(error.item(Float.self), 1e-5)
         }
+    }
+
+    func testStreamedOMLXExpertsMatchResident() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let base = try JSONEncoder().encode(configuration())
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: base) as? [String: Any])
+        // Cross the 32-expert prefill window and repeat some noncontiguous IDs.
+        let expertCount = 36
+        json["n_routed_experts"] = expertCount
+        var layout = [String: Any]()
+        var files = [String: String]()
+        var packed = [String: MLXArray]()
+        for (offset, name) in ["w1", "w2", "w3"].enumerated() {
+            let key = "language_model.layers.0.ffn.experts." + name
+            layout[key] = ["bits": 2, "mode": "affine", "group_size": 64]
+            let values = ((MLXArray(0 ..< (expertCount * 64 * 64)) * (7 + offset)) % 23).asType(
+                .float32)
+            let matrix = ((values - 11) / 64).reshaped(expertCount, 64, 64).asType(.bfloat16)
+            let (w, s, b) = MLX.quantized(matrix, groupSize: 64, bits: 2)
+            let shard = name + ".safetensors"
+            let tensors = [
+                key + ".weight": w, key + ".scales": s, key + ".biases": try XCTUnwrap(b),
+            ]
+            try MLX.save(arrays: tensors, url: directory.appendingPathComponent(shard))
+            for (path, value) in tensors {
+                files[path] = shard
+                packed[path] = value
+            }
+        }
+        let index = directory.appendingPathComponent("model.safetensors.index.json")
+        try JSONEncoder().encode(["weight_map": files]).write(to: index)
+        json["omlx_deepseek_v41"] = ["version": 1, "quantized_modules": layout]
+        let config = try JSONDecoder().decode(
+            DeepseekV41Configuration.self, from: JSONSerialization.data(withJSONObject: json))
+        let model = try DeepseekV41Model(config, streamingExpertsAt: directory, expertCacheBytes: 0)
+        XCTAssertTrue(
+            model.excludedCheckpointNamespaces.contains("language_model.layers.0.ffn.experts"))
+        XCTAssertFalse(model.parameters().flattened().contains { $0.0.contains(".mlp.experts.") })
+        XCTAssertThrowsError(
+            try model.loadCheckpointSidecars(directory: directory.deletingLastPathComponent()))
+        let filtered = try model.prepareCheckpoint(.init(weights: packed))
+        XCTAssertTrue(filtered.weights.isEmpty)
+
+        // Exercise strict loading, including the optional resident module and the
+        // quantization descriptors excluded alongside the file-backed tensors.
+        let dense = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        try MLX.save(arrays: dense, url: directory.appendingPathComponent("dense.safetensors"))
+        for key in dense.keys { files[key] = "dense.safetensors" }
+        try JSONEncoder().encode(["weight_map": files]).write(to: index)
+        let resident = DeepseekV41Model(config)
+        try loadWeights(modelDirectory: directory, model: model)
+        try loadWeights(modelDirectory: directory, model: resident)
+        let tokens = MLXArray([Int32(5), 10, 35, 2]).reshaped(1, -1)
+        let logits = model(tokens, cache: nil)
+        let reference = resident(tokens, cache: nil)
+        XCTAssertLessThan(abs(logits - reference).max().item(Float.self), 0.001)
+
+        let rows = MLXArray(0 ..< 64).asType(.bfloat16) / 128
+        let x =
+            (tiled(rows.reshaped(1, 64), repetitions: [35, 1])
+            + MLXArray(0 ..< 35).reshaped(35, 1).asType(.bfloat16) / 64).asType(.bfloat16)
+        let ids = MLXArray((0 ..< 70).map { Int32(($0 * 5 + 3) % expertCount) }, [35, 2])
+        let scores = tiled(MLXArray([Float(0.37), 0.63]).reshaped(1, 2), repetitions: [35, 1])
+        func project(_ input: MLXArray, _ name: String) throws -> MLXArray {
+            let key = "language_model.layers.0.ffn.experts." + name
+            return MLX.gatherQuantizedMM(
+                input, try XCTUnwrap(packed[key + ".weight"]),
+                scales: try XCTUnwrap(packed[key + ".scales"]),
+                biases: try XCTUnwrap(packed[key + ".biases"]), rhsIndices: ids, transpose: true,
+                groupSize: 64, bits: 2)
+        }
+        let input = MLX.expandedDimensions(x, axes: [-2, -3])
+        let hidden = try clampedSwiGLU(project(input, "w1"), project(input, "w3"), limit: 1)
+        let weighted = deepseekV41RoundFP8(
+            (hidden * scores[.ellipsis, .newAxis, .newAxis]).asType(x.dtype))
+        let expected = try project(weighted, "w2").squeezed(axis: -2).asType(.float32).sum(axis: -2)
+        XCTAssertGreaterThan(abs(expected).max().item(Float.self), 0)
+        for budget in [0, 3840, 3840 * expertCount] {
+            let experts = try DeepseekV41StreamedExperts.load(
+                config, directory: directory, cacheBytes: budget)[0]
+            for count in [1, 35, 1] {
+                let actual = experts(x[..<count], ids[..<count], scores[..<count])
+                XCTAssertEqual(actual.shape, [count, 64])
+                XCTAssertLessThan(abs(expected[..<count] - actual).max().item(Float.self), 0.001)
+            }
+        }
+        try JSONEncoder().encode(["weight_map": ["invalid": "missing"]]).write(to: index)
+        XCTAssertThrowsError(
+            try DeepseekV41Model(config, streamingExpertsAt: directory, expertCacheBytes: 0))
     }
 
     func testSinkhornMatchesDifferentiablePath() throws {

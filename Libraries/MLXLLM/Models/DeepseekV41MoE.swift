@@ -57,7 +57,7 @@ final class DeepseekV41Router: Module {
     }
 }
 
-private func clampedSwiGLU(_ gate: MLXArray, _ up: MLXArray, limit: Float) -> MLXArray {
+func clampedSwiGLU(_ gate: MLXArray, _ up: MLXArray, limit: Float) -> MLXArray {
     let g = gate.asType(.float32)
     let u = up.asType(.float32)
     let product =
@@ -127,7 +127,8 @@ private final class DeepseekV41SharedExpert: Module {
 
 final class DeepseekV41MoE: Module {
     @ModuleInfo(key: "gate") var gate: DeepseekV41Router
-    @ModuleInfo(key: "experts") private var experts: DeepseekV41Experts
+    @ModuleInfo(key: "experts") private var experts: DeepseekV41Experts?
+    private let streamed: DeepseekV41StreamedExperts?
     @ModuleInfo(key: "shared_experts") private var sharedExperts: DeepseekV41SharedExpert
 
     private let roundsInputs: Bool
@@ -135,9 +136,10 @@ final class DeepseekV41MoE: Module {
     private var shardingGroup: MLXDistributed.Group?
     private var reduceGradients: ((MLXArray) -> MLXArray)?
 
-    init(_ args: DeepseekV41Configuration) {
+    init(_ args: DeepseekV41Configuration, streamed: DeepseekV41StreamedExperts? = nil) {
+        self.streamed = streamed
         _gate.wrappedValue = DeepseekV41Router(args)
-        _experts.wrappedValue = DeepseekV41Experts(args)
+        _experts.wrappedValue = streamed == nil ? DeepseekV41Experts(args) : nil
         _sharedExperts.wrappedValue = DeepseekV41SharedExpert(args)
         roundsInputs = args.omlx != nil
         width = args.moeIntermediateSize
@@ -149,8 +151,15 @@ final class DeepseekV41MoE: Module {
         let flat = input.reshaped(-1, x.dim(-1))
         let (indices, weights) = gate(flat, imageMask: imageMask)
         let projected = roundsInputs ? deepseekV41RoundFP8(flat) : flat
-        let partial =
-            experts(projected, indices, weights) + sharedExperts(projected).asType(.float32)
+        let routed: MLXArray
+        if let experts {
+            routed = experts(projected, indices, weights)
+        } else if let streamed {
+            routed = streamed(projected, indices, weights)
+        } else {
+            preconditionFailure("Missing routed experts")
+        }
+        let partial = routed + sharedExperts(projected).asType(.float32)
         // Each rank has part of every expert. Reduce once, before adding the residual.
         let output = shardingGroup.map { MLXDistributed.allSum(partial, group: $0) } ?? partial
         return output.reshaped(x.shape).asType(x.dtype)
@@ -159,6 +168,7 @@ final class DeepseekV41MoE: Module {
     func validateSharding(size: Int) throws {
         guard shardingGroup == nil else { throw TensorParallelError.alreadySharded }
         try requireDivisible(["expert width": width], by: size)
+        guard let experts else { throw DeepseekV41Error("Streamed experts require one rank") }
         let downProjections: [Module] = [experts.switchMLP.downProj, sharedExperts.downProj]
         for case let quantized as any Quantized in downProjections {
             guard (width / size).isMultiple(of: quantized.groupSize) else {
@@ -170,6 +180,7 @@ final class DeepseekV41MoE: Module {
 
     func shard(_ group: MLXDistributed.Group) throws {
         try validateSharding(size: group.size)
+        guard let experts else { throw DeepseekV41Error("Streamed experts require one rank") }
         reduceGradients = try sumGradients(group: group)
         try shardInPlace(experts.switchMLP, predicate: expertSharding, group: group)
         try shardInPlace(sharedExperts, predicate: expertSharding, group: group)

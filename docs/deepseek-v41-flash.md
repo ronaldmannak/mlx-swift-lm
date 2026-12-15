@@ -43,6 +43,33 @@ func loadFlash(
 }
 ```
 
+## Experimental oQ2e expert streaming
+
+For single-device text inference with the 1214 oQ2e checkpoint, construct the
+model before loading its weights. The regular factory continues to use resident
+experts. This example assigns 16 GiB to recently used packed experts.
+
+```swift
+let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+let args = try JSONDecoder().decode(DeepseekV41Configuration.self, from: data)
+let model = try DeepseekV41Model(
+    args, streamingExpertsAt: directory, expertCacheBytes: 16 * 1024 * 1024 * 1024)
+try await loadWeights(modelDirectory: directory, model: model)
+```
+
+Only the released group-64 affine 2-bit layout with BF16 scales and biases
+is supported. The loader validates the index and maps the relevant shards.
+Keep the files unchanged throughout inference. The mapped tables and routed
+experts are external to the module parameters. Do not export or train this model.
+
+The cache limit covers retained packed expert tensors across layers. Allow
+additional memory for the base model, active routes, temporary projections,
+MLX allocator, filesystem pages and KV cache. Zero disables retention. The
+implementation reads router IDs back to the CPU and gathers selected weights
+from memory-mapped files. It processes long prompts in groups of up to 32
+distinct experts and restores route order before reduction. There is no
+predictive prefetch. Full-checkpoint throughput remains unmeasured.
+
 ## Tool calls and reasoning
 
 For chat without tools, the text processor honors a supplied tokenizer template.

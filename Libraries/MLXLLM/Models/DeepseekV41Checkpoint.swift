@@ -9,9 +9,12 @@ import MLXNN
 
 extension DeepseekV41Model {
     public var excludedCheckpointNamespaces: [String] {
-        let excluded =
+        var excluded =
             ["vision", "aligner", "image_start", "image_end", "image_newline", "mtp", "dspark"]
             + configuration.engramLayerIds.map { "layers.\($0).engram.embed" }
+        if expertDirectory != nil {
+            excluded += (0 ..< configuration.numHiddenLayers).map { "layers.\($0).ffn.experts" }
+        }
         return excluded + excluded.map { "language_model." + $0 } + excluded.map { "model." + $0 }
     }
 
@@ -104,6 +107,7 @@ extension DeepseekV41Model {
                 })
         }
         let mapped = try source.mapNames { name in
+            if expertDirectory != nil, name.contains(".ffn.experts.") { return nil }
             if visionRoot != nil, isVision(name) {
                 // oMLX uses ffn for the two projections of each vision block.
                 return name.hasPrefix("vision.blocks.")
