@@ -960,50 +960,63 @@ private final class Qwen4ExpQSAIndexer: Module {
         let queries = rotary(
             qLayerNorm(q).transposed(0, 2, 1, 3), position, offset: .scalar(offset))
 
-        let blockKeys = pooled.map {
-            expandedDimensions($0.asType(.float32), axis: 1).swappedAxes(-1, -2)
-        }
-        // Bound the largest float32 score tensor to 128 MiB during long prefills.
-        let rows = Swift.max(1, (128 << 20) / (B * heads * blockCount * 4))
+        let nax =
+            !training && pooled.count == 1
+            && Qwen4ExpSparseAttention.supportsIndexer(queries: queries, keys: pooled[0], ratio: r)
+        let blockKeys =
+            nax
+            ? pooled
+            : pooled.map {
+                expandedDimensions($0.asType(.float32), axis: 1).swappedAxes(-1, -2)
+            }
+        // The fused scorer writes one FP32 plane instead of one per head.
+        let planes = nax ? 1 : heads
+        let rows = Swift.max(1, (128 << 20) / (B * planes * blockCount * 4))
         if !training && rows < S {
             let parts = stride(from: 0, to: S, by: rows).map { start in
                 select(
                     queries[0..., 0..., start ..< Swift.min(S, start + rows), 0...],
-                    blockKeys: blockKeys, offset: offset + start, kvLength: kvLength)
+                    blockKeys: blockKeys, offset: offset + start, kvLength: kvLength, nax: nax)
             }
             return Qwen4ExpSelection(
                 tokens: concatenated(parts.map(\.tokens), axis: 1),
                 valid: concatenated(parts.map(\.valid), axis: 1))
         }
-        return select(queries, blockKeys: blockKeys, offset: offset, kvLength: kvLength)
+        return select(queries, blockKeys: blockKeys, offset: offset, kvLength: kvLength, nax: nax)
     }
 
     private func select(
-        _ queries: MLXArray, blockKeys: [MLXArray], offset: Int, kvLength: Int
+        _ queries: MLXArray, blockKeys: [MLXArray], offset: Int, kvLength: Int, nax: Bool
     ) -> Qwen4ExpSelection {
         let B = queries.dim(0)
         let S = queries.dim(2)
         let r = compressRatio
         let blockCount = kvLength / r
-        // Concatenate scores, never the bank of pooled keys. Top-k spans both segments.
-        let q = queries.asType(.float32)
-        let parts = blockKeys.map { maximum(matmul(q, $0), 0).sum(axis: 1) }
-        var scores =
-            (parts.count == 1 ? parts[0] : concatenated(parts, axis: -1))
-            / Float(headDim).squareRoot()
-
-        // Only blocks fully in the query's past.
         let queryPositions = MLXArray(Int32(offset)) + MLXArray.arange(0, S, dtype: .int32)
         let completeBlocks = floorDivide(maximum(queryPositions + 1, 0), r)
-        let visible = broadcast(
-            MLXArray.arange(0, blockCount, dtype: .int32)
-                .< expandedDimensions(completeBlocks, axis: 1),
-            to: [B, S, blockCount])
-        scores = MLX.where(visible, scores, MLXArray(-Float.infinity))
-
         let k = Swift.min(blockTopK, blockCount)
-        let top = topBlocks(scores, k: k)
-        let picked = takeAlong(visible, top, axis: -1)
+        let top: MLXArray
+        let picked: MLXArray
+        if nax {
+            let scores = Qwen4ExpSparseAttention.indexerScores(
+                queries: queries, keys: blockKeys[0], offset: offset)
+            top = topBlocks(scores, k: k)
+            picked = (top.asType(.int32) .< expandedDimensions(completeBlocks, axis: 1))
+        } else {
+            // Concatenate scores, never the bank of pooled keys. Top-k spans both segments.
+            let q = queries.asType(.float32)
+            let parts = blockKeys.map { maximum(matmul(q, $0), 0).sum(axis: 1) }
+            var scores =
+                (parts.count == 1 ? parts[0] : concatenated(parts, axis: -1))
+                / Float(headDim).squareRoot()
+            let visible = broadcast(
+                MLXArray.arange(0, blockCount, dtype: .int32)
+                    .< expandedDimensions(completeBlocks, axis: 1),
+                to: [B, S, blockCount])
+            scores = MLX.where(visible, scores, MLXArray(-Float.infinity))
+            top = topBlocks(scores, k: k)
+            picked = takeAlong(visible, top, axis: -1)
+        }
 
         // The picked blocks, then each query's own partial block (the reference's `tail`):
         // its positions up to the query.

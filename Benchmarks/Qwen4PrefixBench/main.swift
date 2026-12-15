@@ -72,19 +72,24 @@ private func prefill(
 
 // Timed separately from decode. Each arm replays the same final chunks and
 // rebuilds the pooled indexer on an independent copy of the raw checkpoint.
-private func compareRange(
-    model: Qwen4ExpModel, cache: [KVCache], resume: Int, length: Int, rounds: Int
+private func comparePrefill(
+    model: Qwen4ExpModel, cache: [KVCache], resume: Int, length: Int, rounds: Int, scoring: Bool
 ) throws {
-    guard resume > 0, length - resume >= 512 else { throw BenchError.usage }
+    guard scoring || resume > 0, length - resume >= 512 else { throw BenchError.usage }
     var reference: [Data]?
     var drift = false
     for round in 0 ... rounds {
         for enabled in round.isMultiple(of: 2) ? [false, true] : [true, false] {
             Memory.clearCache()
-            var options = Qwen4ServingOptions.disabled
-            options.rangePrefill = enabled
-            options.fastBlockSelection =
-                enabled && ProcessInfo.processInfo.environment["QWEN4_BENCH_COMPARE_SELECT"] == "1"
+            var options = scoring ? Qwen4ServingOptions() : .disabled
+            if scoring {
+                options.naxPrefillScoring = enabled
+            } else {
+                options.rangePrefill = enabled
+                options.fastBlockSelection =
+                    enabled
+                    && ProcessInfo.processInfo.environment["QWEN4_BENCH_COMPARE_SELECT"] == "1"
+            }
             let copy = cache.map { $0.copy() }
             var logits = [MLXArray]()
             Memory.peakMemory = 0
@@ -100,7 +105,9 @@ private func compareRange(
             if reference == nil { reference = bytes }
             drift = drift || reference != bytes
             try emit([
-                "round": round, "range": enabled, "seconds": elapsed, "peak_bytes": peak,
+                "round": round, "range": options.rangePrefill, "seconds": elapsed,
+                "peak_bytes": peak,
+                "nax_scoring": options.naxPrefillScoring,
                 "from": resume, "prefix": length, "identical_logits": reference == bytes,
                 "fast_block_selection": options.fastBlockSelection,
                 "logit_elements": logits.map { $0.size },
@@ -251,8 +258,13 @@ private func runBenchmark() throws {
             return
         }
     }
-    if env["QWEN4_BENCH_COMPARE_RANGE"] == "1" {
-        try compareRange(model: model, cache: cache, resume: resume, length: length, rounds: rounds)
+    let compareScoring = env["QWEN4_BENCH_COMPARE_SCORING"] == "1"
+    let compareRange = env["QWEN4_BENCH_COMPARE_RANGE"] == "1"
+    if compareScoring || compareRange {
+        guard compareScoring != compareRange else { throw BenchError.usage }
+        try comparePrefill(
+            model: model, cache: cache, resume: resume, length: length, rounds: rounds,
+            scoring: compareScoring)
         return
     }
     let began = now()

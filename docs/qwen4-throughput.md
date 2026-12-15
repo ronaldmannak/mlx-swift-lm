@@ -43,7 +43,7 @@ Xcode passed 445 Swift Testing tests and 38 XCTest cases in the fork, plus 75 te
 
 ## Current defaults
 
-`Qwen4ServingOptions()` and the initial task-local value now select B. The five switches are `batchedIndexer`, `fastBlockSelection`, `gdn`, `hyperConnection` and `moe`. Each path checks the input shape and hardware it supports. Grouped suffix prefill, NAX range prefill and MTP scratch remain opt-in. The shared-cache view and gather changes apply to both modes.
+`Qwen4ServingOptions()` and the initial task-local value select B for decode and [NAX scoring](#nax-prefill-scoring) for eligible prefills. The five switches measured above are `batchedIndexer`, `fastBlockSelection`, `gdn`, `hyperConnection` and `moe`. Each path checks the input shape and hardware it supports. Grouped suffix prefill, NAX range prefill and MTP scratch remain opt-in. The shared-cache view and gather changes apply to both modes.
 
 Use `Qwen4ServingOptions.disabled` for the reference kernels. In PicoCore, pass it as `qwen4ServingOptions` when configuring the host, before loading Qwen4 runners. In a direct iterator, scope it to the whole batch.
 
@@ -103,5 +103,33 @@ QWEN4_BENCH_COMPARE_RANGE=1 QWEN4_BENCH_COMPARE_SELECT=1 "$B" "$MODEL" 1000000 1
 ```
 
 The benchmark's digest check is specific to this checkpoint, synthetic prompt, batch order and generation length. A changed warm-up or timed round makes it exit with a failure. The recorded wired limits and MLX encoder settings are experiments for this 128 GB Mac. No process-wide settings are changed by the library. Account for other applications and available working set before using a wired ticket.
+
+## NAX prefill scoring
+
+The December 14 change adapts [oMLX #6050](https://github.com/jundot/omlx/pull/6050) to the [Qwen4 block indexer](../Libraries/MLXLMCommon/Models/Qwen4Exp.swift). The [Metal scorer](../Libraries/MLXLMCommon/Models/Qwen4ExpSparseAttention.swift) reads BF16 inputs, accumulates dot products in FP32, applies ReLU to each head, then sums, scales and masks in the kernel. Writing one FP32 score per block lets the same 128 MiB per-tensor cap cover four times as many query rows. The stable selector still decides which blocks win.
+
+`Qwen4ServingOptions().naxPrefillScoring` defaults to true. Eligibility requires inference on an MLX tensor-ops GPU and supported OS, one sequence, one pooled bank, at least 32 input queries, four BF16 heads of width 128, four tokens per block and the default TF32 setting or `MLX_ENABLE_TF32=1`. A final slice of an eligible chunk can be smaller. Decode, split banks and unsupported inputs keep the previous scorer. To isolate this change, set only `naxPrefillScoring` to false in the baseline. The independent `rangePrefill` option remains off.
+
+Use the Release build and variables above to compare raw last-position logits, with one warm-up pair and one reversed pair. At 32K and 128K the comparison starts at position zero. At 512K and 1M it replays the final chunks if the ordinary snapshots are available. Inspect `from` to confirm the start position. On unsupported hardware both modes can use the fallback.
+
+```sh
+for n in 32768 131072 524288 1000000; do
+  QWEN4_BENCH_COMPARE_SCORING=1 "$B" "$MODEL" "$n" 1 48 1 shared
+done
+```
+
+For the [standalone scorer and selection benchmark](../Benchmarks/Qwen4IndexerBench/main.swift), set `LM` to the fork root, `P` to the Xcode Release products directory and `CHECKOUTS` to the corresponding Swift package checkouts. Compile against the same MLX objects and Metal bundle. The check compares 512 ordered block IDs per row for the last 512 queries and verifies the one-row tail. The timed rows give context length, trial, NAX flag and milliseconds. This benchmark excludes the rest of the model.
+
+```sh
+C="$LM/Libraries/MLXLMCommon"
+swiftc -O -package-name MLXLM -target arm64-apple-macos15.0 \
+  -I "$P" -I "$CHECKOUTS/mlx-swift/Source/Cmlx/include" \
+  -I "$CHECKOUTS/swift-numerics/Sources/_NumericsShims/include" \
+  "$LM/Benchmarks/Qwen4IndexerBench/main.swift" "$C/Qwen4ServingOptions.swift" \
+  "$C/Models/Qwen4ExpSparseAttention.swift" "$C/Models/Qwen4TopBlocks.swift" \
+  "$P"/{MLX,Cmlx,Numerics,RealModule,ComplexModule,_NumericsShims}.o \
+  -lc++ -framework Metal -framework Accelerate -o "$P/ScoreBench"
+(cd "$P" && ./ScoreBench)
+```
 
 AI assistance was used to review MLX-Serve and the pinned MLX sources, write the Swift and Metal changes, and run the comparisons.

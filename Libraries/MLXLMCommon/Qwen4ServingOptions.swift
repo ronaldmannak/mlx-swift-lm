@@ -11,6 +11,8 @@ public struct Qwen4ServingOptions: Sendable, Equatable {
     /// Prompt snapshot sharing is controlled separately by the batch iterator.
     public static let disabled = Qwen4ServingOptions(enabled: false)
 
+    /// Score eligible prefill blocks with the M5 tensor units.
+    public var naxPrefillScoring: Bool
     public var rangePrefill = false
     /// Score a common QSA bank once for a batch of text readers.
     public var batchedIndexer: Bool
@@ -27,6 +29,7 @@ public struct Qwen4ServingOptions: Sendable, Equatable {
     }
 
     private init(enabled: Bool) {
+        naxPrefillScoring = enabled
         batchedIndexer = enabled
         fastBlockSelection = enabled
         gdn = enabled
