@@ -13,6 +13,8 @@ public struct Qwen4ServingOptions: Sendable, Equatable {
 
     /// Score eligible prefill blocks with the M5 tensor units.
     public var naxPrefillScoring: Bool
+    /// Keep NAX on the shared bank when the tail needs MLX's narrow matmul.
+    public var naxShortPrefillScoring: Bool
     public var rangePrefill = false
     /// Score a common QSA bank once for a batch of text readers.
     public var batchedIndexer: Bool
@@ -30,6 +32,7 @@ public struct Qwen4ServingOptions: Sendable, Equatable {
 
     private init(enabled: Bool) {
         naxPrefillScoring = enabled
+        naxShortPrefillScoring = enabled
         batchedIndexer = enabled
         fastBlockSelection = enabled
         gdn = enabled

@@ -2,6 +2,8 @@
 
 A 16-turn conversation with 512 additional tokens per turn needed **15,872** prefill positions with incremental checkpoints. Replaying from the original prompt needed **69,632**. By turn 16 the model processed 1,024 positions instead of 8,192. Both paths use the same [cached NAX scorer](qwen4-cached-prefill.md).
 
+The [variable-length follow-up](qwen4-variable-turns.md) describes the newer four-checkpoint policy, including short forwards. This page documents the original single-checkpoint benchmark.
+
 ## Why replay one block?
 
 Forward boundaries affect Qwen4's recurrent state. In a separate probe at 32,768 cached tokens, processing a 512-token block as 511 tokens followed by one changed 241,474 of the 248,320 last-position logits compared with a single forward. The next token's logits also differed.
@@ -49,7 +51,7 @@ xcodebuild build -scheme Qwen4PrefixBench -configuration Release \
   -skipPackagePluginValidation -skipMacroValidation \
   CLANG_ENABLE_CODE_COVERAGE=NO ENABLE_CODE_COVERAGE=NO
 cd "$D/Release/Build/Products/Release"
-unset MLX_ENABLE_TF32 QWEN4_BENCH_CACHED_SUFFIXES QWEN4_BENCH_PREPARE
+unset MLX_ENABLE_TF32 QWEN4_BENCH_CACHED_SUFFIXES QWEN4_BENCH_PREPARE QWEN4_BENCH_ADDITIONS
 export QWEN4_BENCH_INCREMENTAL=1
 export QWEN4_BENCH_INCREMENTAL_VERIFY=1
 for n in 1000000 524288 131072 32768; do

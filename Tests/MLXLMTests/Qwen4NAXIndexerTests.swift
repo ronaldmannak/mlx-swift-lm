@@ -96,13 +96,75 @@ struct Qwen4NAXIndexerTests {
         #expect(supported(prefix, keys) == canTestIndexer)
         #expect(!supported(prefix.asType(.float16), keys))
         #expect(!supported(prefix, keys.asType(.float32)))
-        #expect(!supported(prefix, keys[0..., ..<63, 0...]))
+        let short = keys[0..., ..<63, 0...]
+        #expect(supported(prefix, short) == canTestIndexer)
+        #expect(!supported(prefix, MLXArray.zeros([1, 0, 128], dtype: .bfloat16)))
+        #expect(!supported(prefix, short.asType(.float16)))
+        #expect(
+            !Qwen4ExpSparseAttention.supportsIndexer(
+                queries: q[0..., 0..., ..<31, 0...], keys: short, ratio: 4, prefix: prefix))
         #expect(!supported(prefix[0..., ..<63, 0...], keys))
         #expect(!supported(prefix[0..., 0..., ..<64], keys))
         var options = Qwen4ServingOptions()
+        options.naxShortPrefillScoring = false
+        Qwen4ServingOptions.$current.withValue(options) {
+            #expect(!supported(prefix, short))
+            #expect(supported(prefix, keys[0..., ..<64, 0...]) == canTestIndexer)
+        }
+        options.naxShortPrefillScoring = true
         options.naxPrefillScoring = false
         Qwen4ServingOptions.$current.withValue(options) {
             #expect(!supported(prefix, keys))
+            #expect(!supported(prefix, short))
+        }
+    }
+
+    @Test(.enabled(if: canTestIndexer))
+    func narrowCachedTailKeepsMLXReductionAndCausalMask() {
+        for (shared, rows, remainder) in [
+            (8192, 32, 0), (4097, 47, 1), (8195, 128, 2), (32768, 249, 3),
+            (250000, 67, 0),
+        ] {
+            let offset = shared * 4 + remainder
+            let blocks = (offset + rows) / 4
+            let prefix = MLXRandom.normal([1, shared, 128], key: MLXRandom.key(31))
+                .asType(.bfloat16).asType(.float32)
+            let tail = MLXRandom.normal([1, blocks - shared, 128], key: MLXRandom.key(32))
+                .asType(.bfloat16)
+            let q = MLXRandom.normal([1, rows, 4, 128], key: MLXRandom.key(33))
+                .asType(.bfloat16).swappedAxes(1, 2)
+            #expect(
+                Qwen4ExpSparseAttention.supportsIndexer(
+                    queries: q, keys: tail, ratio: 4, prefix: prefix))
+            #expect(Qwen4ExpSparseAttention.scoresOnlyPrefix(keys: tail, prefix: prefix))
+
+            // At one million tokens the reference runs 33 + 33 + 1 rows.
+            let step = (128 << 20) / (4 * blocks * 4)
+            for start in stride(from: 0, to: rows, by: step) {
+                let range = start ..< min(rows, start + step)
+                let queries = q[0..., 0..., range, 0...]
+                let actual = Qwen4ExpSparseAttention.indexerScores(
+                    queries: queries, keys: tail.asType(.float32), offset: offset + start,
+                    prefix: prefix)
+                let parts = [prefix, tail].map { keys in
+                    let k = expandedDimensions(keys.asType(.float32), axis: 1).swappedAxes(-1, -2)
+                    return maximum(matmul(queries.asType(.float32), k), 0).sum(axis: 1)
+                }
+                let scores = concatenated(parts, axis: -1) / Float(128).squareRoot()
+                let positions =
+                    MLXArray.arange(0, range.count, dtype: .int32)
+                    + Int32(offset + start)
+                let visible =
+                    MLXArray.arange(0, blocks, dtype: .int32)
+                    .< expandedDimensions(floorDivide(positions + 1, 4), axis: 1)
+                let expected = MLX.where(visible, scores, MLXArray(-Float.infinity))
+                #expect(
+                    arrayEqual(actual.view(dtype: .uint32), expected.view(dtype: .uint32)).item(
+                        Bool.self))
+                #expect(
+                    arrayEqual(Qwen4TopBlocks.select(actual), Qwen4TopBlocks.select(expected)).item(
+                        Bool.self))
+            }
         }
     }
 

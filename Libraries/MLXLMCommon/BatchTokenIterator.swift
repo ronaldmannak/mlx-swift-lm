@@ -50,7 +50,7 @@ public struct BatchRowCacheSnapshot {
     public fileprivate(set) var qwen4Prefix: Qwen4SharedPrefix?
 
     /// Earlier checkpoint from a shared text row. Match only its tokenCount
-    /// leading tokens and check canResume before using it on a later turn.
+    /// leading tokens and check canResumeInBatch before using it on a later turn.
     public fileprivate(set) var qwen4Continuation: Qwen4SharedPrefix?
 
     /// Positions fed to the model, including the inferred prefix of a supplied cache.
@@ -750,7 +750,10 @@ public struct BatchTokenIterator {
                     item.input ?? LMInput(text: prompt), prefill: prefill)
                 resume = Resume(
                     cache: rowCache, prompt: prompt,
-                    chunks: media?.chunks ?? model.prefillChunks(for: prompt, prefill: prefill),
+                    chunks: media?.chunks
+                        ?? Qwen4SharedPrefix.remainingChunks(
+                            cache: rowCache, total: total, prefill: prefill)
+                        ?? model.prefillChunks(for: prompt, prefill: prefill),
                     media: media)
                 item.input = nil
             }
@@ -1276,6 +1279,15 @@ public struct BatchTokenIterator {
                 id: item.row.id,
                 snapshot: PromptCacheSnapshot(cache: rowCache.map { $0.copy() }, state: rowState),
                 processedPositionCount: item.row.promptPositionCount) : nil
+        var continuation = continuation
+        if continuation == nil, shareQwen4PromptCaches, capturingPrompt, rowState == nil,
+            item.cache != nil, item.input == nil, item.prompt.count <= prefill.resolvedStepSize()
+        {
+            let total = item.prompt.count
+            continuation = Qwen4SharedPrefix.continuation(
+                cache: rowCache, start: item.row.promptPositionCount - total,
+                processed: total, total: total, prefill: prefill)
+        }
         if shareQwen4PromptCaches, capturingPrompt, rowState == nil, item.input == nil,
             let continuation
         {

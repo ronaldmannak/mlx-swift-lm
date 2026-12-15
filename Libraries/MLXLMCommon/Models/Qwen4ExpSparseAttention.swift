@@ -115,14 +115,19 @@ package enum Qwen4ExpSparseAttention {
         return value == "1"
     }()
 
+    /// Small private products can use a different reduction order in MLX.
+    static func scoresOnlyPrefix(keys: MLXArray, prefix: MLXArray?) -> Bool {
+        prefix != nil && keys.dim(1) < 64
+    }
+
     static func supportsIndexer(
         queries: MLXArray, keys: MLXArray, ratio: Int, prefix: MLXArray? = nil
     ) -> Bool {
         if let prefix {
-            // Leave narrow products to MLX, which can split their reduction differently.
             guard prefix.dtype == .float32, prefix.ndim == 3, prefix.dim(0) == 1,
-                prefix.dim(1) >= 64, prefix.dim(2) == 128,
-                keys.ndim == 3, keys.dim(1) >= 64
+                prefix.dim(1) >= 64, prefix.dim(2) == 128, keys.ndim == 3,
+                !scoresOnlyPrefix(keys: keys, prefix: prefix)
+                    || Qwen4ServingOptions.current.naxShortPrefillScoring
             else { return false }
         }
         return Qwen4ServingOptions.current.naxPrefillScoring && permitsTF32
@@ -139,14 +144,30 @@ package enum Qwen4ExpSparseAttention {
         queries: MLXArray, keys: MLXArray, offset: Int, prefix: MLXArray? = nil
     ) -> MLXArray {
         let rows = queries.dim(2)
-        let blocks = (prefix?.dim(1) ?? 0) + keys.dim(1)
+        let shared = prefix?.dim(1) ?? 0
+        let blocks = shared + keys.dim(1)
+        #if QWEN4_HTTP_BENCH
+        if prefix != nil { _ = traceCachedScoring }
+        #endif
+        if let prefix, scoresOnlyPrefix(keys: keys, prefix: prefix) {
+            // The prefix already has the exact widened BF16 keys the kernel reads.
+            let bank = indexerScores(queries: queries, keys: prefix, offset: offset)
+            let k = expandedDimensions(keys, axis: 1).swappedAxes(-1, -2)
+            let dots = matmul(queries.asType(.float32), k)
+            let tail = maximum(dots, 0).sum(axis: 1) / Float(128).squareRoot()
+            let positions = MLXArray.arange(0, rows, dtype: .int32) + Int32(offset)
+            let visible =
+                MLXArray.arange(shared, blocks, dtype: .int32)
+                .< expandedDimensions(floorDivide(positions + 1, 4), axis: 1)
+            let masked = MLX.where(visible, tail, MLXArray(-Float.infinity))
+            return concatenated([bank, masked], axis: -1)
+        }
         var inputs = [
             queries, keys, MLXArray([Int32(offset)]), MLXArray([Float(128).squareRoot()]),
         ]
         if let prefix { inputs.append(prefix) }
         #if QWEN4_HTTP_BENCH
         _ = traceScoring
-        if prefix != nil { _ = traceCachedScoring }
         #endif
         let kernel = prefix == nil ? indexerKernel : splitIndexerKernel
         return kernel(

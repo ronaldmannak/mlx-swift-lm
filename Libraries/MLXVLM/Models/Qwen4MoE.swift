@@ -252,14 +252,18 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider, Qwen4Ch
     ) throws -> PrepareResult {
         let stepSize = prefill.resolvedStepSize()
         let total = text.tokens.size
-        guard !cache.isEmpty, total > stepSize else { return .tokens(text) }
+        let continued = Qwen4SharedPrefix.remainingChunks(
+            cache: cache, total: total, prefill: prefill)
+        guard !cache.isEmpty, total > stepSize || continued != nil else { return .tokens(text) }
 
         var processed = 0
         try withPreparedCache(cache, lengths: text.sequenceLengths) {
             var state = state
-            processed = try prefill.forEachChunk(
-                total: total, reserving: prefill.chunking == .remainder ? stepSize : 1
-            ) { range in
+            let ranges =
+                continued
+                ?? prefill.chunkRanges(
+                    total: total, reserving: prefill.chunking == .remainder ? stepSize : 1)
+            processed = try prefill.forEachChunk(in: ranges, total: total) { range in
                 let output = self(
                     text[.newAxis, range], cache: cache.isEmpty ? nil : cache, state: state)
                 state = output.state
