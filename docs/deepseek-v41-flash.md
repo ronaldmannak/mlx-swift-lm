@@ -57,6 +57,21 @@ let model = try DeepseekV41Model(
 try await loadWeights(modelDirectory: directory, model: model)
 ```
 
+The streamed path overlaps the next group's weight reads with the current
+GPU work. Long Engram lookups also gather disjoint blocks of rows in parallel.
+
+For faster processing of long prompts, add `batchedPrefill: true` to the
+streaming initializer. This option defaults to `false`. Starting at 128 tokens
+in a single prompt chunk, it groups attention heads and output projections,
+mixes residual streams with matrix multiplication and uses sorted quantized
+expert kernels. Attention tiles target at most 512 MiB of gathered float32
+keys per tile. Allow additional memory for scores, outputs and active experts.
+
+Changing the matrix shapes can change rounding and the greedy continuation.
+Keep the default when comparing token IDs to the original streamed decoder.
+The option is independent of DSpark. Decode and short verification blocks
+continue to use the original kernels.
+
 Only the released group-64 affine 2-bit layout with BF16 scales and biases
 is supported. The loader validates the index and maps the relevant shards.
 Keep the files unchanged throughout inference. The mapped tables and routed

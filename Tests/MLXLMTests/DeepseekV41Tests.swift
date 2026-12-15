@@ -88,6 +88,48 @@ final class DeepseekV41Tests: XCTestCase {
         }
     }
 
+    func testBatchedPrefillWithCompressedKeysAndSinks() throws {
+        // Metal can round matrix and vector products differently.
+        try checkBatchedPrefill(tolerance: 1e-3)
+    }
+
+    func testBatchedPrefillOnCPU() throws {
+        try Device.withDefaultDevice(.cpu) {
+            try checkBatchedPrefill(tolerance: 1e-5)
+        }
+    }
+
+    private func checkBatchedPrefill(tolerance: Float) throws {
+        let args = try JSONDecoder().decode(DeepseekV41Configuration.self, from: Data(config.utf8))
+        MLXRandom.seed(71)
+        let hidden = MLXRandom.uniform(low: -1, high: 1, [2, 129, 64])
+        let next = hidden[0..., ..<1]
+        for layer in [0, 1, 4] {
+            let reference = DeepseekV41Attention(args, layer: layer)
+            let batched = DeepseekV41Attention(args, layer: layer, batchedPrefill: true)
+            try reference.update(
+                parameters: .unflattened(["sinks": MLXArray([Float(-1), 0, 0.5, 1])]),
+                verify: [.noUnusedKeys])
+            try batched.update(parameters: reference.parameters(), verify: [.all])
+            var first = DeepseekV41Shared()
+            var second = DeepseekV41Shared()
+            let a = DeepseekV41Cache()
+            let b = DeepseekV41Cache()
+            a.count = 2
+            b.count = 2
+            for input in [hidden, next] {
+                let expected = reference(input, cache: a, shared: &first)
+                let actual = batched(input, cache: b, shared: &second)
+                XCTAssertEqual(actual.shape, expected.shape)
+                let limit: Float = input.dim(1) == 1 ? 1e-5 : tolerance
+                XCTAssertLessThan(abs(expected - actual).max().item(Float.self), limit)
+                XCTAssertEqual(a.offset, b.offset)
+                XCTAssertEqual(a.window?.asArray(Float.self), b.window?.asArray(Float.self))
+                XCTAssertEqual(a.compressKV?.asArray(Float.self), b.compressKV?.asArray(Float.self))
+            }
+        }
+    }
+
     func testContinuousAdmissionAndRemoval() throws {
         try Device.withDefaultDevice(.cpu) {
             let model = try model()

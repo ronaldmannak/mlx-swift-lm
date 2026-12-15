@@ -245,11 +245,18 @@ final class DeepseekV41HyperConnection: Module {
     }
 
     static func expand(
-        _ x: MLXArray, _ residual: MLXArray, _ post: MLXArray, _ comb: MLXArray
+        _ x: MLXArray, _ residual: MLXArray, _ post: MLXArray, _ comb: MLXArray,
+        batched: Bool = false
     ) -> MLXArray {
-        let mixed =
-            (comb.expandedDimensions(axis: -1)
-            * residual.asType(.float32).expandedDimensions(axis: -2)).sum(axis: 2)
+        let mixed: MLXArray
+        if batched {
+            // Contract the source streams directly without a [B, T, S, S, H] temporary.
+            mixed = matmul(comb.swappedAxes(-1, -2), residual.asType(.float32))
+        } else {
+            mixed =
+                (comb.expandedDimensions(axis: -1)
+                * residual.asType(.float32).expandedDimensions(axis: -2)).sum(axis: 2)
+        }
         let injected =
             post.expandedDimensions(axis: -1) * x.asType(.float32).expandedDimensions(axis: -2)
         return (injected + mixed).asType(residual.dtype)

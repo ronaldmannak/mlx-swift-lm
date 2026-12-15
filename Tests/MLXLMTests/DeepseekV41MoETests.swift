@@ -211,6 +211,17 @@ final class DeepseekV41MoETests: XCTestCase {
                 XCTAssertLessThan(abs(expected[..<count] - actual).max().item(Float.self), 0.001)
             }
         }
+        // Repeated routes make the sorted quantized matrix kernel eligible.
+        let grouped = try DeepseekV41StreamedExperts.load(
+            config, directory: directory, cacheBytes: 3840, batchedPrefill: true)[0]
+        let repeats = 5
+        let actual = grouped(
+            tiled(x, repetitions: [repeats, 1]), tiled(ids, repetitions: [repeats, 1]),
+            tiled(scores, repetitions: [repeats, 1]))
+        let referenceRows = tiled(expected, repetitions: [repeats, 1])
+        XCTAssertLessThan(abs(referenceRows - actual).max().item(Float.self), 0.001)
+        XCTAssertEqual(grouped.statistics.misses, expertCount)
+
         try JSONEncoder().encode(["weight_map": ["invalid": "missing"]]).write(to: index)
         XCTAssertThrowsError(
             try DeepseekV41Model(config, streamingExpertsAt: directory, expertCacheBytes: 0))
@@ -239,6 +250,8 @@ final class DeepseekV41MoETests: XCTestCase {
             .reshaped(1, 1, 4, 4)
         let x = DeepseekV41HyperConnection.collapse(streams, pre)
         let result = DeepseekV41HyperConnection.expand(x, streams, post, comb)
+        let batched = DeepseekV41HyperConnection.expand(x, streams, post, comb, batched: true)
+        XCTAssertEqual(batched.asArray(Float.self), result.asArray(Float.self))
         XCTAssertEqual(result.dtype, .bfloat16)
         XCTAssertEqual(result.asArray(Float.self), [4, 3, 6, 9])
     }

@@ -161,6 +161,13 @@ final class DeepseekV41StreamedExperts {
         let down: Packed
     }
 
+    static let minimumBatchedLength = 128
+    let batchedPrefill: Bool
+
+    func useBatchedPrefill(length: Int) -> Bool {
+        batchedPrefill && length >= Self.minimumBatchedLength
+    }
+
     private let reader: Reader
     private let gate: Projection
     private let up: Projection
@@ -179,8 +186,9 @@ final class DeepseekV41StreamedExperts {
 
     private init(
         reader: Reader, gate: Projection, up: Projection, down: Projection, limit: Float,
-        budget: Int
+        budget: Int, batchedPrefill: Bool
     ) {
+        self.batchedPrefill = batchedPrefill
         self.reader = reader
         self.gate = gate
         self.up = up
@@ -190,7 +198,8 @@ final class DeepseekV41StreamedExperts {
     }
 
     static func load(
-        _ args: DeepseekV41Configuration, directory: URL, cacheBytes: Int
+        _ args: DeepseekV41Configuration, directory: URL, cacheBytes: Int,
+        batchedPrefill: Bool = false
     ) throws -> [DeepseekV41StreamedExperts] {
         guard let layout = args.omlx, cacheBytes >= 0,
             [args.hiddenSize, args.moeIntermediateSize, args.nRoutedExperts, args.numHiddenLayers]
@@ -230,7 +239,7 @@ final class DeepseekV41StreamedExperts {
             return try DeepseekV41StreamedExperts(
                 reader: reader, gate: projection("w1", h, width), up: projection("w3", h, width),
                 down: projection("w2", width, h), limit: args.swigluLimit,
-                budget: cacheBytes / args.numHiddenLayers)
+                budget: cacheBytes / args.numHiddenLayers, batchedPrefill: batchedPrefill)
         }
     }
 
@@ -284,8 +293,18 @@ final class DeepseekV41StreamedExperts {
             let group = order[start ..< end]
             let inputs = x[MLXArray(group.map { Int32($0 / k) })]
             let scores = flatWeights[MLXArray(group.map { Int32($0) })].reshaped(-1, 1)
-            let output = projectRoutes(inputs, group.map { routes[$0] }, scores)
-            eval(output)
+            // Each input row now has one expert, and the remapped IDs are nondecreasing.
+            let output = projectRoutes(
+                inputs, group.map { routes[$0] }, scores,
+                sorted: useBatchedPrefill(length: x.dim(0)))
+            // Load the next group while MLX evaluates this one. Wait before submitting
+            // another so that at most one previous group's packed tensors stay in flight.
+            if let previous = results.last { eval(previous) }
+            if end < order.count {
+                asyncEval(output)
+            } else {
+                eval(output)
+            }
             results.append(output)
             start = end
         }
@@ -293,7 +312,9 @@ final class DeepseekV41StreamedExperts {
             .reshaped(x.dim(0), k, x.dim(-1)).sum(axis: -2)
     }
 
-    private func projectRoutes(_ x: MLXArray, _ routes: [Int32], _ weights: MLXArray) -> MLXArray {
+    private func projectRoutes(
+        _ x: MLXArray, _ routes: [Int32], _ weights: MLXArray, sorted: Bool = false
+    ) -> MLXArray {
         var slots = [Int: Int32]()
         var unique = [Int]()
         let local = routes.map { id -> Int32 in
@@ -310,7 +331,7 @@ final class DeepseekV41StreamedExperts {
             return MLX.gatherQuantizedMM(
                 input, stacked(group.map(\.weight)), scales: stacked(group.map(\.scales)),
                 biases: stacked(group.map(\.biases)), rhsIndices: ids,
-                transpose: true, groupSize: 64, bits: 2)
+                transpose: true, groupSize: 64, bits: 2, sortedIndices: sorted)
         }
         let input = MLX.expandedDimensions(x, axes: [-2, -3])
         let hidden = clampedSwiGLU(project(input, \.gate), project(input, \.up), limit: limit)
