@@ -145,6 +145,12 @@ private func runBenchmark() throws {
     let config = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: data)
     let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
     let env = ProcessInfo.processInfo.environment
+    let incremental = env["QWEN4_BENCH_INCREMENTAL"] == "1"
+    if incremental {
+        guard mode == "shared", rows == 1, steps == 48, length + 16 * 512 + steps <= 1_048_576,
+            env["QWEN4_BENCH_CACHED_SUFFIXES"] == nil
+        else { throw BenchError.usage }
+    }
     let model = Qwen4ExpModel(config)
     var storage = Qwen4NGramPolicy.resident
     if env["QWEN4_BENCH_FILE_BACKED"] == "1" {
@@ -278,6 +284,12 @@ private func runBenchmark() throws {
     fflush(nil)
     let prefix = mode == "stock" ? nil : Qwen4SharedPrefix(cache: cache, tokenCount: length)
     guard mode == "stock" || prefix != nil else { throw BenchError.badCheckpoint }
+    if incremental, let prefix {
+        try Qwen4ServingOptions.$current.withValue(Qwen4ServingOptions()) {
+            try benchmarkIncremental(model, root: prefix, steps: steps, rounds: rounds)
+        }
+        return
+    }
     if let sizes = env["QWEN4_BENCH_CACHED_SUFFIXES"] {
         guard mode == "shared", rows == 1, let prefix else { throw BenchError.usage }
         try benchmarkCached(model, prefix: prefix, sizes: sizes, steps: steps, rounds: rounds)

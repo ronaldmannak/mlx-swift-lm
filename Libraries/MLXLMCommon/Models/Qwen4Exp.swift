@@ -509,13 +509,22 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
     var sharedStorageBytes: Int {
         (prefixKeys == nil ? 0 : prefixKeyBytes) + (prefixPooled == nil ? 0 : prefixPooledBytes)
     }
-    private var keys: MLXArray?
+    // A copied row exposes only its used positions, but a view still holds
+    // the original storage until the next write replaces that buffer.
+    private var keyBytes = 0
+    private var pooledBytes = 0
+    private var keys: MLXArray? {
+        didSet { keyBytes = keys?.nbytes ?? 0 }
+    }
     var keyLayout: MLXArray? { prefixKeys ?? keys }
     var sharedPrefixLength: Int { prefixKeys?.dim(1) ?? 0 }
+    var privateStorageBytes: Int { keyBytes + pooledBytes }
     private var sharedBlocks: Int { prefixPooled?.dim(1) ?? 0 }
     // `[B, T, 3]` int32 (t, h, w) positions, from the first image on.
     private var positions: MLXArray?
-    private var pooled: MLXArray?
+    private var pooled: MLXArray? {
+        didSet { pooledBytes = pooled?.nbytes ?? 0 }
+    }
     private var pooledCount = 0
     private var pooledRatio = 1
     private let step = 256
@@ -541,7 +550,7 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
         else { return nil }
         let row = Qwen4ExpIndexerKeyCache()
         row.prefixKeys = keys[0..., ..<offset, 0...]
-        row.prefixKeyBytes = keys.nbytes
+        row.prefixKeyBytes = keyBytes
         row.offset = offset
         row.pooledRatio = pooledRatio
         if let pooled, pooledCount > 0 {
@@ -553,7 +562,7 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
                 row.prefixPooledBytes = cast.nbytes
             } else {
                 row.prefixPooled = blocks
-                row.prefixPooledBytes = pooled.nbytes
+                row.prefixPooledBytes = pooledBytes
             }
             row.bankIdentity = BankIdentity(blocks.dtype)
             row.pooledCount = pooledCount
@@ -734,6 +743,8 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
         new.keys = keys?[0..., ..<(offset - sharedPrefixLength), 0...]
         new.positions = positions?[0..., ..<offset, 0...]
         new.pooled = pooled?[0..., ..<(pooledCount - sharedBlocks), 0...]
+        new.keyBytes = keyBytes
+        new.pooledBytes = pooledBytes
         new.pooledCount = pooledCount
         new.pooledRatio = pooledRatio
         return new

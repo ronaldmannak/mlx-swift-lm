@@ -4,6 +4,9 @@ The [NAX indexer](../Libraries/MLXLMCommon/Models/Qwen4ExpSparseAttention.swift)
 
 [Eligibility](../Libraries/MLXLMCommon/Models/Qwen4Exp.swift) follows the [single-bank path](qwen4-throughput.md#nax-prefill-scoring). For a split, the checkpoint must hold text keys widened exactly from BF16 to FP32 and the new keys must be BF16. This lets Metal recover the same BF16 inputs as the original projections. Each segment needs at least 64 complete blocks. Narrow products, decode and unsupported configurations use the existing scorer. Set only `naxPrefillScoring` to false to turn off both NAX indexer paths.
 
+For a growing transcript that includes the previous reply on each turn, see
+[incremental conversation prefill](qwen4-incremental.md).
+
 ## Results
 
 At one million cached tokens, adding 8,192 new tokens took **4.04 s** with NAX and **11.98 s** with the baseline. Peak MLX allocations fell by 1.18 GiB. The benefit increased with the length of the cached history. The gains at 32K were small and variable.

@@ -49,6 +49,10 @@ public struct BatchRowCacheSnapshot {
     /// The same immutable prefix backing the active row, if prompt sharing was enabled.
     public fileprivate(set) var qwen4Prefix: Qwen4SharedPrefix?
 
+    /// Earlier checkpoint from a shared text row. Match only its tokenCount
+    /// leading tokens and check canResume before using it on a later turn.
+    public fileprivate(set) var qwen4Continuation: Qwen4SharedPrefix?
+
     /// Positions fed to the model, including the inferred prefix of a supplied cache.
     /// The prefix uses the smallest attention-cache offset, or the smallest cache offset
     /// when there is no attention cache.
@@ -207,6 +211,7 @@ public struct BatchTokenIterator {
         /// chunks are in flight. Not the cache arrays themselves: a cache that writes in place
         /// rebinds those objects to the next chunk's result. See `chunkMarker`.
         var submitted: MLXArray?
+        var continuation: Qwen4SharedPrefix?
     }
 
     /// A queued row prefilled into its own cache, ready to join the batch.
@@ -575,6 +580,8 @@ public struct BatchTokenIterator {
     /// generated after it. A row that fails to join yields none. Final snapshots are as for
     /// ``next(capturingFinalCachesFor:)``. Both lists are in batch order. Like ``next()``, this
     /// returns `nil` when the iterator is idle.
+    /// For Qwen4 continuations include the ID throughout prefill, so the
+    /// iterator can save a complete chunk before processing the final split.
     public mutating func next(
         capturingPromptCachesFor promptIDs: Set<Int>, finalCachesFor finalIDs: Set<Int>
     ) throws -> (
@@ -761,6 +768,13 @@ public struct BatchTokenIterator {
                     let marker = try submit(resume.cache.flatMap { $0.innerState() })
                     if let previous = resume.submitted { eval(previous) }
                     resume.submitted = marker
+                    if shareQwen4PromptCaches, item.cache != nil, promptIDs.contains(id) {
+                        resume.continuation =
+                            Qwen4SharedPrefix.continuation(
+                                cache: resume.cache, start: item.row.promptPositionCount - total,
+                                processed: range.upperBound, total: total, prefill: prefill)
+                            ?? resume.continuation
+                    }
                     // As PrefillParameters.forEachChunk does after each chunk.
                     Memory.clearCache()
                 }
@@ -783,7 +797,7 @@ public struct BatchTokenIterator {
             prefill.progress?(total, total)
             let (row, rowState) = try joinable(
                 item, cache: resume.cache, output: output, joining: [],
-                capturingPrompt: promptIDs.contains(id))
+                capturingPrompt: promptIDs.contains(id), continuation: resume.continuation)
             pending.removeFirst()
             let joined = join([row], state: rowState)
             if joined.isEmpty, let snapshot = row.promptSnapshot {
@@ -1142,7 +1156,23 @@ public struct BatchTokenIterator {
         var item = item
         item.row.promptPositionCount = promptPositionCount(
             for: item, cache: rowCache)
-        switch try model.prepare(input, cache: rowCache, state: nil, prefill: prefill) {
+        let prepared: PrepareResult
+        var continuation: Qwen4SharedPrefix?
+        if shareQwen4PromptCaches, capturingPrompt, item.cache != nil, item.input == nil,
+            let qwen = model as? any Qwen4ChunkedPrefill
+        {
+            let total = item.prompt.count
+            prepared = try qwen.prepare(input, cache: rowCache, state: nil, prefill: prefill) {
+                processed in
+                continuation =
+                    Qwen4SharedPrefix.continuation(
+                        cache: rowCache, start: item.row.promptPositionCount - total,
+                        processed: processed, total: total, prefill: prefill) ?? continuation
+            }
+        } else {
+            prepared = try model.prepare(input, cache: rowCache, state: nil, prefill: prefill)
+        }
+        switch prepared {
         case .tokens(let remainder):
             output = model.nextTokenLogits(remainder[text: .newAxis], cache: rowCache, state: nil)
             // A `.tokens` prefill reports its own chunks only; the remainder completes
@@ -1154,7 +1184,7 @@ public struct BatchTokenIterator {
         }
         return try joinable(
             item, cache: rowCache, output: output, joining: admitted,
-            capturingPrompt: capturingPrompt)
+            capturingPrompt: capturingPrompt, continuation: continuation)
     }
 
     private func promptPositionCount(for item: Pending, cache: [KVCache])
@@ -1219,7 +1249,7 @@ public struct BatchTokenIterator {
     /// - Returns: the row, and the model state its prefill returned, if any
     private func joinable(
         _ item: Pending, cache rowCache: [KVCache], output: LMOutput, joining admitted: [Prefilled],
-        capturingPrompt: Bool
+        capturingPrompt: Bool, continuation: Qwen4SharedPrefix? = nil
     ) throws -> (Prefilled, LMOutput.State?) {
         let rowState = output.state?.isEmpty == false ? output.state : nil
         if rowState != nil, stateModel == nil, !rows.isEmpty || !admitted.isEmpty {
@@ -1247,6 +1277,11 @@ public struct BatchTokenIterator {
                 snapshot: PromptCacheSnapshot(cache: rowCache.map { $0.copy() }, state: rowState),
                 processedPositionCount: item.row.promptPositionCount) : nil
         if shareQwen4PromptCaches, capturingPrompt, rowState == nil, item.input == nil,
+            let continuation
+        {
+            try checkedEval(continuation.makeCache())
+            promptSnapshot?.qwen4Continuation = continuation
+        } else if shareQwen4PromptCaches, capturingPrompt, rowState == nil, item.input == nil,
             item.row.promptPositionCount >= Qwen4SharedPrefix.recommendedTokenCount,
             let prefix = Qwen4SharedPrefix(
                 cache: rowCache, tokenCount: item.row.promptPositionCount)

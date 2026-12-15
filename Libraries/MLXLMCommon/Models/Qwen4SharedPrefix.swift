@@ -2,6 +2,15 @@
 
 import MLX
 
+/// A text-only observer scoped to the synchronous VLM prefill. Media paths
+/// never offer checkpoints and the callback cannot escape to another executor.
+package protocol Qwen4ChunkedPrefill {
+    func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters,
+        didPrefill: (Int) -> Void
+    ) throws -> PrepareResult
+}
+
 /// An in-memory Qwen4 text checkpoint. Keep this on the model executor.
 ///
 /// Create it at the end of a prompt, before processing any generated tokens. A
@@ -18,16 +27,58 @@ public final class Qwen4SharedPrefix {
     }
 
     public let tokenCount: Int
-    /// Storage for the original checkpoint, including the QSA indexer.
+    /// Positions in the immutable bank. A continuation retains that same bank.
+    public let rootTokenCount: Int
+    private let chunkWidth: Int?
+    /// Private tail and recurrent buffers retained in addition to the root.
+    public let continuationBytes: Int
+    /// Storage for this checkpoint, including the shared QSA indexer.
     public let memoryBytes: Int
     private let layers: [KVCache]
 
     /// Accept only an unbatched, full-precision, text-only Qwen4 checkpoint.
     /// The recurrent state can only be continued at the exact capture position.
-    public init?(cache: [KVCache], tokenCount: Int) {
+    public convenience init?(cache: [KVCache], tokenCount: Int) {
+        self.init(cache: cache, tokenCount: tokenCount, chunkWidth: nil)
+    }
+
+    /// Match the forward shapes of both the skipped chunks and the remaining
+    /// input. A short remainder would run in a single forward instead of the
+    /// chunked path's separate last token. That can change the recurrent state.
+    /// Callers must also match the exact tokens, scope, model and weights.
+    public func canResume(promptTokenCount: Int, prefill: PrefillParameters) -> Bool {
+        guard promptTokenCount > tokenCount else { return false }
+        guard let chunkWidth else { return true }
+        let total = promptTokenCount - rootTokenCount
+        let remaining = promptTokenCount - tokenCount
+        return prefill.chunking == .balanced && remaining > prefill.resolvedStepSize()
+            && prefill.chunkLength(forChunking: total - 1) == chunkWidth
+            && prefill.chunkLength(forChunking: remaining - 1) == chunkWidth
+    }
+
+    /// Capture only at the end of a run of equal-width forwards. The last
+    /// partial chunk and the logits token will be replayed on the next turn.
+    static func continuation(
+        cache: [KVCache], start: Int, processed: Int, total: Int, prefill: PrefillParameters
+    ) -> Qwen4SharedPrefix? {
+        guard prefill.chunking == .balanced, total > prefill.resolvedStepSize(),
+            let width = prefill.chunkLength(forChunking: total - 1),
+            processed == (total - 1) / width * width
+        else { return nil }
+        guard
+            let saved = Qwen4SharedPrefix(
+                cache: cache, tokenCount: start + processed, chunkWidth: width, start: start),
+            prefill.chunkLength(forChunking: start - saved.rootTokenCount + total - 1) == width
+        else { return nil }
+        return saved
+    }
+
+    private init?(cache: [KVCache], tokenCount: Int, chunkWidth: Int?, start: Int? = nil) {
         guard tokenCount > 0 else { return nil }
         var frozen = [KVCache]()
-        var indexerAdjustment = 0
+        var sharedBytes = 0
+        var rootCount: Int?
+        var privateBytes = 0
         var hasAttention = false
         var hasRecurrent = false
         for layer in cache {
@@ -37,8 +88,30 @@ public final class Qwen4SharedPrefix {
                     state.state.count == state.slotCount,
                     state.state.allSatisfy({ $0.ndim > 0 && $0.dim(0) == 1 })
                 else { return nil }
+                privateBytes += state.innerState().reduce(0) { $0 + $1.nbytes }
                 frozen.append(state.copy())
                 hasRecurrent = true
+            } else if let chunkWidth {
+                // Exporting .state here would concatenate the entire bank.
+                guard let list = layer as? CacheList, list.children.count == 2,
+                    let split = list[0] as? Qwen4SplitKV, let bank = split.prefix,
+                    let indexer = list[1] as? Qwen4ExpIndexerKeyCache, !indexer.hasPositions,
+                    let origin = split.checkpoint, origin.positions == start,
+                    origin.width == nil || origin.width == chunkWidth,
+                    split.offset == tokenCount, indexer.offset == tokenCount,
+                    split.tail.offset > 0, split.tail.offset.isMultiple(of: chunkWidth),
+                    indexer.sharedPrefixLength == bank.keys.dim(2),
+                    rootCount == nil || rootCount == indexer.sharedPrefixLength
+                else { return nil }
+                rootCount = indexer.sharedPrefixLength
+                privateBytes +=
+                    split.tail.innerState().reduce(0) { $0 + $1.nbytes }
+                    + indexer.privateStorageBytes
+                sharedBytes += origin.bankBytes + indexer.sharedStorageBytes
+                let saved = split.copyRow()
+                saved.checkpoint = (tokenCount, chunkWidth, origin.bankBytes)
+                frozen.append(CacheList(saved, indexer.copyRow()))
+                hasAttention = true
             } else {
                 guard let list = layer as? CacheList, list.children.count == 2,
                     let kv = list[0] as? KVCacheSimple, type(of: kv) == KVCacheSimple.self,
@@ -48,19 +121,23 @@ public final class Qwen4SharedPrefix {
                     let indexer = list[1] as? Qwen4ExpIndexerKeyCache,
                     indexer.offset == tokenCount, let shared = indexer.sharedPrefixCopy()
                 else { return nil }
-                indexerAdjustment +=
-                    shared.sharedStorageBytes - indexer.innerState().reduce(0) { $0 + $1.nbytes }
+                let bankBytes = k.nbytes + v.nbytes
+                sharedBytes += bankBytes + shared.sharedStorageBytes
                 let prefix = Qwen4KVPrefix(
                     keys: k[.ellipsis, ..<tokenCount, 0...],
                     values: v[.ellipsis, ..<tokenCount, 0...])
-                frozen.append(CacheList(Qwen4SplitKV(prefix: prefix), shared))
+                let split = Qwen4SplitKV(prefix: prefix)
+                split.checkpoint = (tokenCount, nil, bankBytes)
+                frozen.append(CacheList(split, shared))
                 hasAttention = true
             }
         }
         guard hasAttention && hasRecurrent else { return nil }
         self.tokenCount = tokenCount
-        self.memoryBytes =
-            indexerAdjustment + cache.flatMap { $0.innerState() }.reduce(0) { $0 + $1.nbytes }
+        self.rootTokenCount = rootCount ?? tokenCount
+        self.chunkWidth = chunkWidth
+        self.continuationBytes = chunkWidth == nil ? 0 : privateBytes
+        self.memoryBytes = sharedBytes + privateBytes
         self.layers = frozen
     }
 
@@ -87,6 +164,9 @@ struct Qwen4KVPrefix {
 final class Qwen4SplitKV: BaseKVCache {
     private(set) var prefix: Qwen4KVPrefix?
     let tail: KVCacheSimple
+    // Only a row starting at a known boundary may advance again. A complete
+    // prompt snapshot can have the same length but a different last forward.
+    fileprivate var checkpoint: (positions: Int, width: Int?, bankBytes: Int)?
 
     init(prefix: Qwen4KVPrefix?, tail: KVCacheSimple = KVCacheSimple()) {
         self.prefix = prefix
@@ -104,7 +184,9 @@ final class Qwen4SplitKV: BaseKVCache {
             Qwen4KVPrefix(
                 identity: $0.identity, keys: $0.keys[.ellipsis], values: $0.values[.ellipsis])
         }
-        return Qwen4SplitKV(prefix: handles, tail: tail.copy() as! KVCacheSimple)
+        let row = Qwen4SplitKV(prefix: handles, tail: tail.copy() as! KVCacheSimple)
+        row.checkpoint = checkpoint
+        return row
     }
 
     override func copy() -> any KVCache { copyRow() }
@@ -119,6 +201,7 @@ final class Qwen4SplitKV: BaseKVCache {
     @discardableResult
     override func trim(_ n: Int) -> Int {
         let count = min(max(0, n), offset)
+        if count > 0 { checkpoint = nil }
         let shared = count - tail.trim(count)
         if shared > 0, let prefix {
             let end = prefix.keys.dim(2) - shared

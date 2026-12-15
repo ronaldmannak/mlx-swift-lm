@@ -105,6 +105,29 @@ import Testing
         }
     }
 
+    @Test func copiedTailKeepsAllocationChargeUntilEachBufferIsReplaced() throws {
+        let cache = Qwen4ExpIndexerKeyCache()
+        append(Array(0 ..< Int32(23)), to: cache)
+        eval(cache.pooledBlocks(ratio: 4, pool: pool))
+        let row = try #require(cache.sharedPrefixCopy())
+        append([23, 24], to: row)
+        eval(row.pooledBlocks(ratio: 4, pool: pool))
+        let saved = row.copyRow().copyRow()
+        #expect(saved.privateStorageBytes == (256 + 64) * 4)
+        append([25, 26], to: saved)
+        // At 27 tokens the partial block is still incomplete. Only keys grew.
+        eval(saved.pooledBlocks(ratio: 4, pool: pool))
+        #expect(saved.privateStorageBytes == (258 + 64) * 4)
+        let advanced = saved.copyRow()
+        #expect(advanced.privateStorageBytes == saved.privateStorageBytes)
+        append([27], to: advanced)
+        eval(advanced.pooledBlocks(ratio: 4, pool: pool))
+        #expect(advanced.privateStorageBytes == (260 + 65) * 4)
+        _ = advanced.trim(6)
+        #expect(advanced.privateStorageBytes == 0)
+        #expect(saved.privateStorageBytes == (258 + 64) * 4)
+    }
+
     @Test func shortSuffixOnlyGrowsPrivateBuffers() throws {
         let cache = Qwen4ExpIndexerKeyCache()
         append(Array(0 ..< Int32(4096)), to: cache)
