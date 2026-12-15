@@ -210,8 +210,12 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
     }
 
     package func loadCheckpointSidecars(directory: URL) throws {
-        for layer in model.layers {
-            try layer.engram?.load(directory: directory)
+        let engrams = model.layers.compactMap(\.engram)
+        guard !engrams.isEmpty else { return }
+        let tokenMap = try DeepseekV41EngramTokenMap.load(
+            directory: directory, allowTokenizer: configuration.omlx != nil)
+        for engram in engrams {
+            try engram.load(directory: directory, tokenMap: tokenMap)
         }
     }
 

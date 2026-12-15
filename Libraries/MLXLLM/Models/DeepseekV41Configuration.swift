@@ -4,10 +4,75 @@
 // decoder in text_config. MLX Community also publishes a flat version.
 
 import Foundation
+import MLX
 
 struct DeepseekV41Error: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { errorDescription = "DeepSeek V4.1: " + message }
+}
+
+/// Per-module packing in version 1 of the oMLX DeepSeek checkpoint format.
+/// Keys use the original checkpoint paths, including the language_model prefix.
+public struct DeepseekV41OMLXConfiguration: Codable, Sendable {
+    public struct Projection: Codable, Sendable {
+        public let bits: Int
+        public let groupSize: Int
+        public let mode: QuantizationMode
+        private let quantizeInput: Bool?
+        var roundsInput: Bool { quantizeInput ?? true }
+
+        private enum CodingKeys: String, CodingKey {
+            case bits, mode
+            case quantizeInput = "quantize_input"
+            case groupSize = "group_size"
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            mode = try c.decode(QuantizationMode.self, forKey: .mode)
+            quantizeInput = try c.decodeIfPresent(Bool.self, forKey: .quantizeInput)
+            bits = try c.decode(Int.self, forKey: .bits)
+            // oMLX omits group_size for MX formats, whose blocks always span 32 values.
+            groupSize =
+                try c.decodeIfPresent(Int.self, forKey: .groupSize) ?? (mode == .affine ? 0 : 32)
+            switch mode {
+            case .affine
+            where [2, 3, 4, 5, 6, 8].contains(bits) && [32, 64, 128].contains(groupSize):
+                break
+            case .mxfp4 where bits == 4, .mxfp8 where bits == 8:
+                guard groupSize == 32 else {
+                    throw DeepseekV41Error("Invalid MX block size")
+                }
+            default:
+                throw DeepseekV41Error("Unsupported oMLX projection format")
+            }
+        }
+    }
+
+    private let version: Int
+    public let quantizedModules: [String: Projection]
+
+    private enum CodingKeys: String, CodingKey {
+        case version
+        case quantizedModules = "quantized_modules"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decode(Int.self, forKey: .version)
+        guard version == 1 else { throw DeepseekV41Error("Unsupported oMLX checkpoint version") }
+        quantizedModules = try c.decode([String: Projection].self, forKey: .quantizedModules)
+        // The released layout shares a rounded input across Q/KV and the two expert
+        // branches. Compressor and index scoring projections keep full precision.
+        for (path, projection) in quantizedModules where path.contains(".layers.") {
+            let fullPrecision =
+                path.contains(".attn.compressor.")
+                || path.hasSuffix(".indexer.weights_proj") || path.hasSuffix(".indexer.wk")
+            guard projection.roundsInput == !fullPrecision else {
+                throw DeepseekV41Error("Unsupported oMLX activation precision at \(path)")
+            }
+        }
+    }
 }
 
 public struct DeepseekV41Configuration: Codable, Sendable {
@@ -25,6 +90,7 @@ public struct DeepseekV41Configuration: Codable, Sendable {
         }
     }
 
+    public let omlx: DeepseekV41OMLXConfiguration?
     package let vocabSize: Int
     package let hiddenSize: Int
     package let imageTokenId: Int?
@@ -71,6 +137,7 @@ public struct DeepseekV41Configuration: Codable, Sendable {
     let engramCompressedVocabSize: Int
 
     enum CodingKeys: String, CodingKey {
+        case omlx = "omlx_deepseek_v41"
         case vocabSize = "vocab_size"
         case imageTokenId = "image_token_id"
         case hiddenSize = "hidden_size"
@@ -125,11 +192,13 @@ public struct DeepseekV41Configuration: Codable, Sendable {
 
     private enum Wrapper: String, CodingKey {
         case textConfig = "text_config"
+        case omlx = "omlx_deepseek_v41"
         case imageTokenId = "image_token_id"
     }
 
     public init(from decoder: Decoder) throws {
         let root = try decoder.container(keyedBy: Wrapper.self)
+        omlx = try root.decodeIfPresent(DeepseekV41OMLXConfiguration.self, forKey: .omlx)
         imageTokenId = try root.decodeIfPresent(Int.self, forKey: .imageTokenId)
         let c =
             try root.contains(.textConfig)

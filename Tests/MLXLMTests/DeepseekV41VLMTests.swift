@@ -245,6 +245,31 @@ final class DeepseekV41VLMTests: XCTestCase {
         XCTAssertEqual(tail.text.tokens.asArray(Int.self), [4])
     }
 
+    func testOMLXVisionNamesAndLanguagePrecision() throws {
+        var config = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        let key = "language_model.layers.0.attn.wq_a"
+        config["omlx_deepseek_v41"] = [
+            "version": 1, "quantized_modules": [key: ["mode": "mxfp8", "bits": 8]],
+        ]
+        let model = DeepseekV41VLM(
+            try JSONDecoder().decode(
+                DeepseekV41VLMConfiguration.self,
+                from: JSONSerialization.data(withJSONObject: config)))
+        let (weight, scales, _) = quantized(
+            MLXArray.ones([32, 64]), groupSize: 32, bits: 8, mode: .mxfp8)
+        let prepared = try model.prepareCheckpoint(
+            .init(weights: [
+                "vision.blocks.0.ffn.w1.weight": .ones([128, 64]),
+                "vision.blocks.0.ffn.w2.weight": .ones([64, 64]),
+                key + ".weight": weight, key + ".scales": scales,
+            ]))
+        XCTAssertEqual(prepared.weights["vision.blocks.0.mlp.w1.weight"]?.shape, [128, 64])
+        XCTAssertEqual(prepared.weights["vision.blocks.0.mlp.w2.weight"]?.shape, [64, 64])
+        let path = "language_model.model.layers.0.self_attn.q_a_proj"
+        XCTAssertEqual(prepared.perLayerQuantization?.quantization(layer: path)?.mode, .mxfp8)
+    }
+
     func testImageHostAndLanguagePeerLoadSameCheckpoint() async throws {
         let sample = prompt()
         let input = LMInput(text: .init(tokens: sample.text.tokens[.newAxis]), image: sample.image)

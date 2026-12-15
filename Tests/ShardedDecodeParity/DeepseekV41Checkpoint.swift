@@ -10,6 +10,7 @@ enum FixturePrecision: String {
     case float
     case fourBit = "4-bit"
     case mixed = "mixed 4/8-bit"
+    case omlx = "oMLX MXFP4/8"
 }
 
 let deepseekFixtureText = """
@@ -36,12 +37,51 @@ func initializeDeepseekWeights(_ model: Module) throws {
     try model.update(parameters: ModuleParameters.unflattened(updates), verify: [.noUnusedKeys])
 }
 
+// The 1214 oQ4e checkpoints store one packed tensor per projection and
+// declare MXFP formats without a group_size.
+private let omlxProjections: [String: String] = {
+    let paths = [
+        "self_attn.q_a_proj": "attn.wq_a", "self_attn.q_b_proj": "attn.wq_b",
+        "self_attn.kv_proj": "attn.wkv", "self_attn.o_b_proj": "attn.wo_b",
+        "mlp.experts.switch_mlp.gate_proj": "ffn.experts.w1",
+        "mlp.experts.switch_mlp.down_proj": "ffn.experts.w2",
+        "mlp.experts.switch_mlp.up_proj": "ffn.experts.w3",
+        "mlp.shared_experts.gate_proj": "ffn.shared_experts.w1",
+        "mlp.shared_experts.down_proj": "ffn.shared_experts.w2",
+        "mlp.shared_experts.up_proj": "ffn.shared_experts.w3",
+    ]
+    var result = [String: String]()
+    for i in 0 ..< 3 {
+        for (key, name) in paths {
+            result["model.layers.\(i)." + key] = "language_model.layers.\(i)." + name
+        }
+        if i > 0 {
+            result["model.layers.\(i).self_attn.indexer.q_b_proj"] =
+                "language_model.layers.\(i).attn.indexer.wq_b"
+        }
+    }
+    return result
+}()
+
+private func omlxFixture() throws -> Data {
+    var modules = [String: [String: Any]]()
+    for name in omlxProjections.values {
+        let bits = name.contains(".ffn.experts.") ? 4 : 8
+        modules[name] = ["bits": bits, "mode": "mxfp\(bits)"]
+    }
+    return try JSONSerialization.data(withJSONObject: [
+        "text_config": try JSONSerialization.jsonObject(with: Data(deepseekFixtureText.utf8)),
+        "omlx_deepseek_v41": ["version": 1, "quantized_modules": modules],
+    ])
+}
+
 func makeDeepseek(precision: FixturePrecision, group: MLXDistributed.Group?) async throws
     -> DeepseekV41Model
 {
     MLXRandom.seed(41)
     let config = try JSONDecoder().decode(
-        DeepseekV41Configuration.self, from: Data(deepseekFixtureText.utf8))
+        DeepseekV41Configuration.self,
+        from: precision == .omlx ? omlxFixture() : Data(deepseekFixtureText.utf8))
     var model = DeepseekV41Model(config)
     model.train(false)
     try initializeDeepseekWeights(model)
@@ -49,6 +89,11 @@ func makeDeepseek(precision: FixturePrecision, group: MLXDistributed.Group?) asy
     case .float: break
     case .fourBit:
         quantize(model: model, groupSize: 32, bits: 4)
+    case .omlx:
+        quantize(model: model) { path, _ in
+            guard omlxProjections[path] != nil else { return nil }
+            return path.contains(".switch_mlp.") ? (32, 4, .mxfp4) : (32, 8, .mxfp8)
+        }
     case .mixed:
         quantize(model: model) { path, _ in
             guard path.hasSuffix("_proj") else { return nil }
@@ -59,21 +104,21 @@ func makeDeepseek(precision: FixturePrecision, group: MLXDistributed.Group?) asy
     if let group {
         let before = Dictionary(
             uniqueKeysWithValues: model.parameters().flattened().map { ($0.0, $0.1.shape) })
-        if precision == .mixed {
+        if precision == .mixed || precision == .omlx {
             guard let path = ProcessInfo.processInfo.environment["MLX_TEST_CHECKPOINT_DIR"] else {
                 throw ModelFactoryError.invalidConfiguration(
                     "Run the test using Tests/ShardedDecodeParity/run.sh")
             }
             let directory = URL(fileURLWithPath: path)
             if try group.rank == 0 {
-                try writeMixedCheckpoint(model, to: directory)
+                try writeMixedCheckpoint(model, to: directory, omlx: precision == .omlx)
             }
             // Both ranks read a single checkpoint once rank 0 has finished writing it.
             eval(MLXDistributed.allSum(MLXArray(Int32(1)), group: group))
             model = DeepseekV41Model(config)
             try await loadShardedWeights(
                 modelDirectory: directory, model: model, group: group,
-                quantization: .init(groupSize: 32, bits: 4))
+                quantization: precision == .omlx ? nil : .init(groupSize: 32, bits: 4))
             model.train(false)
             eval(MLXDistributed.allSum(MLXArray(Int32(1)), group: group))
         } else {
@@ -109,11 +154,15 @@ func makeDeepseek(precision: FixturePrecision, group: MLXDistributed.Group?) asy
 
 /// Exercise the community checkpoint's individual experts and flattened output groups.
 /// The 4-bit global default must be overridden for each 8-bit projection on load.
-private func writeMixedCheckpoint(_ model: DeepseekV41Model, to directory: URL) throws {
+private func writeMixedCheckpoint(_ model: DeepseekV41Model, to directory: URL, omlx: Bool) throws {
     var weights: [String: MLXArray] = [:]
     let projections = ["gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"]
     for (name, tensor) in model.parameters().flattened() {
-        if name.contains(".mlp.experts.switch_mlp.") {
+        if omlx, let dot = name.lastIndex(of: "."),
+            let original = omlxProjections[String(name[..<dot])]
+        {
+            weights[original + name[dot...]] = tensor
+        } else if name.contains(".mlp.experts.switch_mlp.") {
             let path = name.components(separatedBy: ".")
             guard path.count == 8, let projection = projections[path[6]] else {
                 throw ModelFactoryError.invalidConfiguration("Unexpected expert parameter \(name)")

@@ -7,8 +7,21 @@ The 2-bit release uses affine projections. The 4-bit release uses 4-bit routed
 experts and includes 8-bit attention and shared expert projections. The loader
 checks the packed dimensions of each projection.
 
-Use the LLM factory with the complete local MLX checkpoint, including
-`engram_token_map.json`, `model.safetensors.index.json`, and all indexed shards.
+The same factories load the MLX Community Flash-1214 oMLX v1 checkpoints.
+The oQ2e, oQ2.5e, [oQ2.7e](https://huggingface.co/mlx-community/DeepSeek-V4.1-Flash-1214-oQ2.7e-mtp)
+and oQ3e builds use affine weights with mixed bit widths. The oQ4e and
+[oQ4e-ngram](https://huggingface.co/mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp)
+builds use MXFP4 experts and MXFP8 projections. Both support the same text,
+image, continuous batching and tensor parallel paths. The decoder follows the
+[activation rounding in oMLX](https://github.com/jundot/omlx/tree/d1fe085c/omlx/patches/deepseek_v41).
+The `-mtp` suffix means the files include draft weights. Loading the target
+skips those weights.
+
+Use the complete local checkpoint, including `tokenizer.json`,
+`model.safetensors.index.json` and all indexed shards. Keep `engram_token_map.json`
+when present. For these oMLX exports, the loader can reconstruct it offline
+from the tokenizer and verify the resulting map against the reference digest.
+It reads affine Engram rows on demand, or MXFP8 rows for oQ4e-ngram.
 Keep these files unchanged while the model is loaded. Each rank maps the Engram
 tables and reads the selected rows on demand. The tables are external to
 `model.parameters()`, so saving just the parameters omits part of the model.
@@ -46,8 +59,8 @@ integer from 1 through 100 or to `low`, `high` or `max`. The renderer drops
 earlier turns’ reasoning unless `preserve_thinking` is true or
 `drop_thinking` is false. Calls inside reasoning stay out of tool dispatch.
 
-This loader targets MLX checkpoints. Raw DeepSeek FP4/FP8, JANG, GGUF
-and oMLX-specific bundles are outside its scope.
+This loader targets MLX checkpoints. Raw DeepSeek FP4/FP8, JANG and GGUF
+are outside its scope.
 
 ## Image prompts
 
@@ -129,7 +142,7 @@ The `DeepseekV41` tests use small models to exercise cache boundaries,
 staggered admission, Engram reads, expert routing, and prompt formatting.
 Run `sh Tests/ShardedDecodeParity/run.sh /path/to/ShardedDecodeParity` after
 building the package in Xcode. The runner compares two local MLX ring ranks
-against a whole model, including loading a mixed 4/8-bit checkpoint.
+against a whole model, including mixed affine 4/8-bit and oMLX MXFP4/8 checkpoints.
 Different matrix shapes can change floating-point rounding and sparse top-k
 selection.
 

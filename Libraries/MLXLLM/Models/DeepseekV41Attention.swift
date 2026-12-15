@@ -227,6 +227,7 @@ final class DeepseekV41Attention: Module {
     var numHeads: Int
     var oGroups: Int
 
+    private let roundsInputs: Bool
     private let compressor: DeepseekV41Compressor?
     private let indexer: DeepseekV41Indexer?
     private let rope: DeepseekV41RoPE
@@ -235,6 +236,7 @@ final class DeepseekV41Attention: Module {
     private let headDim: Int
 
     init(_ args: DeepseekV41Configuration, layer: Int) {
+        roundsInputs = args.omlx != nil
         numHeads = args.numAttentionHeads
         oGroups = args.oGroups
         headDim = args.headDim
@@ -315,10 +317,12 @@ final class DeepseekV41Attention: Module {
         let batch = x.dim(0)
         let length = x.dim(1)
         let offset = cache.offset
-        let residual = qANorm(qAProj(x))
+        let input = roundsInputs ? deepseekV41RoundFP8(x) : x
+        let normalized = qANorm(qAProj(input))
+        let residual = roundsInputs ? deepseekV41RoundFP8(normalized) : normalized
         let q = qBProj(residual).reshaped(batch, length, numHeads, headDim)
         let queries = rope(q, offset: offset)
-        let kv = deepseekV41RoundFP8(rope(kvNorm(kvProj(x)), offset: offset))
+        let kv = deepseekV41RoundFP8(rope(kvNorm(kvProj(input)), offset: offset))
         let window = appending(kv, to: cache.window)
         cache.staging?.recordWindow(window, added: length, limit: windowSize, ratio: ratio)
         cache.window = window[0..., max(0, window.dim(1) - windowSize)...]
@@ -353,9 +357,10 @@ final class DeepseekV41Attention: Module {
         let batch = attended.dim(0)
         let length = attended.dim(1)
         let rotated = rope(attended, offset: offset, inverse: true)
-        let output = draft ? deepseekV41RoundFP8(rotated) : rotated
+        let output = draft || roundsInputs ? deepseekV41RoundFP8(rotated) : rotated
         let groups = MLXArray(0 ..< oGroups)[.newAxis]
         let projected = oAProj(output.reshaped(batch * length, oGroups, 1, -1), groups)
-        return oBProj(projected.reshaped(batch, length, -1))
+        let hidden = projected.reshaped(batch, length, -1)
+        return oBProj(roundsInputs ? deepseekV41RoundFP8(hidden) : hidden)
     }
 }

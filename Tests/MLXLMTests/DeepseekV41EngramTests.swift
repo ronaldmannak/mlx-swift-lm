@@ -124,10 +124,87 @@ final class DeepseekV41EngramTests: XCTestCase {
         XCTAssertEqual(Array(whole.suffix(fresh.count)), fresh)
     }
 
+    func testByteLevelTokenMapPreservesExactByteFallbacks() throws {
+        // Include a UTF-8 fragment, a leading BOM, and two mark-only tokens that
+        // Swift considers canonically equivalent but the raw tokenizer keeps apart.
+        let json = #"""
+            {
+              "model": {"vocab": {
+                "ĠThe": 0, "THE": 1, "thÃ©": 2, "Ġ": 3, "ĊĠ": 4,
+                "Ã": 5, "a": 6, "ï»¿using": 7, "using": 8, "ÙİÙĳ": 9, "ÙĳÙİ": 10
+              }},
+              "decoder": {"type": "ByteLevel"},
+              "added_tokens": [{"id": 0, "content": "ĠThe"}, {"id": 11, "content": "<｜pad｜>"}]
+            }
+            """#
+        let data = Data(json.utf8)
+        let ids = try DeepseekV41EngramTokenMap.compressedIDs(from: data, count: 12)
+        XCTAssertEqual(ids, [0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8])
+        XCTAssertThrowsError(try DeepseekV41EngramTokenMap.compressedIDs(from: data, count: 13))
+        XCTAssertThrowsError(try DeepseekV41EngramTokenMap.compressedIDs(from: data, count: 11))
+    }
+
+    func testExplicitTokenMapTakesPriorityAndInvalidTokenizerFailsClosed() throws {
+        try withCheckpoint { _, directory in
+            try Data("{}".utf8).write(to: directory.appendingPathComponent("tokenizer.json"))
+            let map = try DeepseekV41EngramTokenMap.load(directory: directory, allowTokenizer: true)
+            XCTAssertEqual(map[5], 1)
+            try FileManager.default.removeItem(
+                at: directory.appendingPathComponent("engram_token_map.json"))
+            XCTAssertThrowsError(
+                try DeepseekV41EngramTokenMap.load(directory: directory, allowTokenizer: false))
+            XCTAssertThrowsError(
+                try DeepseekV41EngramTokenMap.load(directory: directory, allowTokenizer: true))
+        }
+    }
+
+    private func writeMXFP8Table(_ directory: URL, scaleType: String = "F8_E8M0") throws {
+        let prefix = "language_model.layers.1.engram.embed."
+        let shard = "engram.safetensors"
+        let index = ["weight_map": [prefix + "weight": shard, prefix + "scales": shard]]
+        try JSONEncoder().encode(index).write(
+            to: directory.appendingPathComponent("model.safetensors.index.json"))
+        var header = try JSONSerialization.data(withJSONObject: [
+            prefix + "weight": [
+                "dtype": "F8_E4M3", "shape": [112, 32], "data_offsets": [0, 3584],
+            ],
+            prefix + "scales": [
+                "dtype": scaleType, "shape": [112, 1], "data_offsets": [3584, 3696],
+            ],
+        ])
+        while !header.count.isMultiple(of: 8) { header.append(32) }
+        var data = withUnsafeBytes(of: UInt64(header.count).littleEndian) { Data($0) }
+        data.append(header)
+        // E4M3 1.0 on rows 5 and 6, scaled by 2^0 and 2^1 respectively.
+        var rows = Data(repeating: 0, count: 112 * 32)
+        rows[5 * 32] = 0x38
+        rows[6 * 32] = 0x38
+        var scales = Data(repeating: 127, count: 112)
+        scales[6] = 128
+        data.append(rows)
+        data.append(scales)
+        try data.write(to: directory.appendingPathComponent(shard), options: .atomic)
+    }
+
     func testMappedAffineRowsAndStreamGates() throws {
+        try checkMappedRowsAndStreamGates(mxfp8: false)
+    }
+
+    func testMappedMXFP8RowsAndStreamGates() throws {
+        try checkMappedRowsAndStreamGates(mxfp8: true)
+    }
+
+    private func checkMappedRowsAndStreamGates(mxfp8: Bool) throws {
         try withCheckpoint { config, directory in
             let layer = DeepseekV41Engram(config, layer: 1)
-            try layer.load(directory: directory)
+            let map = try DeepseekV41EngramTokenMap.load(
+                directory: directory, allowTokenizer: false)
+            if mxfp8 {
+                try writeMXFP8Table(directory, scaleType: "F8_E4M3")
+                XCTAssertThrowsError(try layer.load(directory: directory, tokenMap: map))
+                try writeMXFP8Table(directory)
+            }
+            try layer.load(directory: directory, tokenMap: map)
             var projection = [Float](repeating: 0, count: 6 * 192)
             for i in 0 ..< 6 { projection[i * 192] = 1 }
             layer.wkv.update(parameters: .unflattened(["weight": MLXArray(projection, [6, 192])]))
@@ -146,9 +223,9 @@ final class DeepseekV41EngramTests: XCTestCase {
             }
 
             // Fail at model load if a shard is truncated, before indexing a mapped row.
-            try Data([0]).write(
-                to: directory.appendingPathComponent("biases.safetensors"), options: .atomic)
-            XCTAssertThrowsError(try layer.load(directory: directory))
+            let shard = mxfp8 ? "engram.safetensors" : "biases.safetensors"
+            try Data([0]).write(to: directory.appendingPathComponent(shard), options: .atomic)
+            XCTAssertThrowsError(try layer.load(directory: directory, tokenMap: map))
         }
     }
 }

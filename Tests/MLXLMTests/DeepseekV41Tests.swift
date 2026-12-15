@@ -139,6 +139,62 @@ final class DeepseekV41Tests: XCTestCase {
         XCTAssertEqual(checkpoint.perLayerQuantization?.quantization(layer: path)?.bits, 2)
     }
 
+    func testOMLXProjectionLayoutsAndValidation() throws {
+        let json = """
+            {"text_config": \(config), "omlx_deepseek_v41": {
+                "version": 1,
+                "quantized_modules": {
+                    "language_model.layers.0.ffn.experts.w1": {"mode":"affine","group_size":64,"bits":2},
+                    "language_model.layers.0.ffn.experts.w2": {"mode":"affine","group_size":64,"bits":3},
+                    "language_model.layers.1.ffn.experts.w3": {"mode":"mxfp4","bits":4},
+                    "language_model.layers.1.attn.wq_a": {"mode":"mxfp8","bits":8},
+                    "language_model.mtp.0.main_proj": {"mode":"mxfp8","bits":8}
+                }
+            }}
+            """
+        func decode(_ value: String) throws -> DeepseekV41Configuration {
+            try JSONDecoder().decode(DeepseekV41Configuration.self, from: Data(value.utf8))
+        }
+        let args = try decode(json)
+        let model = DeepseekV41Model(args)
+        var source = [String: MLXArray]()
+        for (key, q) in try XCTUnwrap(args.omlx).quantizedModules {
+            let shape = key.contains(".ffn.") ? [8, 64, 64] : [32, 64]
+            let packed = quantized(
+                MLXRandom.uniform(0 ..< 1, shape), groupSize: q.groupSize, bits: q.bits,
+                mode: q.mode)
+            source[key + ".weight"] = packed.0
+            source[key + ".scales"] = packed.1
+            source[key + ".biases"] = packed.2
+        }
+        let result = try model.prepareCheckpoint(.init(weights: source))
+        let q = try XCTUnwrap(result.perLayerQuantization)
+        let experts = "model.layers.0.mlp.experts.switch_mlp."
+        XCTAssertEqual(q.quantization(layer: experts + "gate_proj")?.bits, 2)
+        XCTAssertEqual(q.quantization(layer: experts + "down_proj")?.bits, 3)
+        XCTAssertEqual(result.weights[experts + "down_proj.weight"]?.shape, [8, 64, 6])
+        XCTAssertEqual(
+            q.quantization(layer: "model.layers.1.mlp.experts.switch_mlp.up_proj")?.mode, .mxfp4)
+        let attention = "model.layers.1.self_attn.q_a_proj"
+        XCTAssertEqual(q.quantization(layer: attention)?.mode, .mxfp8)
+        XCTAssertEqual(q.quantization(layer: attention)?.groupSize, 32)
+        XCTAssertFalse(result.weights.keys.contains { $0.contains("mtp.") })
+        XCTAssertEqual(q.perLayerQuantization.count, 4)
+
+        for invalid in [
+            json.replacingOccurrences(of: "mxfp4", with: "mxfp8"),
+            json.replacingOccurrences(of: #""group_size":64"#, with: #""group_size":0"#),
+            json.replacingOccurrences(of: #""version": 1"#, with: #""version": 2"#),
+        ] {
+            XCTAssertThrowsError(try decode(invalid))
+        }
+        let key = "language_model.layers.1.attn.wq_a.scales"
+        for wrong in [MLXArray.zeros([32, 1], dtype: .uint8), .zeros([32, 2]), nil] {
+            source[key] = wrong
+            XCTAssertThrowsError(try model.prepareCheckpoint(.init(weights: source)))
+        }
+    }
+
     func testCheckpointMapsMixedPrecisionAndRejectsIncompleteExperts() throws {
         let model = try model()
         var source: [String: MLXArray] = [
