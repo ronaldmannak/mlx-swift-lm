@@ -984,13 +984,18 @@ private final class Qwen4ExpQSAIndexer: Module {
             && (pooled.count == 1 || (prefix != nil && cache?.hasWidenedBF16Prefix == true))
             && Qwen4ExpSparseAttention.supportsIndexer(
                 queries: queries, keys: pooled.last!, ratio: r, prefix: prefix)
+        let prefixOnly =
+            nax
+            && Qwen4ExpSparseAttention.scoresOnlyPrefix(
+                keys: pooled.last!, prefix: prefix)
         let blockKeys: [MLXArray]
         if nax {
             // Widen just the private tail once for all slices. Never copy the shared bank.
             blockKeys = prefix.map { [$0, pooled[1].asType(.float32)] } ?? pooled
             #if QWEN4_CACHE_BENCH
             if let prefix {
-                print("QWEN4_CACHE_NAX", prefix.dim(1), pooled[1].dim(1), S)
+                let marker = prefixOnly ? "QWEN4_CACHE_NAX_SHORT" : "QWEN4_CACHE_NAX"
+                print(marker, prefix.dim(1), pooled[1].dim(1), S)
             }
             #endif
         } else {
@@ -998,8 +1003,8 @@ private final class Qwen4ExpQSAIndexer: Module {
                 expandedDimensions($0.asType(.float32), axis: 1).swappedAxes(-1, -2)
             }
         }
-        // The fused scorer writes one FP32 plane instead of one per head.
-        let planes = nax ? 1 : heads
+        // Preserve the original slice shapes for MLX's private matmul.
+        let planes = nax && !prefixOnly ? 1 : heads
         let rows = Swift.max(1, (128 << 20) / (B * planes * blockCount * 4))
         if !training && rows < S {
             let parts = stride(from: 0, to: S, by: rows).map { start in

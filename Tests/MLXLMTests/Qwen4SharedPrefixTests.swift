@@ -144,6 +144,12 @@ import Testing
         // the 28-token plan still uses width 7 but the 26-token plan uses 6.
         #expect(saved.canResume(promptTokenCount: length + 28, prefill: prefill))
         #expect(!saved.canResume(promptTokenCount: length + 26, prefill: prefill))
+        #expect(saved.canResumeInBatch(promptTokenCount: length + 26, prefill: prefill))
+        #expect(!saved.canResumeInBatch(promptTokenCount: length + 24, prefill: prefill))
+        #expect(!saved.canResumeInBatch(promptTokenCount: saved.tokenCount, prefill: prefill))
+        #expect(
+            Qwen4SharedPrefix.remainingChunks(
+                cache: saved.makeCache(), total: 12, prefill: prefill) == [0 ..< 7, 7 ..< 11])
         let legacy = PrefillParameters(stepSize: 8, chunking: .remainder)
         #expect(!saved.canResume(promptTokenCount: length + 28, prefill: legacy))
         let layer = try #require(row[3] as? CacheList)
@@ -151,6 +157,62 @@ import Testing
         #expect(capture(14) == nil)
         let restored = try #require(saved.makeCache()[3] as? CacheList)
         #expect(restored[0].offset == length + 14 && restored[1].offset == length + 14)
+    }
+
+    @Test(arguments: [false, true])
+    func variableTurnsPreserveOriginalForwardBoundaries(vision: Bool) throws {
+        let model: any LanguageModel
+        if vision {
+            let vlm = Qwen4MoE(
+                try JSONDecoder().decode(Qwen4MoEConfiguration.self, from: configurationData))
+            vlm.apply { $0.dtype.isFloatingPoint ? $0.asType(.bfloat16) : $0 }
+            vlm.train(false)
+            model = vlm
+        } else {
+            model = try makeModel()
+        }
+        let length = 23
+        let root = try #require(
+            Qwen4SharedPrefix(cache: checkpoint(model, length: length), tokenCount: length))
+        let prefill = PrefillParameters(stepSize: 8)
+        func run(_ source: Qwen4SharedPrefix, total: Int, capture: Bool = true)
+            throws -> (logits: [Data], saved: Qwen4SharedPrefix?)
+        {
+            let sampler = RecordingSampler()
+            var iterator = BatchTokenIterator(
+                model: model, sampler: sampler, maxTokens: 2, prefill: prefill)
+            let skipped = source.tokenCount - length
+            let prompt = Array((40 + skipped) ..< (40 + total))
+            let id = iterator.insert(prompt: prompt, cache: source.makeCache())
+            var saved: Qwen4SharedPrefix?
+            while let step = try iterator.next(
+                capturingPromptCachesFor: capture ? [id] : [], finalCachesFor: [])
+            {
+                for case .failed(_, let error) in step.events { throw error }
+                if let row = step.promptCaches.first { saved = row.qwen4Continuation }
+            }
+            iterator.synchronizeGeneration()
+            try #require(sampler.draws.count == 3)
+            return (sampler.draws.map { $0.asData().data }, saved)
+        }
+        let short = try run(root, total: 4)
+        #expect(short.saved == nil)
+        let first = try #require(run(root, total: 7).saved)
+        #expect(first.tokenCount == length + 7)
+        #expect(first.continuationWidth == 7)
+        #expect(!first.canResumeInBatch(promptTokenCount: length + 13, prefill: prefill))
+        // A 14-token suffix must still end in 6+1, even without a new capture.
+        let replay = try run(first, total: 14, capture: false)
+        #expect(replay.saved == nil)
+        let reference = try run(root, total: 14)
+        #expect(replay.logits == reference.logits)
+        let second = try #require(run(first, total: 21).saved)
+        #expect(second.tokenCount == length + 14)
+        // Rebalancing the final 12 would choose 6+5+1. Preserve 7+4+1.
+        let resumed = try run(second, total: 26)
+        let baseline = try run(root, total: 26)
+        #expect(resumed.logits == baseline.logits)
+        #expect(resumed.saved?.tokenCount == length + 21)
     }
 
     @Test func visionModelCapturesTextChunksAndStillRejectsMissingMedia() throws {

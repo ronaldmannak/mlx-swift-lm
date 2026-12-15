@@ -39,7 +39,7 @@ struct Completion {
 
 func complete(
     _ model: Qwen4ExpModel, _ prefix: Qwen4SharedPrefix, _ prompt: [Int], _ steps: Int,
-    captureContinuation: Bool = false
+    captureAt: Int? = nil
 ) throws -> Completion {
     let sampler = RecordingSampler()
     let hits = Mutex<[Int]>([])
@@ -56,13 +56,13 @@ func complete(
     Memory.peakMemory = 0
     let start = now()
     let id = batch.insert(prompt: prompt, cache: prefix.makeCache())
-    let captureIDs: Set<Int> = captureContinuation ? [id] : []
+    let captureIDs: Set<Int> = captureAt == nil ? [] : [id]
     while let step = try batch.next(capturingPromptCachesFor: captureIDs, finalCachesFor: []) {
         for row in step.promptCaches {
             let expected = prefix.tokenCount + prompt.count
-            guard captureContinuation, row.id == id, snapshot == nil,
+            guard let captureAt, row.id == id, snapshot == nil,
                 row.processedPositionCount == expected,
-                let saved = row.qwen4Continuation, saved.tokenCount == expected - 512
+                let saved = row.qwen4Continuation, saved.tokenCount == captureAt
             else { throw BenchError.badCheckpoint }
             // Charge lazy snapshot work to the turn that creates it.
             eval(saved.makeCache().flatMap { $0.innerState() })
@@ -78,7 +78,7 @@ func complete(
                 }
                 progress.append(count)
                 if count == total {
-                    guard !captureContinuation || snapshot != nil else {
+                    guard captureAt == nil || snapshot != nil else {
                         throw BenchError.badCheckpoint
                     }
                     prefill = t
