@@ -10,7 +10,16 @@ public let compiledSiluProduct: @Sendable (MLXArray, MLXArray) -> MLXArray = com
     MLXNN.silu(gate) * up
 }
 
-public let weightedExpertSum: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
+public let weightedExpertSum: @Sendable (MLXArray, MLXArray) -> MLXArray = { outputs, weights in
+    // A shapeless CPU trace cannot reduce a singleton expert axis. Check
+    // before entering the trace so different models can share the function.
+    if outputs.dim(-2) == 1 && weights.dim(-1) == 1 {
+        return outputs.squeezed(axis: -2) * weights
+    }
+    return compiledWeightedExpertSum(outputs, weights)
+}
+
+private let compiledWeightedExpertSum: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
     shapeless: true
 ) { outputs, weights in
     (outputs * MLX.expandedDimensions(weights, axis: -1)).sum(axis: -2)
