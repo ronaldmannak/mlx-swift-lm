@@ -247,6 +247,35 @@ final class DeepseekV41DSMLTests: XCTestCase {
             ]))
     }
 
+    func testActionTaskReplaysReasoningOnlyWhenItsHeaderOpensThinking() throws {
+        let action: Message = ["role": "user", "content": "Act", "task": "action"]
+        let reply: Message = ["role": "assistant", "reasoning_content": "Plan", "content": "Done"]
+        let next: Message = ["role": "user", "content": "Next"]
+        let history = [action, reply, next]
+        let preserved = try DeepseekV41Chat.render(
+            messages: history,
+            additionalContext: ["enable_thinking": true, "preserve_thinking": true])
+        XCTAssertTrue(
+            preserved.hasSuffix(
+                "<｜User｜>Act<｜Assistant｜><think><｜action｜>Plan</think>Done<｜end▁of▁sentence｜>"
+                    + "<｜User｜>Next<｜Assistant｜><think>"))
+        let dropped = try DeepseekV41Chat.render(
+            messages: history, additionalContext: ["enable_thinking": true])
+        XCTAssertTrue(
+            dropped.hasSuffix(
+                "<｜User｜>Act<｜Assistant｜></think><｜action｜>Done<｜end▁of▁sentence｜>"
+                    + "<｜User｜>Next<｜Assistant｜><think>"))
+
+        let title: Message = ["role": "user", "content": "Name", "task": "title"]
+        let direct = try DeepseekV41Chat.render(
+            messages: [title, reply], additionalContext: ["enable_thinking": true])
+        XCTAssertTrue(direct.hasSuffix("<｜User｜>Name<｜title｜>Done<｜end▁of▁sentence｜>"))
+        let reminder: Message = ["role": "latest_reminder", "content": "Now"]
+        let reminded = try DeepseekV41Chat.render(
+            messages: [title, reminder, reply], additionalContext: ["enable_thinking": true])
+        XCTAssertTrue(reminded.hasSuffix("<｜title｜><｜latest_reminder｜>NowDone<｜end▁of▁sentence｜>"))
+    }
+
     func testQuickTasksAndInvalidControls() throws {
         let question: Message = ["role": "user", "content": "A", "task": "title"]
         XCTAssertEqual(

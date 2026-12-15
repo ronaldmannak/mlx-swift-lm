@@ -101,7 +101,9 @@ package enum DeepseekV41Chat {
             case "user":
                 prompt += "<｜User｜>" + turn.content
             case "assistant":
-                if thinking, index == 0 || turns[index - 1].message["task"] == nil {
+                let previous = turns[..<index].last { $0.role != "latest_reminder" }
+                let task = previous?.message["task"] as? String
+                if thinking, task == nil || task == "action" {
                     prompt += (turn.message["reasoning_content"] as? String ?? "") + "</think>"
                 }
                 prompt += turn.content
@@ -125,8 +127,8 @@ package enum DeepseekV41Chat {
                     ["action", "query", "authority", "domain", "title", "read_url"].contains(task)
                 else { throw Invalid("Unknown task") }
                 if task == "action" {
-                    primed = effort != nil
-                    prompt += "<｜Assistant｜>" + (effort != nil ? "<think>" : "</think>")
+                    primed = thinking
+                    prompt += "<｜Assistant｜>" + (thinking ? "<think>" : "</think>")
                 }
                 prompt += "<｜\(task)｜>"
             } else if turn.role == "user" || (turn.role == "system" && index > 0) {
