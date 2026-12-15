@@ -71,6 +71,15 @@ and a slice of every routed and shared expert. The indexers and compressed
 KV sources stay replicated. Head count, output groups, expert widths and
 quantization groups must divide cleanly across ranks.
 
+For distributed images, load the VLM factory on the host and the LLM factory
+on peers with the same checkpoint and group. Call `encodeImages` once on the
+host. Broadcast its projected feature rows in the embedding dtype and the
+prompt tokens. Each rank derives the placeholder indices from the tokens.
+DeepSeek uses ordinary cache positions, so `positions` is nil. For each
+prefill range pass `input.slice(range)` and the matching tokens to
+`imageLogits` on every rank. Continue decoding with the normal text path.
+Only the host needs memory for the vision tower and its working set.
+
 The following estimates use the published MLX Community 4-bit tensor headers.
 They cover resident text weights only. Each rank also maps roughly 114 GiB of
 Engram data. Allow additional memory for the active mapped pages, temporary

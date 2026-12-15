@@ -213,3 +213,16 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
         }
     }
 }
+
+// A peer receives the projected rows only. Token positions advance with the normal KV cache.
+extension DeepseekV41Model: TensorParallelImageModel {
+    public var imageFeatureWidth: Int { configuration.hiddenSize }
+    public var imagePositionWidth: Int { 0 }
+    public var imagePlaceholderID: Int { configuration.imageTokenId ?? -1 }
+
+    public func imageLogits(
+        tokens: MLXArray, input: TensorParallelImageInput, cache: [KVCache]
+    ) -> MLXArray {
+        multimodalLogits(tokens: tokens, input: input, cache: cache)
+    }
+}

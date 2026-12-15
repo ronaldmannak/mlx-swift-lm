@@ -205,6 +205,7 @@ let package = Package(
             name: "ShardedDecodeParity",
             dependencies: [
                 "BenchmarkHelpers",
+                "MLXVLM",
                 "MLXLMCommon",
                 "MLXLLM",
                 .product(name: "MLX", package: "mlx-swift"),

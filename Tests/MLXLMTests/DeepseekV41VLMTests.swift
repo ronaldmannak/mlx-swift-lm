@@ -244,4 +244,21 @@ final class DeepseekV41VLMTests: XCTestCase {
         XCTAssertNil(tail.image)
         XCTAssertEqual(tail.text.tokens.asArray(Int.self), [4])
     }
+
+    func testImageHostAndLanguagePeerLoadSameCheckpoint() async throws {
+        let sample = prompt()
+        let input = LMInput(text: .init(tokens: sample.text.tokens[.newAxis]), image: sample.image)
+        let processor = json.replacingOccurrences(
+            of: "\"model_type\":",
+            with: "\"processor_class\":\"DeepseekV41Processor\", \"model_type\":")
+        let encoded = try await assertShardedImageParity(
+            config: Data(json.utf8), processor: Data(processor.utf8), input: input
+        ) {
+            let model = try makeModel()
+            return (model, Dictionary(uniqueKeysWithValues: model.parameters().flattened()))
+        }
+        XCTAssertNil(encoded.positions)
+        XCTAssertEqual(encoded.features.shape, [9, 64])
+        XCTAssertEqual(encoded.indices, [1, 2, 3, 4, 5, 8, 9, 10, 11])
+    }
 }

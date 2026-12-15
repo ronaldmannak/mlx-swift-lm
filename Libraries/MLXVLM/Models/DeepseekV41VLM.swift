@@ -130,7 +130,7 @@ public final class DeepseekV41VLM: Module, VLMModel, KVCacheDimensionProvider,
         return (pixels, frames, indices)
     }
 
-    func encodeImages(_ input: LMInput) throws -> TensorParallelImageInput {
+    public func encodeImages(_ input: LMInput) throws -> TensorParallelImageInput {
         let (pixels, frames, indices) = try imageLayout(input)
         var patch = 0
         let spans = frames.map { frame in
@@ -228,5 +228,22 @@ extension DeepseekV41VLM: PreparedInputSplitting {
             patch += frame.product
         }
         return LMInput(text: text)
+    }
+}
+
+extension DeepseekV41VLM: TensorParallelImageEncoder {
+    public var imageFeatureWidth: Int { languageModel.imageFeatureWidth }
+    public var imagePositionWidth: Int { languageModel.imagePositionWidth }
+    public var imagePlaceholderID: Int { config.vision.imageTokenId }
+
+    public func shard(group: MLXDistributed.Group) throws {
+        try validateShardable(self)
+        try languageModel.shard(group: group)
+    }
+
+    public func imageLogits(
+        tokens: MLXArray, input: TensorParallelImageInput, cache: [KVCache]
+    ) -> MLXArray {
+        languageModel.imageLogits(tokens: tokens, input: input, cache: cache)
     }
 }

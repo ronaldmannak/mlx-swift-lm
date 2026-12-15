@@ -12,33 +12,39 @@ enum FixturePrecision: String {
     case mixed = "mixed 4/8-bit"
 }
 
+let deepseekFixtureText = """
+    {
+        "model_type": "deepseek_v41", "vocab_size": 128, "hidden_size": 64,
+        "num_hidden_layers": 3, "num_attention_heads": 4, "head_dim": 32,
+        "q_lora_rank": 32, "qk_rope_head_dim": 8, "o_groups": 2, "o_lora_rank": 32,
+        "moe_intermediate_size": 64, "n_routed_experts": 8, "num_experts_per_tok": 2,
+        "sliding_window": 4, "compress_ratios": [0, 2, 2], "kv_source_layer_ids": [1],
+        "index_source_layer_ids": [1, 2], "index_n_heads": 4, "index_head_dim": 32,
+        "index_topk": 3
+    }
+    """
+
+func initializeDeepseekWeights(_ model: Module) throws {
+    // Checkpoint placeholders default to zero, which would always select the same experts.
+    var updates: [String: MLXArray] = [:]
+    for (key, value) in model.parameters().flattened().sorted(by: { $0.0 < $1.0 })
+    where key.hasSuffix("mlp.gate.weight") || key.hasSuffix("_hc.fn")
+        || key.hasSuffix("mlp.gate.bias_vl") || key.hasPrefix("image_")
+    {
+        updates[key] = MLXRandom.uniform(low: -0.03, high: 0.03, value.shape)
+    }
+    try model.update(parameters: ModuleParameters.unflattened(updates), verify: [.noUnusedKeys])
+}
+
 func makeDeepseek(precision: FixturePrecision, group: MLXDistributed.Group?) async throws
     -> DeepseekV41Model
 {
     MLXRandom.seed(41)
     let config = try JSONDecoder().decode(
-        DeepseekV41Configuration.self,
-        from: Data(
-            """
-            {
-                "model_type": "deepseek_v41", "vocab_size": 128, "hidden_size": 64,
-                "num_hidden_layers": 3, "num_attention_heads": 4, "head_dim": 32,
-                "q_lora_rank": 32, "qk_rope_head_dim": 8, "o_groups": 2, "o_lora_rank": 32,
-                "moe_intermediate_size": 64, "n_routed_experts": 8, "num_experts_per_tok": 2,
-                "sliding_window": 4, "compress_ratios": [0, 2, 2], "kv_source_layer_ids": [1],
-                "index_source_layer_ids": [1, 2], "index_n_heads": 4, "index_head_dim": 32,
-                "index_topk": 3
-            }
-            """.utf8))
+        DeepseekV41Configuration.self, from: Data(deepseekFixtureText.utf8))
     var model = DeepseekV41Model(config)
     model.train(false)
-    // Checkpoint placeholders default to zero, which would always select the same experts.
-    var updates: [String: MLXArray] = [:]
-    for (key, value) in model.parameters().flattened().sorted(by: { $0.0 < $1.0 })
-    where key.hasSuffix("mlp.gate.weight") || key.hasSuffix("_hc.fn") {
-        updates[key] = MLXRandom.uniform(low: -0.03, high: 0.03, value.shape)
-    }
-    try model.update(parameters: ModuleParameters.unflattened(updates), verify: [.noUnusedKeys])
+    try initializeDeepseekWeights(model)
     switch precision {
     case .float: break
     case .fourBit:
