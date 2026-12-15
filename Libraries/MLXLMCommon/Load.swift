@@ -471,6 +471,23 @@ public func loadWeights(
     materializeModelForInference(model)
 }
 
+/// Read only the component's tensors, even when its shards also contain target weights.
+package func loadCheckpointComponent(
+    _ model: BaseLanguageModel, from directory: URL, prefix: String
+) throws {
+    let urls = try safetensorWeightURLs(in: directory)
+    let checkpoint = try loadModelCheckpoint(urls: urls) { $0.hasPrefix(prefix + ".") }
+    guard !checkpoint.weights.isEmpty else {
+        throw CocoaError(
+            .fileReadCorruptFile,
+            userInfo: [
+                NSLocalizedDescriptionKey: "Missing checkpoint component \(prefix)"
+            ])
+    }
+    try applyCheckpoint(model.prepareCheckpoint(checkpoint), to: model)
+    materializeModelForInference(model)
+}
+
 /// Quantize the layers `checkpoint` has scales for, then update `module` with strict validation.
 func applyCheckpoint(_ checkpoint: ModelCheckpoint, to module: Module) throws {
     let weights = checkpoint.weights

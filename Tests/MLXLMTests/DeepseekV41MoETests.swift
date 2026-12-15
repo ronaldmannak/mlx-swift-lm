@@ -166,8 +166,11 @@ final class DeepseekV41MoETests: XCTestCase {
         try loadWeights(modelDirectory: directory, model: model)
         try loadWeights(modelDirectory: directory, model: resident)
         let tokens = MLXArray([Int32(5), 10, 35, 2]).reshaped(1, -1)
+        XCTAssertNil(resident.streamedExpertLookups)
+        XCTAssertEqual(model.streamedExpertLookups?.misses, 0)
         let logits = model(tokens, cache: nil)
         let reference = resident(tokens, cache: nil)
+        XCTAssertGreaterThan(try XCTUnwrap(model.streamedExpertLookups?.misses), 0)
         XCTAssertLessThan(abs(logits - reference).max().item(Float.self), 0.001)
 
         let rows = MLXArray(0 ..< 64).asType(.bfloat16) / 128
@@ -193,6 +196,15 @@ final class DeepseekV41MoETests: XCTestCase {
         for budget in [0, 3840, 3840 * expertCount] {
             let experts = try DeepseekV41StreamedExperts.load(
                 config, directory: directory, cacheBytes: budget)[0]
+            // A later miss may evict the first batch before its lazy graph runs.
+            let pending = experts(x[..<1], ids[..<1], scores[..<1])
+            let other = experts(x[1 ..< 2], ids[1 ..< 2], scores[1 ..< 2])
+            XCTAssertEqual(experts.statistics.misses, 4)
+            XCTAssertLessThan(abs(expected[..<1] - pending).max().item(Float.self), 0.001)
+            XCTAssertLessThan(abs(expected[1 ..< 2] - other).max().item(Float.self), 0.001)
+            let repeated = experts(x[1 ..< 2], ids[1 ..< 2], scores[1 ..< 2])
+            XCTAssertLessThan(abs(other - repeated).max().item(Float.self), 0.001)
+            XCTAssertEqual(experts.statistics.hits, min(2, budget / 3840))
             for count in [1, 35, 1] {
                 let actual = experts(x[..<count], ids[..<count], scores[..<count])
                 XCTAssertEqual(actual.shape, [count, 64])

@@ -158,6 +158,19 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
         self.init(args, directory: nil, streamed: nil)
     }
 
+    /// Cumulative cache lookups after duplicate routes within each group have been combined.
+    public var streamedExpertLookups: (hits: Int, misses: Int)? {
+        guard expertDirectory != nil else { return nil }
+        var hits = 0
+        var misses = 0
+        for layer in model.layers {
+            guard let stats = layer.mlp.streamed?.statistics else { return nil }
+            hits += stats.hits
+            misses += stats.misses
+        }
+        return (hits, misses)
+    }
+
     /// Opt in to file-backed oQ2e experts before calling loadWeights on the same directory.
     /// The byte limit covers cached expert tensors only. Keep checkpoint files unchanged.
     public convenience init(

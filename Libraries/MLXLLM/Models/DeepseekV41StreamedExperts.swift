@@ -3,9 +3,16 @@
 import Foundation
 import MLX
 
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
+
 /// Each entry owns its packed bytes. Lazy GPU graphs keep evicted entries alive.
 final class DeepseekV41StreamedExperts {
     private struct Shard {
+        let file: FileHandle
         let data: Data
         let start: Int
         let header: [String: Any]
@@ -15,6 +22,11 @@ final class DeepseekV41StreamedExperts {
             guard info.isRegularFile == true, info.isSymbolicLink != true else {
                 throw DeepseekV41Error("Invalid expert shard")
             }
+            file = try FileHandle(forReadingFrom: url)
+            #if canImport(Darwin)
+            // The packed LRU already retains hot rows. Avoid duplicating them in the file cache.
+            _ = fcntl(file.fileDescriptor, F_NOCACHE, 1)
+            #endif
             let data = try Data(contentsOf: url, options: .alwaysMapped)
             guard data.count >= 8 else { throw DeepseekV41Error("Truncated expert shard") }
             let size = data.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).littleEndian }
@@ -29,6 +41,7 @@ final class DeepseekV41StreamedExperts {
     }
 
     private struct Tensor {
+        let file: FileHandle
         let data: Data
         let start: Int
         let shape: [Int]
@@ -45,6 +58,7 @@ final class DeepseekV41StreamedExperts {
                 bounds[1] >= bounds[0],
                 bounds[1] - bounds[0] == shape.reduce(dtype.size, *)
             else { throw DeepseekV41Error("Invalid packed expert tensor \(key)") }
+            self.file = shard.file
             self.data = shard.data
             self.start = shard.start + bounds[0]
             self.shape = Array(shape.dropFirst())
@@ -52,9 +66,28 @@ final class DeepseekV41StreamedExperts {
             stride = (bounds[1] - bounds[0]) / shape[0]
         }
 
-        func read(_ id: Int) -> MLXArray {
+        func read(_ id: Int, into buffer: UnsafeMutableRawPointer) {
             let offset = start + id * stride
-            return MLXArray(data[offset ..< offset + stride], shape, dtype: dtype)
+            var done = 0
+            while done < stride {
+                let count = pread(
+                    file.fileDescriptor, buffer + done, stride - done, off_t(offset + done))
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else {
+                    // Keep the original mapped path available if positional I/O is unavailable.
+                    data.copyBytes(
+                        to: UnsafeMutableRawBufferPointer(start: buffer, count: stride),
+                        from: offset ..< offset + stride)
+                    return
+                }
+                done += count
+            }
+        }
+
+        func array(_ buffer: UnsafeMutableRawPointer) -> MLXArray {
+            // MLX copies into owned storage before this slot can be reused.
+            MLXArray(
+                Data(bytesNoCopy: buffer, count: stride, deallocator: .none), shape, dtype: dtype)
         }
     }
 
@@ -65,8 +98,54 @@ final class DeepseekV41StreamedExperts {
 
         var bytes: Int { weight.stride + scales.stride + biases.stride }
 
-        func read(_ id: Int) -> Packed {
-            Packed(weight: weight.read(id), scales: scales.read(id), biases: biases.read(id))
+        func read(_ id: Int, into buffer: UnsafeMutableRawPointer) {
+            weight.read(id, into: buffer)
+            scales.read(id, into: buffer + weight.stride)
+            biases.read(id, into: buffer + weight.stride + scales.stride)
+        }
+
+        func packed(_ buffer: UnsafeMutableRawPointer) -> Packed {
+            Packed(
+                weight: weight.array(buffer), scales: scales.array(buffer + weight.stride),
+                biases: biases.array(buffer + weight.stride + scales.stride))
+        }
+    }
+
+    /// One staging area per model, shared across layers. Workers only touch disjoint byte ranges.
+    private final class Reader {
+        private let lock = NSLock()
+        private var staging = Data()
+
+        func load(_ ids: [Int], projections: [Projection]) -> [Expert] {
+            guard !ids.isEmpty else { return [] }
+            let offsets = [0, projections[0].bytes, projections[0].bytes + projections[1].bytes]
+            let bytes = offsets[2] + projections[2].bytes
+            let width = min(8, ids.count)
+            return lock.withLock {
+                if staging.count < width * bytes { staging = Data(count: width * bytes) }
+                return staging.withUnsafeMutableBytes { (storage: UnsafeMutableRawBufferPointer) in
+                    nonisolated(unsafe) let base = storage.baseAddress!
+                    var result = [Expert]()
+                    for start in stride(from: 0, to: ids.count, by: width) {
+                        let n = min(width, ids.count - start)
+                        DispatchQueue.concurrentPerform(iterations: n * 3) { index in
+                            let slot = index / 3
+                            let part = index % 3
+                            projections[part].read(
+                                ids[start + slot], into: base + slot * bytes + offsets[part])
+                        }
+                        for slot in 0 ..< n {
+                            let ptr = base + slot * bytes
+                            result.append(
+                                Expert(
+                                    gate: projections[0].packed(ptr),
+                                    up: projections[1].packed(ptr + offsets[1]),
+                                    down: projections[2].packed(ptr + offsets[2])))
+                        }
+                    }
+                    return result
+                }
+            }
         }
     }
 
@@ -82,6 +161,7 @@ final class DeepseekV41StreamedExperts {
         let down: Packed
     }
 
+    private let reader: Reader
     private let gate: Projection
     private let up: Projection
     private let down: Projection
@@ -90,8 +170,18 @@ final class DeepseekV41StreamedExperts {
     private let lock = NSLock()
     private var cache = [Int: Expert]()
     private var order = [Int]()
+    private var hits = 0
+    private var misses = 0
 
-    private init(gate: Projection, up: Projection, down: Projection, limit: Float, budget: Int) {
+    var statistics: (hits: Int, misses: Int) {
+        lock.withLock { (hits, misses) }
+    }
+
+    private init(
+        reader: Reader, gate: Projection, up: Projection, down: Projection, limit: Float,
+        budget: Int
+    ) {
+        self.reader = reader
         self.gate = gate
         self.up = up
         self.down = down
@@ -113,6 +203,7 @@ final class DeepseekV41StreamedExperts {
         struct Index: Decodable { let weight_map: [String: String] }
         let url = directory.appendingPathComponent("model.safetensors.index.json")
         let files = try JSONDecoder().decode(Index.self, from: Data(contentsOf: url)).weight_map
+        let reader = Reader()
         var shards = [String: Shard]()
         func tensor(_ key: String, _ shape: [Int], _ dtype: DType) throws -> Tensor {
             guard let file = files[key], file == (file as NSString).lastPathComponent,
@@ -137,26 +228,31 @@ final class DeepseekV41StreamedExperts {
             let h = args.hiddenSize
             let width = args.moeIntermediateSize
             return try DeepseekV41StreamedExperts(
-                gate: projection("w1", h, width), up: projection("w3", h, width),
+                reader: reader, gate: projection("w1", h, width), up: projection("w3", h, width),
                 down: projection("w2", width, h), limit: args.swigluLimit,
                 budget: cacheBytes / args.numHiddenLayers)
         }
     }
 
-    private func expert(_ id: Int) -> Expert {
+    private func experts(for ids: [Int]) -> [Expert] {
         lock.withLock {
-            if let hit = cache[id] {
-                order.removeAll { $0 == id }
-                order.append(id)
-                return hit
+            // Keep hits alive even when inserting an earlier miss evicts them.
+            let hits = ids.map { cache[$0] }
+            let misses = ids.indices.compactMap { hits[$0] == nil ? ids[$0] : nil }
+            self.hits += ids.count - misses.count
+            self.misses += misses.count
+            var loaded = reader.load(misses, projections: [gate, up, down]).makeIterator()
+            return ids.indices.map { i in
+                let id = ids[i]
+                let value = hits[i] ?? loaded.next()!
+                if capacity > 0 {
+                    order.removeAll { $0 == id }
+                    if order.count == capacity { cache.removeValue(forKey: order.removeFirst()) }
+                    order.append(id)
+                    cache[id] = value
+                }
+                return value
             }
-            let value = Expert(gate: gate.read(id), up: up.read(id), down: down.read(id))
-            if capacity > 0 {
-                if order.count == capacity { cache.removeValue(forKey: order.removeFirst()) }
-                order.append(id)
-                cache[id] = value
-            }
-            return value
         }
     }
 
@@ -199,14 +295,15 @@ final class DeepseekV41StreamedExperts {
 
     private func projectRoutes(_ x: MLXArray, _ routes: [Int32], _ weights: MLXArray) -> MLXArray {
         var slots = [Int: Int32]()
-        var experts = [Expert]()
+        var unique = [Int]()
         let local = routes.map { id -> Int32 in
             if let slot = slots[Int(id)] { return slot }
-            let slot = Int32(experts.count)
+            let slot = Int32(unique.count)
             slots[Int(id)] = slot
-            experts.append(expert(Int(id)))
+            unique.append(Int(id))
             return slot
         }
+        let experts = experts(for: unique)
         let ids = MLXArray(local, weights.shape)
         func project(_ input: MLXArray, _ key: KeyPath<Expert, Packed>) -> MLXArray {
             let group = experts.map { $0[keyPath: key] }

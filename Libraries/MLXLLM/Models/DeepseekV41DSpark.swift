@@ -8,7 +8,7 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-/// Configuration of the standalone MLX Community DSpark checkpoint.
+/// Configuration of a standalone or bundled MLX Community DSpark checkpoint.
 public struct DeepseekV41DSparkConfiguration: Decodable, Sendable {
     static let maximumDraftTokens = 5
     let decoder: DeepseekV41Configuration
@@ -114,6 +114,26 @@ public final class DeepseekV41DSparkDraftModel: Module, WindowedMTPDrafterModel 
             embeddingCount: args.vocabSize, dimensions: configuration.markovRank)
         _markovHead.wrappedValue = Linear(configuration.markovRank, args.vocabSize, bias: false)
         _confidenceHead.wrappedValue = Linear(width + configuration.markovRank, 1, bias: false)
+    }
+
+    /// Load the draft stages packaged with a streamed oQ2e target. Use greedy verification.
+    public static func loadBundled(for target: DeepseekV41Model) throws
+        -> DeepseekV41DSparkDraftModel
+    {
+        guard let directory = target.expertDirectory else {
+            throw DeepseekV41Error("Bundled DSpark requires a streamed DeepSeek target")
+        }
+        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+        let configuration = try JSONDecoder().decode(
+            DeepseekV41DSparkConfiguration.self, from: data)
+        guard configuration.decoder.omlx != nil else {
+            throw DeepseekV41Error("Missing oMLX layout for bundled DSpark")
+        }
+        let draft = DeepseekV41DSparkDraftModel(configuration)
+        try draft.validateCompatibility(with: target)
+        try loadCheckpointComponent(draft, from: directory, prefix: "language_model.mtp")
+        draft.train(false)
+        return draft
     }
 
     public func validateCompatibility(with target: any LanguageModel) throws {
@@ -262,7 +282,19 @@ public final class DeepseekV41DSparkDraftModel: Module, WindowedMTPDrafterModel 
     }
 
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
-        let mapped = try checkpoint.mapNames { name -> String? in
+        var source = checkpoint
+        let layout = configuration.decoder.omlx
+        if let layout {
+            let draft = layout.quantizedModules.filter { $0.key.hasPrefix("language_model.mtp.") }
+            source.perLayerQuantization = .init(
+                perLayerQuantization: draft.mapValues {
+                    .quantize(.init(groupSize: $0.groupSize, bits: $0.bits, mode: $0.mode))
+                })
+        }
+        let mapped = try source.mapNames { raw -> String? in
+            let name =
+                raw.hasPrefix("language_model.mtp.")
+                ? String(raw.dropFirst("language_model.".count)) : raw
             let parts = name.split(separator: ".", maxSplits: 2)
             guard parts.count == 3, parts[0] == "stages" || parts[0] == "mtp",
                 let stage = Int(parts[1]), (0 ..< configuration.stages).contains(stage)
@@ -286,7 +318,8 @@ public final class DeepseekV41DSparkDraftModel: Module, WindowedMTPDrafterModel 
         }
         var prepared = try DeepseekV41Model.stackDecoderWeights(
             mapped, configuration: configuration.decoder)
-        try DeepseekV41Model.resolveQuantization(&prepared, root: self)
+        try DeepseekV41Model.resolveQuantization(
+            &prepared, root: self, requireDeclaredLayout: layout != nil)
         return prepared
     }
 }

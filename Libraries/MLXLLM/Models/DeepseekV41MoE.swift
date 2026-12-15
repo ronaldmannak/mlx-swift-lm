@@ -128,7 +128,7 @@ private final class DeepseekV41SharedExpert: Module {
 final class DeepseekV41MoE: Module {
     @ModuleInfo(key: "gate") var gate: DeepseekV41Router
     @ModuleInfo(key: "experts") private var experts: DeepseekV41Experts?
-    private let streamed: DeepseekV41StreamedExperts?
+    let streamed: DeepseekV41StreamedExperts?
     @ModuleInfo(key: "shared_experts") private var sharedExperts: DeepseekV41SharedExpert
 
     private let roundsInputs: Bool

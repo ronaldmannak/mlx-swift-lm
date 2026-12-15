@@ -97,6 +97,73 @@ final class DeepseekV41DSparkTests: XCTestCase {
         }
     }
 
+    func testBundledProjectionLayoutAndMissingScales() throws {
+        let (target, _) = try models()
+        XCTAssertThrowsError(try DeepseekV41DSparkDraftModel.loadBundled(for: target))
+        var root = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(config.utf8)) as? [String: Any])
+        let key = "language_model.mtp.0.main_proj"
+        root["omlx_deepseek_v41"] = [
+            "version": 1,
+            "quantized_modules": [
+                key: ["bits": 8, "mode": "mxfp8"],
+                "language_model.layers.0.attn.wq_a": ["bits": 8, "mode": "mxfp8"],
+            ],
+        ]
+        let args = try JSONDecoder().decode(
+            DeepseekV41DSparkConfiguration.self,
+            from: JSONSerialization.data(withJSONObject: root))
+        let draft = DeepseekV41DSparkDraftModel(args)
+        let weight = MLXArray.zeros([32, 24], dtype: .uint32)
+        var tensors = [key + ".weight": weight]
+        XCTAssertThrowsError(try draft.sanitize(weights: tensors))
+        tensors[key + ".scales"] = MLXArray.ones([32, 3], dtype: .uint8)
+        let prepared = try draft.prepareCheckpoint(.init(weights: tensors))
+        XCTAssertEqual(prepared.weights["main_proj.weight"]?.shape, [32, 24])
+        XCTAssertEqual(
+            prepared.perLayerQuantization?.quantization(layer: "main_proj")?.mode, .mxfp8)
+        tensors[key + ".scales"] = MLXArray.ones([32, 3], dtype: .bfloat16)
+        XCTAssertThrowsError(try draft.sanitize(weights: tensors))
+    }
+
+    func testBundledLoaderReadsOnlyDraftNamespace() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (_, draft) = try models()
+        let file = directory.appendingPathComponent("model.safetensors")
+        let other = [
+            "language_model.mtp_extra.invalid": MLXArray.ones([1]),
+            "language_model.layers.0.invalid": MLXArray.ones([1]),
+        ]
+        try MLX.save(arrays: other, url: file)
+        XCTAssertThrowsError(
+            try loadCheckpointComponent(draft, from: directory, prefix: "language_model.mtp"))
+        var tensors = other
+        for (name, value) in draft.parameters().flattened() {
+            let path: String
+            if name.hasPrefix("model.layers.") {
+                path = String(name.dropFirst("model.layers.".count))
+            } else if name.hasPrefix("main_") {
+                path = "0." + name
+            } else if name.hasPrefix("markov_head.") {
+                path = "2.markov_head.head.weight"
+            } else {
+                path =
+                    "2."
+                    + name.replacingOccurrences(of: "markov_embedding.", with: "markov_head.embed.")
+                    .replacingOccurrences(of: "confidence_head.", with: "confidence_head.proj.")
+            }
+            tensors["language_model.mtp." + path] = value
+        }
+        tensors["language_model.mtp.0.main_proj.weight"] = MLXArray.ones([32, 96])
+        try MLX.save(arrays: tensors, url: file)
+        let (_, loaded) = try models()
+        try loadCheckpointComponent(loaded, from: directory, prefix: "language_model.mtp")
+        XCTAssertEqual(abs(loaded.mainProjection.weight - 1).max().item(Float.self), 0)
+    }
+
     func testInputTapsMarkovHeadAndVerifiedContext() throws {
         try Device.withDefaultDevice(.cpu) {
             let (target, draft) = try models()
