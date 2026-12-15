@@ -116,13 +116,9 @@ private struct EngramTensor {
     private let start: Int
     let width: Int
     let dtype: DType
+    let format: String
 
-    init(directory: URL, fileName: String, key: String, rows: Int) throws {
-        guard fileName == (fileName as NSString).lastPathComponent,
-            fileName.hasSuffix(".safetensors")
-        else { throw DeepseekV41Error("Engram: Invalid shard path for \(key)") }
-        let file = try Data(
-            contentsOf: directory.appendingPathComponent(fileName), options: .alwaysMapped)
+    init(file: Data, fileName: String, key: String, rows: Int) throws {
         guard file.count >= 8 else { throw DeepseekV41Error("Engram: Truncated \(fileName)") }
         let length = file.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).littleEndian }
         guard length <= 100_000_000, length <= file.count - 8 else {
@@ -132,6 +128,7 @@ private struct EngramTensor {
         let header = try JSONSerialization.jsonObject(with: file[8 ..< base]) as? [String: Any]
         let types: [String: DType] = [
             "U32": .uint32, "BF16": .bfloat16, "F16": .float16, "F32": .float32,
+            "F8_E4M3": .uint8, "F8_E8M0": .uint8,
         ]
         guard let tensor = header?[key] as? [String: Any],
             let type = tensor["dtype"] as? String, let dtype = types[type],
@@ -145,6 +142,7 @@ private struct EngramTensor {
         self.start = base + offsets[0]
         self.width = shape[1]
         self.dtype = dtype
+        self.format = type
     }
 
     func gather(_ indices: [Int]) -> MLXArray {
@@ -159,6 +157,10 @@ private struct EngramTensor {
                 }
             }
         }
+        // MLX takes four E4M3 codes per word. The gathered rows are already packed.
+        if format == "F8_E4M3" {
+            return MLXArray(data, [indices.count, width / 4], dtype: .uint32)
+        }
         return MLXArray(data, [indices.count, width], dtype: dtype)
     }
 }
@@ -167,50 +169,71 @@ private struct EngramTable {
     let ngrams: DeepseekV41Ngrams
     let weight: EngramTensor
     let scales: EngramTensor
-    let biases: EngramTensor
+    let biases: EngramTensor?
+    let mode: QuantizationMode
     let bits: Int
     let groupSize: Int
 
-    init(_ config: DeepseekV41Configuration, layer: Int, directory: URL) throws {
-        let decoder = JSONDecoder()
-        let tokenMap = try decoder.decode(
-            [Int].self,
-            from: Data(contentsOf: directory.appendingPathComponent("engram_token_map.json")))
+    init(
+        _ config: DeepseekV41Configuration, layer: Int, directory: URL, tokenMap: [Int]
+    ) throws {
         let ngrams = try DeepseekV41Ngrams(config, layer: layer, tokenMap: tokenMap)
         struct Index: Decodable {
-            let weight_map: [String: String]
+            let weightMap: [String: String]
+            enum CodingKeys: String, CodingKey { case weightMap = "weight_map" }
         }
         let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
-        let files = try decoder.decode(Index.self, from: Data(contentsOf: indexURL)).weight_map
+        let files = try JSONDecoder().decode(Index.self, from: Data(contentsOf: indexURL))
+            .weightMap
+        var shards = [String: Data]()
+        let suffix = "layers.\(layer).engram.embed."
+        let prefix = files[suffix + "weight"] != nil ? suffix : "language_model." + suffix
         func tensor(_ name: String) throws -> EngramTensor {
-            let suffix = "layers.\(layer).engram.embed.\(name)"
-            let key = files[suffix] != nil ? suffix : "language_model." + suffix
-            guard let file = files[key] else { throw DeepseekV41Error("Engram: Missing \(suffix)") }
-            return try EngramTensor(
-                directory: directory, fileName: file, key: key, rows: ngrams.rowCount)
+            let key = prefix + name
+            guard let file = files[key] else { throw DeepseekV41Error("Engram: Missing \(key)") }
+            guard file == (file as NSString).lastPathComponent, file.hasSuffix(".safetensors")
+            else { throw DeepseekV41Error("Engram: Invalid shard path for \(key)") }
+            // oMLX packs all components of a table into a single large shard.
+            let data =
+                try shards[file]
+                ?? Data(contentsOf: directory.appendingPathComponent(file), options: .alwaysMapped)
+            shards[file] = data
+            return try EngramTensor(file: data, fileName: file, key: key, rows: ngrams.rowCount)
         }
         let weight = try tensor("weight")
         let scales = try tensor("scales")
-        let biases = try tensor("biases")
         let dim = config.engramHeadDim
-        guard dim > 0, weight.dtype == .uint32, scales.dtype != .uint32,
-            biases.dtype == scales.dtype, biases.width == scales.width,
-            dim % scales.width == 0, [32, 64, 128].contains(dim / scales.width),
-            weight.width * 32 % dim == 0, [2, 3, 4, 5, 6, 8].contains(weight.width * 32 / dim)
-        else { throw DeepseekV41Error("Engram: Invalid affine table in layer \(layer)") }
+        if weight.format == "F8_E4M3" {
+            guard weight.width == dim, dim.isMultiple(of: 32),
+                scales.format == "F8_E8M0", scales.width == dim / 32,
+                files[prefix + "biases"] == nil
+            else { throw DeepseekV41Error("Engram: Invalid MXFP8 table in layer \(layer)") }
+            self.mode = .mxfp8
+            self.biases = nil
+            self.bits = 8
+            self.groupSize = 32
+        } else {
+            let biases = try tensor("biases")
+            guard dim > 0, weight.dtype == .uint32, scales.dtype.isFloatingPoint,
+                biases.dtype == scales.dtype, biases.width == scales.width,
+                dim % scales.width == 0, [32, 64, 128].contains(dim / scales.width),
+                weight.width * 32 % dim == 0, [2, 3, 4, 5, 6, 8].contains(weight.width * 32 / dim)
+            else { throw DeepseekV41Error("Engram: Invalid affine table in layer \(layer)") }
+            self.mode = .affine
+            self.biases = biases
+            self.bits = weight.width * 32 / dim
+            self.groupSize = dim / scales.width
+        }
         self.ngrams = ngrams
         self.weight = weight
         self.scales = scales
-        self.biases = biases
-        self.bits = weight.width * 32 / dim
-        self.groupSize = dim / scales.width
     }
 
     func lookup(tokens: MLXArray, history: MLXArray?) -> MLXArray {
         let ids = ngrams.indices(tokens: tokens, history: history)
         return dequantized(
-            weight.gather(ids), scales: scales.gather(ids), biases: biases.gather(ids),
-            groupSize: groupSize, bits: bits
+            weight.gather(ids), scales: scales.gather(ids), biases: biases?.gather(ids),
+            groupSize: groupSize, bits: bits, mode: mode
         ).reshaped(tokens.dim(0), tokens.dim(1), -1)
     }
 }
@@ -235,8 +258,8 @@ final class DeepseekV41Engram: Module {
         super.init()
     }
 
-    func load(directory: URL) throws {
-        table = try EngramTable(config, layer: layer, directory: directory)
+    func load(directory: URL, tokenMap: [Int]) throws {
+        table = try EngramTable(config, layer: layer, directory: directory, tokenMap: tokenMap)
     }
 
     func callAsFunction(

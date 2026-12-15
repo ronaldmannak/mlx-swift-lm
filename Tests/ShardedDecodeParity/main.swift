@@ -88,7 +88,7 @@ func runParity() async throws {
         let deepseek = architecture == "deepseek_v41"
         let dense = architecture == "dense"
         let precisions: [FixturePrecision] =
-            deepseek ? [.float, .fourBit, .mixed] : [.float, .fourBit]
+            deepseek ? [.float, .fourBit, .mixed, .omlx] : [.float, .fourBit]
         for precision in precisions {
             func make(sharded: Bool) async throws -> any LanguageModel {
                 if deepseek {

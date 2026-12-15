@@ -94,15 +94,29 @@ extension DeepseekV41Model {
         func isVision(_ key: String) -> Bool {
             key.hasPrefix("vision.") || key.hasPrefix("aligner.") || key.hasPrefix("image_")
         }
-        let mapped = try checkpoint.mapNames { name in
-            if visionRoot != nil, isVision(name) { return name }
+        // Attach oMLX settings before remapping so the same exclusions and LLM/VLM
+        // prefixes apply to both the tensors and their quantization descriptors.
+        var source = checkpoint
+        if let omlx = configuration.omlx {
+            source.perLayerQuantization = .init(
+                perLayerQuantization: omlx.quantizedModules.mapValues {
+                    .quantize(.init(groupSize: $0.groupSize, bits: $0.bits, mode: $0.mode))
+                })
+        }
+        let mapped = try source.mapNames { name in
+            if visionRoot != nil, isVision(name) {
+                // oMLX uses ffn for the two projections of each vision block.
+                return name.hasPrefix("vision.blocks.")
+                    ? name.replacingOccurrences(of: ".ffn.", with: ".mlp.") : name
+            }
             return Self.checkpointName(name, imageBias: configuration.imageTokenId != nil)
         }
         var result = try Self.stackDecoderWeights(mapped, configuration: configuration)
         if visionRoot != nil {
             result = try result.mapNames { isVision($0) ? $0 : "language_model." + $0 }
         }
-        try Self.resolveQuantization(&result, root: visionRoot ?? self)
+        try Self.resolveQuantization(
+            &result, root: visionRoot ?? self, requireDeclaredLayout: configuration.omlx != nil)
         return result
     }
 
@@ -148,8 +162,15 @@ extension DeepseekV41Model {
 
     /// MLX Community's 4-bit release stores 8-bit attention, shared experts and
     /// Engram projections. Infer each affine layer from the actual packed widths.
-    static func resolveQuantization(_ checkpoint: inout ModelCheckpoint, root: Module) throws {
+    static func resolveQuantization(
+        _ checkpoint: inout ModelCheckpoint, root: Module, requireDeclaredLayout: Bool = false
+    ) throws {
         let weights = checkpoint.weights
+        if requireDeclaredLayout, let settings = checkpoint.perLayerQuantization {
+            for path in settings.perLayerQuantization.keys where weights[path + ".scales"] == nil {
+                throw DeepseekV41Error("Missing oMLX scales at \(path)")
+            }
+        }
         guard weights.keys.contains(where: { $0.hasSuffix(".scales") }) else { return }
         let shapes = Dictionary(
             uniqueKeysWithValues: root.parameters().flattened().map { ($0.0, $0.1.shape) })
@@ -164,6 +185,15 @@ extension DeepseekV41Model {
             else { throw DeepseekV41Error("Invalid packed projection at \(path)") }
             let bits = packed.dim(-1) * 32 / width
             let group = width / scales.dim(-1)
+            if requireDeclaredLayout {
+                guard let declared = settings.quantization(layer: path),
+                    declared.bits == bits, declared.groupSize == group,
+                    (declared.mode == .affine) == (weights[path + ".biases"] != nil),
+                    declared.mode == .affine
+                        ? [.float16, .bfloat16, .float32].contains(scales.dtype)
+                        : scales.dtype == .uint8
+                else { throw DeepseekV41Error("Inconsistent oMLX layout at \(path)") }
+            }
             guard let biases = weights[path + ".biases"] else {
                 guard let declared = settings.quantization(layer: path), declared.mode != .affine,
                     declared.bits == bits, declared.groupSize == group
@@ -172,7 +202,8 @@ extension DeepseekV41Model {
                 }
                 continue
             }
-            guard biases.shape == scales.shape, [2, 3, 4, 5, 6, 8].contains(bits),
+            guard biases.shape == scales.shape, biases.dtype == scales.dtype,
+                [2, 3, 4, 5, 6, 8].contains(bits),
                 [32, 64, 128].contains(group)
             else { throw DeepseekV41Error("Unsupported affine layout at \(path)") }
             settings.perLayerQuantization[path] = .quantize(.init(groupSize: group, bits: bits))

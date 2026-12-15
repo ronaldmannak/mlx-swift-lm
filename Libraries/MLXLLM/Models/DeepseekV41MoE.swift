@@ -64,22 +64,39 @@ private func clampedSwiGLU(_ gate: MLXArray, _ up: MLXArray, limit: Float) -> ML
         limit > 0
         ? swiGLU(clip(g, max: limit), clip(u, min: -limit, max: limit))
         : swiGLU(g, u)
-    return product.asType(up.dtype)
+    return product
 }
 
 private final class DeepseekV41Experts: Module {
     @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU
 
+    private let roundsInputs: Bool
+
     init(_ args: DeepseekV41Configuration) {
         let limit = args.swigluLimit
+        let rounds = args.omlx != nil
+        roundsInputs = rounds
         _switchMLP.wrappedValue = SwitchGLU(
             inputDims: args.hiddenSize, hiddenDims: args.moeIntermediateSize,
             numExperts: args.nRoutedExperts,
-            activationProduct: { gate, up in clampedSwiGLU(gate, up, limit: limit) })
+            activationProduct: { gate, up in
+                let product = clampedSwiGLU(gate, up, limit: limit)
+                return rounds ? product : product.asType(up.dtype)
+            })
         super.init()
     }
 
     func callAsFunction(_ x: MLXArray, _ indices: MLXArray, _ weights: MLXArray) -> MLXArray {
+        if roundsInputs {
+            // oMLX applies the routing score in float32 *before* FP8 rounding.
+            // Moving it past the down projection changes the quantization bins.
+            let outputs = switchMLP(x, indices) { hidden, order in
+                let scores = order.map { weights.flattened()[$0] } ?? weights
+                let weighted = hidden * scores[.ellipsis, .newAxis, .newAxis]
+                return deepseekV41RoundFP8(weighted.asType(x.dtype))
+            }
+            return outputs.asType(.float32).sum(axis: -2)
+        }
         let outputs = switchMLP(x, indices).asType(.float32)
         return weightedExpertSum(outputs, weights)
     }
@@ -90,18 +107,21 @@ private final class DeepseekV41SharedExpert: Module {
     @ModuleInfo(key: "up_proj") var upProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
     private let limit: Float
+    private let roundsInputs: Bool
 
     init(_ args: DeepseekV41Configuration) {
         let width = args.moeIntermediateSize
         _gateProj.wrappedValue = Linear(args.hiddenSize, width, bias: false)
         _upProj.wrappedValue = Linear(args.hiddenSize, width, bias: false)
         _downProj.wrappedValue = Linear(width, args.hiddenSize, bias: false)
+        roundsInputs = args.omlx != nil
         limit = args.swigluLimit
         super.init()
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(clampedSwiGLU(gateProj(x), upProj(x), limit: limit).asType(x.dtype))
+        let hidden = clampedSwiGLU(gateProj(x), upProj(x), limit: limit).asType(x.dtype)
+        return downProj(roundsInputs ? deepseekV41RoundFP8(hidden) : hidden)
     }
 }
 
@@ -110,6 +130,7 @@ final class DeepseekV41MoE: Module {
     @ModuleInfo(key: "experts") private var experts: DeepseekV41Experts
     @ModuleInfo(key: "shared_experts") private var sharedExperts: DeepseekV41SharedExpert
 
+    private let roundsInputs: Bool
     private let width: Int
     private var shardingGroup: MLXDistributed.Group?
     private var reduceGradients: ((MLXArray) -> MLXArray)?
@@ -118,6 +139,7 @@ final class DeepseekV41MoE: Module {
         _gate.wrappedValue = DeepseekV41Router(args)
         _experts.wrappedValue = DeepseekV41Experts(args)
         _sharedExperts.wrappedValue = DeepseekV41SharedExpert(args)
+        roundsInputs = args.omlx != nil
         width = args.moeIntermediateSize
         super.init()
     }
@@ -126,7 +148,9 @@ final class DeepseekV41MoE: Module {
         let input = training ? reduceGradients?(x) ?? x : x
         let flat = input.reshaped(-1, x.dim(-1))
         let (indices, weights) = gate(flat, imageMask: imageMask)
-        let partial = experts(flat, indices, weights) + sharedExperts(flat).asType(.float32)
+        let projected = roundsInputs ? deepseekV41RoundFP8(flat) : flat
+        let partial =
+            experts(projected, indices, weights) + sharedExperts(projected).asType(.float32)
         // Each rank has part of every expert. Reduce once, before adding the residual.
         let output = shardingGroup.map { MLXDistributed.allSum(partial, group: $0) } ?? partial
         return output.reshaped(x.shape).asType(x.dtype)

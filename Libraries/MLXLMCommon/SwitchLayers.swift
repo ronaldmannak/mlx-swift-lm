@@ -26,9 +26,14 @@ private let compiledWeightedExpertSum: @Sendable (MLXArray, MLXArray) -> MLXArra
 }
 
 public func gatherSort(x: MLXArray, indices: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+    gatherSort(x: x, indices: indices, order: argSort(indices.flattened()))
+}
+
+private func gatherSort(x: MLXArray, indices: MLXArray, order: MLXArray)
+    -> (MLXArray, MLXArray, MLXArray)
+{
     let m = indices.dim(-1)
     let indices = indices.flattened()
-    let order = argSort(indices)
     let inverseOrder = argSort(order)
 
     return (
@@ -200,7 +205,8 @@ open class SwitchGLU: Module {
     func transformHidden(_ x: MLXArray) -> MLXArray { x }
 
     private func projectExperts(
-        _ x: MLXArray, _ indices: MLXArray
+        _ x: MLXArray, _ indices: MLXArray,
+        beforeDown: ((MLXArray, MLXArray?) -> MLXArray)? = nil
     ) -> (output: MLXArray, inverseOrder: MLXArray?) {
         var x = MLX.expandedDimensions(x, axes: [-2, -3])
         x = transformInput(x)
@@ -212,8 +218,11 @@ open class SwitchGLU: Module {
         var idx = indices
         var inverseOrder = MLXArray()
 
+        var order: MLXArray?
         if doSort {
-            (x, idx, inverseOrder) = gatherSort(x: x, indices: indices)
+            let permutation = argSort(indices.flattened())
+            (x, idx, inverseOrder) = gatherSort(x: x, indices: indices, order: permutation)
+            order = permutation
         }
 
         let xUp = upProj(x, idx, sortedIndices: doSort)
@@ -225,6 +234,7 @@ open class SwitchGLU: Module {
                 activation(xGate) * xUp
             }
         activated = transformHidden(activated)
+        if let beforeDown { activated = beforeDown(activated, order) }
         x = downProj(
             activated,
             idx,
@@ -270,7 +280,16 @@ open class SwitchGLU: Module {
     }
 
     open func callAsFunction(_ x: MLXArray, _ indices: MLXArray) -> MLXArray {
-        var projected = projectExperts(x, indices)
+        callAsFunction(x, indices, beforeDown: nil)
+    }
+
+    /// Transform the hidden activation before the down projection. The permutation
+    /// lets a model apply per-route weights in the same order as the gathered rows.
+    package func callAsFunction(
+        _ x: MLXArray, _ indices: MLXArray,
+        beforeDown: ((MLXArray, MLXArray?) -> MLXArray)?
+    ) -> MLXArray {
+        var projected = projectExperts(x, indices, beforeDown: beforeDown)
 
         if let inverseOrder = projected.inverseOrder {
             projected.output = scatterUnsort(

@@ -71,6 +71,46 @@ final class DeepseekV41MoETests: XCTestCase {
         }
     }
 
+    func testOMLXRoundsWeightedRoutesBeforeDownProjection() throws {
+        let base = try JSONEncoder().encode(configuration())
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: base) as? [String: Any])
+        json["omlx_deepseek_v41"] = [
+            "version": 1,
+            "quantized_modules": [
+                "language_model.layers.0.ffn.experts.w2": [
+                    "mode": "mxfp4", "bits": 4,
+                ]
+            ],
+        ]
+        let config = try JSONDecoder().decode(
+            DeepseekV41Configuration.self, from: JSONSerialization.data(withJSONObject: json))
+        let moe = DeepseekV41MoE(config)
+        var updates = [String: MLXArray]()
+        for (key, value) in moe.parameters().flattened() where key.hasSuffix("_proj.weight") {
+            updates[key] =
+                MLXArray.ones(value.shape) * (key.hasPrefix("experts.") ? Float(1) / 64 : 0)
+        }
+        updates["gate.weight"] =
+            MLXArray([Float(-2), -1, 0, 2]).reshaped(4, 1)
+            * MLXArray.ones([4, 64]) / 64
+        try moe.update(parameters: .unflattened(updates), verify: [.noUnusedKeys])
+        // Alternate inputs choose different top experts with unequal routing scores.
+        // A long prompt must sort the scores with the rows and restore the original order.
+        let values = MLXArray([Float(1), -1])
+        let rows = values.reshaped(2, 1) * MLXArray.ones([2, 64])
+        let (_, scores) = moe.gate(rows)
+        let product = silu(rows) * rows
+        let expected = deepseekV41RoundFP8(
+            product[0..., .newAxis, 0...] * scores[.ellipsis, .newAxis]
+        ).sum(axis: 1)
+        for copies in [1, 17] {
+            let x = tiled(rows, repetitions: [copies, 1])
+            let actual = moe(x)
+            let error = abs(actual - tiled(expected, repetitions: [copies, 1])).max()
+            XCTAssertLessThan(error.item(Float.self), 1e-5)
+        }
+    }
+
     func testSinkhornMatchesDifferentiablePath() throws {
         let connection = DeepseekV41HyperConnection(try configuration())
         let base = ((MLXArray(0 ..< 24) * 7) % 13).asType(.float32) / 4

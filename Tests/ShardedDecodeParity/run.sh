@@ -1,7 +1,8 @@
 #!/bin/sh
 # PicoMLX fork only. Runs two ranks of ShardedDecodeParity over MLX's ring backend on this
 # Mac and checks Qwen 3.5 and batched DeepSeek V4.1 in float and 4-bit. DeepSeek
-# also loads a synthetic checkpoint with 4-bit routed experts and 8-bit projections.
+# also loads a synthetic checkpoint with 4-bit routed experts and 8-bit projections,
+# plus an oMLX 1214 checkpoint with stacked MXFP4 experts and MXFP8 linears.
 # The image case sends encoded features from a vision host to a text-only member.
 # Each rank must decode like the whole model and hold half the gate projection rows.
 #
@@ -74,7 +75,7 @@ expected_rows = {"dense": 64, "moe": 32, "deepseek_v41": 32}
 failures = []
 for report in reports:
     assert report["size"] == 2, report
-    for precision in ("float", "4-bit", "mixed 4/8-bit"):
+    for precision in ("float", "4-bit", "mixed 4/8-bit", "oMLX MXFP4/8"):
         assert len(report[f"deepseek_v41, {precision}"]["tokens"]) == 18, report
     assert len(report["deepseek_v41, image"]["tokens"]) == 2, report
     for key, result in report.items():
