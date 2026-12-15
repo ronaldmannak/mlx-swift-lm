@@ -125,7 +125,7 @@ struct StandardTokenStreamDecoder: TokenStreamDecoder {
     mutating func push(_ token: Int, emit: (TokenStreamEvent) -> Bool) -> Bool {
         endsInVisibleText = false
         if let boundary = reasoningTokens?.boundary(for: token),
-            reasoningEmitter?.isBoundary(boundary) == true
+            reasoningEmitter?.isBoundary(boundary) == true || toolCallProcessor.collectingDSML
         {
             return push(boundary, emit: emit)
         }
@@ -153,6 +153,10 @@ struct StandardTokenStreamDecoder: TokenStreamDecoder {
         }
         stopStringFilter.buffer = ""
 
+        // DSML string arguments are raw text, including literal reasoning tags.
+        if toolCallProcessor.collectingDSML {
+            return emitOutputs(toolCallProcessor.processChunkOutputs(delimiter), emit: emit)
+        }
         guard let segments = reasoningEmitter?.process(boundary: boundary) else { return true }
         return emitSegments(segments, emit: emit)
     }
@@ -206,6 +210,10 @@ struct StandardTokenStreamDecoder: TokenStreamDecoder {
         for segment in segments {
             switch segment {
             case .reasoning(let reasoning):
+                if toolCallProcessor.collectingDSML {
+                    _ = emit(.protocolError("Reasoning interrupted a DSML frame"))
+                    return false
+                }
                 guard emit(.reasoning(reasoning)) else { return false }
             case .response(let response):
                 guard emitOutputs(toolCallProcessor.processChunkOutputs(response), emit: emit)

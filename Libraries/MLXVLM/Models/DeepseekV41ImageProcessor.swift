@@ -106,14 +106,20 @@ struct DeepseekV41ImageProcessor: UserInputProcessor {
         }
         let generator = DeepseekV41MessageGenerator()
         let messages = generator.generate(from: input)
-        let tokens = try DeepseekV41Processor(tokenizer: tokenizer, messageGenerator: generator)
-            .encode(input: input, messages: messages, allowImages: true)
+        let (tokens, primed) = try DeepseekV41Processor(
+            tokenizer: tokenizer, messageGenerator: generator
+        )
+        .encode(input: input, messages: messages, allowImages: true)
         let id = config.imageTokenId
         guard tokens.filter({ $0 == id }).count == input.images.count else {
             throw VLMError.processing(
                 "DeepSeek image placeholders do not match the supplied images")
         }
-        if input.images.isEmpty { return LMInput(tokens: MLXArray(tokens)) }
+        if input.images.isEmpty {
+            var result = LMInput(tokens: MLXArray(tokens))
+            result.reasoningPrimed = primed
+            return result
+        }
         var pixels = [MLXArray]()
         var frames = [THW]()
         var expanded = [Int]()
@@ -128,8 +134,10 @@ struct DeepseekV41ImageProcessor: UserInputProcessor {
                 expanded.append(token)
             }
         }
-        return LMInput(
+        var result = LMInput(
             text: .init(tokens: MLXArray(expanded)),
             image: .init(pixels: concatenated(pixels), frames: frames))
+        result.reasoningPrimed = primed
+        return result
     }
 }

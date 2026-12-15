@@ -29,10 +29,24 @@ func loadFlash(
 }
 ```
 
-The default chat fallback implements ordinary text turns for checkpoints without
-a chat template. A supplied template takes precedence. This port does not include
-DSpark/MTP, the DSML tool protocol, or raw DeepSeek FP4/FP8, JANG,
-GGUF or oMLX-specific bundles.
+## Tool calls and reasoning
+
+For chat without tools, the text processor honors a supplied tokenizer template.
+The native renderer handles images, DSML calls, replayed results and explicit
+reasoning controls. Pass tools as `UserInput.tools`. The generated DSML frame
+can hold several typed calls. Keep the full namespace on tool names when
+dispatching and replaying results. A malformed frame produces no executable
+calls. Tool results with images must already be in call order.
+
+Plain chat defaults to thinking off. Pass `additionalContext` to `UserInput`
+with `"enable_thinking": true` or `"thinking_mode": "thinking"` to open
+a reasoning turn. The default effort is 75. Set `reasoning_effort` to an
+integer from 1 through 100 or to `low`, `high` or `max`. The renderer drops
+earlier turns’ reasoning unless `preserve_thinking` is true or
+`drop_thinking` is false. Calls inside reasoning stay out of tool dispatch.
+
+This loader targets MLX checkpoints. Raw DeepSeek FP4/FP8, JANG, GGUF
+and oMLX-specific bundles are outside its scope.
 
 ## Image prompts
 

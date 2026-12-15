@@ -37,6 +37,7 @@ extension ToolCallFormat {
     /// are selected by the models that own them, and guessing them from text
     /// would reroute the whole response protocol rather than one payload shape.
     private static let signatures: [Signature] = [
+        Signature(.dsmlV41, allOf: "<｜DSML｜ calls>"),
         Signature(.minimaxM2, allOf: "<minimax:tool_call>"),
         Signature(.miniCPM5, allOf: "<function name=\"", "<param name=\""),
         Signature(.gemma4, allOf: "<|tool_call>", "<tool_call|>"),
@@ -64,6 +65,7 @@ extension ToolCallFormat {
     /// mlx-lm publishes so a checkpoint carrying one is honored as written.
     public init?(toolParserType name: String) {
         switch name.lowercased() {
+        case "dsml_v41", "deepseek_v41": self = .dsmlV41
         case "minimax_m2": self = .minimaxM2
         case "minicpm5": self = .miniCPM5
         case "gemma4": self = .gemma4
@@ -98,6 +100,8 @@ extension ToolCallFormat {
         forTokenizerDirectory directory: URL,
         modelFormat: ToolCallFormat? = nil
     ) -> ToolCallFormat? {
+        // V4.1 renders tool prompts natively, independently of tokenizer metadata.
+        if modelFormat == .dsmlV41 { return .dsmlV41 }
         let configuration = TokenizerToolCallConfiguration(directory: directory)
 
         if let declared = configuration.toolParserType.flatMap(ToolCallFormat.init(toolParserType:))
@@ -120,7 +124,7 @@ extension ToolCallFormat {
         switch self {
         case .qwen35:
             return templateFormat == .xmlFunction || templateFormat == .json
-        case .gptOSS, .atem, .inkling:
+        case .gptOSS, .atem, .inkling, .dsmlV41:
             // These select complete token-stream protocols, not interchangeable
             // payload parsers. Incidental textual markers must not reroute them.
             return true

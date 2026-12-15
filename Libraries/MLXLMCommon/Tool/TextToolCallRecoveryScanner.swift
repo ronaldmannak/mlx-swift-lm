@@ -227,6 +227,11 @@ struct TextToolCallRecoveryScanner: Sendable {
         self.potentialPrefixEndCharacters = Set(prefixes.compactMap(\.last))
     }
 
+    var collectingNativeFrame: Bool {
+        if case .nativeFrame = context { return true }
+        return false
+    }
+
     var canEndForSteering: Bool {
         buffer.isEmpty && context == .response
     }
@@ -368,9 +373,7 @@ struct TextToolCallRecoveryScanner: Sendable {
                 let frameEnd: String.Index? =
                     !markerMayHaveArrived
                     ? nil
-                    : endMarker == ToolCallFrameScanner.endTag
-                        ? ToolCallFrameScanner.frameEnd(in: buffer)
-                        : buffer.range(of: endMarker).map(\.upperBound)
+                    : primaryFormat.nativeFrameEnd(in: buffer, endTag: endMarker)
                 if let frameEnd {
                     let raw = String(buffer[..<frameEnd])
                     buffer = String(buffer[frameEnd...])
@@ -692,13 +695,15 @@ struct TextToolCallRecoveryScanner: Sendable {
 
     /// Retry a complete payload rejected by the selected native parser.
     mutating func recoverCompletePayload(_ raw: String) -> ToolCall? {
-        recoverCompletePayload(raw, atEOS: false)
+        guard primaryFormat != .dsmlV41 else { return nil }
+        return recoverCompletePayload(raw, atEOS: false)
     }
 
     /// Retry each EOS-delimited native segment independently. This primarily
     /// heals Mistral's observed `[TOOL_CALLS]name{json}` variant.
     mutating func recoverEOSPayloads(_ raw: String) -> [ToolCall] {
-        guard policy != .disabled else { return [] }
+        // A broken DSML block can carry arbitrary alternate syntax inside raw strings.
+        guard primaryFormat != .dsmlV41, policy != .disabled else { return [] }
         if let firstMarker = raw.range(of: "[TOOL_CALLS]") {
             // Only text that actually followed a `[TOOL_CALLS]` marker may be
             // re-framed as a Mistral call. Re-prefixing the prose before the
