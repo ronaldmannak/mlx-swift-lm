@@ -115,8 +115,17 @@ package enum Qwen4ExpSparseAttention {
         return value == "1"
     }()
 
-    static func supportsIndexer(queries: MLXArray, keys: MLXArray, ratio: Int) -> Bool {
-        Qwen4ServingOptions.current.naxPrefillScoring && permitsTF32
+    static func supportsIndexer(
+        queries: MLXArray, keys: MLXArray, ratio: Int, prefix: MLXArray? = nil
+    ) -> Bool {
+        if let prefix {
+            // Leave narrow products to MLX, which can split their reduction differently.
+            guard prefix.dtype == .float32, prefix.ndim == 3, prefix.dim(0) == 1,
+                prefix.dim(1) >= 64, prefix.dim(2) == 128,
+                keys.ndim == 3, keys.dim(1) >= 64
+            else { return false }
+        }
+        return Qwen4ServingOptions.current.naxPrefillScoring && permitsTF32
             && defaultVariant?.name == tensorOps.name && Device.defaultDevice().deviceType == .gpu
             && ratio == 4 && queries.dtype == .bfloat16 && keys.dtype == .bfloat16
             && queries.ndim == 4 && queries.dim(0) == 1 && queries.dim(1) == 4
@@ -125,81 +134,109 @@ package enum Qwen4ExpSparseAttention {
     }
 
     /// One causal FP32 score per query and complete four-token block.
-    static func indexerScores(queries: MLXArray, keys: MLXArray, offset: Int) -> MLXArray {
+    /// A split bank holds the original BF16 values widened to FP32, in both segments.
+    static func indexerScores(
+        queries: MLXArray, keys: MLXArray, offset: Int, prefix: MLXArray? = nil
+    ) -> MLXArray {
         let rows = queries.dim(2)
-        let blocks = keys.dim(1)
+        let blocks = (prefix?.dim(1) ?? 0) + keys.dim(1)
+        var inputs = [
+            queries, keys, MLXArray([Int32(offset)]), MLXArray([Float(128).squareRoot()]),
+        ]
+        if let prefix { inputs.append(prefix) }
         #if QWEN4_HTTP_BENCH
         _ = traceScoring
+        if prefix != nil { _ = traceCachedScoring }
         #endif
-        return indexerKernel(
-            [queries, keys, MLXArray([Int32(offset)]), MLXArray([Float(128).squareRoot()])],
-            template: [("T", DType.bfloat16)],
+        let kernel = prefix == nil ? indexerKernel : splitIndexerKernel
+        return kernel(
+            inputs, template: [("T", DType.bfloat16), ("K", keys.dtype)],
             grid: ((blocks + 63) / 64 * 128, (rows + 63) / 64, 1),
             threadGroup: (128, 1, 1),
             outputShapes: [[1, rows, blocks]], outputDTypes: [.float32])[0]
     }
 
     #if QWEN4_HTTP_BENCH
+    private static let traceCachedScoring: Void = print("QWEN4_HTTP cached NAX indexer active")
     private static let traceScoring: Void = print("QWEN4_HTTP NAX indexer active")
     #endif
 
-    private static let indexerKernel = MLXFast.metalKernel(
-        name: "qwen4_indexer_scores", inputNames: ["q", "bank", "offset", "divisor"],
-        outputNames: ["scores"],
-        source: #"""
-            using F = SmlaFrag;
-            using Tile = SmlaTile<F, 32>;
-            const int rows = q_shape[2], blocks = bank_shape[1];
-            const int sg = simdgroup_index_in_threadgroup;
-            const int row = int(threadgroup_position_in_grid.y) * 64 + (sg / 2) * 32;
-            const int col = int(threadgroup_position_in_grid.x) * 64 + (sg % 2) * 32;
-            if (row >= rows || col >= blocks) return;
+    private static let indexerKernel = makeIndexerKernel(split: false)
+    private static let splitIndexerKernel = makeIndexerKernel(split: true)
 
-            // Two 16 x 32 tiles share the same keys. Clamp partial loads, mask writes below.
-            const short2 pos = smla_coord<F>(thread_index_in_simdgroup);
-            const short fn = pos.x, fm = pos.y;
-            Tile sum[2] = {};
-            if (col < (offset[0] + min(row + 32, rows)) / 4) {
-              metal::array<SmlaRow<T>, 4> k;
-              SMLA_UNROLL for (short n = 0; n < 4; ++n) {
-                int p = min(col + F::key(n, fn, fm), blocks - 1);
-                k[n] = {bank + long(p) * 128 + fn, 1};
-              }
-              for (short h = 0; h < 4; ++h) {
-                Tile dot[2] = {};
-                SMLA_UNROLL for (short t = 0; t < 2; ++t) {
-                  metal::array<const device T*, 2> a;
-                  SMLA_UNROLL for (short i = 0; i < 2; ++i) {
-                    int s = min(row + 16 * t + fm + 8 * i, rows - 1);
-                    a[i] = q + (h * rows + s) * 128 + fn;
+    private static func makeIndexerKernel(split: Bool) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: split ? "qwen4_split_indexer_scores" : "qwen4_indexer_scores",
+            inputNames: ["q", "bank", "offset", "divisor"] + (split ? ["prefix"] : []),
+            outputNames: ["scores"],
+            source: #"""
+                using F = SmlaFrag;
+                using Tile = SmlaTile<F, 32>;
+                #ifdef QSA_INDEXER_SPLIT
+                const int shared = prefix_shape[1];
+                #else
+                constexpr int shared = 0;
+                #endif
+                const int rows = q_shape[2], blocks = shared + bank_shape[1];
+                const int sg = simdgroup_index_in_threadgroup;
+                const int row = int(threadgroup_position_in_grid.y) * 64 + (sg / 2) * 32;
+                const int col = int(threadgroup_position_in_grid.x) * 64 + (sg % 2) * 32;
+                if (row >= rows || col >= blocks) return;
+
+                // Two 16 x 32 tiles share the same keys. Clamp partial loads, mask writes below.
+                const short2 pos = smla_coord<F>(thread_index_in_simdgroup);
+                const short fn = pos.x, fm = pos.y;
+                Tile sum[2] = {};
+                if (col < (offset[0] + min(row + 32, rows)) / 4) {
+                  metal::array<SmlaRow<K>, 4> k;
+                  SMLA_UNROLL for (short n = 0; n < 4; ++n) {
+                    int p = min(col + F::key(n, fn, fm), blocks - 1);
+                    // Select each key separately. The bank boundary can bisect a 32-key tile.
+                    #ifdef QSA_INDEXER_SPLIT
+                    if (p < shared) {
+                      k[n] = {prefix + long(p) * 128 + fn, 1};
+                      continue;
+                    }
+                    #endif
+                    k[n] = {bank + long(p - shared) * 128 + fn, 1};
                   }
-                  SMLA_UNROLL for (short d = 0; d < 128; d += 16) {
-                    smla_score_step<F, T>(dot[t], a, k, d);
-                  }
-                  SMLA_UNROLL for (short i = 0; i < 2; ++i) {
-                    SMLA_UNROLL for (short j = 0; j < Tile::kCols; ++j) {
-                      const float x = dot[t].at(i, j);
-                      sum[t].at(i, j) += x <= 0.f ? 0.f : x;
+                  for (short h = 0; h < 4; ++h) {
+                    Tile dot[2] = {};
+                    SMLA_UNROLL for (short t = 0; t < 2; ++t) {
+                      metal::array<const device T*, 2> a;
+                      SMLA_UNROLL for (short i = 0; i < 2; ++i) {
+                        int s = min(row + 16 * t + fm + 8 * i, rows - 1);
+                        a[i] = q + (h * rows + s) * 128 + fn;
+                      }
+                      SMLA_UNROLL for (short d = 0; d < 128; d += 16) {
+                        smla_score_step<F, T>(dot[t], a, k, d);
+                      }
+                      SMLA_UNROLL for (short i = 0; i < 2; ++i) {
+                        SMLA_UNROLL for (short j = 0; j < Tile::kCols; ++j) {
+                          const float x = dot[t].at(i, j);
+                          sum[t].at(i, j) += x <= 0.f ? 0.f : x;
+                        }
+                      }
                     }
                   }
                 }
-              }
-            }
-            SMLA_UNROLL for (short t = 0; t < 2; ++t) {
-              SMLA_UNROLL for (short i = 0; i < 2; ++i) {
-                const int s = row + 16 * t + fm + 8 * i;
-                if (s >= rows) continue;
-                const int visible = (offset[0] + s + 1) / 4;
-                SMLA_UNROLL for (short j = 0; j < Tile::kCols; ++j) {
-                  const int p = col + Tile::col(j, fn);
-                  if (p < blocks) {
-                    scores[long(s) * blocks + p] = p < visible ? sum[t].at(i, j) / divisor[0] : -INFINITY;
+                SMLA_UNROLL for (short t = 0; t < 2; ++t) {
+                  SMLA_UNROLL for (short i = 0; i < 2; ++i) {
+                    const int s = row + 16 * t + fm + 8 * i;
+                    if (s >= rows) continue;
+                    const int visible = (offset[0] + s + 1) / 4;
+                    SMLA_UNROLL for (short j = 0; j < Tile::kCols; ++j) {
+                      const int p = col + Tile::col(j, fn);
+                      if (p < blocks) {
+                        scores[long(s) * blocks + p] = p < visible ? sum[t].at(i, j) / divisor[0] : -INFINITY;
+                      }
+                    }
                   }
                 }
-              }
-            }
-            """#,
-        header: rowHeader + "\n" + sharedHeader + "\n" + tensorOpsHeader + "\n")
+                """#,
+            header: (split ? "#define QSA_INDEXER_SPLIT\n" : "") + rowHeader + "\n" + sharedHeader
+                + "\n" + tensorOpsHeader + "\n")
+    }
 
     // Partition only independent dot products. Four local softmax states would
     // change the maxima, rescaling points and P.V rounding after compaction.
@@ -457,11 +494,11 @@ private let sharedHeader = #"""
     //   k: the lane's F::kKeys pick rows of the cache, offset by F::k_offset to its first dim.
     //   c: the first dim of the step, the same for all lanes.
     // Each lane loads only its own values; F::score puts them into fragments.
-    template <typename F, typename T>
+    template <typename F, typename T, typename K = T>
     METAL_FUNC void smla_score_step(
         thread SmlaTile<F, 32>& s,
         const thread metal::array<const device T*, 2>& q,
-        const thread metal::array<SmlaRow<T>, F::kKeys>& k,
+        const thread metal::array<SmlaRow<K>, F::kKeys>& k,
         int c) {
       vec<T, F::kQVals> qv[2];
       vec<T, F::kKVals> kv[F::kKeys];
@@ -469,7 +506,7 @@ private let sharedHeader = #"""
         SMLA_UNROLL for (short j = 0; j < F::kQVals; j++) qv[i][j] = q[i][c + j];
       }
       SMLA_UNROLL for (short n = 0; n < F::kKeys; n++) {
-        SMLA_UNROLL for (short j = 0; j < F::kKVals; j++) kv[n][j] = k[n].read(c + j);
+        SMLA_UNROLL for (short j = 0; j < F::kKVals; j++) kv[n][j] = T(k[n].read(c + j));
       }
       F::score(s, qv, kv);
     }

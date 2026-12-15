@@ -479,8 +479,16 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
     // Frozen handles are never subscript-assigned. Mutable arrays start at the split.
     private var prefixKeys: MLXArray?
     private var prefixPooled: MLXArray?
-    private final class BankIdentity {}
+    private final class BankIdentity {
+        let sourceType: DType
+        init(_ sourceType: DType) { self.sourceType = sourceType }
+    }
     private var bankIdentity: BankIdentity?
+
+    // Only a widened BF16 bank can be read as BF16 without rounding again.
+    fileprivate var hasWidenedBF16Prefix: Bool {
+        bankIdentity?.sourceType == .bfloat16 && prefixPooled?.dtype == .float32 && !hasPositions
+    }
 
     /// Views can be trimmed independently. Match both origin and visible extent.
     fileprivate func commonBank(
@@ -538,8 +546,7 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
         row.pooledRatio = pooledRatio
         if let pooled, pooledCount > 0 {
             let blocks = pooled[0..., ..<pooledCount, 0...]
-            // Scoring always widens the already rounded, rotated blocks to float32.
-            // Do this once per checkpoint, sharing that exact operand across readers.
+            // Share the FP32 operand used by decode. Cached NAX can recover the original BF16 values.
             if widenPooled, blocks.dtype == .float16 || blocks.dtype == .bfloat16 {
                 let cast = blocks.asType(.float32)
                 row.prefixPooled = cast
@@ -548,7 +555,7 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
                 row.prefixPooled = blocks
                 row.prefixPooledBytes = pooled.nbytes
             }
-            row.bankIdentity = BankIdentity()
+            row.bankIdentity = BankIdentity(blocks.dtype)
             row.pooledCount = pooledCount
         }
         return row
@@ -960,15 +967,26 @@ private final class Qwen4ExpQSAIndexer: Module {
         let queries = rotary(
             qLayerNorm(q).transposed(0, 2, 1, 3), position, offset: .scalar(offset))
 
+        let prefix = pooled.count == 2 ? pooled[0] : nil
         let nax =
-            !training && pooled.count == 1
-            && Qwen4ExpSparseAttention.supportsIndexer(queries: queries, keys: pooled[0], ratio: r)
-        let blockKeys =
-            nax
-            ? pooled
-            : pooled.map {
+            !training
+            && (pooled.count == 1 || (prefix != nil && cache?.hasWidenedBF16Prefix == true))
+            && Qwen4ExpSparseAttention.supportsIndexer(
+                queries: queries, keys: pooled.last!, ratio: r, prefix: prefix)
+        let blockKeys: [MLXArray]
+        if nax {
+            // Widen just the private tail once for all slices. Never copy the shared bank.
+            blockKeys = prefix.map { [$0, pooled[1].asType(.float32)] } ?? pooled
+            #if QWEN4_CACHE_BENCH
+            if let prefix {
+                print("QWEN4_CACHE_NAX", prefix.dim(1), pooled[1].dim(1), S)
+            }
+            #endif
+        } else {
+            blockKeys = pooled.map {
                 expandedDimensions($0.asType(.float32), axis: 1).swappedAxes(-1, -2)
             }
+        }
         // The fused scorer writes one FP32 plane instead of one per head.
         let planes = nax ? 1 : heads
         let rows = Swift.max(1, (128 << 20) / (B * planes * blockCount * 4))
@@ -999,7 +1017,8 @@ private final class Qwen4ExpQSAIndexer: Module {
         let picked: MLXArray
         if nax {
             let scores = Qwen4ExpSparseAttention.indexerScores(
-                queries: queries, keys: blockKeys[0], offset: offset)
+                queries: queries, keys: blockKeys.last!, offset: offset,
+                prefix: blockKeys.count == 2 ? blockKeys[0] : nil)
             top = topBlocks(scores, k: k)
             picked = (top.asType(.int32) .< expandedDimensions(completeBlocks, axis: 1))
         } else {
