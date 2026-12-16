@@ -202,12 +202,15 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
     }
 
     /// Select how long prompts are processed before loading the checkpoint weights.
+    /// On macOS, mapExpertPages experiments with read-only shared pages. Keep all
+    /// shards intact until the last GPU operation has finished.
     public convenience init(
         _ args: DeepseekV41Configuration, streamingExpertsAt directory: URL, expertCacheBytes: Int,
-        prefill: StreamingPrefill
+        prefill: StreamingPrefill, mapExpertPages: Bool = false
     ) throws {
         let streamed = try DeepseekV41StreamedExperts.load(
-            args, directory: directory, cacheBytes: expertCacheBytes, prefill: prefill
+            args, directory: directory, cacheBytes: expertCacheBytes, prefill: prefill,
+            mapped: mapExpertPages
         )
         self.init(args, directory: directory.standardizedFileURL, streamed: streamed)
     }

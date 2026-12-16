@@ -9,22 +9,53 @@ import Darwin
 import Glibc
 #endif
 
-/// Each entry owns its packed bytes. Lazy GPU graphs keep evicted entries alive.
+/// Entries retain packed bytes or mapped views through the last lazy GPU consumer.
 final class DeepseekV41StreamedExperts {
+    /// The mapping stays read-only and alive through the last lazy GPU consumer.
+    private final class Mapping: @unchecked Sendable {
+        let base: UnsafeMutableRawPointer
+        let count: Int
+        let page = Int(getpagesize())
+
+        init(file: FileHandle, count: Int) throws {
+            var info = stat()
+            guard fstat(file.fileDescriptor, &info) == 0, info.st_size == count,
+                let ptr = mmap(nil, count, PROT_READ, MAP_SHARED, file.fileDescriptor, 0),
+                ptr != MAP_FAILED
+            else { throw DeepseekV41Error("Cannot map expert shard") }
+            self.base = ptr
+            self.count = count
+        }
+
+        deinit { munmap(base, count) }
+
+        func bytes(offset: Int, count: Int) -> MLXArray {
+            precondition(offset >= 0 && count <= self.count - offset)
+            let skip = offset % page
+            let pointer = base + (offset - skip)
+            let length = (skip + count + page - 1) / page * page
+            let aligned = MLXArray(rawPointer: pointer, [length], dtype: .uint8) {
+                [self] in withExtendedLifetime(self) {}
+            }
+            return aligned[skip ..< (skip + count)]
+        }
+    }
+
     private struct Shard {
+        let mapping: Mapping?
         let file: FileHandle
         let data: Data
         let start: Int
         let header: [String: Any]
 
-        init(_ url: URL, prefill: DeepseekV41Model.StreamingPrefill) throws {
+        init(_ url: URL, prefill: DeepseekV41Model.StreamingPrefill, mapped: Bool) throws {
             let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             guard info.isRegularFile == true, info.isSymbolicLink != true else {
                 throw DeepseekV41Error("Invalid expert shard")
             }
             file = try FileHandle(forReadingFrom: url)
             #if canImport(Darwin)
-            if prefill != .serial {
+            if prefill != .serial || mapped {
                 // Reuse routed pages across prefill and decode without reading adjacent experts.
                 _ = fcntl(file.fileDescriptor, F_RDAHEAD, 0)
             } else {
@@ -38,6 +69,7 @@ final class DeepseekV41StreamedExperts {
                 let header = try JSONSerialization.jsonObject(with: data[8 ..< 8 + Int(size)])
                     as? [String: Any]
             else { throw DeepseekV41Error("Invalid expert header") }
+            self.mapping = mapped ? try Mapping(file: file, count: data.count) : nil
             self.data = data
             self.header = header
             start = 8 + Int(size)
@@ -45,6 +77,7 @@ final class DeepseekV41StreamedExperts {
     }
 
     private struct Tensor {
+        let mapping: Mapping?
         let file: FileHandle
         let data: Data
         let start: Int
@@ -62,6 +95,7 @@ final class DeepseekV41StreamedExperts {
                 bounds[1] >= bounds[0],
                 bounds[1] - bounds[0] == shape.reduce(dtype.size, *)
             else { throw DeepseekV41Error("Invalid packed expert tensor \(key)") }
+            self.mapping = shard.mapping
             self.file = shard.file
             self.data = shard.data
             self.start = shard.start + bounds[0]
@@ -88,6 +122,31 @@ final class DeepseekV41StreamedExperts {
             }
         }
 
+        func advise(_ ids: [Int]) {
+            #if os(macOS)
+            guard stride <= Int32.max else { return }
+            var ranges = ids.map {
+                radvisory(ra_offset: off_t(start + $0 * stride), ra_count: Int32(stride))
+            }
+            let fd = file.fileDescriptor
+            ranges.withUnsafeMutableBufferPointer { buffer in
+                #if compiler(>=6.4)
+                if buffer.count <= READ_ADVISE_RANGES_MAX {
+                    var vector = radvisoryv(
+                        rav_flags: 0, rav_count: UInt32(buffer.count),
+                        rav_ranges: buffer.baseAddress)
+                    if fcntl(fd, F_RDADVISEV, &vector) == 0 { return }
+                }
+                #endif
+                for i in buffer.indices { _ = fcntl(fd, F_RDADVISE, &buffer[i]) }
+            }
+            #endif
+        }
+
+        func mapped(_ id: Int) -> MLXArray {
+            mapping!.bytes(offset: start + id * stride, count: stride)
+        }
+
         func array(_ buffer: UnsafeMutableRawPointer) -> MLXArray {
             // MLX copies into owned storage before this slot can be reused.
             MLXArray(
@@ -108,6 +167,10 @@ final class DeepseekV41StreamedExperts {
             biases.read(id, into: buffer + weight.stride + scales.stride)
         }
 
+        func mapped(_ id: Int) -> Packed {
+            Packed(weight: weight.mapped(id), scales: scales.mapped(id), biases: biases.mapped(id))
+        }
+
         func packed(_ buffer: UnsafeMutableRawPointer) -> Packed {
             Packed(
                 weight: weight.array(buffer), scales: scales.array(buffer + weight.stride),
@@ -125,6 +188,17 @@ final class DeepseekV41StreamedExperts {
 
         func load(_ ids: [Int], projections: [Projection]) -> [Expert] {
             guard !ids.isEmpty else { return [] }
+            if projections[0].weight.mapping != nil {
+                let tensors = projections.flatMap { [$0.weight, $0.scales, $0.biases] }
+                DispatchQueue.concurrentPerform(iterations: tensors.count) { i in
+                    tensors[i].advise(ids)
+                }
+                return ids.map { id in
+                    Expert(
+                        gate: projections[0].mapped(id), up: projections[1].mapped(id),
+                        down: projections[2].mapped(id))
+                }
+            }
             let offsets = [0, projections[0].bytes, projections[0].bytes + projections[1].bytes]
             let bytes = offsets[2] + projections[2].bytes
             let width = min(8, ids.count)
@@ -303,8 +377,11 @@ final class DeepseekV41StreamedExperts {
 
     static func load(
         _ args: DeepseekV41Configuration, directory: URL, cacheBytes: Int,
-        prefill: DeepseekV41Model.StreamingPrefill = .serial
+        prefill: DeepseekV41Model.StreamingPrefill = .serial, mapped: Bool = false
     ) throws -> [DeepseekV41StreamedExperts] {
+        #if !os(macOS)
+        guard !mapped else { throw DeepseekV41Error("Read-only expert mappings require macOS") }
+        #endif
         guard let layout = args.omlx, cacheBytes >= 0,
             [args.hiddenSize, args.moeIntermediateSize, args.nRoutedExperts, args.numHiddenLayers]
                 .allSatisfy({ (1 ... 65536).contains($0) })
@@ -324,7 +401,7 @@ final class DeepseekV41StreamedExperts {
             else { throw DeepseekV41Error("Missing or invalid shard for \(key)") }
             let shard =
                 try shards[file]
-                ?? Shard(directory.appendingPathComponent(file), prefill: prefill)
+                ?? Shard(directory.appendingPathComponent(file), prefill: prefill, mapped: mapped)
             shards[file] = shard
             return try Tensor(shard, key: key, shape: shape, dtype: dtype)
         }
@@ -428,16 +505,29 @@ final class DeepseekV41StreamedExperts {
             reader.load($0, projections: [gate, up, down])
         }
         let ids = MLXArray(local, weights.shape)
-        func project(_ input: MLXArray, _ key: KeyPath<Expert, Packed>) -> MLXArray {
+        func project(_ input: MLXArray, _ key: KeyPath<Expert, Packed>, _ projection: Projection)
+            -> MLXArray
+        {
             let group = experts.map { $0[keyPath: key] }
+            func batch(_ path: KeyPath<Packed, MLXArray>, _ tensor: Tensor) -> MLXArray {
+                let values = group.map { $0[keyPath: path] }
+                if tensor.mapping == nil { return stacked(values) }
+                // Only reinterpret after copying the misaligned byte slices to a dense batch.
+                let bytes =
+                    values.count == 1
+                    ? concatenated([values[0], MLXArray.zeros([4], dtype: .uint8)])[
+                        ..<tensor.stride] : stacked(values)
+                return bytes.view(dtype: tensor.dtype).reshaped([values.count] + tensor.shape)
+            }
             return MLX.gatherQuantizedMM(
-                input, stacked(group.map(\.weight)), scales: stacked(group.map(\.scales)),
-                biases: stacked(group.map(\.biases)), rhsIndices: ids,
+                input, batch(\.weight, projection.weight),
+                scales: batch(\.scales, projection.scales),
+                biases: batch(\.biases, projection.biases), rhsIndices: ids,
                 transpose: true, groupSize: 64, bits: 2, sortedIndices: sorted)
         }
         let input = MLX.expandedDimensions(x, axes: [-2, -3])
-        let gate = project(input, \.gate)
-        let up = project(input, \.up)
+        let gate = project(input, \.gate, self.gate)
+        let up = project(input, \.up, self.up)
         let activation: MLXArray
         if metal && weights.dtype == .float32 && DeepseekV41Metal.canRound(gate) {
             activation = DeepseekV41Metal.weighted(gate, up: up, scores: weights, limit: limit)
@@ -446,7 +536,7 @@ final class DeepseekV41StreamedExperts {
             let weighted = hidden * weights[.ellipsis, .newAxis, .newAxis]
             activation = deepseekV41RoundFP8(weighted.asType(x.dtype))
         }
-        let down = project(activation, \.down).squeezed(axis: -2)
+        let down = project(activation, \.down, self.down).squeezed(axis: -2)
         return metal ? down : down.asType(.float32)
     }
 }
