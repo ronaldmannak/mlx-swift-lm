@@ -300,7 +300,7 @@ final class DeepseekV41Attention: Module {
             positions = concatenated([indices, maximum(topk, 0) + window.dim(1)], axis: 2)
             valid = concatenated([valid, topk .>= 0], axis: 2)
         }
-        // Bound the gathered float32 rows to roughly 512 MiB per tile.
+        // Bound gathered rows to 256 MiB on Metal and 512 MiB on the float32 fallback.
         let step = max(1, (1 << 27) / (batch * positions.dim(-1) * headDim))
         let metal =
             keys.dtype == .bfloat16 && positions.dtype == .int32
@@ -313,8 +313,13 @@ final class DeepseekV41Attention: Module {
                 metal
                 ? DeepseekV41Metal.gather(keys, positions: rows)
                 : gather(keys, indices: rows).reshaped(count, -1, headDim).asType(.float32)
-            let q = queries[0..., range].reshaped(count, numHeads, headDim).asType(.float32)
-            let scores = matmul(q * (1 / sqrt(Float(headDim))), kv.swappedAxes(-1, -2))
+            let q = queries[0..., range].reshaped(count, numHeads, headDim).asType(kv.dtype)
+            let scale = 1 / sqrt(Float(headDim))
+            // Keep both large products in BF16 on Metal. Scale, mask and softmax in float32.
+            let scores =
+                metal
+                ? matmul(q, kv.swappedAxes(-1, -2)).asType(.float32) * scale
+                : matmul(q * scale, kv.swappedAxes(-1, -2))
             let mask = valid[0..., range].reshaped(count, 1, -1)
             let logits: MLXArray
             if metal {
@@ -326,7 +331,7 @@ final class DeepseekV41Attention: Module {
                 logits = concatenated([sink, masked], axis: -1)
             }
             let p = softmax(logits, axis: -1, precise: true)
-            let output = matmul(p[0..., 0..., 1...], kv).reshaped(
+            let output = matmul(p[0..., 0..., 1...].asType(kv.dtype), kv).reshaped(
                 batch, range.count, numHeads, headDim
             ).asType(queries.dtype)
             if length > step { eval(output) }

@@ -150,7 +150,14 @@ final class DeepseekV41MoE: Module {
         let input = training ? reduceGradients?(x) ?? x : x
         let flat = input.reshaped(-1, x.dim(-1))
         let (indices, weights) = gate(flat, imageMask: imageMask)
-        let projected = roundsInputs ? deepseekV41RoundFP8(flat) : flat
+        let projected: MLXArray
+        if roundsInputs, streamed?.useBatchedPrefill(length: flat.dim(0)) == true,
+            DeepseekV41Metal.canRound(flat)
+        {
+            projected = DeepseekV41Metal.round(flat)
+        } else {
+            projected = roundsInputs ? deepseekV41RoundFP8(flat) : flat
+        }
         let routed: MLXArray
         if let experts {
             routed = experts(projected, indices, weights)
@@ -239,8 +246,11 @@ final class DeepseekV41HyperConnection: Module {
         return comb
     }
 
-    static func collapse(_ streams: MLXArray, _ pre: MLXArray) -> MLXArray {
-        (pre.expandedDimensions(axis: -1) * streams.asType(.float32))
+    static func collapse(_ streams: MLXArray, _ pre: MLXArray, batched: Bool = false) -> MLXArray {
+        if batched && streams.dim(-2) == 4 && DeepseekV41Metal.canRound(streams) {
+            return DeepseekV41Metal.collapse(streams, pre)
+        }
+        return (pre.expandedDimensions(axis: -1) * streams.asType(.float32))
             .sum(axis: 2).asType(streams.dtype)
     }
 
@@ -248,6 +258,9 @@ final class DeepseekV41HyperConnection: Module {
         _ x: MLXArray, _ residual: MLXArray, _ post: MLXArray, _ comb: MLXArray,
         batched: Bool = false
     ) -> MLXArray {
+        if batched && residual.dim(-2) == 4 && DeepseekV41Metal.canRound(residual) {
+            return DeepseekV41Metal.expand(x, residual, post, comb)
+        }
         let mixed: MLXArray
         if batched {
             // Contract the source streams directly without a [B, T, S, S, H] temporary.

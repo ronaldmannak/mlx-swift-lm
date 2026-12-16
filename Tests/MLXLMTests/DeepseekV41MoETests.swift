@@ -119,8 +119,8 @@ final class DeepseekV41MoETests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let base = try JSONEncoder().encode(configuration())
         var json = try XCTUnwrap(JSONSerialization.jsonObject(with: base) as? [String: Any])
-        // Cross the 32-expert prefill window and repeat some noncontiguous IDs.
-        let expertCount = 36
+        // Cross both prefill windows, ending with a partial bank and repeated IDs.
+        let expertCount = 67
         json["n_routed_experts"] = expertCount
         var layout = [String: Any]()
         var files = [String: String]()
@@ -282,6 +282,25 @@ final class DeepseekV41MoETests: XCTestCase {
         for axis in [-1, -2] {
             XCTAssertLessThan(abs(actual.sum(axis: axis) - 1).max().item(Float.self), 1e-4)
         }
+    }
+
+    func testBatchedMetalResidualMixing() throws {
+        try XCTSkipUnless(DeepseekV41Metal.available)
+        typealias HC = DeepseekV41HyperConnection
+        let streams = ((MLXArray(0 ..< 2 * 129 * 4 * 64) % 23) - 11)
+            .reshaped(2, 129, 4, 64).asType(.bfloat16)
+        let pre = tiled(
+            MLXArray([Float(0.5), 1, 0, 0.25]).reshaped(1, 1, 4), repetitions: [2, 129, 1])
+        let comb = ((MLXArray(0 ..< 2 * 129 * 16) % 7).asType(.float32) / 8)
+            .reshaped(2, 129, 4, 4)
+        let x = HC.collapse(streams, pre)
+        let fused = HC.collapse(streams, pre, batched: true)
+        XCTAssertEqual(fused.dtype, .bfloat16)
+        XCTAssertEqual(abs(fused - x).max().item(Float.self), 0)
+        let expected = HC.expand(x, streams, pre, comb)
+        let result = HC.expand(x, streams, pre, comb, batched: true)
+        XCTAssertEqual(result.dtype, .bfloat16)
+        XCTAssertEqual(abs(result - expected).max().item(Float.self), 0)
     }
 
     func testHyperConnectionMixesFromSourceIntoDestination() {

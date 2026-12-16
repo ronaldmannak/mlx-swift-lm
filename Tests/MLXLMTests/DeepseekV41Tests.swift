@@ -98,6 +98,7 @@ final class DeepseekV41Tests: XCTestCase {
             .reshaped(2, 3, 512).asType(.float32)
         let gathered = DeepseekV41Metal.gather(keys, positions: indices)
         XCTAssertEqual(gathered.shape, expected.shape)
+        XCTAssertEqual(gathered.dtype, .bfloat16)
         XCTAssertEqual(abs(gathered - expected).max().item(Float.self), 0)
 
         let scores = MLXRandom.uniform(low: -1, high: 1, [4, 3, 3])

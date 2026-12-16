@@ -63,15 +63,15 @@ GPU work. Long Engram lookups also gather disjoint blocks of rows in parallel.
 For faster processing of long prompts, add `batchedPrefill: true` to the
 streaming initializer. This option defaults to `false`. Starting at 128 tokens
 in a single prompt chunk, it groups attention heads and output projections,
-mixes residual streams with matrix multiplication and uses sorted quantized
-expert kernels. Attention tiles target at most 512 MiB of gathered float32
-keys per tile. Allow additional memory for scores, outputs and active experts.
+mixes residual streams in batches and uses sorted quantized expert kernels.
+Allow additional memory for scores, outputs and active experts.
 
 On Apple silicon, batched prefill uses Metal for BF16 blocks of 32 values.
-For the 1214 layout, the kernels gather sparse 512-wide keys into the FP32
-tile, combine the mask with attention sinks, and fuse the SwiGLU activation,
-router weighting and FP8 rounding. The six-expert reduction restores route
-order as it sums. MLX still handles the matrix products and precise softmax.
+For the 1214 layout, the kernels gather sparse 512-wide keys into BF16 tiles
+of up to 256 MiB. Both attention products use BF16, with float32 scaling,
+masking, attention sinks and precise softmax. A thread mixes the four residual
+streams for one hidden coordinate. Separate kernels combine SwiGLU, router
+weighting and FP8 rounding, then sum six experts in the original route order.
 CPU inference and unsupported layouts keep the corresponding MLX operations.
 
 Changing the matrix shapes can change rounding and the greedy continuation.
@@ -88,12 +88,13 @@ The cache limit covers retained packed expert tensors across layers. Allow
 additional memory for the base model, active routes, temporary projections,
 MLX allocator, filesystem pages and KV cache. Zero disables retention. The
 implementation reads router IDs back to the CPU and deduplicates each group.
-It reads up to eight missing experts at once using positional reads into one
-reusable staging buffer shared by the layers (up to 84.4 MiB for 1214).
-MLX owns a copy of each packed tensor before the next group reuses the buffer.
-The original mapping remains available as a fallback. Prefill groups up to 32
-distinct experts and restores route order before reduction. There is no predictive
-prefetch. Sample `model.streamedExpertLookups` before and after a request to
+Layers share two staging banks of up to eight experts each (168.75 MiB total
+for 1214). While MLX copies one bank, positional reads fill the other with
+known routes. The original mapping remains available as a fallback. Batched
+prefill groups up to 64 distinct experts, or 32 on the original path. On
+Apple platforms, batched mode disables file read-ahead and lets the OS cache
+requested pages. The OS can reclaim these pages under pressure. Performance
+depends on the available file cache and SSD throughput. Sample `model.streamedExpertLookups` before and after a request to
 measure hits and misses after grouping. These counters measure the expert cache
 independently of the operating system's file cache.
 
