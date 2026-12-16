@@ -151,7 +151,7 @@ final class DeepseekV41MoE: Module {
         let flat = input.reshaped(-1, x.dim(-1))
         let (indices, weights) = gate(flat, imageMask: imageMask)
         let projected: MLXArray
-        if roundsInputs, streamed?.useBatchedPrefill(length: flat.dim(0)) == true,
+        if roundsInputs, let streamed, streamed.prefill.mode(for: flat.dim(0)) != .serial,
             DeepseekV41Metal.canRound(flat)
         {
             projected = DeepseekV41Metal.round(flat)
@@ -246,9 +246,11 @@ final class DeepseekV41HyperConnection: Module {
         return comb
     }
 
-    static func collapse(_ streams: MLXArray, _ pre: MLXArray, batched: Bool = false) -> MLXArray {
-        if batched && streams.dim(-2) == 4 && DeepseekV41Metal.canRound(streams) {
-            return DeepseekV41Metal.collapse(streams, pre)
+    static func collapse(
+        _ streams: MLXArray, _ pre: MLXArray, prefill: DeepseekV41Model.StreamingPrefill = .serial
+    ) -> MLXArray {
+        if prefill != .serial && streams.dim(-2) == 4 && DeepseekV41Metal.canRound(streams) {
+            return DeepseekV41Metal.collapse(streams, pre, ordered: prefill == .tiled)
         }
         return (pre.expandedDimensions(axis: -1) * streams.asType(.float32))
             .sum(axis: 2).asType(streams.dtype)
@@ -256,13 +258,13 @@ final class DeepseekV41HyperConnection: Module {
 
     static func expand(
         _ x: MLXArray, _ residual: MLXArray, _ post: MLXArray, _ comb: MLXArray,
-        batched: Bool = false
+        prefill: DeepseekV41Model.StreamingPrefill = .serial
     ) -> MLXArray {
-        if batched && residual.dim(-2) == 4 && DeepseekV41Metal.canRound(residual) {
-            return DeepseekV41Metal.expand(x, residual, post, comb)
+        if prefill != .serial && residual.dim(-2) == 4 && DeepseekV41Metal.canRound(residual) {
+            return DeepseekV41Metal.expand(x, residual, post, comb, ordered: prefill == .tiled)
         }
         let mixed: MLXArray
-        if batched {
+        if prefill == .fast {
             // Contract the source streams directly without a [B, T, S, S, H] temporary.
             mixed = matmul(comb.swappedAxes(-1, -2), residual.asType(.float32))
         } else {

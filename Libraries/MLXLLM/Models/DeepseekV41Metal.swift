@@ -63,47 +63,70 @@ enum DeepseekV41Metal {
             outputShapes: [x.shape], outputDTypes: [.bfloat16])[0]
     }
 
-    // Each thread mixes the four residual streams for one hidden coordinate.
-    private static let expandKernel = MLXFast.metalKernel(
-        name: "deepseek_v41_expand", inputNames: ["x", "residual", "post", "comb"],
-        outputNames: ["out"],
-        source: """
-            uint i = thread_position_in_grid.x;
-            uint t = i / WIDTH;
-            uint base = t * 4 * WIDTH + i % WIDTH;
-            float4 result = float(x[i]) * float4(post[4*t], post[4*t+1], post[4*t+2], post[4*t+3]);
-            for (uint r = 0; r < 4; ++r) {
-                uint k = 16*t + 4*r;
-                float4 coeff = float4(comb[k], comb[k+1], comb[k+2], comb[k+3]);
-                result += float(residual[base + r*WIDTH]) * coeff;
-            }
-            for (uint r = 0; r < 4; ++r) out[base + r*WIDTH] = bfloat(result[r]);
-            """)
+    // Match MLX's separate multiply and sum operations in tiled mode. Compile
+    // the fast kernels separately so their original contraction rules still apply.
+    private static let orderedMath = """
+        #pragma clang fp contract(off)
+        #pragma clang fp reassociate(off)
+        """
 
-    static func expand(_ x: MLXArray, _ residual: MLXArray, _ post: MLXArray, _ comb: MLXArray)
-        -> MLXArray
-    {
-        expandKernel(
+    private static let expandKernel = makeExpand(ordered: false)
+    private static let orderedExpandKernel = makeExpand(ordered: true)
+
+    private static func makeExpand(ordered: Bool) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: ordered ? "deepseek_v41_expand_ordered" : "deepseek_v41_expand",
+            inputNames: ["x", "residual", "post", "comb"], outputNames: ["out"],
+            source: """
+                \(ordered ? orderedMath : "")
+                uint i = thread_position_in_grid.x;
+                uint t = i / WIDTH;
+                uint base = t * 4 * WIDTH + i % WIDTH;
+                float4 injected = float(x[i]) * float4(post[4*t], post[4*t+1], post[4*t+2], post[4*t+3]);
+                float4 result = \(ordered ? "0.0f" : "injected");
+                for (uint r = 0; r < 4; ++r) {
+                    uint k = 16*t + 4*r;
+                    float4 coeff = float4(comb[k], comb[k+1], comb[k+2], comb[k+3]);
+                    result += float(residual[base + r*WIDTH]) * coeff;
+                }
+                \(ordered ? "result += injected;" : "")
+                for (uint r = 0; r < 4; ++r) out[base + r*WIDTH] = bfloat(result[r]);
+                """)
+    }
+
+    static func expand(
+        _ x: MLXArray, _ residual: MLXArray, _ post: MLXArray, _ comb: MLXArray, ordered: Bool
+    ) -> MLXArray {
+        let kernel = ordered ? orderedExpandKernel : expandKernel
+        return kernel(
             [x, residual, post, comb], template: [("WIDTH", x.dim(-1))],
             grid: (x.size, 1, 1), threadGroup: (256, 1, 1),
             outputShapes: [residual.shape], outputDTypes: [.bfloat16])[0]
     }
 
-    private static let collapseKernel = MLXFast.metalKernel(
-        name: "deepseek_v41_collapse", inputNames: ["streams", "pre"], outputNames: ["out"],
-        source: """
-            uint i = thread_position_in_grid.x;
-            uint t = i / WIDTH;
-            uint base = t * 4 * WIDTH + i % WIDTH;
-            float value = 0;
-            for (uint r = 0; r < 4; ++r) value += float(streams[base + r*WIDTH]) * float(pre[4*t+r]);
-            out[i] = bfloat(value);
-            """)
+    private static let collapseKernel = makeCollapse(ordered: false)
+    private static let orderedCollapseKernel = makeCollapse(ordered: true)
 
-    static func collapse(_ streams: MLXArray, _ pre: MLXArray) -> MLXArray {
+    private static func makeCollapse(ordered: Bool) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: ordered ? "deepseek_v41_collapse_ordered" : "deepseek_v41_collapse",
+            inputNames: ["streams", "pre"], outputNames: ["out"],
+            source: """
+                \(ordered ? orderedMath : "")
+                uint i = thread_position_in_grid.x;
+                uint t = i / WIDTH;
+                uint base = t * 4 * WIDTH + i % WIDTH;
+                float value = 0;
+                for (uint r = 0; r < 4; ++r) value += float(streams[base + r*WIDTH]) * float(pre[4*t+r]);
+                out[i] = bfloat(value);
+                """)
+    }
+
+    static func collapse(_ streams: MLXArray, _ pre: MLXArray, ordered: Bool) -> MLXArray {
         var shape = streams.shape
         shape.remove(at: shape.count - 2)
-        return collapseKernel(
+        let kernel = ordered ? orderedCollapseKernel : collapseKernel
+        return kernel(
             [streams, pre], template: [("WIDTH", streams.dim(-1))],
             grid: (streams.size / 4, 1, 1), threadGroup: (256, 1, 1),
             outputShapes: [shape], outputDTypes: [.bfloat16])[0]

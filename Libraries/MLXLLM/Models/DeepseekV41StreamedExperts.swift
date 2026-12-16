@@ -17,14 +17,14 @@ final class DeepseekV41StreamedExperts {
         let start: Int
         let header: [String: Any]
 
-        init(_ url: URL, batchedPrefill: Bool) throws {
+        init(_ url: URL, prefill: DeepseekV41Model.StreamingPrefill) throws {
             let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             guard info.isRegularFile == true, info.isSymbolicLink != true else {
                 throw DeepseekV41Error("Invalid expert shard")
             }
             file = try FileHandle(forReadingFrom: url)
             #if canImport(Darwin)
-            if batchedPrefill {
+            if prefill != .serial {
                 // Reuse routed pages across prefill and decode without reading adjacent experts.
                 _ = fcntl(file.fileDescriptor, F_RDAHEAD, 0)
             } else {
@@ -181,12 +181,7 @@ final class DeepseekV41StreamedExperts {
         let down: Packed
     }
 
-    static let minimumBatchedLength = 128
-    let batchedPrefill: Bool
-
-    func useBatchedPrefill(length: Int) -> Bool {
-        batchedPrefill && length >= Self.minimumBatchedLength
-    }
+    let prefill: DeepseekV41Model.StreamingPrefill
 
     private let reader: Reader
     private let gate: Projection
@@ -206,9 +201,9 @@ final class DeepseekV41StreamedExperts {
 
     private init(
         reader: Reader, gate: Projection, up: Projection, down: Projection, limit: Float,
-        budget: Int, batchedPrefill: Bool
+        budget: Int, prefill: DeepseekV41Model.StreamingPrefill
     ) {
-        self.batchedPrefill = batchedPrefill
+        self.prefill = prefill
         self.reader = reader
         self.gate = gate
         self.up = up
@@ -219,7 +214,7 @@ final class DeepseekV41StreamedExperts {
 
     static func load(
         _ args: DeepseekV41Configuration, directory: URL, cacheBytes: Int,
-        batchedPrefill: Bool = false
+        prefill: DeepseekV41Model.StreamingPrefill = .serial
     ) throws -> [DeepseekV41StreamedExperts] {
         guard let layout = args.omlx, cacheBytes >= 0,
             [args.hiddenSize, args.moeIntermediateSize, args.nRoutedExperts, args.numHiddenLayers]
@@ -240,7 +235,7 @@ final class DeepseekV41StreamedExperts {
             else { throw DeepseekV41Error("Missing or invalid shard for \(key)") }
             let shard =
                 try shards[file]
-                ?? Shard(directory.appendingPathComponent(file), batchedPrefill: batchedPrefill)
+                ?? Shard(directory.appendingPathComponent(file), prefill: prefill)
             shards[file] = shard
             return try Tensor(shard, key: key, shape: shape, dtype: dtype)
         }
@@ -261,7 +256,7 @@ final class DeepseekV41StreamedExperts {
             return try DeepseekV41StreamedExperts(
                 reader: reader, gate: projection("w1", h, width), up: projection("w3", h, width),
                 down: projection("w2", width, h), limit: args.swigluLimit,
-                budget: cacheBytes / args.numHiddenLayers, batchedPrefill: batchedPrefill)
+                budget: cacheBytes / args.numHiddenLayers, prefill: prefill)
         }
     }
 
@@ -292,12 +287,15 @@ final class DeepseekV41StreamedExperts {
         let k = indices.dim(1)
         // Decode directly. For prefill, group all uses of each expert so it is read
         // once even when the cache is too small to hold a layer.
-        let sorted = useBatchedPrefill(length: x.dim(0))
-        let window = sorted ? 64 : 32
+        let mode = prefill.mode(for: x.dim(0))
+        // Sorted IDs let MLX switch from vector to matrix products. Even with the
+        // same routes, that changes quantized accumulation and subsequent routing.
+        let sorted = mode == .fast
+        let window = mode == .serial ? 32 : 64
         if routes.count <= window {
             return projectRoutes(x, routes, weights).sum(axis: -2)
         }
-        let metal = sorted && k == 6 && DeepseekV41Metal.canRound(x)
+        let metal = mode != .serial && k == 6 && DeepseekV41Metal.canRound(x)
         let order = routes.indices.sorted { routes[$0] < routes[$1] }
         var inverse = Array(repeating: Int32(0), count: order.count)
         var results = [MLXArray]()

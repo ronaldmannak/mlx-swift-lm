@@ -211,9 +211,31 @@ final class DeepseekV41MoETests: XCTestCase {
                 XCTAssertLessThan(abs(expected[..<count] - actual).max().item(Float.self), 0.001)
             }
         }
+        // Exercise the public streaming initializer with the same tiny checkpoint.
+        // A full prompt crosses the batch threshold and decode reuses its KV cache.
+        let tiledModel = try DeepseekV41Model(
+            config, streamingExpertsAt: directory, expertCacheBytes: 3840, prefill: .tiled)
+        try loadWeights(modelDirectory: directory, model: tiledModel)
+        func greedy(_ model: DeepseekV41Model) throws -> [Int] {
+            model.train(false)
+            let prompt = MLXArray((0 ..< 137).map { Int32(($0 * 17 + 5) % 128) })
+            let parameters = GenerateParameters(
+                maxTokens: 8, temperature: 0, prefill: .init(stepSize: 256))
+            var iterator = try TokenIterator(
+                input: LMInput(tokens: prompt), model: model,
+                cache: model.newCache(parameters: nil), parameters: parameters)
+            defer { iterator.synchronizeGeneration() }
+            var ids = [Int]()
+            while let id = iterator.next() { ids.append(id) }
+            return ids
+        }
+        let serialIDs = try greedy(model)
+        XCTAssertEqual(serialIDs.count, 8)
+        XCTAssertEqual(try greedy(tiledModel), serialIDs)
+
         // Repeated routes make the sorted quantized matrix kernel eligible.
         let grouped = try DeepseekV41StreamedExperts.load(
-            config, directory: directory, cacheBytes: 3840, batchedPrefill: true)[0]
+            config, directory: directory, cacheBytes: 3840, prefill: .fast)[0]
         let repeats = 5
         let actual = grouped(
             tiled(x, repetitions: [repeats, 1]), tiled(ids, repetitions: [repeats, 1]),
@@ -284,6 +306,23 @@ final class DeepseekV41MoETests: XCTestCase {
         }
     }
 
+    func testMetalResidualMixingPreservesSerialRounding() throws {
+        try XCTSkipUnless(DeepseekV41Metal.available)
+        typealias HC = DeepseekV41HyperConnection
+        MLXRandom.seed(1214)
+        // Varying coefficients expose both fused multiply-add and moving the
+        // injection inside the reduction, even after converting back to BF16.
+        let streams = MLXRandom.uniform(low: -2, high: 2, [2, 257, 4, 512]).asType(.bfloat16)
+        let pre = MLXRandom.uniform(low: 0, high: 1, [2, 257, 4])
+        let comb = MLXRandom.uniform(low: 0, high: 1, [2, 257, 4, 4])
+        let x = HC.collapse(streams, pre)
+        XCTAssertEqual(
+            abs(x - HC.collapse(streams, pre, prefill: .tiled)).max().item(Float.self), 0)
+        let expected = HC.expand(x, streams, pre, comb)
+        let actual = HC.expand(x, streams, pre, comb, prefill: .tiled)
+        XCTAssertEqual(abs(expected - actual).max().item(Float.self), 0)
+    }
+
     func testBatchedMetalResidualMixing() throws {
         try XCTSkipUnless(DeepseekV41Metal.available)
         typealias HC = DeepseekV41HyperConnection
@@ -294,11 +333,11 @@ final class DeepseekV41MoETests: XCTestCase {
         let comb = ((MLXArray(0 ..< 2 * 129 * 16) % 7).asType(.float32) / 8)
             .reshaped(2, 129, 4, 4)
         let x = HC.collapse(streams, pre)
-        let fused = HC.collapse(streams, pre, batched: true)
+        let fused = HC.collapse(streams, pre, prefill: .fast)
         XCTAssertEqual(fused.dtype, .bfloat16)
         XCTAssertEqual(abs(fused - x).max().item(Float.self), 0)
         let expected = HC.expand(x, streams, pre, comb)
-        let result = HC.expand(x, streams, pre, comb, batched: true)
+        let result = HC.expand(x, streams, pre, comb, prefill: .fast)
         XCTAssertEqual(result.dtype, .bfloat16)
         XCTAssertEqual(abs(result - expected).max().item(Float.self), 0)
     }
@@ -311,7 +350,7 @@ final class DeepseekV41MoETests: XCTestCase {
             .reshaped(1, 1, 4, 4)
         let x = DeepseekV41HyperConnection.collapse(streams, pre)
         let result = DeepseekV41HyperConnection.expand(x, streams, post, comb)
-        let batched = DeepseekV41HyperConnection.expand(x, streams, post, comb, batched: true)
+        let batched = DeepseekV41HyperConnection.expand(x, streams, post, comb, prefill: .fast)
         XCTAssertEqual(batched.asArray(Float.self), result.asArray(Float.self))
         XCTAssertEqual(result.dtype, .bfloat16)
         XCTAssertEqual(result.asArray(Float.self), [4, 3, 6, 9])
