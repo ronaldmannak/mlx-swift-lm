@@ -150,6 +150,22 @@ private struct EngramTensor {
         var data = Data(count: indices.count * stride)
         data.withUnsafeMutableBytes { destination in
             file.withUnsafeBytes { source in
+                if indices.count >= 4096 {
+                    // Gather disjoint blocks concurrently so independent page faults can overlap.
+                    nonisolated(unsafe) let input = source.baseAddress!
+                    nonisolated(unsafe) let output = destination.baseAddress!
+                    let first = start
+                    let block = 256
+                    DispatchQueue.concurrentPerform(iterations: (indices.count + block - 1) / block)
+                    { i in
+                        for row in (i * block) ..< min(indices.count, (i + 1) * block) {
+                            let offset = first + indices[row] * stride
+                            (output + row * stride).copyMemory(
+                                from: input + offset, byteCount: stride)
+                        }
+                    }
+                    return
+                }
                 for (row, index) in indices.enumerated() {
                     let offset = start + index * stride
                     destination[row * stride ..< (row + 1) * stride].copyBytes(

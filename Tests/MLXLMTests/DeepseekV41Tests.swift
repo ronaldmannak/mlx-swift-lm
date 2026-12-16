@@ -88,6 +88,71 @@ final class DeepseekV41Tests: XCTestCase {
         }
     }
 
+    func testMetalSparseRowsAndAttentionSinks() throws {
+        try XCTSkipUnless(DeepseekV41Metal.available)
+        let keys = (MLXArray(0 ..< 2 * 7 * 512) % 193).reshaped(2, 7, 512).asType(.bfloat16)
+        let ids = MLXArray([Int32(-1), 3, 1, 0, 5, 6, 6, 2, 0, 5, -1, 2], [2, 2, 3])
+        let offset = MLXArray([Int32(0), 7], [2, 1, 1])
+        let indices = ids[0..., 1...]
+        let expected = keys.reshaped(-1, 512)[maximum(indices, 0) + offset]
+            .reshaped(2, 3, 512).asType(.float32)
+        let gathered = DeepseekV41Metal.gather(keys, positions: indices)
+        XCTAssertEqual(gathered.shape, expected.shape)
+        XCTAssertEqual(abs(gathered - expected).max().item(Float.self), 0)
+
+        let scores = MLXRandom.uniform(low: -1, high: 1, [4, 3, 3])
+        let valid = (ids .>= 0).reshaped(4, 1, 3)
+        let sinks = MLXArray([Float(-1), 0.25, 2])
+        let masked = which(valid, scores, -Float.greatestFiniteMagnitude)
+        let sink = broadcast(sinks.reshaped(1, 3, 1), to: [4, 3, 1])
+        let logits = DeepseekV41Metal.mask(scores, valid: valid, sinks: sinks)
+        XCTAssertEqual(
+            logits.asArray(Float.self),
+            concatenated([sink, masked], axis: -1).asArray(Float.self))
+    }
+
+    func testBatchedPrefillWithCompressedKeysAndSinks() throws {
+        // Metal can round matrix and vector products differently.
+        try checkBatchedPrefill(tolerance: 1e-3)
+    }
+
+    func testBatchedPrefillOnCPU() throws {
+        try Device.withDefaultDevice(.cpu) {
+            try checkBatchedPrefill(tolerance: 1e-5)
+        }
+    }
+
+    private func checkBatchedPrefill(tolerance: Float) throws {
+        let args = try JSONDecoder().decode(DeepseekV41Configuration.self, from: Data(config.utf8))
+        MLXRandom.seed(71)
+        let hidden = MLXRandom.uniform(low: -1, high: 1, [2, 129, 64])
+        let next = hidden[0..., ..<1]
+        for layer in [0, 1, 4] {
+            let reference = DeepseekV41Attention(args, layer: layer)
+            let batched = DeepseekV41Attention(args, layer: layer, batchedPrefill: true)
+            try reference.update(
+                parameters: .unflattened(["sinks": MLXArray([Float(-1), 0, 0.5, 1])]),
+                verify: [.noUnusedKeys])
+            try batched.update(parameters: reference.parameters(), verify: [.all])
+            var first = DeepseekV41Shared()
+            var second = DeepseekV41Shared()
+            let a = DeepseekV41Cache()
+            let b = DeepseekV41Cache()
+            a.count = 2
+            b.count = 2
+            for input in [hidden, next] {
+                let expected = reference(input, cache: a, shared: &first)
+                let actual = batched(input, cache: b, shared: &second)
+                XCTAssertEqual(actual.shape, expected.shape)
+                let limit: Float = input.dim(1) == 1 ? 1e-5 : tolerance
+                XCTAssertLessThan(abs(expected - actual).max().item(Float.self), limit)
+                XCTAssertEqual(a.offset, b.offset)
+                XCTAssertEqual(a.window?.asArray(Float.self), b.window?.asArray(Float.self))
+                XCTAssertEqual(a.compressKV?.asArray(Float.self), b.compressKV?.asArray(Float.self))
+            }
+        }
+    }
+
     func testContinuousAdmissionAndRemoval() throws {
         try Device.withDefaultDevice(.cpu) {
             let model = try model()

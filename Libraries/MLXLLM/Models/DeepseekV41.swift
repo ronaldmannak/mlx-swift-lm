@@ -19,13 +19,15 @@ final class DeepseekV41Layer: Module {
     let mlp: DeepseekV41MoE
     let engram: DeepseekV41Engram?
 
-    init(_ args: DeepseekV41Configuration, layer: Int) {
+    init(_ args: DeepseekV41Configuration, layer: Int, streamed: DeepseekV41StreamedExperts? = nil)
+    {
         _inputNorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
         _postNorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
-        _attention.wrappedValue = DeepseekV41Attention(args, layer: layer)
+        _attention.wrappedValue = DeepseekV41Attention(
+            args, layer: layer, batchedPrefill: streamed?.batchedPrefill ?? false)
         _attentionHC.wrappedValue = HC(args)
         _ffnHC.wrappedValue = HC(args)
-        mlp = DeepseekV41MoE(args)
+        mlp = DeepseekV41MoE(args, streamed: streamed)
         engram = args.engramLayerIds.contains(layer) ? DeepseekV41Engram(args, layer: layer) : nil
     }
 
@@ -56,10 +58,11 @@ final class DeepseekV41Layer: Module {
         let (attnPre, attnPost, attnComb) = attentionHC(streams)
         let h = inputNorm(HC.collapse(streams, pre))
         let result = attend(h)
-        let residual = HC.expand(result, streams, attnPost, attnComb)
+        let batched = mlp.streamed?.useBatchedPrefill(length: streams.dim(1)) == true
+        let residual = HC.expand(result, streams, attnPost, attnComb, batched: batched)
         let (ffnPre, ffnPost, ffnComb) = ffnHC(residual)
         let transformed = mlp(postNorm(HC.collapse(residual, attnPre)), imageMask: imageMask)
-        return (HC.expand(transformed, residual, ffnPost, ffnComb), ffnPre)
+        return (HC.expand(transformed, residual, ffnPost, ffnComb, batched: batched), ffnPre)
     }
 }
 
@@ -69,11 +72,13 @@ private final class DeepseekV41Backbone: Module {
     let norm: RMSNorm
     let args: DeepseekV41Configuration
 
-    init(_ args: DeepseekV41Configuration) {
+    init(_ args: DeepseekV41Configuration, streamed: [DeepseekV41StreamedExperts]?) {
         self.args = args
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabSize, dimensions: args.hiddenSize)
-        layers = (0 ..< args.numHiddenLayers).map { DeepseekV41Layer(args, layer: $0) }
+        layers = (0 ..< args.numHiddenLayers).map {
+            DeepseekV41Layer(args, layer: $0, streamed: streamed?[$0])
+        }
         norm = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
     }
 
@@ -149,11 +154,46 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
     @ModuleInfo(key: "lm_head") private var lmHead: Linear
     public var loraLayers: [Module] { model.layers }
 
-    public init(_ args: DeepseekV41Configuration) {
+    let expertDirectory: URL?
+
+    public convenience init(_ args: DeepseekV41Configuration) {
+        self.init(args, directory: nil, streamed: nil)
+    }
+
+    /// Cumulative cache lookups after duplicate routes within each group have been combined.
+    public var streamedExpertLookups: (hits: Int, misses: Int)? {
+        guard expertDirectory != nil else { return nil }
+        var hits = 0
+        var misses = 0
+        for layer in model.layers {
+            guard let stats = layer.mlp.streamed?.statistics else { return nil }
+            hits += stats.hits
+            misses += stats.misses
+        }
+        return (hits, misses)
+    }
+
+    /// Opt in to file-backed oQ2e experts before calling loadWeights on the same directory.
+    /// The byte limit covers cached expert tensors only. Keep checkpoint files unchanged.
+    /// Batched prefill uses matrix kernels for long prompts. Rounding can change greedy output.
+    public convenience init(
+        _ args: DeepseekV41Configuration, streamingExpertsAt directory: URL, expertCacheBytes: Int,
+        batchedPrefill: Bool = false
+    ) throws {
+        let streamed = try DeepseekV41StreamedExperts.load(
+            args, directory: directory, cacheBytes: expertCacheBytes, batchedPrefill: batchedPrefill
+        )
+        self.init(args, directory: directory.standardizedFileURL, streamed: streamed)
+    }
+
+    private init(
+        _ args: DeepseekV41Configuration, directory: URL?, streamed: [DeepseekV41StreamedExperts]?
+    ) {
+        expertDirectory = directory
         configuration = args
         vocabularySize = args.vocabSize
         kvHeads = Array(repeating: 1, count: args.numHiddenLayers)
-        model = DeepseekV41Backbone(args)
+        model = DeepseekV41Backbone(args, streamed: streamed)
         _lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabSize, bias: false)
     }
 
@@ -210,6 +250,9 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
     }
 
     package func loadCheckpointSidecars(directory: URL) throws {
+        if let expertDirectory, directory.standardizedFileURL != expertDirectory {
+            throw DeepseekV41Error("Streamed experts must come from the same checkpoint")
+        }
         let engrams = model.layers.compactMap(\.engram)
         guard !engrams.isEmpty else { return }
         let tokenMap = try DeepseekV41EngramTokenMap.load(

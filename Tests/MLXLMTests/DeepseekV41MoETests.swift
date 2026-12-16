@@ -2,6 +2,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 import MLXNN
 import XCTest
 
@@ -111,6 +112,163 @@ final class DeepseekV41MoETests: XCTestCase {
         }
     }
 
+    func testStreamedOMLXExpertsMatchResident() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let base = try JSONEncoder().encode(configuration())
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: base) as? [String: Any])
+        // Cross the 32-expert prefill window and repeat some noncontiguous IDs.
+        let expertCount = 36
+        json["n_routed_experts"] = expertCount
+        var layout = [String: Any]()
+        var files = [String: String]()
+        var packed = [String: MLXArray]()
+        for (offset, name) in ["w1", "w2", "w3"].enumerated() {
+            let key = "language_model.layers.0.ffn.experts." + name
+            layout[key] = ["bits": 2, "mode": "affine", "group_size": 64]
+            let values = ((MLXArray(0 ..< (expertCount * 64 * 64)) * (7 + offset)) % 23).asType(
+                .float32)
+            let matrix = ((values - 11) / 64).reshaped(expertCount, 64, 64).asType(.bfloat16)
+            let (w, s, b) = MLX.quantized(matrix, groupSize: 64, bits: 2)
+            let shard = name + ".safetensors"
+            let tensors = [
+                key + ".weight": w, key + ".scales": s, key + ".biases": try XCTUnwrap(b),
+            ]
+            try MLX.save(arrays: tensors, url: directory.appendingPathComponent(shard))
+            for (path, value) in tensors {
+                files[path] = shard
+                packed[path] = value
+            }
+        }
+        let index = directory.appendingPathComponent("model.safetensors.index.json")
+        try JSONEncoder().encode(["weight_map": files]).write(to: index)
+        json["omlx_deepseek_v41"] = ["version": 1, "quantized_modules": layout]
+        let config = try JSONDecoder().decode(
+            DeepseekV41Configuration.self, from: JSONSerialization.data(withJSONObject: json))
+        let model = try DeepseekV41Model(config, streamingExpertsAt: directory, expertCacheBytes: 0)
+        XCTAssertTrue(
+            model.excludedCheckpointNamespaces.contains("language_model.layers.0.ffn.experts"))
+        XCTAssertFalse(model.parameters().flattened().contains { $0.0.contains(".mlp.experts.") })
+        XCTAssertThrowsError(
+            try model.loadCheckpointSidecars(directory: directory.deletingLastPathComponent()))
+        let filtered = try model.prepareCheckpoint(.init(weights: packed))
+        XCTAssertTrue(filtered.weights.isEmpty)
+
+        // Exercise strict loading, including the optional resident module and the
+        // quantization descriptors excluded alongside the file-backed tensors.
+        let dense = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        try MLX.save(arrays: dense, url: directory.appendingPathComponent("dense.safetensors"))
+        for key in dense.keys { files[key] = "dense.safetensors" }
+        try JSONEncoder().encode(["weight_map": files]).write(to: index)
+        let resident = DeepseekV41Model(config)
+        try loadWeights(modelDirectory: directory, model: model)
+        try loadWeights(modelDirectory: directory, model: resident)
+        let tokens = MLXArray([Int32(5), 10, 35, 2]).reshaped(1, -1)
+        XCTAssertNil(resident.streamedExpertLookups)
+        XCTAssertEqual(model.streamedExpertLookups?.misses, 0)
+        let logits = model(tokens, cache: nil)
+        let reference = resident(tokens, cache: nil)
+        XCTAssertGreaterThan(try XCTUnwrap(model.streamedExpertLookups?.misses), 0)
+        XCTAssertLessThan(abs(logits - reference).max().item(Float.self), 0.001)
+
+        let rows = MLXArray(0 ..< 64).asType(.bfloat16) / 128
+        let x =
+            (tiled(rows.reshaped(1, 64), repetitions: [35, 1])
+            + MLXArray(0 ..< 35).reshaped(35, 1).asType(.bfloat16) / 64).asType(.bfloat16)
+        let ids = MLXArray((0 ..< 70).map { Int32(($0 * 5 + 3) % expertCount) }, [35, 2])
+        let scores = tiled(MLXArray([Float(0.37), 0.63]).reshaped(1, 2), repetitions: [35, 1])
+        func project(_ input: MLXArray, _ name: String) throws -> MLXArray {
+            let key = "language_model.layers.0.ffn.experts." + name
+            return MLX.gatherQuantizedMM(
+                input, try XCTUnwrap(packed[key + ".weight"]),
+                scales: try XCTUnwrap(packed[key + ".scales"]),
+                biases: try XCTUnwrap(packed[key + ".biases"]), rhsIndices: ids, transpose: true,
+                groupSize: 64, bits: 2)
+        }
+        let input = MLX.expandedDimensions(x, axes: [-2, -3])
+        let hidden = try clampedSwiGLU(project(input, "w1"), project(input, "w3"), limit: 1)
+        let weighted = deepseekV41RoundFP8(
+            (hidden * scores[.ellipsis, .newAxis, .newAxis]).asType(x.dtype))
+        let expected = try project(weighted, "w2").squeezed(axis: -2).asType(.float32).sum(axis: -2)
+        XCTAssertGreaterThan(abs(expected).max().item(Float.self), 0)
+        for budget in [0, 3840, 3840 * expertCount] {
+            let experts = try DeepseekV41StreamedExperts.load(
+                config, directory: directory, cacheBytes: budget)[0]
+            // A later miss may evict the first batch before its lazy graph runs.
+            let pending = experts(x[..<1], ids[..<1], scores[..<1])
+            let other = experts(x[1 ..< 2], ids[1 ..< 2], scores[1 ..< 2])
+            XCTAssertEqual(experts.statistics.misses, 4)
+            XCTAssertLessThan(abs(expected[..<1] - pending).max().item(Float.self), 0.001)
+            XCTAssertLessThan(abs(expected[1 ..< 2] - other).max().item(Float.self), 0.001)
+            let repeated = experts(x[1 ..< 2], ids[1 ..< 2], scores[1 ..< 2])
+            XCTAssertLessThan(abs(other - repeated).max().item(Float.self), 0.001)
+            XCTAssertEqual(experts.statistics.hits, min(2, budget / 3840))
+            for count in [1, 35, 1] {
+                let actual = experts(x[..<count], ids[..<count], scores[..<count])
+                XCTAssertEqual(actual.shape, [count, 64])
+                XCTAssertLessThan(abs(expected[..<count] - actual).max().item(Float.self), 0.001)
+            }
+        }
+        // Repeated routes make the sorted quantized matrix kernel eligible.
+        let grouped = try DeepseekV41StreamedExperts.load(
+            config, directory: directory, cacheBytes: 3840, batchedPrefill: true)[0]
+        let repeats = 5
+        let actual = grouped(
+            tiled(x, repetitions: [repeats, 1]), tiled(ids, repetitions: [repeats, 1]),
+            tiled(scores, repetitions: [repeats, 1]))
+        let referenceRows = tiled(expected, repetitions: [repeats, 1])
+        XCTAssertLessThan(abs(referenceRows - actual).max().item(Float.self), 0.001)
+        XCTAssertEqual(grouped.statistics.misses, expertCount)
+
+        try JSONEncoder().encode(["weight_map": ["invalid": "missing"]]).write(to: index)
+        XCTAssertThrowsError(
+            try DeepseekV41Model(config, streamingExpertsAt: directory, expertCacheBytes: 0))
+    }
+
+    func testMetalBlockRoundingAndExpertScores() throws {
+        try XCTSkipUnless(DeepseekV41Metal.available)
+        XCTAssertFalse(DeepseekV41Metal.canRound(MLXArray.zeros([8, 31], dtype: .bfloat16)))
+        XCTAssertFalse(DeepseekV41Metal.canRound(MLXArray.zeros([8, 32])))
+        try Device.withDefaultDevice(.cpu) {
+            XCTAssertFalse(DeepseekV41Metal.canRound(MLXArray.zeros([8, 32], dtype: .bfloat16)))
+        }
+        // Halfway cases, subnormals and peaks straddling the E4M3 scale boundary.
+        let peaks: [Float] = [0, 0.00001, 0.0001, 224, 446, 448, 450, 896, 900]
+        let rows = peaks.flatMap { peak -> [Float] in
+            var row: [Float] = [peak, -peak, 1.0625, -1.1875, 1.3125, -1.4375]
+            row += (0 ..< 26).map { Float($0 - 13) / 1024 }
+            return row
+        }
+        let x = MLXArray(rows, [peaks.count, 32]).asType(.bfloat16)
+        XCTAssertEqual(
+            DeepseekV41Metal.round(x).asArray(Float.self),
+            deepseekV41RoundFP8(x).asArray(Float.self))
+
+        MLXRandom.seed(1214)
+        let gate = MLXRandom.uniform(low: -16, high: 16, [257, 1, 1, 64]).asType(.bfloat16)
+        let up = MLXRandom.uniform(low: -16, high: 16, gate.shape).asType(.bfloat16)
+        let scores = MLXRandom.uniform(low: 0, high: 1, [257, 1])
+        for limit: Float in [0, 10] {
+            let product = clampedSwiGLU(gate, up, limit: limit) * scores.reshaped(-1, 1, 1, 1)
+            let expected = deepseekV41RoundFP8(product.asType(.bfloat16))
+            let actual = DeepseekV41Metal.weighted(gate, up: up, scores: scores, limit: limit)
+            XCTAssertEqual(abs(expected - actual).max().item(Float.self), 0)
+        }
+    }
+
+    func testMetalReductionRestoresRouteOrder() throws {
+        try XCTSkipUnless(DeepseekV41Metal.available)
+        let count = 137 * 6
+        let order = MLXArray((0 ..< count).map { Int32(($0 * 31) % count) })
+        let rows = MLXRandom.uniform(low: -1, high: 1, [count, 1, 64]).asType(.bfloat16)
+        let expected = rows.asType(.float32)[order].reshaped(137, 6, 64).sum(axis: -2)
+        let actual = DeepseekV41Metal.sum(rows, inverse: order, k: 6)
+        XCTAssertEqual(actual.dtype, .float32)
+        XCTAssertEqual(abs(expected - actual).max().item(Float.self), 0)
+    }
+
     func testSinkhornMatchesDifferentiablePath() throws {
         let connection = DeepseekV41HyperConnection(try configuration())
         let base = ((MLXArray(0 ..< 24) * 7) % 13).asType(.float32) / 4
@@ -134,6 +292,8 @@ final class DeepseekV41MoETests: XCTestCase {
             .reshaped(1, 1, 4, 4)
         let x = DeepseekV41HyperConnection.collapse(streams, pre)
         let result = DeepseekV41HyperConnection.expand(x, streams, post, comb)
+        let batched = DeepseekV41HyperConnection.expand(x, streams, post, comb, batched: true)
+        XCTAssertEqual(batched.asArray(Float.self), result.asArray(Float.self))
         XCTAssertEqual(result.dtype, .bfloat16)
         XCTAssertEqual(result.asArray(Float.self), [4, 3, 6, 9])
     }

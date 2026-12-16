@@ -222,6 +222,14 @@ final class DeepseekV41EngramTests: XCTestCase {
                 XCTAssertEqual(output[4 * i + 2], -1 + (1 - gate) * value, accuracy: 1e-5)
             }
 
+            // Repeat independent rows past the parallel gather threshold, with a partial block.
+            let copies = 343
+            let repeated = layer(
+                tiled(x, repetitions: [copies, 1, 1, 1]),
+                tokens: tiled(tokens, repetitions: [copies, 1]), history: nil)
+            let expected = tiled(MLXArray(output, x.shape), repetitions: [copies, 1, 1, 1])
+            XCTAssertLessThan(abs(repeated - expected).max().item(Float.self), 1e-5)
+
             // Fail at model load if a shard is truncated, before indexing a mapped row.
             let shard = mxfp8 ? "engram.safetensors" : "biases.safetensors"
             try Data([0]).write(to: directory.appendingPathComponent(shard), options: .atomic)

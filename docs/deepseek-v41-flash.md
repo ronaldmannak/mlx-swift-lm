@@ -43,6 +43,60 @@ func loadFlash(
 }
 ```
 
+## Experimental oQ2e expert streaming
+
+For single-device text inference with the 1214 oQ2e checkpoint, construct the
+model before loading its weights. The regular factory continues to use resident
+experts. This example assigns 16 GiB to recently used packed experts.
+
+```swift
+let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+let args = try JSONDecoder().decode(DeepseekV41Configuration.self, from: data)
+let model = try DeepseekV41Model(
+    args, streamingExpertsAt: directory, expertCacheBytes: 16 * 1024 * 1024 * 1024)
+try await loadWeights(modelDirectory: directory, model: model)
+```
+
+The streamed path overlaps the next group's weight reads with the current
+GPU work. Long Engram lookups also gather disjoint blocks of rows in parallel.
+
+For faster processing of long prompts, add `batchedPrefill: true` to the
+streaming initializer. This option defaults to `false`. Starting at 128 tokens
+in a single prompt chunk, it groups attention heads and output projections,
+mixes residual streams with matrix multiplication and uses sorted quantized
+expert kernels. Attention tiles target at most 512 MiB of gathered float32
+keys per tile. Allow additional memory for scores, outputs and active experts.
+
+On Apple silicon, batched prefill uses Metal for BF16 blocks of 32 values.
+For the 1214 layout, the kernels gather sparse 512-wide keys into the FP32
+tile, combine the mask with attention sinks, and fuse the SwiGLU activation,
+router weighting and FP8 rounding. The six-expert reduction restores route
+order as it sums. MLX still handles the matrix products and precise softmax.
+CPU inference and unsupported layouts keep the corresponding MLX operations.
+
+Changing the matrix shapes can change rounding and the greedy continuation.
+Keep the default when comparing token IDs to the original streamed decoder.
+The option is independent of DSpark. Decode and short verification blocks
+continue to use the original kernels.
+
+Only the released group-64 affine 2-bit layout with BF16 scales and biases
+is supported. The loader validates the index and maps the relevant shards.
+Keep the files unchanged throughout inference. The mapped tables and routed
+experts are external to the module parameters. Do not export or train this model.
+
+The cache limit covers retained packed expert tensors across layers. Allow
+additional memory for the base model, active routes, temporary projections,
+MLX allocator, filesystem pages and KV cache. Zero disables retention. The
+implementation reads router IDs back to the CPU and deduplicates each group.
+It reads up to eight missing experts at once using positional reads into one
+reusable staging buffer shared by the layers (up to 84.4 MiB for 1214).
+MLX owns a copy of each packed tensor before the next group reuses the buffer.
+The original mapping remains available as a fallback. Prefill groups up to 32
+distinct experts and restores route order before reduction. There is no predictive
+prefetch. Sample `model.streamedExpertLookups` before and after a request to
+measure hits and misses after grouping. These counters measure the expert cache
+independently of the operating system's file cache.
+
 ## Tool calls and reasoning
 
 For chat without tools, the text processor honors a supplied tokenizer template.
@@ -132,9 +186,30 @@ six for one anchor and up to five proposals. The target verifies each block.
 Rejection or early termination restores the accepted prefix, including Engram
 history and partially compressed attention groups.
 
-This path supports single-request greedy text decoding. Keep the ordinary decoder
-for image prompts, continuous batches and distributed generation. Performance and
-acceptance rates on the full checkpoints remain unmeasured.
+For a streamed 1214 oQ2e target, load the bundled drafter from the same directory
+after loading the target. The component loader reads only `language_model.mtp.*`
+and uses the checkpoint's MX quantization descriptors. The target continues to
+own the embeddings and vocabulary projection. Budget about 7.5 GiB more for
+the draft weights in addition to the target, cache and temporary buffers.
+
+```swift
+let draft = try DeepseekV41DSparkDraftModel.loadBundled(for: model)
+var iterator = try MTPSpeculativeTokenIterator(
+    input: input, mainModel: model, drafter: draft,
+    parameters: GenerateParameters(maxTokens: 64, temperature: 0), blockSize: 6)
+while let token = iterator.next() {
+    if token == 1 { break }  // 1214 end of sentence
+    print(token)
+}
+iterator.synchronizeGeneration()
+```
+
+Check `iterator.proposedCount`, `iterator.acceptedCount` and
+`iterator.passthroughReason` when benchmarking. A grouped verification pass
+can choose a different token from serial greedy decoding on the quantized
+checkpoint. Use ordinary decoding if you require serial token reproducibility.
+Keep this experimental path to single-request greedy text decoding. Use the
+ordinary decoder for images, continuous batches and distributed generation.
 
 ## Verification
 
