@@ -211,6 +211,34 @@ final class DeepseekV41MoETests: XCTestCase {
                 XCTAssertLessThan(abs(expected[..<count] - actual).max().item(Float.self), 0.001)
             }
         }
+        // Two decode rows share four slots. A warning keeps only the hotter row.
+        let adaptive = try DeepseekV41StreamedExperts.load(
+            config, directory: directory, cacheBytes: 4 * 3840, prefill: .fast)[0]
+        let inFlight = adaptive(x[..<2], ids[..<2], scores[..<2])
+        XCTAssertEqual(adaptive.statistics.cached, 4)
+        adaptive.adjustCache(to: .warning)
+        XCTAssertEqual(adaptive.statistics.cached, 2)
+        eval(adaptive(x[1 ..< 2], ids[1 ..< 2], scores[1 ..< 2]))
+        XCTAssertEqual(adaptive.statistics.hits, 2)
+        adaptive.adjustCache(to: .critical)
+        XCTAssertEqual(adaptive.statistics.cached, 0)
+        XCTAssertLessThan(abs(inFlight - expected[..<2]).max().item(Float.self), 0.001)
+        eval(adaptive(x[..<1], ids[..<1], scores[..<1]))
+        XCTAssertEqual(adaptive.statistics.cached, 0)
+        adaptive.adjustCache(to: .normal)
+        XCTAssertEqual(adaptive.statistics.cached, 0)
+        eval(adaptive(x[..<2], ids[..<2], scores[..<2]))
+        XCTAssertEqual(adaptive.statistics.cached, 4)
+
+        // A long scan can borrow hot experts without displacing them.
+        eval(
+            adaptive(
+                tiled(x, repetitions: [4, 1]), tiled(ids, repetitions: [4, 1]),
+                tiled(scores, repetitions: [4, 1])))
+        let misses = adaptive.statistics.misses
+        eval(adaptive(x[..<2], ids[..<2], scores[..<2]))
+        XCTAssertEqual(adaptive.statistics.misses, misses)
+
         // Exercise the public streaming initializer with the same tiny checkpoint.
         // A full prompt crosses the batch threshold and decode reuses its KV cache.
         let tiledModel = try DeepseekV41Model(

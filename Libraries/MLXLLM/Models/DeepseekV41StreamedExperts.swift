@@ -119,6 +119,9 @@ final class DeepseekV41StreamedExperts {
     private final class Reader {
         private let lock = NSLock()
         private var staging = Data()
+        #if canImport(Darwin)
+        var monitor: PressureMonitor?
+        #endif
 
         func load(_ ids: [Int], projections: [Projection]) -> [Expert] {
             guard !ids.isEmpty else { return [] }
@@ -187,16 +190,102 @@ final class DeepseekV41StreamedExperts {
     private let gate: Projection
     private let up: Projection
     private let down: Projection
-    private let capacity: Int
     private let limit: Float
-    private let lock = NSLock()
-    private var cache = [Int: Expert]()
-    private var order = [Int]()
-    private var hits = 0
-    private var misses = 0
+    private let cache: ExpertCache
 
-    var statistics: (hits: Int, misses: Int) {
-        lock.withLock { (hits, misses) }
+    enum Pressure {
+        case normal, warning, critical
+    }
+
+    // Entries are immutable. All ownership changes, including trims from the
+    // pressure queue, take the same lock as lookups.
+    private final class ExpertCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private let maximum: Int
+        private var capacity: Int
+        private var entries = [Int: Expert]()
+        private var order = [Int]()
+        private var hits = 0
+        private var misses = 0
+
+        init(maximum: Int) {
+            self.maximum = maximum
+            self.capacity = maximum
+        }
+
+        var statistics: (hits: Int, misses: Int, cached: Int) {
+            lock.withLock { (hits, misses, entries.count) }
+        }
+
+        func experts(for ids: [Int], retain: Bool, load: ([Int]) -> [Expert]) -> [Expert] {
+            lock.withLock {
+                // Keep hits alive even when inserting an earlier miss evicts them.
+                let hits = ids.map { entries[$0] }
+                let misses = ids.indices.compactMap { hits[$0] == nil ? ids[$0] : nil }
+                self.hits += ids.count - misses.count
+                self.misses += misses.count
+                var loaded = load(misses).makeIterator()
+                return ids.indices.map { i in
+                    let id = ids[i]
+                    let value = hits[i] ?? loaded.next()!
+                    if retain && capacity > 0 {
+                        order.removeAll { $0 == id }
+                        if order.count == capacity {
+                            entries.removeValue(forKey: order.removeFirst())
+                        }
+                        order.append(id)
+                        entries[id] = value
+                    }
+                    return value
+                }
+            }
+        }
+
+        func adjust(to pressure: Pressure) {
+            lock.withLock {
+                switch pressure {
+                case .normal: capacity = maximum
+                case .warning: capacity = maximum / 2
+                case .critical: capacity = 0
+                }
+                let count = max(0, order.count - capacity)
+                for id in order.prefix(count) { entries.removeValue(forKey: id) }
+                order.removeFirst(count)
+            }
+        }
+    }
+
+    #if canImport(Darwin)
+    // One source per model. The handler owns only the caches, never the reader.
+    private final class PressureMonitor: Sendable {
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.normal, .warning, .critical], queue: .global(qos: .utility))
+
+        init(_ caches: [ExpertCache]) {
+            source.setEventHandler { [weak self] in
+                guard let events = self?.source.data else { return }
+                let level: Pressure
+                if events.contains(.critical) {
+                    level = .critical
+                } else if events.contains(.warning) {
+                    level = .warning
+                } else {
+                    level = .normal
+                }
+                for cache in caches { cache.adjust(to: level) }
+                if level != .normal { Memory.clearCache() }
+            }
+            source.activate()
+        }
+
+        deinit { source.cancel() }
+    }
+    #endif
+
+    var statistics: (hits: Int, misses: Int, cached: Int) { cache.statistics }
+
+    func adjustCache(to pressure: Pressure) {
+        cache.adjust(to: pressure)
     }
 
     private init(
@@ -209,7 +298,7 @@ final class DeepseekV41StreamedExperts {
         self.up = up
         self.down = down
         self.limit = limit
-        self.capacity = budget / (gate.bytes + up.bytes + down.bytes)
+        self.cache = ExpertCache(maximum: budget / (gate.bytes + up.bytes + down.bytes))
     }
 
     static func load(
@@ -239,7 +328,7 @@ final class DeepseekV41StreamedExperts {
             shards[file] = shard
             return try Tensor(shard, key: key, shape: shape, dtype: dtype)
         }
-        return try (0 ..< args.numHiddenLayers).map { layer in
+        let layers = try (0 ..< args.numHiddenLayers).map { layer in
             func projection(_ name: String, _ input: Int, _ output: Int) throws -> Projection {
                 let path = "language_model.layers.\(layer).ffn.experts." + name
                 guard let q = layout.quantizedModules[path], q.mode == .affine,
@@ -258,28 +347,10 @@ final class DeepseekV41StreamedExperts {
                 down: projection("w2", width, h), limit: args.swigluLimit,
                 budget: cacheBytes / args.numHiddenLayers, prefill: prefill)
         }
-    }
-
-    private func experts(for ids: [Int]) -> [Expert] {
-        lock.withLock {
-            // Keep hits alive even when inserting an earlier miss evicts them.
-            let hits = ids.map { cache[$0] }
-            let misses = ids.indices.compactMap { hits[$0] == nil ? ids[$0] : nil }
-            self.hits += ids.count - misses.count
-            self.misses += misses.count
-            var loaded = reader.load(misses, projections: [gate, up, down]).makeIterator()
-            return ids.indices.map { i in
-                let id = ids[i]
-                let value = hits[i] ?? loaded.next()!
-                if capacity > 0 {
-                    order.removeAll { $0 == id }
-                    if order.count == capacity { cache.removeValue(forKey: order.removeFirst()) }
-                    order.append(id)
-                    cache[id] = value
-                }
-                return value
-            }
-        }
+        #if canImport(Darwin)
+        if cacheBytes > 0 { reader.monitor = PressureMonitor(layers.map { $0.cache }) }
+        #endif
+        return layers
     }
 
     func callAsFunction(_ x: MLXArray, _ indices: MLXArray, _ weights: MLXArray) -> MLXArray {
@@ -316,9 +387,11 @@ final class DeepseekV41StreamedExperts {
             let inputs = x[MLXArray(group.map { Int32($0 / k) })]
             let scores = flatWeights[MLXArray(group.map { Int32($0) })].reshaped(-1, 1)
             // Each input row now has one expert, and the remapped IDs are nondecreasing.
+            // A long prefill scans experts in ID order. Reuse hits without
+            // replacing the decode working set with the tail of that scan.
             let output = projectRoutes(
                 inputs, group.map { routes[$0] }, scores,
-                sorted: sorted, metal: metal)
+                sorted: sorted, metal: metal, retain: mode == .serial)
             // Load the next group while MLX evaluates this one. Wait before submitting
             // another so that at most one previous group's packed tensors stay in flight.
             if let previous = results.last { eval(previous) }
@@ -340,7 +413,7 @@ final class DeepseekV41StreamedExperts {
 
     private func projectRoutes(
         _ x: MLXArray, _ routes: [Int32], _ weights: MLXArray, sorted: Bool = false,
-        metal: Bool = false
+        metal: Bool = false, retain: Bool = true
     ) -> MLXArray {
         var slots = [Int: Int32]()
         var unique = [Int]()
@@ -351,7 +424,9 @@ final class DeepseekV41StreamedExperts {
             unique.append(Int(id))
             return slot
         }
-        let experts = experts(for: unique)
+        let experts = cache.experts(for: unique, retain: retain) {
+            reader.load($0, projections: [gate, up, down])
+        }
         let ids = MLXArray(local, weights.shape)
         func project(_ input: MLXArray, _ key: KeyPath<Expert, Packed>) -> MLXArray {
             let group = experts.map { $0[keyPath: key] }
