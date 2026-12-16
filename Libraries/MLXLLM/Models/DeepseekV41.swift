@@ -24,7 +24,7 @@ final class DeepseekV41Layer: Module {
         _inputNorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
         _postNorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
         _attention.wrappedValue = DeepseekV41Attention(
-            args, layer: layer, batchedPrefill: streamed?.batchedPrefill ?? false)
+            args, layer: layer, prefill: streamed?.prefill ?? .serial)
         _attentionHC.wrappedValue = HC(args)
         _ffnHC.wrappedValue = HC(args)
         mlp = DeepseekV41MoE(args, streamed: streamed)
@@ -55,15 +55,15 @@ final class DeepseekV41Layer: Module {
     ) -> (MLXArray, MLXArray) {
         // V4.1 staggers the pre-mix by one sublayer. The current attention
         // mix feeds the MLP, then the MLP mix feeds the following layer.
-        let batched = mlp.streamed?.useBatchedPrefill(length: streams.dim(1)) == true
+        let prefill = mlp.streamed?.prefill.mode(for: streams.dim(1)) ?? .serial
         let (attnPre, attnPost, attnComb) = attentionHC(streams)
-        let h = inputNorm(HC.collapse(streams, pre, batched: batched))
+        let h = inputNorm(HC.collapse(streams, pre, prefill: prefill))
         let result = attend(h)
-        let residual = HC.expand(result, streams, attnPost, attnComb, batched: batched)
+        let residual = HC.expand(result, streams, attnPost, attnComb, prefill: prefill)
         let (ffnPre, ffnPost, ffnComb) = ffnHC(residual)
         let transformed = mlp(
-            postNorm(HC.collapse(residual, attnPre, batched: batched)), imageMask: imageMask)
-        return (HC.expand(transformed, residual, ffnPost, ffnComb, batched: batched), ffnPre)
+            postNorm(HC.collapse(residual, attnPre, prefill: prefill)), imageMask: imageMask)
+        return (HC.expand(transformed, residual, ffnPost, ffnComb, prefill: prefill), ffnPre)
     }
 }
 
@@ -174,6 +174,21 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
         return (hits, misses)
     }
 
+    /// Controls arithmetic and memory use for long file-backed prompts. Decode is unchanged.
+    public enum StreamingPrefill: Sendable {
+        /// Original MLX implementation, also used for short prompts.
+        case serial
+        /// Tile sparse attention and batch reads while retaining the serial projection kernels.
+        /// Intended for comparisons on the same device and MLX build.
+        case tiled
+        /// Use matrix kernels and reduced precision for speed. Greedy output may differ.
+        case fast
+
+        func mode(for length: Int) -> Self {
+            length >= 128 ? self : .serial
+        }
+    }
+
     /// Opt in to file-backed oQ2e experts before calling loadWeights on the same directory.
     /// The byte limit covers cached expert tensors only. Keep checkpoint files unchanged.
     /// Batched prefill uses matrix kernels for long prompts. Rounding can change greedy output.
@@ -181,8 +196,18 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
         _ args: DeepseekV41Configuration, streamingExpertsAt directory: URL, expertCacheBytes: Int,
         batchedPrefill: Bool = false
     ) throws {
+        try self.init(
+            args, streamingExpertsAt: directory, expertCacheBytes: expertCacheBytes,
+            prefill: batchedPrefill ? .fast : .serial)
+    }
+
+    /// Select how long prompts are processed before loading the checkpoint weights.
+    public convenience init(
+        _ args: DeepseekV41Configuration, streamingExpertsAt directory: URL, expertCacheBytes: Int,
+        prefill: StreamingPrefill
+    ) throws {
         let streamed = try DeepseekV41StreamedExperts.load(
-            args, directory: directory, cacheBytes: expertCacheBytes, batchedPrefill: batchedPrefill
+            args, directory: directory, cacheBytes: expertCacheBytes, prefill: prefill
         )
         self.init(args, directory: directory.standardizedFileURL, streamed: streamed)
     }

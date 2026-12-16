@@ -234,10 +234,13 @@ final class DeepseekV41Attention: Module {
     private let ratio: Int
     private let windowSize: Int
     private let headDim: Int
-    private let batchedPrefill: Bool
+    private let prefill: DeepseekV41Model.StreamingPrefill
 
-    init(_ args: DeepseekV41Configuration, layer: Int, batchedPrefill: Bool = false) {
-        self.batchedPrefill = batchedPrefill
+    init(
+        _ args: DeepseekV41Configuration, layer: Int,
+        prefill: DeepseekV41Model.StreamingPrefill = .serial
+    ) {
+        self.prefill = prefill
         roundsInputs = args.omlx != nil
         numHeads = args.numAttentionHeads
         oGroups = args.oGroups
@@ -285,8 +288,8 @@ final class DeepseekV41Attention: Module {
         return kv.reshaped(-1, headDim)[rows]
     }
 
-    // Heads at one position share the same sparse rows. Make the heads the rows
-    // of a matrix product instead of repeating a matrix-vector product per head.
+    // Both modes gather the same sparse rows in tiles. Only fast mode treats
+    // the heads at one position as the rows of a matrix product.
     private func attendBatched(
         _ queries: MLXArray, window: MLXArray, indices: MLXArray, shared: DeepseekV41Shared
     ) -> MLXArray {
@@ -300,7 +303,7 @@ final class DeepseekV41Attention: Module {
             positions = concatenated([indices, maximum(topk, 0) + window.dim(1)], axis: 2)
             valid = concatenated([valid, topk .>= 0], axis: 2)
         }
-        // Bound gathered rows to 256 MiB on Metal and 512 MiB on the float32 fallback.
+        // Each tile holds at most 256 MiB of BF16 rows or 512 MiB of FP32 rows.
         let step = max(1, (1 << 27) / (batch * positions.dim(-1) * headDim))
         let metal =
             keys.dtype == .bfloat16 && positions.dtype == .int32
@@ -313,6 +316,14 @@ final class DeepseekV41Attention: Module {
                 metal
                 ? DeepseekV41Metal.gather(keys, positions: rows)
                 : gather(keys, indices: rows).reshaped(count, -1, headDim).asType(.float32)
+            if prefill == .tiled {
+                // Keep the singleton query axis, sinks and FP32 scaling of the original
+                // attention. Flattening heads into a matrix changes reduction order.
+                let output = attendRows(
+                    queries[0..., range], rows: kv, mask: valid[0..., range])
+                if length > step { eval(output) }
+                return output
+            }
             let q = queries[0..., range].reshaped(count, numHeads, headDim).asType(kv.dtype)
             let scale = 1 / sqrt(Float(headDim))
             // Keep both large products in BF16 on Metal. Scale, mask and softmax in float32.
@@ -352,7 +363,7 @@ final class DeepseekV41Attention: Module {
         let positions = start + MLXArray(0 ..< width)
         let local = which(positions .<= end, positions, -1)
         let indices = broadcast(local, to: [batch, length, width])
-        if batchedPrefill && length >= DeepseekV41StreamedExperts.minimumBatchedLength {
+        if prefill.mode(for: length) != .serial {
             return attendBatched(queries, window: window, indices: indices, shared: shared)
         }
         var rows = gather(window, indices: indices)
@@ -361,17 +372,22 @@ final class DeepseekV41Attention: Module {
             rows = concatenated([rows, gather(compressed, indices: topk)], axis: 2)
             mask = concatenated([mask, topk .>= 0], axis: 2)
         }
+        return attendRows(queries, rows: rows, mask: mask)
+    }
+
+    private func attendRows(_ queries: MLXArray, rows: MLXArray, mask: MLXArray) -> MLXArray {
+        let count = queries.dim(0) * queries.dim(1)
         // Each query has its own sparse set of keys. Treat the queries as separate batches.
-        let keys = rows.reshaped(batch * length, 1, -1, headDim).asType(.float32)
+        let keys = rows.reshaped(count, 1, -1, headDim).asType(.float32)
         let result = MLXFast.scaledDotProductAttention(
-            queries: queries.reshaped(batch * length, numHeads, 1, headDim).asType(.float32),
+            queries: queries.reshaped(count, numHeads, 1, headDim).asType(.float32),
             keys: keys, values: keys, scale: 1 / sqrt(Float(headDim)),
-            mask: .array(mask.reshaped(batch * length, 1, 1, -1)), sinks: sinks.asType(.float32))
+            mask: .array(mask.reshaped(count, 1, 1, -1)), sinks: sinks.asType(.float32))
         return result.reshaped(queries.shape).asType(queries.dtype)
     }
 
     private func rounded(_ x: MLXArray, length: Int) -> MLXArray {
-        if batchedPrefill && length >= DeepseekV41StreamedExperts.minimumBatchedLength
+        if prefill.mode(for: length) != .serial
             && DeepseekV41Metal.canRound(x)
         {
             return DeepseekV41Metal.round(x)
@@ -428,7 +444,7 @@ final class DeepseekV41Attention: Module {
         let output = draft || roundsInputs ? rounded(rotated, length: length) : rotated
         let groups = MLXArray(0 ..< oGroups)
         let projected: MLXArray
-        if batchedPrefill && length >= DeepseekV41StreamedExperts.minimumBatchedLength {
+        if prefill.mode(for: length) == .fast {
             let grouped = output.reshaped(batch * length, oGroups, -1).swappedAxes(0, 1)
             projected = oAProj(grouped, groups).swappedAxes(0, 1)
         } else {

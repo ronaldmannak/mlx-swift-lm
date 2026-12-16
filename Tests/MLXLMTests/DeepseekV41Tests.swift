@@ -123,14 +123,23 @@ final class DeepseekV41Tests: XCTestCase {
         }
     }
 
-    private func checkBatchedPrefill(tolerance: Float) throws {
+    func testTiledPrefillMatchesSerialAttentionAndDecode() throws {
+        try checkBatchedPrefill(tolerance: 0, prefill: .tiled)
+        try Device.withDefaultDevice(.cpu) {
+            try checkBatchedPrefill(tolerance: 0, prefill: .tiled)
+        }
+    }
+
+    private func checkBatchedPrefill(
+        tolerance: Float, prefill: DeepseekV41Model.StreamingPrefill = .fast
+    ) throws {
         let args = try JSONDecoder().decode(DeepseekV41Configuration.self, from: Data(config.utf8))
         MLXRandom.seed(71)
         let hidden = MLXRandom.uniform(low: -1, high: 1, [2, 129, 64])
         let next = hidden[0..., ..<1]
         for layer in [0, 1, 4] {
             let reference = DeepseekV41Attention(args, layer: layer)
-            let batched = DeepseekV41Attention(args, layer: layer, batchedPrefill: true)
+            let batched = DeepseekV41Attention(args, layer: layer, prefill: prefill)
             try reference.update(
                 parameters: .unflattened(["sinks": MLXArray([Float(-1), 0, 0.5, 1])]),
                 verify: [.noUnusedKeys])
@@ -145,8 +154,12 @@ final class DeepseekV41Tests: XCTestCase {
                 let expected = reference(input, cache: a, shared: &first)
                 let actual = batched(input, cache: b, shared: &second)
                 XCTAssertEqual(actual.shape, expected.shape)
-                let limit: Float = input.dim(1) == 1 ? 1e-5 : tolerance
-                XCTAssertLessThan(abs(expected - actual).max().item(Float.self), limit)
+                let error = abs(expected - actual).max().item(Float.self)
+                if prefill == .tiled {
+                    XCTAssertEqual(error, 0)
+                } else {
+                    XCTAssertLessThan(error, input.dim(1) == 1 ? 1e-5 : tolerance)
+                }
                 XCTAssertEqual(a.offset, b.offset)
                 XCTAssertEqual(a.window?.asArray(Float.self), b.window?.asArray(Float.self))
                 XCTAssertEqual(a.compressKV?.asArray(Float.self), b.compressKV?.asArray(Float.self))
