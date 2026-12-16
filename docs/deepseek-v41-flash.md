@@ -98,6 +98,13 @@ depends on the available file cache and SSD throughput. Sample `model.streamedEx
 measure hits and misses after grouping. These counters measure the expert cache
 independently of the operating system's file cache.
 
+All rows share each layer's least-recently-used cache. Long batched prefill
+scans reuse cached tensors without promoting entries or filling the cache
+with the last expert IDs visited. On Apple platforms, memory warnings halve
+the retention ceiling. Critical pressure drops the cache and suspends
+retention. Returning to normal restores the ceiling and later requests
+repopulate it on demand. Pending GPU work can keep evicted tensors alive.
+
 ## Tool calls and reasoning
 
 For chat without tools, the text processor honors a supplied tokenizer template.
