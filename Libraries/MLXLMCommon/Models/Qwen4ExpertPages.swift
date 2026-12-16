@@ -1,0 +1,272 @@
+// Copyright © 2026 PicoMLX. All rights reserved.
+
+import Foundation
+import MLX
+
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
+
+/// Benchmark-only storage for stacked affine Qwen 4 experts. Every forward
+/// groups all routes before tiling, so a large prefill reads each expert once.
+package struct Qwen4ExpertPages {
+    let layers: [Layer]
+    package let namespaces: [String]
+
+    static func invalid(_ detail: String) -> ModelFactoryError {
+        .invalidConfiguration("Qwen 4 expert pages: \(detail)")
+    }
+
+    package init(
+        directory: URL, configuration: Qwen4ExpConfiguration,
+        quantization: BaseConfiguration.PerLayerQuantization
+    ) throws {
+        let text = configuration.text
+        guard text.hiddenLayers == 40, text.numExperts == 256, text.hiddenSize == 2048,
+            text.moeIntermediateSize == 512, text.numExpertsPerTok == 8
+        else { throw Self.invalid("expected the 35B A3B layout") }
+
+        var tensors = [String: Tensor]()
+        for url in try safetensorWeightURLs(in: directory) {
+            guard let shard = try Shard.open(url) else { continue }
+            for (name, spec) in shard.header {
+                guard tensors[name] == nil else { throw Self.invalid("duplicate \(name)") }
+                tensors[name] = Tensor(shard: shard, spec: spec)
+            }
+        }
+        var prefixes = [String]()
+        var result = [Layer]()
+        for layer in 0 ..< text.hiddenLayers {
+            let suffix = "layers.\(layer).mlp.switch_mlp."
+            guard
+                let prefix = ["model.", "language_model.model.", "model.language_model."]
+                    .map({ $0 + suffix }).first(where: { tensors[$0 + "gate_proj.weight"] != nil })
+            else { throw Self.invalid("missing layer \(layer)") }
+            prefixes.append(String(prefix.dropLast()))
+            func projection(_ name: String, input: Int, output: Int) throws -> Projection {
+                let path = prefix + name
+                guard let q = quantization.quantization(layer: path),
+                    q.mode == .affine, q.bits == 4, q.groupSize == 64
+                else { throw Self.invalid("expected 4-bit affine groups of 64 at \(path)") }
+                func take(_ part: String, _ type: String, _ width: Int) throws -> Tensor {
+                    let key = path + "." + part
+                    guard let t = tensors.removeValue(forKey: key),
+                        t.spec.shape == [text.numExperts, output, width], t.spec.dtype == type,
+                        t.spec.count == text.numExperts * output * width * (type == "U32" ? 4 : 2)
+                    else { throw Self.invalid("invalid tensor \(key)") }
+                    return t
+                }
+                return try Projection(
+                    weight: take("weight", "U32", input / 8),
+                    scales: take("scales", "BF16", input / 64),
+                    biases: take("biases", "BF16", input / 64))
+            }
+            result.append(
+                try Layer(
+                    gate: projection("gate_proj", input: 2048, output: 512),
+                    up: projection("up_proj", input: 2048, output: 512),
+                    down: projection("down_proj", input: 512, output: 2048)))
+        }
+        guard tensors.isEmpty else { throw Self.invalid("unexpected routed weights") }
+        layers = result
+        namespaces = prefixes
+    }
+
+    struct Spec {
+        let shape: [Int]
+        let dtype: String
+        let offset: Int
+        let count: Int
+    }
+
+    /// The last MLX buffer keeps this read-only mapping alive through GPU completion.
+    final class Shard: @unchecked Sendable {
+        let header: [String: Spec]
+        let file: FileHandle
+        private let base: UnsafeMutableRawPointer
+        private let size: Int
+        private let page = Int(getpagesize())
+
+        private init(file: FileHandle, size: Int, header: [String: Spec]) throws {
+            guard let address = mmap(nil, size, PROT_READ, MAP_SHARED, file.fileDescriptor, 0),
+                address != MAP_FAILED
+            else { throw invalid("mapping failed") }
+            self.file = file
+            self.header = header
+            self.size = size
+            self.base = address
+        }
+
+        deinit { munmap(base, size) }
+
+        static func open(_ url: URL) throws -> Shard? {
+            #if os(macOS)
+            let file = try FileHandle(forReadingFrom: url)
+            var info = stat()
+            var volume = statfs()
+            guard fstat(file.fileDescriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                fstatfs(file.fileDescriptor, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0,
+                let first = try file.read(upToCount: 8), first.count == 8
+            else { throw invalid("expected a local shard") }
+            let n = first.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }.littleEndian
+            guard n > 0, n < 100_000_000, n <= info.st_size - 8,
+                let data = try file.read(upToCount: Int(n)), data.count == n,
+                let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { throw invalid("bad header") }
+            let start = Int(n) + 8
+            var header = [String: Spec]()
+            for (name, value) in fields
+            where name.contains(".mlp.switch_mlp.") && !name.hasPrefix("mtp.")
+                && !name.hasPrefix("model.mtp.")
+            {
+                guard let entry = value as? [String: Any],
+                    let dtype = entry["dtype"] as? String,
+                    let shape = entry["shape"] as? [Int], shape.count == 3,
+                    let bounds = entry["data_offsets"] as? [Int], bounds.count == 2,
+                    bounds[0] >= 0, bounds[1] > bounds[0], bounds[1] <= Int(info.st_size) - start
+                else { throw invalid("invalid bounds for \(name)") }
+                header[name] = Spec(
+                    shape: shape, dtype: dtype, offset: start + bounds[0],
+                    count: bounds[1] - bounds[0])
+            }
+            guard !header.isEmpty else { return nil }
+            let ranges = header.values.sorted { $0.offset < $1.offset }
+            for (a, b) in zip(ranges, ranges.dropFirst()) where a.offset + a.count > b.offset {
+                throw invalid("overlapping tensors")
+            }
+            _ = fcntl(file.fileDescriptor, F_RDAHEAD, 0)
+            return try Shard(file: file, size: Int(info.st_size), header: header)
+            #else
+            throw invalid("requires macOS")
+            #endif
+        }
+
+        func bytes(at offset: Int, count: Int) -> MLXArray {
+            precondition(offset >= 0 && count > 0 && count <= size - offset)
+            let skip = offset % page
+            let length = (skip + count + page - 1) / page * page
+            let array = MLXArray(rawPointer: base + (offset - skip), [length], dtype: .uint8) {
+                [self] in withExtendedLifetime(self) {}
+            }
+            return array[skip ..< skip + count]
+        }
+    }
+
+    struct Tensor: Sendable {
+        let shard: Shard
+        let spec: Spec
+        var stride: Int { spec.count / spec.shape[0] }
+
+        func advise(_ ids: [Int]) {
+            #if os(macOS)
+            var ranges = ids.map {
+                radvisory(ra_offset: off_t(spec.offset + $0 * stride), ra_count: Int32(stride))
+            }
+            let fd = shard.file.fileDescriptor
+            ranges.withUnsafeMutableBufferPointer { buffer in
+                #if compiler(>=6.4)
+                if buffer.count <= READ_ADVISE_RANGES_MAX {
+                    var vector = radvisoryv(
+                        rav_flags: 0, rav_count: UInt32(buffer.count),
+                        rav_ranges: buffer.baseAddress)
+                    if fcntl(fd, F_RDADVISEV, &vector) == 0 { return }
+                }
+                #endif
+                for i in buffer.indices { _ = fcntl(fd, F_RDADVISE, &buffer[i]) }
+            }
+            #endif
+        }
+
+        func batch(_ ids: [Int]) -> MLXArray {
+            let slices = ids.map { shard.bytes(at: spec.offset + $0 * stride, count: stride) }
+            // Offsets can be odd. Force dense storage even when every route agrees.
+            let dense =
+                slices.count == 1
+                ? concatenated([slices[0], MLXArray.zeros([4], dtype: .uint8)])[..<stride]
+                : stacked(slices)
+            return dense.view(dtype: spec.dtype == "U32" ? .uint32 : .bfloat16)
+                .reshaped([ids.count, spec.shape[1], spec.shape[2]])
+        }
+    }
+
+    struct Projection {
+        let weight: Tensor
+        let scales: Tensor
+        let biases: Tensor
+
+        func project(_ input: MLXArray, _ ids: [Int], _ routes: MLXArray, sorted: Bool) -> MLXArray
+        {
+            MLX.gatherQuantizedMM(
+                input, weight.batch(ids), scales: scales.batch(ids), biases: biases.batch(ids),
+                rhsIndices: routes, transpose: true, groupSize: 64, bits: 4, sortedIndices: sorted)
+        }
+    }
+
+    struct Layer {
+        let gate: Projection
+        let up: Projection
+        let down: Projection
+
+        func project(_ x: MLXArray, indices: MLXArray) -> (
+            output: MLXArray, inverseOrder: MLXArray?
+        ) {
+            let expanded = MLX.expandedDimensions(x, axes: [-2, -3])
+            let sorted = shouldSortExpertRoutes(routeCount: indices.size, quantized: true)
+            let (input, routes, inverse) =
+                sorted
+                ? gatherSort(x: expanded, indices: indices) : (expanded, indices, MLXArray())
+            let routeIDs = routes.asArray(Int32.self)
+            let tensors = [gate, up, down].flatMap { [$0.weight, $0.scales, $0.biases] }
+            var pieces = [MLXArray]()
+            var start = 0
+            while start < routeIDs.count {
+                var slots = [Int: Int32]()
+                var ids = [Int]()
+                var local = [Int32]()
+                // Cap packed storage at 108 MiB. Keep a repeated expert in one tile.
+                for id in routeIDs[start...] {
+                    let key = Int(id)
+                    if slots[key] == nil {
+                        if ids.count == 64 { break }
+                        slots[key] = Int32(ids.count)
+                        ids.append(key)
+                    }
+                    local.append(slots[key]!)
+                }
+                let end = start + local.count
+                let selected = ids
+                DispatchQueue.concurrentPerform(iterations: tensors.count) { i in
+                    tensors[i].advise(selected)
+                }
+                // MLX 0.32.5 GatherQMM chooses the sorted matrix kernel at 16 rows
+                // and four rows per resident expert. Match the untiled dispatch even
+                // when a small tail tile or a very popular expert changes that ratio.
+                let matrix = sorted && routeIDs.count >= max(16, 4 * gate.weight.spec.shape[0])
+                var rows = sorted ? input[start ..< end] : input
+                let count = local.count
+                let pad = matrix ? max(16, 4 * ids.count) - count : 0
+                if pad > 0 {
+                    rows = concatenated(
+                        [rows, MLXArray.zeros([pad, 1, x.dim(-1)], dtype: x.dtype)], axis: 0)
+                    local += Array(repeating: Int32(ids.count - 1), count: pad)
+                }
+                let rhs = MLXArray(local).asType(routes.dtype)
+                    .reshaped(sorted ? [local.count] : routes.shape)
+                let activated = compiledSiluProduct(
+                    gate.project(rows, ids, rhs, sorted: matrix),
+                    up.project(rows, ids, rhs, sorted: matrix))
+                var output = down.project(activated, ids, rhs, sorted: matrix)
+                if pad > 0 { output = output[..<count] }
+                if sorted { eval(output) }
+                pieces.append(output)
+                start = end
+            }
+            if sorted {
+                return (pieces.count == 1 ? pieces[0] : concatenated(pieces, axis: 0), inverse)
+            }
+            return (pieces[0].squeezed(axis: -2), nil)
+        }
+    }
+}

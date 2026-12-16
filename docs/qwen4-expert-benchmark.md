@@ -26,3 +26,19 @@ Loading starts at model construction after config and n-gram preflight. Time to 
 Replay groups observed forwards by physical layer. It reports the number of distinct layer/expert pairs per prompt chunk, including the last prompt position when it runs separately. For decode it starts an empty LRU per layer and counts hits before updating that layer. All prompt forwards bypass retention. The iterator may evaluate one extra forward ahead of emitted output. Use the recorded forward count as the denominator. A view hit can still fault, and a miss can be served by the filesystem cache.
 
 For 4-bit affine group size 64 with 40 layers of 256 experts at width 2048 and intermediate size 512, each expert uses 1.6875 MiB including scales and biases. Multiply a chunk's unique count by this size to estimate bytes touched once per selected expert. The default slot counts model approximately 0, 1, 2, 4, 5, 6, 7 and 8 GiB. Use `--slots` for other layouts. Check the replay with `python3 -B -m unittest discover -s tools/qwen4_expert_replay`.
+
+## Streamed text prototype on macOS
+
+The `streamed` mode supports local Qwen 4 35B A3B checkpoints with 40 layers, 256 routed experts, separate packed gate/up/down projections and affine 4-bit group-64 weights with BF16 scales and biases. It uses the text backbone, including when given a supported vision checkpoint. The public model initializer retains its original resident behavior. The experimental initializer is package-only. Use a trusted, immutable local checkpoint on a test machine. Do not truncate, replace or delete active shards.
+
+```sh
+export QWEN4_BENCH_MLX_CACHE_MIB=512
+/usr/bin/time -l "$bench" "$MODEL" resident 4096 256 prompt.json
+/usr/bin/time -l "$bench" "$MODEL" streamed 4096 256 prompt.json
+```
+
+Only run the resident control where it fits. The optional environment variable caps reusable MLX allocations for the benchmark process. It leaves the total process footprint, active allocations and macOS file cache uncapped. Measure all three separately. Use a fresh process for each variant, monitor pressure and swap, and stop on pressure. A larger prompt chunk may save repeated reads at the cost of higher peak memory.
+
+The prototype excludes the routed projections from ordinary loading. It sorts prefill routes, gathers each selected expert once per layer per forward into tiles of up to 64 experts and restores route order for the existing reduction. Each full tile holds 108 MiB of packed tensors before temporary buffers. The final tile may need padding to preserve the matrix kernel selected by MLX 0.32.5. Recheck parity when changing MLX versions. During decode the reader copies the selected IDs to the CPU and advises the kernel of the byte ranges. Read-only, file-backed views retain the mapping through GPU completion. The selected bytes are still copied into aligned batches.
+
+There is no application-level expert LRU in this first measurement. The OS can retain pages between steps. The benchmark does not enable speculative decoding, multi-user serving, model replacement or training. A fast run on a large-memory machine with warm pages says little about a cold SSD on a 16 GB Mac. Keep production admission and defaults unchanged until that hardware test passes.

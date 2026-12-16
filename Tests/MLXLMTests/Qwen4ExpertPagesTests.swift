@@ -1,0 +1,122 @@
+// Copyright © 2026 PicoMLX. All rights reserved.
+
+#if os(macOS)
+import Foundation
+import MLX
+import XCTest
+
+@testable import MLXLMCommon
+
+final class Qwen4ExpertPagesTests: XCTestCase {
+    private typealias Pages = Qwen4ExpertPages
+    private let prefix = "model.layers.0.mlp.switch_mlp.gate_proj."
+    private let count = 65
+    private let width = 128
+
+    private func file(overlap: Bool = false, truncated: Bool = false) throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: url) }
+        // Start on an odd byte and give every expert a distinct packed matrix.
+        var payload = Data([0])
+        var header: [String: Any] = [
+            "pad": ["dtype": "U8", "shape": [1], "data_offsets": [0, 1]]
+        ]
+        func append(_ key: String, _ dtype: String, _ cols: Int, _ bytes: Data) {
+            let offset = overlap && key == "scales" ? 1 : payload.count
+            payload.append(bytes)
+            header[prefix + key] = [
+                "dtype": dtype, "shape": [count, width, cols],
+                "data_offsets": [offset, offset + bytes.count],
+            ]
+        }
+        let packed = (0 ..< count).reduce(into: Data()) { result, id in
+            result.append(Data(repeating: UInt8(id), count: width * width / 2))
+        }
+        append("weight", "U32", width / 8, packed)
+        // BF16 scale 1/128 and bias zero.
+        let n = count * width * (width / 64)
+        append("scales", "BF16", width / 64, Data((0 ..< n).flatMap { _ in [UInt8(0), 0x3c] }))
+        append("biases", "BF16", width / 64, Data(repeating: 0, count: 2 * n))
+        var json = try JSONSerialization.data(withJSONObject: header)
+        if !json.count.isMultiple(of: 2) { json.append(32) }
+        var size = UInt64(json.count).littleEndian
+        var data = withUnsafeBytes(of: &size) { Data($0) }
+        data.append(json)
+        data.append(payload)
+        if truncated { data.removeLast() }
+        try data.write(to: url)
+        return url
+    }
+
+    private func projection(_ url: URL) throws -> Pages.Projection {
+        let file = try XCTUnwrap(Pages.Shard.open(url))
+        func tensor(_ name: String) throws -> Pages.Tensor {
+            Pages.Tensor(shard: file, spec: try XCTUnwrap(file.header[prefix + name]))
+        }
+        return try Pages.Projection(
+            weight: tensor("weight"), scales: tensor("scales"),
+            biases: tensor("biases"))
+    }
+
+    func testUnalignedRepeatedSlicesOutliveReader() throws {
+        let url = try file()
+        let pending = try projection(url).weight.batch([64, 0, 17, 64])
+        let bytes = pending.asData().data
+        let stride = width * width / 2
+        for (row, id) in [64, 0, 17, 64].enumerated() {
+            XCTAssertEqual(
+                bytes[row * stride ..< (row + 1) * stride],
+                Data(repeating: UInt8(id), count: stride))
+        }
+        let single = try projection(url).weight.batch([3])
+        XCTAssertEqual(single.asData().data, Data(repeating: 3, count: stride))
+    }
+
+    func testTiledRoutesMatchOneGatherIncludingLastPartialTile() throws {
+        let proj = try projection(file())
+        let layer = Pages.Layer(gate: proj, up: proj, down: proj)
+        // Exercise both sides of the resident matrix threshold. In the longer
+        // case, the last expert has fewer than 16 routes in its own tile.
+        for tokens in [10, 40] {
+            let x = MLXArray.ones([1, tokens, width], dtype: .bfloat16)
+            let routes = MLXArray((0 ..< tokens * 8).map { Int32((37 * $0) % count) }).reshaped(
+                1, tokens, 8)
+            let result = layer.project(x, indices: routes)
+            let expanded = MLX.expandedDimensions(x, axes: [-2, -3])
+            let (rows, sorted, inverse) = gatherSort(x: expanded, indices: routes)
+            let full = Array(0 ..< count)
+            let gate = proj.project(rows, full, sorted, sorted: true)
+            let expected = proj.project(compiledSiluProduct(gate, gate), full, sorted, sorted: true)
+            XCTAssertEqual(
+                try XCTUnwrap(result.inverseOrder).asArray(Int32.self), inverse.asArray(Int32.self))
+            XCTAssertEqual(result.output.shape, expected.shape)
+            XCTAssertEqual(result.output.asData().data, expected.asData().data)
+        }
+    }
+
+    func testDecodePreservesRouteOrderAndDuplicates() throws {
+        let proj = try projection(file())
+        let layer = Pages.Layer(gate: proj, up: proj, down: proj)
+        let x = MLXArray.ones([1, 1, width], dtype: .bfloat16)
+        let expanded = MLX.expandedDimensions(x, axes: [-2, -3])
+        let full = Array(0 ..< count)
+        for ids: [Int32] in [[64, 3, 64, 0, 6, 1, 61, 4], Array(repeating: 7, count: 8)] {
+            let routes = MLXArray(ids).reshaped(1, 1, 8)
+            let result = layer.project(x, indices: routes)
+            let gate = proj.project(expanded, full, routes, sorted: false)
+            let expected = proj.project(
+                compiledSiluProduct(gate, gate), full, routes, sorted: false)
+            XCTAssertNil(result.inverseOrder)
+            XCTAssertEqual(result.output.shape, [1, 1, 8, width])
+            XCTAssertEqual(result.output.asData().data, expected.asData().data)
+        }
+    }
+
+    func testRejectsOverlappingAndTruncatedSpans() throws {
+        let overlap = try file(overlap: true)
+        let short = try file(truncated: true)
+        XCTAssertThrowsError(try Pages.Shard.open(overlap))
+        XCTAssertThrowsError(try Pages.Shard.open(short))
+    }
+}
+#endif
