@@ -63,6 +63,52 @@ enum DeepseekV41Metal {
             outputShapes: [x.shape], outputDTypes: [.bfloat16])[0]
     }
 
+    // Each thread mixes the four residual streams for one hidden coordinate.
+    private static let expandKernel = MLXFast.metalKernel(
+        name: "deepseek_v41_expand", inputNames: ["x", "residual", "post", "comb"],
+        outputNames: ["out"],
+        source: """
+            uint i = thread_position_in_grid.x;
+            uint t = i / WIDTH;
+            uint base = t * 4 * WIDTH + i % WIDTH;
+            float4 result = float(x[i]) * float4(post[4*t], post[4*t+1], post[4*t+2], post[4*t+3]);
+            for (uint r = 0; r < 4; ++r) {
+                uint k = 16*t + 4*r;
+                float4 coeff = float4(comb[k], comb[k+1], comb[k+2], comb[k+3]);
+                result += float(residual[base + r*WIDTH]) * coeff;
+            }
+            for (uint r = 0; r < 4; ++r) out[base + r*WIDTH] = bfloat(result[r]);
+            """)
+
+    static func expand(_ x: MLXArray, _ residual: MLXArray, _ post: MLXArray, _ comb: MLXArray)
+        -> MLXArray
+    {
+        expandKernel(
+            [x, residual, post, comb], template: [("WIDTH", x.dim(-1))],
+            grid: (x.size, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [residual.shape], outputDTypes: [.bfloat16])[0]
+    }
+
+    private static let collapseKernel = MLXFast.metalKernel(
+        name: "deepseek_v41_collapse", inputNames: ["streams", "pre"], outputNames: ["out"],
+        source: """
+            uint i = thread_position_in_grid.x;
+            uint t = i / WIDTH;
+            uint base = t * 4 * WIDTH + i % WIDTH;
+            float value = 0;
+            for (uint r = 0; r < 4; ++r) value += float(streams[base + r*WIDTH]) * float(pre[4*t+r]);
+            out[i] = bfloat(value);
+            """)
+
+    static func collapse(_ streams: MLXArray, _ pre: MLXArray) -> MLXArray {
+        var shape = streams.shape
+        shape.remove(at: shape.count - 2)
+        return collapseKernel(
+            [streams, pre], template: [("WIDTH", streams.dim(-1))],
+            grid: (streams.size / 4, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [shape], outputDTypes: [.bfloat16])[0]
+    }
+
     private static let gatherKernel = MLXFast.metalKernel(
         name: "deepseek_v41_gather_rows", inputNames: ["keys", "positions"], outputNames: ["out"],
         source: """
@@ -72,7 +118,7 @@ enum DeepseekV41Metal {
             int pos = positions[batch * threads_per_grid.y + row];
             uint index = (batch * threads_per_grid.y + row) * WIDTH + col;
             uint key = uint(clamp(pos, 0, keys_shape[1] - 1));
-            out[index] = float(keys[(size_t(batch) * keys_shape[1] + key) * WIDTH + col]);
+            out[index] = keys[(size_t(batch) * keys_shape[1] + key) * WIDTH + col];
             """)
 
     static func gather(_ keys: MLXArray, positions: MLXArray) -> MLXArray {
@@ -81,7 +127,7 @@ enum DeepseekV41Metal {
         return gatherKernel(
             [keys, positions], template: [("WIDTH", dim)],
             grid: (dim, length * width, batch), threadGroup: (min(256, dim), 1, 1),
-            outputShapes: [[batch * length, width, dim]], outputDTypes: [.float32])[0]
+            outputShapes: [[batch * length, width, dim]], outputDTypes: [.bfloat16])[0]
     }
 
     // Router scores have already been applied. Sum in the original route order.

@@ -55,13 +55,14 @@ final class DeepseekV41Layer: Module {
     ) -> (MLXArray, MLXArray) {
         // V4.1 staggers the pre-mix by one sublayer. The current attention
         // mix feeds the MLP, then the MLP mix feeds the following layer.
-        let (attnPre, attnPost, attnComb) = attentionHC(streams)
-        let h = inputNorm(HC.collapse(streams, pre))
-        let result = attend(h)
         let batched = mlp.streamed?.useBatchedPrefill(length: streams.dim(1)) == true
+        let (attnPre, attnPost, attnComb) = attentionHC(streams)
+        let h = inputNorm(HC.collapse(streams, pre, batched: batched))
+        let result = attend(h)
         let residual = HC.expand(result, streams, attnPost, attnComb, batched: batched)
         let (ffnPre, ffnPost, ffnComb) = ffnHC(residual)
-        let transformed = mlp(postNorm(HC.collapse(residual, attnPre)), imageMask: imageMask)
+        let transformed = mlp(
+            postNorm(HC.collapse(residual, attnPre, batched: batched)), imageMask: imageMask)
         return (HC.expand(transformed, residual, ffnPost, ffnComb, batched: batched), ffnPre)
     }
 }
