@@ -105,6 +105,20 @@ the retention ceiling. Critical pressure drops the cache and suspends
 retention. Returning to normal restores the ceiling and later requests
 repopulate it on demand. Pending GPU work can keep evicted tensors alive.
 
+### Experimental shared expert pages on macOS
+
+Pass `mapExpertPages: true` with `prefill: .fast` to try read-only file-backed
+Metal inputs. The default keeps the parallel reader. The experiment advises
+the kernel about routed ranges, wraps aligned page windows as bytes and
+assembles a dense batch before interpreting the packed weights. It still
+copies the selected bytes into the batch. Keep files intact through all
+pending GPU work.
+
+The expert budget bounds retained views by logical tensor size. The system
+manages page residency. MLX allocation counters include externally backed
+windows, so compare process footprint, system pressure and throughput too.
+This mode does not change model admission or the stream limit.
+
 ## Tool calls and reasoning
 
 For chat without tools, the text processor honors a supplied tokenizer template.

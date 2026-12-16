@@ -261,6 +261,31 @@ final class DeepseekV41MoETests: XCTestCase {
         XCTAssertEqual(serialIDs.count, 8)
         XCTAssertEqual(try greedy(tiledModel), serialIDs)
 
+        #if os(macOS)
+        // Page windows must outlive the reader and remain valid after cache eviction.
+        func mappedOutput(_ routes: MLXArray) throws -> MLXArray {
+            let pages = try DeepseekV41StreamedExperts.load(
+                config, directory: directory, cacheBytes: 4 * 3840, prefill: .fast, mapped: true)[0]
+            let pending = pages(x[..<2], routes, scores[..<2])
+            pages.adjustCache(to: .critical)
+            XCTAssertEqual(pages.statistics.cached, 0)
+            return pending
+        }
+        let pendingPages = try mappedOutput(ids[..<2])
+        XCTAssertLessThan(abs(pendingPages - expected[..<2]).max().item(Float.self), 0.001)
+        let duplicate = MLXArray.zeros([2, 2], dtype: .int32)
+        let single = try mappedOutput(duplicate)
+        let original = try DeepseekV41StreamedExperts.load(
+            config, directory: directory, cacheBytes: 0)[0]
+        let copied = original(x[..<2], duplicate, scores[..<2])
+        XCTAssertLessThan(abs(single - copied).max().item(Float.self), 0.001)
+        let mappedModel = try DeepseekV41Model(
+            config, streamingExpertsAt: directory, expertCacheBytes: 0,
+            prefill: .tiled, mapExpertPages: true)
+        try loadWeights(modelDirectory: directory, model: mappedModel)
+        XCTAssertEqual(try greedy(mappedModel), serialIDs)
+        #endif
+
         // Repeated routes make the sorted quantized matrix kernel eligible.
         let grouped = try DeepseekV41StreamedExperts.load(
             config, directory: directory, cacheBytes: 3840, prefill: .fast)[0]
