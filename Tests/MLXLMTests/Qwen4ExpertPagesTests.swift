@@ -148,6 +148,37 @@ final class Qwen4ExpertPagesTests: XCTestCase {
         }
     }
 
+    func testPersistentBufferWaitsForLazyAndScheduledOutputsBeforeReuse() throws {
+        let p = try projection(file())
+        let reference = Pages.Layer(gate: p, up: p, down: p)
+        let x = MLXArray.ones([1, 1, width], dtype: .bfloat16)
+        let routes = [
+            [64, 3, 64, 0, 6, 1, 61, 4], Array(repeating: 7, count: 8),
+            [4, 3, 2, 1, 0, 63, 6, 8],
+        ].map { MLXArray($0.map(Int32.init)).reshaped(1, 1, 8) }
+        let expected = routes.map { reference.project(x, indices: $0).output.asData().data }
+        XCTAssertNotEqual(expected[0], expected[1])
+
+        weak var released: Pages.DecodePool?
+        func pending() -> [MLXArray] {
+            let pool = Pages.DecodePool(persistent: true)
+            released = pool
+            let first = Pages.Layer(gate: p, up: p, down: p, pool: pool)
+            let second = Pages.Layer(gate: p, up: p, down: p, pool: pool)
+            let lazy = first.project(x, indices: routes[0]).output
+            let scheduled = second.project(x, indices: routes[1]).output
+            asyncEval(scheduled)
+            let last = first.project(x, indices: routes[2]).output
+            return [lazy, scheduled, last]
+        }
+
+        let outputs = pending()
+        XCTAssertNil(released)
+        for i in outputs.indices.reversed() {
+            XCTAssertEqual(outputs[i].asData().data, expected[i])
+        }
+    }
+
     func testRejectsOverlappingAndTruncatedSpans() throws {
         let overlap = try file(overlap: true)
         let short = try file(truncated: true)
