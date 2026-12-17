@@ -6,7 +6,7 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 
-private enum Mode: String { case resident, eager, sync, trace, streamed }
+private enum Mode: String { case resident, eager, sync, trace, streamed, staged }
 private enum Failure: Error {
     case usage, invalidPrompt, unsupportedCheckpoint, incompleteGeneration
 }
@@ -42,12 +42,13 @@ private func run() throws {
     }
     let start = now()
     let pages: Qwen4ExpertPages?
-    if mode == .streamed {
+    if mode == .streamed || mode == .staged {
         guard let quantization = base.perLayerQuantization else {
             throw Failure.unsupportedCheckpoint
         }
         pages = try Qwen4ExpertPages(
-            directory: directory, configuration: config, quantization: quantization)
+            directory: directory, configuration: config, quantization: quantization,
+            stageDecode: mode == .staged)
     } else {
         pages = nil
     }
@@ -57,7 +58,7 @@ private func run() throws {
         perLayerQuantization: base.perLayerQuantization, qwen4NGramPolicy: .fileBacked(plan))
     model.train(false)
     var routes = [Routes]()
-    if mode != .resident && mode != .streamed {
+    if mode != .resident && pages == nil {
         model.qwen4Backbone.observeExpertRoutes { layer, selected in
             if mode == .eager { return }
             if mode == .sync {
