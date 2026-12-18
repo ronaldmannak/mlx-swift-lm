@@ -6,12 +6,13 @@ import MLXLMCommon
 @main struct Bench {
     static func main() async throws {
         let args = CommandLine.arguments
-        guard args.count == 7, let limit = Int(args[3]), limit >= 2,
+        guard (7 ... 9).contains(args.count), let limit = Int(args[3]), limit >= 2,
             let repeats = Int(args[4]), repeats > 0, let mib = Int(args[6]),
             (0 ... 65536).contains(mib), ["resident", "demand", "early"].contains(args[5])
         else {
             throw ModelFactoryError.invalidConfiguration(
-                "NanoExpertBench MODEL PROMPTS.json TOKENS REPEATS resident|demand|early CACHE_MiB")
+                "NanoExpertBench MODEL PROMPTS.json TOKENS REPEATS resident|demand|early CACHE_MiB [DEPTHS] [eos]"
+            )
         }
         let dir = URL(fileURLWithPath: args[1])
         let data = try Data(contentsOf: dir.appendingPathComponent("config.json"))
@@ -29,9 +30,45 @@ import MLXLMCommon
                 modelDirectory: dir, model: model, perLayerQuantization: base.perLayerQuantization)
         }
         print("loaded", Date().timeIntervalSince(start), Memory.activeMemory)
-        let prompts = try JSONDecoder().decode(
-            [[Int]].self, from: Data(contentsOf: URL(fileURLWithPath: args[2])))
-        guard let first = prompts.first, !first.isEmpty, prompts.count <= 2,
+        let dataSet = try Data(contentsOf: URL(fileURLWithPath: args[2]))
+        let batches: [[[Int]]]
+        if let single = try? JSONDecoder().decode([[Int]].self, from: dataSet) {
+            batches = [single]
+        } else {
+            batches = try JSONDecoder().decode([[[Int]]].self, from: dataSet)
+        }
+        let stopAtEOS = args.count == 9 && args[8] == "eos"
+        let depths = args.count > 7 ? args[7].split(separator: ",").map { Int($0) ?? -1 } : [0]
+        guard !depths.isEmpty, !batches.isEmpty, depths.allSatisfy({ (0 ... 4).contains($0) }),
+            args.count < 9 || stopAtEOS
+        else {
+            throw ModelFactoryError.invalidConfiguration(
+                "Expected depths 0...4 separated by commas and optional eos")
+        }
+        var head: NemoChonkPredictor?
+        for depth in depths {
+            if depth > 0 && head == nil {
+                guard let target = model as? NemoChonkModel else {
+                    throw ModelFactoryError.invalidConfiguration("Expected a NemoChonk target")
+                }
+                let loadStart = Date()
+                head = try NemoChonkPredictor(target: target, directory: dir)
+                print("head_loaded", Date().timeIntervalSince(loadStart), Memory.activeMemory)
+            }
+            for (index, prompts) in batches.enumerated() {
+                print("batch", index, "depth", depth)
+                try run(
+                    model: model, head: head, prompts: prompts, depth: depth, limit: limit,
+                    repeats: repeats, stopAtEOS: stopAtEOS)
+            }
+        }
+    }
+
+    static func run(
+        model: any LanguageModel, head: NemoChonkPredictor?, prompts: [[Int]], depth: Int,
+        limit: Int, repeats: Int, stopAtEOS: Bool
+    ) throws {
+        guard let first = prompts.first, !first.isEmpty, prompts.count <= (stopAtEOS ? 1 : 2),
             prompts.allSatisfy({
                 $0.count == first.count && $0.allSatisfy { (0 ..< 262144).contains($0) }
             })
@@ -49,14 +86,43 @@ import MLXLMCommon
             let initialStats = nemo?.expertStatistics
             let begin = Date()
             var first = begin
+            var visible: Double?
+            var inReasoning = false
+            let iterator =
+                try depth > 0
+                ? head.map {
+                    try NemoChonkMTPGreedyIterator(
+                        predictor: $0, prompts: prompts, draftCount: depth)
+                } : nil
             for i in 0 ..< limit {
-                let y = model.nextTokenLogits(.init(tokens: x), cache: cache, state: nil).logits
-                x = argMax(y[0..., -1, 0...], axis: -1).reshaped(rows, 1)
-                eval(x)
-                output.append(x.asArray(Int.self))
+                if let iterator, let step = iterator.next() {
+                    output.append(step)
+                } else {
+
+                    let y = model.nextTokenLogits(.init(tokens: x), cache: cache, state: nil).logits
+                    x = argMax(y[0..., -1, 0...], axis: -1).reshaped(rows, 1)
+                    eval(x)
+                    output.append(x.asArray(Int.self))
+                }
                 if i == 0 { first = Date() }
+                if stopAtEOS, let token = output.last?.first {
+                    if token == 2 { break }
+                    if token == 34 {
+                        inReasoning = true
+                    } else if token == 35 {
+                        inReasoning = false
+                    } else if !inReasoning, visible == nil {
+                        visible = Date().timeIntervalSince(begin)
+                    }
+                }
             }
             let seconds = Date().timeIntervalSince(first)
+            if let iterator {
+                print(
+                    "rounds", iterator.rounds, "proposed", iterator.proposed, "accepted",
+                    iterator.accepted)
+            }
+            if let visible { print("visible", visible) }
             if let nemo, let initialBytes, let initialStats {
                 let stats = nemo.expertStatistics
                 let bytes = nemo.stagedExpertBytes
@@ -75,7 +141,8 @@ import MLXLMCommon
             }
             print(
                 "ttft", first.timeIntervalSince(begin), "decode",
-                Double(rows * (limit - 1)) / seconds, "peak", Memory.peakMemory, "tokens", output)
+                Double(rows * (output.count - 1)) / max(1e-9, seconds), "peak", Memory.peakMemory,
+                "tokens", output)
         }
     }
 }

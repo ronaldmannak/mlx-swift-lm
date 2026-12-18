@@ -82,6 +82,22 @@ public struct NemoChonkConfiguration: Codable, Sendable, ModelConfigurationValid
             case wideResidual = "wide_residual"
         }
     }
+    struct MTP: Codable, Sendable {
+        let nLayers: Int
+        let depth: Int
+        let normStrategy: String
+        let isMoE: Bool
+        let shortcutMoE: Bool?
+        let dsa: DSA
+        enum CodingKeys: String, CodingKey {
+            case nLayers = "n_layers"
+            case normStrategy = "norm_strategy"
+            case isMoE = "is_moe"
+            case shortcutMoE = "shortcut_moe"
+            case dsa, depth
+        }
+    }
+    let mtp: MTP?
     let vocabSize: Int
     let hiddenSize: Int
     let intermediateSize: Int
@@ -98,6 +114,7 @@ public struct NemoChonkConfiguration: Codable, Sendable, ModelConfigurationValid
     let residual: Residual
     let tieWordEmbeddings: Bool?
     enum CodingKeys: String, CodingKey {
+        case mtp
         case vocabSize = "vocab_size"
         case hiddenSize = "hidden_size"
         case intermediateSize = "intermediate_size"
@@ -280,7 +297,9 @@ final class NemoGDP: Module {
         )
     }
 
-    func callAsFunction(_ x: MLXArray, cache: MambaCache?) -> MLXArray {
+    func callAsFunction(_ x: MLXArray, cache: MambaCache?, verification: NemoVerification? = nil)
+        -> MLXArray
+    {
         let b = x.dim(0)
         let t = x.dim(1)
         let h = gdp.nQkHeads
@@ -294,7 +313,7 @@ final class NemoGDP: Module {
         let input = concatenated([history, qkv], axis: 1)
         cache?[0] = input[0..., t..., 0...]
         let state = cache?[1] ?? MLXArray.zeros([b, h, dv, dk], dtype: .float32)
-        if !training, t == 1, b == 1, dk == 128, dv == 64, r == 3, h > 1,
+        if verification == nil, !training, t == 1, b == 1, dk == 128, dv == 64, r == 3, h > 1,
             gdp.convKernelSize == 4, Device.defaultDevice().deviceType == .gpu,
             input.dtype == conv1d.weight.dtype, input.dtype == gate.dtype,
             input.dtype == oNorm.dtype, decayInput.dtype == input.dtype,
@@ -325,9 +344,14 @@ final class NemoGDP: Module {
         if let lower = gdp.decay?.lowerBound { decay = maximum(decay, exp(lower)) }
         let beta = sigmoid(betaInput.asType(.float32)).reshaped(b, t * r, h)
         let (y, next) = nemoDeltaProduct(
-            q: q, k: k, v: v, decay: decay.asType(q.dtype), beta: beta.asType(q.dtype), state: state
+            q: q, k: k, v: v, decay: decay.asType(q.dtype), beta: beta.asType(q.dtype),
+            state: state, capture: verification != nil
         )
-        cache?[1] = next
+        if let verification, let cache {
+            verification.record(cache, history: input, states: next)
+        } else {
+            cache?[1] = next
+        }
         let gated = y * silu(gate).reshaped(b, t, h, dv)
         return oProj(
             MLXFast.rmsNorm(gated, weight: .mlxNone, eps: eps).reshaped(b, t, h * dv) * oNorm)
@@ -509,8 +533,7 @@ private final class NemoIndexer: Module {
     @ModuleInfo(key: "k_norm") var keyNorm: LayerNorm
     @ModuleInfo(key: "weights_proj") var weights: Linear
 
-    init(_ args: NemoChonkConfiguration) {
-        let dsa = args.dsa
+    init(_ args: NemoChonkConfiguration, dsa: NemoChonkConfiguration.DSA) {
         let hidden = args.hiddenSize
         self.dsa = dsa
         _inputNorm.wrappedValue = LayerNorm(dimensions: hidden, eps: dsa.normEps)
@@ -560,10 +583,10 @@ private final class NemoAttention: Module {
     @ModuleInfo(key: "v_proj") var vProj: Linear
     @ModuleInfo(key: "o_proj") var oProj: Linear
 
-    init(_ args: NemoChonkConfiguration) {
+    init(_ args: NemoChonkConfiguration, dsa: NemoChonkConfiguration.DSA? = nil) {
         heads = args.numAttentionHeads
         dim = args.headDim
-        indexer = NemoIndexer(args)
+        indexer = NemoIndexer(args, dsa: dsa ?? args.dsa)
         _qProj.wrappedValue = Linear(args.hiddenSize, heads * dim, bias: false)
         _kProj.wrappedValue = Linear(args.hiddenSize, dim, bias: false)
         _vProj.wrappedValue = Linear(args.hiddenSize, dim, bias: false)
@@ -777,7 +800,7 @@ private final class NemoMoE: Module {
 
     func callAsFunction(
         _ x: MLXArray, shortcut: MLXArray,
-        early: (MLXArray, MLXArray)?
+        early: (MLXArray, MLXArray)?, verifying: Bool = false
     ) -> MLXArray {
         let (indices, weights) = early ?? route(shortcut)
         let common = shared(x)
@@ -787,7 +810,7 @@ private final class NemoMoE: Module {
             if x.dim(1) == 1 {
                 if early != nil { asyncEval(common, latent) } else { eval(common, latent, indices) }
             }
-            y = pages.project(latent, indices: indices)
+            y = pages.project(latent, indices: indices, verifying: verifying)
         } else {
             y = experts!(latent, indices: indices)
         }
@@ -862,7 +885,9 @@ private final class NemoBlock: Module {
         }
     }
 
-    func callAsFunction(_ streams: MLXArray, cache: KVCache?) -> MLXArray {
+    func callAsFunction(_ streams: MLXArray, cache: KVCache?, verification: NemoVerification? = nil)
+        -> MLXArray
+    {
         // The shortcut reads the incoming streams, independent of this block's mixer.
         var early: (MLXArray, MLXArray)?
         var shortcutInput: MLXArray?
@@ -878,7 +903,7 @@ private final class NemoBlock: Module {
         let x = inputNorm(readStreams(streams, attnConnection.readWeight))
         let update: MLXArray
         if let linear {
-            update = linear(x, cache: cache as? MambaCache)
+            update = linear(x, cache: cache as? MambaCache, verification: verification)
         } else if let attention {
             update = attention(x, cache: cache as? CacheList)
         } else {
@@ -890,12 +915,42 @@ private final class NemoBlock: Module {
         if let moe = mlp as? NemoMoE, let shortcutNorm, let shortcutWeight {
             // Routed experts read the pre-attention streams, shared experts the updated ones.
             let shortcut = shortcutInput ?? shortcutNorm(readStreams(streams, shortcutWeight))
-            return ffnConnection.write(y, moe(input, shortcut: shortcut, early: early))
+            return ffnConnection.write(
+                y, moe(input, shortcut: shortcut, early: early, verifying: verification != nil))
         }
         guard let dense = mlp as? NemoMLP else {
             preconditionFailure("Missing NemoChonk feed-forward layer")
         }
         return ffnConnection.write(y, dense(input))
+    }
+}
+
+// The prediction layer has ordinary residuals. Nano routes from its shortcut
+// while Flash routes from the normalized input of the feed-forward sublayer.
+final class NemoPredictionLayer: Module {
+    @ModuleInfo(key: "input_layernorm") private var inputNorm: RMSNorm
+    @ModuleInfo(key: "self_attn") private var attention: NemoAttention
+    @ModuleInfo(key: "post_attention_layernorm") private var postNorm: RMSNorm
+    @ModuleInfo(key: "shortcut_pre_norm") private var shortcutNorm: RMSNorm?
+    @ModuleInfo private var mlp: NemoMoE
+
+    init(_ args: NemoChonkConfiguration, dsa: NemoChonkConfiguration.DSA, shortcut: Bool) {
+        func norm() -> RMSNorm { RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps) }
+        _inputNorm.wrappedValue = norm()
+        _attention.wrappedValue = NemoAttention(args, dsa: dsa)
+        _postNorm.wrappedValue = norm()
+        if shortcut { _shortcutNorm.wrappedValue = norm() }
+        _mlp.wrappedValue = NemoMoE(args, pages: nil)
+    }
+
+    func newCache() -> CacheList {
+        CacheList(KVCacheSimple(), NemoIndexerCache(headDim: attention.indexer.dsa.headDim))
+    }
+
+    func callAsFunction(_ input: MLXArray, cache: CacheList) -> MLXArray {
+        let residual = input + attention(inputNorm(input), cache: cache)
+        let x = postNorm(residual)
+        return residual + mlp(x, shortcut: shortcutNorm?(input) ?? x, early: nil)
     }
 }
 
@@ -915,9 +970,13 @@ private final class NemoChonkModelInner: Module {
         norm = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
     }
 
-    func callAsFunction(_ tokens: MLXArray, cache: [KVCache]?) -> MLXArray {
+    func callAsFunction(
+        _ tokens: MLXArray, cache: [KVCache]?, verification: NemoVerification? = nil
+    ) -> MLXArray {
         var streams = expandedDimensions(embedTokens(tokens), axis: 2)
-        for (i, layer) in layers.enumerated() { streams = layer(streams, cache: cache?[i]) }
+        for (i, layer) in layers.enumerated() {
+            streams = layer(streams, cache: cache?[i], verification: verification)
+        }
         return norm(readStreams(streams, headReadWeight))
     }
 }
@@ -939,6 +998,13 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
         model = NemoChonkModelInner(args, pages: pages)
         _lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabSize, bias: false)
         kvHeads = Array(repeating: args.numKeyValueHeads, count: args.blocks.count)
+    }
+
+    func embedForPrediction(_ tokens: MLXArray) -> MLXArray { model.embedTokens(tokens) }
+    func predictionHidden(_ ids: MLXArray, cache: [KVCache], verification: NemoVerification? = nil)
+        -> MLXArray
+    {
+        model(ids, cache: cache, verification: verification)
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {

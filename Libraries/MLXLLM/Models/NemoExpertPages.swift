@@ -204,7 +204,7 @@ final class NemoExpertPages {
             lock.withLock { (prefillBytes, misses * bytes) }
         }
 
-        func project(_ latent: MLXArray, indices: MLXArray) -> MLXArray {
+        func project(_ latent: MLXArray, indices: MLXArray, verifying: Bool = false) -> MLXArray {
             func run(_ weights: [MLXArray], _ routes: MLXArray) -> MLXArray {
                 var x = expandedDimensions(latent, axes: [-2, -3])
                 var idx = routes
@@ -246,7 +246,7 @@ final class NemoExpertPages {
             }
             let ids = indices.asArray(Int32.self).map(Int.init)
             let distinct = Set(ids).count
-            guard latent.dim(1) == 1 else {
+            guard latent.dim(1) == 1 || verifying else {
                 lock.withLock { prefillBytes += distinct * bytes }
                 return transient(ids)
             }
@@ -259,6 +259,12 @@ final class NemoExpertPages {
                 let target = min(
                     512, min(pressure.adjust(budget), (bank?.count ?? 0) + headroom) / bytes)
                 guard target >= distinct else {
+                    // A verification block can exceed the bank even when one step fits.
+                    if verifying, let bank, target >= bank.capacity {
+                        requests += distinct
+                        misses += distinct
+                        return transient(ids)
+                    }
                     bank = nil
                     packed = []
                     previous = nil
