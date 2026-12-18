@@ -68,3 +68,23 @@ export QWEN4_BENCH_MLX_CACHE_MIB=512
 ```
 
 The serial single-row path keeps one 13.5 MiB MLX buffer across layers. Each call finishes the previous down projection before writing new bytes. Its result depends on the gate, up and down weights. The MLX array retains the backing allocation even if the model is released with work pending. Every layer still copies its eight selected experts. Multi-row prefill continues to use tiles. This benchmark does not enable concurrent requests or change the public model initializer.
+
+## Adaptive expert caching
+
+Use `adaptive` for the same serial text workload as `persistent`. Each physical layer can keep its own packed rows. A step protects all selected IDs, replaces only unselected rows in least-recently-used order and projects in the original route order. Multi-row prefill bypasses the cache. A single row can include the last prompt position.
+
+```sh
+export QWEN4_BENCH_MLX_CACHE_MIB=512
+"$bench" "$MODEL" persistent 4096 256 prompt.json
+for mib in 0 540 1080 2160; do
+  QWEN4_BENCH_EXPERT_CACHE_MIB=$mib "$bench" "$MODEL" adaptive 4096 256 prompt.json
+done
+```
+
+The second setting caps the expert cache across all layers, independently of the MLX allocator cache. The benchmark accepts 0 through 2160 MiB and defaults to 2160. Each slot per layer costs 67.5 MiB across 40 layers. The policy rounds down to 0, 8, 16 or 32 slots. It admits at most 0 below 24 GiB of physical memory, 16 below 32 GiB, and 32 otherwise. Zero uses the single persistent staging buffer.
+
+At the first single-row call and every 64 steps thereafter, the policy takes the minimum of physical memory, the recommended GPU working set and the MLX memory limit. It subtracts other active MLX allocations, the allocator cache and a 2 GiB reserve. Up to one quarter of the remaining space can hold experts. These are experimental ceilings. They cannot predict the footprint of other processes or guarantee a fit.
+
+On a macOS memory warning or critical event, the model discards its per-layer banks and uses shared staging. In-flight work can retain its inputs until released. After a normal event it waits 64 single-row steps before considering new banks. Capacity changes start with empty banks.
+
+The JSON `expertCache` reports current slots per layer, allocated layer count, configured capacity in bytes, cumulative requests, hits and trims. Counters include any extra decode forward scheduled by the iterator. A hit means a route avoided a packed copy. Measure actual disk reads separately and compare hashes at the same prefill ceiling. Test the target memory tier under sustained pressure before considering application defaults.

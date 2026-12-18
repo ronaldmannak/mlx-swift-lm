@@ -6,7 +6,9 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 
-private enum Mode: String { case resident, eager, sync, trace, streamed, staged, persistent }
+private enum Mode: String {
+    case resident, eager, sync, trace, streamed, staged, persistent, adaptive
+}
 private enum Failure: Error {
     case usage, invalidPrompt, unsupportedCheckpoint, incompleteGeneration
 }
@@ -42,13 +44,24 @@ private func run() throws {
     }
     let start = now()
     let pages: Qwen4ExpertPages?
-    if mode == .streamed || mode == .staged || mode == .persistent {
+    let decode: Qwen4ExpertPages.DecodeMode?
+    switch mode {
+    case .streamed: decode = .mapped
+    case .staged: decode = .staged
+    case .persistent: decode = .persistent
+    case .adaptive:
+        let value = ProcessInfo.processInfo.environment["QWEN4_BENCH_EXPERT_CACHE_MIB"] ?? "2160"
+        guard let mib = Int(value), (0 ... 2160).contains(mib) else { throw Failure.usage }
+        decode = .adaptive(budget: mib << 20)
+    default: decode = nil
+    }
+    if let decode {
         guard let quantization = base.perLayerQuantization else {
             throw Failure.unsupportedCheckpoint
         }
         pages = try Qwen4ExpertPages(
             directory: directory, configuration: config, quantization: quantization,
-            decode: mode == .persistent ? .persistent : mode == .staged ? .staged : .mapped)
+            decode: decode)
     } else {
         pages = nil
     }
@@ -99,6 +112,9 @@ private func run() throws {
         "peakMLXBytes": Memory.peakMemory, "endCacheBytes": Memory.cacheMemory,
         "tokenSHA256": hash.map { String(format: "%02x", $0) }.joined(),
     ]
+    if let stats = pages?.cacheStatistics {
+        result["expertCache"] = stats
+    }
     if mode == .trace {
         result["routes"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(routes))
     }

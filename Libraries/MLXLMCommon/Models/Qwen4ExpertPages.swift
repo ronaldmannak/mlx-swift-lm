@@ -13,6 +13,8 @@ import Glibc
 /// groups all routes before tiling, so a large prefill reads each expert once.
 package struct Qwen4ExpertPages {
     let layers: [Layer]
+    private let cache: AdaptiveCache?
+    package var cacheStatistics: [String: Int]? { cache?.statistics }
     package let namespaces: [String]
 
     static func invalid(_ detail: String) -> ModelFactoryError {
@@ -21,6 +23,7 @@ package struct Qwen4ExpertPages {
 
     package enum DecodeMode {
         case mapped, staged, persistent
+        case adaptive(budget: Int)
     }
 
     package init(
@@ -42,7 +45,22 @@ package struct Qwen4ExpertPages {
         }
         var prefixes = [String]()
         var result = [Layer]()
-        let pool = decode == .mapped ? nil : DecodePool(persistent: decode == .persistent)
+        let pool: DecodePool?
+        switch decode {
+        case .mapped:
+            pool = nil
+            cache = nil
+        case .staged:
+            pool = DecodePool()
+            cache = nil
+        case .persistent:
+            pool = DecodePool(persistent: true)
+            cache = nil
+        case .adaptive(let budget):
+            guard budget >= 0 else { throw Self.invalid("negative expert cache budget") }
+            pool = DecodePool(persistent: true)
+            cache = AdaptiveCache(budget: budget)
+        }
         for layer in 0 ..< text.hiddenLayers {
             let suffix = "layers.\(layer).mlp.switch_mlp."
             guard
@@ -72,7 +90,8 @@ package struct Qwen4ExpertPages {
                 try Layer(
                     gate: projection("gate_proj", input: 2048, output: 512),
                     up: projection("up_proj", input: 2048, output: 512),
-                    down: projection("down_proj", input: 512, output: 2048), pool: pool))
+                    down: projection("down_proj", input: 512, output: 2048), pool: pool,
+                    cache: cache, layer: layer))
         }
         guard tensors.isEmpty else { throw Self.invalid("unexpected routed weights") }
         layers = result
@@ -223,8 +242,11 @@ package struct Qwen4ExpertPages {
         private var storage: (buffer: Buffer, array: MLXArray)?
         private var lastOutput: MLXArray?
 
-        init(persistent: Bool = false) {
+        private var slots: ExpertSlots?
+
+        init(persistent: Bool = false, slots: Int = 0) {
             self.persistent = persistent
+            self.slots = slots > 0 ? ExpertSlots(slots) : nil
         }
 
         private final class Buffer: @unchecked Sendable {
@@ -245,26 +267,30 @@ package struct Qwen4ExpertPages {
             return prepare(tensors, ids: ids)
         }
 
-        private func prepare(_ tensors: [Tensor], ids: [Int]) -> [MLXArray] {
+        private func prepare(_ tensors: [Tensor], ids: [Int], copies: [(id: Int, row: Int)]? = nil)
+            -> [MLXArray]
+        {
+            let rows = slots?.capacity ?? ids.count
             precondition(tensors.count == 9 && !ids.isEmpty)
             var size = 0
             let starts = tensors.map { tensor in
                 let offset = size
-                size += tensor.stride * ids.count
+                size += tensor.stride * rows
                 return offset
             }
             let cached = storage?.buffer ?? lock.withLock { idle.popLast() }
             let buffer = cached.flatMap { $0.capacity >= size ? $0 : nil } ?? Buffer(bytes: size)
 
             // Each worker owns one route and projection, including scales and biases.
-            DispatchQueue.concurrentPerform(iterations: ids.count * 3) { i in
-                let row = i / 3
+            DispatchQueue.concurrentPerform(iterations: (copies?.count ?? ids.count) * 3) { i in
+                let row = copies?[i / 3].row ?? i / 3
+                let id = copies?[i / 3].id ?? ids[row]
                 let first = (i % 3) * 3
                 for j in first ..< first + 3 {
                     let t = tensors[j]
-                    precondition((0 ..< t.spec.shape[0]).contains(ids[row]))
+                    precondition((0 ..< t.spec.shape[0]).contains(id))
                     t.shard.copy(
-                        at: t.spec.offset + ids[row] * t.stride, count: t.stride,
+                        at: t.spec.offset + id * t.stride, count: t.stride,
                         to: buffer.base + starts[j] + row * t.stride)
                 }
             }
@@ -288,13 +314,15 @@ package struct Qwen4ExpertPages {
                 }
             }
             return tensors.enumerated().map { i, t in
-                bytes[starts[i] ..< starts[i] + t.stride * ids.count]
+                bytes[starts[i] ..< starts[i] + t.stride * rows]
                     .view(dtype: t.spec.dtype == "U32" ? .uint32 : .bfloat16)
-                    .reshaped([ids.count, t.spec.shape[1], t.spec.shape[2]])
+                    .reshaped([rows, t.spec.shape[1], t.spec.shape[2]])
             }
         }
 
-        func decode(_ expanded: MLXArray, indices: MLXArray, tensors: [Tensor]) -> MLXArray {
+        func decode(
+            _ expanded: MLXArray, indices: MLXArray, tensors: [Tensor], cache: AdaptiveCache? = nil
+        ) -> MLXArray {
             let ids = indices.asArray(Int32.self).map { Int($0) }
             guard persistent else {
                 return project(expanded, indices: indices, weights: stage(tensors, ids: ids))
@@ -303,18 +331,24 @@ package struct Qwen4ExpertPages {
                 // The down projection depends on all three weight groups. Finish it
                 // before overwriting any bytes, including for an unevaluated caller.
                 if let lastOutput { eval(lastOutput) }
-                let weights = prepare(tensors, ids: ids)
-                let result = project(expanded, indices: indices, weights: weights)
+                let selection = slots?.select(ids)
+                let weights = prepare(tensors, ids: ids, copies: selection?.copies)
+                cache?.record(
+                    requests: ids.count, hits: ids.count - (selection?.copies.count ?? ids.count))
+                let result = project(
+                    expanded, indices: indices, weights: weights, rows: selection?.rows)
                 lastOutput = result
                 return result
             }
         }
 
-        private func project(_ expanded: MLXArray, indices: MLXArray, weights: [MLXArray])
+        private func project(
+            _ expanded: MLXArray, indices: MLXArray, weights: [MLXArray], rows: [Int]? = nil
+        )
             -> MLXArray
         {
-            // Copies preserve the original route order, even for repeated expert IDs.
-            let slots = MLXArray(0 ..< indices.size).asType(indices.dtype).reshaped(indices.shape)
+            let order = rows.map { MLXArray($0.map(Int32.init)) } ?? MLXArray(0 ..< indices.size)
+            let slots = order.asType(indices.dtype).reshaped(indices.shape)
             func project(_ x: MLXArray, _ start: Int) -> MLXArray {
                 MLX.gatherQuantizedMM(
                     x, weights[start], scales: weights[start + 1], biases: weights[start + 2],
@@ -332,6 +366,8 @@ package struct Qwen4ExpertPages {
         let up: Projection
         let down: Projection
         var pool: DecodePool?
+        var cache: AdaptiveCache?
+        var layer = 0
 
         func project(_ x: MLXArray, indices: MLXArray) -> (
             output: MLXArray, inverseOrder: MLXArray?
@@ -339,7 +375,10 @@ package struct Qwen4ExpertPages {
             let expanded = MLX.expandedDimensions(x, axes: [-2, -3])
             if let pool, x.size == x.dim(-1) {
                 let tensors = [gate, up, down].flatMap { [$0.weight, $0.scales, $0.biases] }
-                return (pool.decode(expanded, indices: indices, tensors: tensors), nil)
+                let selected = cache?.pool(for: layer) ?? pool
+                return (
+                    selected.decode(expanded, indices: indices, tensors: tensors, cache: cache), nil
+                )
             }
             let sorted = shouldSortExpertRoutes(routeCount: indices.size, quantized: true)
             let (input, routes, inverse) =

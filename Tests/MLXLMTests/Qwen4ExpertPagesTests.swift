@@ -179,6 +179,88 @@ final class Qwen4ExpertPagesTests: XCTestCase {
         }
     }
 
+    func testAdaptiveCapacityRespectsPhysicalMemoryHeadroomAndBudget() {
+        let gib = 1 << 30
+        let unit = Pages.AdaptiveCache.bytesPerSlot
+        func slots(_ ram: Int, _ spare: Int, _ budget: Int) -> Int {
+            Pages.AdaptiveCache.capacity(
+                physical: ram * gib, available: spare * gib, budget: budget)
+        }
+        XCTAssertEqual(32 * unit, 2160 << 20)
+        XCTAssertEqual(slots(16, 16, 32 * unit), 0)
+        XCTAssertEqual(slots(24, 16, 32 * unit), 16)
+        XCTAssertEqual(slots(32, 16, 32 * unit), 32)
+        XCTAssertEqual(slots(64, 16, 0), 0)
+        XCTAssertEqual(slots(64, 16, 8 * unit - 1), 0)
+        XCTAssertEqual(slots(64, 16, 8 * unit), 8)
+        XCTAssertEqual(slots(64, 2, 32 * unit), 0)
+        XCTAssertEqual(slots(64, 6, 32 * unit), 8)
+        XCTAssertEqual(slots(64, 10, 32 * unit), 16)
+    }
+
+    func testAdaptiveCacheRechecksHeadroomAndIsolatesPhysicalLayers() throws {
+        let cache = Pages.AdaptiveCache(budget: 2160 << 20, monitor: false) { allocated in
+            (64 << 30, allocated == 0 ? 16 << 30 : 2 << 30)
+        }
+        let first = try XCTUnwrap(cache.pool(for: 0))
+        let second = try XCTUnwrap(cache.pool(for: 1))
+        XCTAssertFalse(first === second)
+        XCTAssertEqual(cache.statistics["layers"], 2)
+        for _ in 0 ..< 63 { XCTAssertTrue(cache.pool(for: 0) === first) }
+        XCTAssertNil(cache.pool(for: 0))
+        XCTAssertEqual(cache.statistics["layers"], 0)
+        XCTAssertEqual(cache.statistics["trims"], 1)
+    }
+
+    func testEvictionProtectsLaterRoutesAndPreservesDuplicates() {
+        var slots = Pages.ExpertSlots(3)
+        XCTAssertEqual(slots.select([0, 1, 2]).rows, [0, 1, 2])
+        let mixed = slots.select([3, 0, 3])
+        XCTAssertEqual(mixed.rows, [1, 0, 1])
+        XCTAssertEqual(mixed.copies.map { $0.id }, [3])
+        XCTAssertTrue(slots.select([2, 3, 0]).copies.isEmpty)
+        XCTAssertEqual(slots.select([1, 0]).rows, [2, 0])
+    }
+
+    func testPressureDropsCachedExpertsWithoutInvalidatingPendingOutput() throws {
+        let cache = Pages.AdaptiveCache(budget: 540 << 20, monitor: false) { _ in
+            (32 << 30, 16 << 30)
+        }
+        let p = try projection(file())
+        let mapped = Pages.Layer(gate: p, up: p, down: p)
+        let layer = Pages.Layer(
+            gate: p, up: p, down: p,
+            pool: Pages.DecodePool(persistent: true), cache: cache)
+        let x = MLXArray.ones([1, 1, width], dtype: .bfloat16)
+        let a = MLXArray((0 ..< 8).map(Int32.init)).reshaped(1, 1, 8)
+        let b = MLXArray([Int32(8), 7, 6, 5, 4, 3, 2, 0]).reshaped(1, 1, 8)
+        let cold = layer.project(x, indices: a).output
+        let mixed = layer.project(x, indices: b).output
+        let hit = layer.project(x, indices: b).output
+        XCTAssertEqual(cache.statistics["hits"], 15)
+        XCTAssertEqual(cache.statistics["requests"], 24)
+        cache.adjust(to: .warning)
+        XCTAssertEqual(cache.statistics["layers"], 0)
+        let fallback = layer.project(x, indices: a).output
+        XCTAssertEqual(cache.statistics["hits"], 15)
+        XCTAssertEqual(cache.statistics["requests"], 32)
+        let expectedA = mapped.project(x, indices: a).output.asData().data
+        let expectedB = mapped.project(x, indices: b).output.asData().data
+        XCTAssertEqual(fallback.asData().data, expectedA)
+        XCTAssertEqual(hit.asData().data, expectedB)
+        XCTAssertEqual(mixed.asData().data, expectedB)
+        XCTAssertEqual(cold.asData().data, expectedA)
+
+        cache.adjust(to: .normal)
+        for _ in 0 ..< 64 { XCTAssertNil(cache.pool(for: 0)) }
+        XCTAssertNotNil(cache.pool(for: 0))
+        XCTAssertEqual(layer.project(x, indices: b).output.asData().data, expectedB)
+        XCTAssertEqual(cache.statistics["hits"], 15)
+        cache.adjust(to: .critical)
+        XCTAssertNil(cache.pool(for: 0))
+        XCTAssertEqual(cache.statistics["trims"], 2)
+    }
+
     func testRejectsOverlappingAndTruncatedSpans() throws {
         let overlap = try file(overlap: true)
         let short = try file(truncated: true)
