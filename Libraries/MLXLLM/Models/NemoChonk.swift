@@ -984,6 +984,12 @@ private final class NemoChonkModelInner: Module {
 /// A text-only NemoChonk model with recurrent and sparse attention blocks.
 /// Checkpoint loading skips the optional multi-token prediction weights under `mtp.*`.
 public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel {
+    public var reasoningConfig: ReasoningConfig? {
+        ReasoningConfig(
+            startDelimiter: "[THINK]", endDelimiter: "[/THINK]",
+            promptStrategy: .alwaysOn, isSpecialToken: true)
+    }
+
     private let model: NemoChonkModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear
     public let kvHeads: [Int]
