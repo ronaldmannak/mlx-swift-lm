@@ -2106,3 +2106,9 @@ extension Qwen35: BatchedGenerationStateProviding {
         [state[ropeDeltasKey]].compactMap { $0 }
     }
 }
+
+extension Qwen35: CheckpointSidecarLoading {
+    package func loadCheckpointSidecars(directory: URL) throws {
+        try rejectSeparateLoopResAdapter(in: directory)
+    }
+}

@@ -9,6 +9,16 @@ package protocol CheckpointSidecarLoading {
     func loadCheckpointSidecars(directory: URL) throws
 }
 
+// The original Noema checkpoint identifies itself as plain Qwen. Never
+// silently run just the first pass if the separate adapter is present.
+package func rejectSeparateLoopResAdapter(in directory: URL) throws {
+    let adapter = directory.appendingPathComponent("loopres_adapter")
+    if FileManager.default.fileExists(atPath: adapter.path) {
+        throw ModelFactoryError.invalidConfiguration(
+            "Use the Sabi-Noema MLX text conversion with embedded LoopRes weights.")
+    }
+}
+
 // MARK: - Concurrent weight loading
 
 // MLX's safetensors loader is lazy: `loadArraysAndMetadata` reads only the header, and a

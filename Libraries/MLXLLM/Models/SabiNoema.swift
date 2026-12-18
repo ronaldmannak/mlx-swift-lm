@@ -1,0 +1,186 @@
+// Copyright © 2026 PicoMLX
+// Sabi-Noema 1.5 LoopRes R=2. Reference: sabicap/sabi-noema-1.5/vllm-loopres.
+
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+
+struct NoemaSettings: Decodable, Equatable {
+    let loop_start, loop_end, num_loops, max_loops: Int
+    let state_policy, mixer_type, loopres_granularity: String
+    let loopres_include_prelude, loopres_exit_attn: Bool
+    let loopres_window, loopres_query_rank, loopres_num_heads, lora_rank: Int
+
+    func validate(_ text: Qwen35TextConfiguration) throws {
+        guard num_loops == 2, max_loops == 3, state_policy == "A_FULL", lora_rank == 0,
+            mixer_type == "loopres", loopres_granularity == "superblock",
+            loopres_include_prelude, loopres_exit_attn, loopres_window == 2,
+            loop_start == 16, loop_end == 48, text.hiddenLayers == 64,
+            loopres_num_heads == 8, loopres_query_rank == 128,
+            text.hiddenSize > 0, text.hiddenSize.isMultiple(of: 8), text.numExperts == 0,
+            text.mtpNumHiddenLayers == 0, !text.tieWordEmbeddings,
+            text.resolvedLayerTypes.enumerated().allSatisfy({
+                $0.element == ($0.offset % 4 == 3 ? "full_attention" : "linear_attention")
+            })
+        else {
+            throw ModelFactoryError.invalidConfiguration("Unsupported Sabi-Noema LoopRes layout")
+        }
+    }
+}
+
+private struct NoemaEnvelope: Decodable {
+    struct Nested: Decodable { let loopres_config: NoemaSettings? }
+    let text_config: Nested?
+    let loopres_config: NoemaSettings?
+}
+
+func makeQwenOrNoema(_ data: Data) throws -> any LanguageModel {
+    let decoder = JSONDecoder.json5()
+    let config = try decoder.decode(Qwen35Configuration.self, from: data)
+    let envelope = try decoder.decode(NoemaEnvelope.self, from: data)
+    let nested = envelope.text_config?.loopres_config
+    guard let settings = envelope.loopres_config ?? nested else { return Qwen35Model(config) }
+    if let nested, nested != settings {
+        throw ModelFactoryError.invalidConfiguration("Conflicting LoopRes configurations")
+    }
+    try settings.validate(config.textConfig)
+    return SabiNoemaModel(config.textConfig)
+}
+
+final class NoemaRouter: Module {
+    let width: Int
+    let epsilon: Float
+    @ParameterInfo(key: "norm_key") var normKey: MLXArray
+    @ParameterInfo(key: "norm_query") var normQuery: MLXArray
+    @ParameterInfo(key: "k_loop") var keys: MLXArray
+    @ParameterInfo(key: "w_pseudo") var pseudo: MLXArray
+    @ParameterInfo(key: "rel_bias") var bias: MLXArray
+    @ParameterInfo(key: "A_q") var down: MLXArray
+    @ParameterInfo(key: "B_q") var up: MLXArray
+
+    init(width: Int, epsilon: Float) {
+        self.width = width
+        self.epsilon = epsilon
+        _normKey.wrappedValue = .zeros([width])
+        _normQuery.wrappedValue = .zeros([width])
+        _keys.wrappedValue = .zeros([25, width])
+        _pseudo.wrappedValue = .zeros([2, 9, width])
+        _bias.wrappedValue = .zeros([9, 8, 25])
+        _down.wrappedValue = .zeros([9, 128, width])
+        _up.wrappedValue = .zeros([9, width, 128])
+    }
+
+    func normalized(_ value: MLXArray) -> MLXArray {
+        MLXFast.rmsNorm(value.asType(.float32), weight: 1 + normKey, eps: epsilon)
+    }
+
+    // Values are ordered by depth. Bias slots encode pass lag, so their
+    // order is prelude, previous-pass blocks, then current-pass blocks.
+    func route(_ values: [MLXArray], _ normalized: [MLXArray], site: Int) -> MLXArray {
+        let current = values[8 + site]
+        let d = width / 8
+        let query = MLXFast.rmsNorm(current.asType(.float32), weight: 1 + normQuery, eps: epsilon)
+        let low = silu(matmul(query, down[site].T))
+        let q = (matmul(low, up[site].T) + pseudo[0, site]).reshaped(-1, 8, d)
+        let relative = [0] + Array(9 ... 16) + (0 ..< site).map { $0 + 1 }
+        let count = values.count
+        let keyBank = stacked(normalized, axis: 0).reshaped(count, -1, 8, d)
+        let allKeys = keyBank + keys[..<count].reshaped(count, 1, 8, d)
+        let scores = (q * allKeys).sum(axis: -1).transposed(1, 2, 0) * (1 / sqrt(Float(d)))
+        let adjustment = take(bias[site], MLXArray(relative), axis: 1)
+        let weights = softmax(scores + adjustment, axis: -1).transposed(2, 0, 1)
+        let bank = stacked(values, axis: 0).asType(.float32).reshaped(count, -1, 8, d)
+        let mixed = (weights[.ellipsis, .newAxis] * bank).sum(axis: 0)
+        return mixed.reshaped(current.shape).asType(current.dtype)
+    }
+}
+
+/// Text inference for the MLX conversion that embeds the 23 FP32 router tensors.
+public final class SabiNoemaModel: Module, LLMModel, KVCacheDimensionProvider {
+    @ModuleInfo(key: "language_model") var languageModel: Qwen35TextModel
+    @ModuleInfo var router: NoemaRouter
+    public var vocabularySize: Int { languageModel.vocabularySize }
+    public var loraLayers: [Module] { languageModel.model.layers }
+    public let kvHeads: [Int]
+    static let visits = Array(0 ..< 48) + Array(16 ..< 64)
+
+    init(_ config: Qwen35TextConfiguration) {
+        _languageModel.wrappedValue = Qwen35TextModel(config)
+        _router.wrappedValue = NoemaRouter(width: config.hiddenSize, epsilon: config.rmsNormEps)
+        kvHeads = Array(repeating: config.kvHeads, count: Self.visits.count)
+    }
+
+    public func prepare() throws { try languageModel.prepare() }
+
+    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+        try Self.visits.map { i -> any KVCache in
+            if languageModel.model.layers[i].isLinear { return MambaCache() }
+            return try makeAttentionKVCache(parameters: parameters)
+        }
+    }
+
+    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        forward(inputs, cache: cache, lastOnly: false)
+    }
+
+    public func nextTokenLogits(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?)
+        -> LMOutput
+    {
+        .init(logits: forward(input.tokens, cache: cache, lastOnly: true))
+    }
+
+    private func forward(_ inputs: MLXArray, cache: [KVCache]?, lastOnly: Bool) -> MLXArray {
+        let model = languageModel.model
+        var x = model.embedTokens(inputs)
+        let mask: MLXFast.ScaledDotProductAttentionMaskMode = createAttentionMask(
+            h: x, cache: cache?[3])
+        let recurrent = createSSMMask(h: x, cache: cache?[0] as? MambaCache)
+        var bank = [MLXArray]()
+        var normalized = [MLXArray]()
+        for (visit, physical) in Self.visits.enumerated() {
+            if visit >= 16 && visit <= 80 && visit.isMultiple(of: 4) {
+                bank.append(x)
+                normalized.append(router.normalized(x))
+                if visit >= 48 { x = router.route(bank, normalized, site: (visit - 48) / 4) }
+            }
+            let layer = model.layers[physical]
+            x = layer(
+                x, attentionMask: layer.isLinear ? .none : mask,
+                ssmMask: layer.isLinear ? recurrent : nil, cache: cache?[visit])
+        }
+        let head = languageModel.lmHead!
+        let hidden = model.norm(x)
+        return head(
+            lastOnly ? quantizedVocabularyProjectionInput(hidden, projection: head) : hidden)
+    }
+
+    public func prepareCheckpoint(_ source: ModelCheckpoint) throws -> ModelCheckpoint {
+        var result = source
+        let prefix = "language_model.model.loopres."
+        let width = router.width
+        func require(_ name: String, _ shape: [Int]) throws -> MLXArray {
+            guard let array = result.weights.removeValue(forKey: prefix + name),
+                array.dtype == .float32, array.shape == shape
+            else {
+                throw ModelFactoryError.invalidConfiguration("Invalid FP32 LoopRes tensor \(name)")
+            }
+            return array
+        }
+        var routing = [String: MLXArray]()
+        routing["router.norm_key"] = try require("norm_key.weight", [width])
+        routing["router.norm_query"] = try require("norm_query.weight", [width])
+        routing["router.k_loop"] = try require("k_loop", [25, width])
+        routing["router.w_pseudo"] = try require("w_pseudo", [2, 9, width])
+        routing["router.rel_bias"] = try require("rel_bias", [9, 8, 25])
+        routing["router.A_q"] = try stacked(
+            (0 ..< 9).map { try require("A_q.\($0)", [128, width]) })
+        routing["router.B_q"] = try stacked(
+            (0 ..< 9).map { try require("B_q.\($0)", [width, 128]) })
+        result = try Qwen35CheckpointPolicy.prepareTarget(
+            result, layout: .wrappedText, tiedWordEmbeddings: false)
+        result.weights = languageModel.sanitize(weights: result.weights)
+        result.weights.merge(routing) { _, new in new }
+        return result
+    }
+}
