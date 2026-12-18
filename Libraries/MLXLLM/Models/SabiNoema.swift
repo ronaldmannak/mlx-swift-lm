@@ -100,6 +100,8 @@ final class NoemaRouter: Module {
 public final class SabiNoemaModel: Module, LLMModel, KVCacheDimensionProvider {
     @ModuleInfo(key: "language_model") var languageModel: Qwen35TextModel
     @ModuleInfo var router: NoemaRouter
+    public var toolCallFormat: ToolCallFormat? { languageModel.toolCallFormat }
+    public var reasoningConfig: ReasoningConfig? { languageModel.reasoningConfig }
     public var vocabularySize: Int { languageModel.vocabularySize }
     public var loraLayers: [Module] { languageModel.model.layers }
     public let kvHeads: [Int]

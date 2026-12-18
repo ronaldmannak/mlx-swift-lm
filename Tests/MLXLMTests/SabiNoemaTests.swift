@@ -29,6 +29,8 @@ struct SabiNoemaTests {
         let model = try await LLMTypeRegistry.shared.createModel(
             configuration: Data(Self.config.utf8), modelType: "qwen3_5")
         #expect(model is SabiNoemaModel)
+        #expect(model.toolCallFormat == .qwen35)
+        #expect(model.reasoningConfig == QwenReasoningProtocol.qwen35)
         let cache = try model.newCache(parameters: nil)
         #expect(cache.count == 96)
         #expect(cache.filter { $0 is MambaCache }.count == 72)
