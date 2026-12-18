@@ -9,10 +9,11 @@ import Darwin
 import Glibc
 #endif
 
-/// Benchmark-only storage for stacked affine Qwen 4 experts. Every forward
+/// File-backed storage for stacked affine Qwen 4 experts. Every forward
 /// groups all routes before tiling, so a large prefill reads each expert once.
 package struct Qwen4ExpertPages {
     let layers: [Layer]
+    let byteCount: Int
     private let cache: AdaptiveCache?
     package var cacheStatistics: [String: Int]? { cache?.statistics }
     package let namespaces: [String]
@@ -43,6 +44,7 @@ package struct Qwen4ExpertPages {
                 tensors[name] = Tensor(shard: shard, spec: spec)
             }
         }
+        byteCount = tensors.values.reduce(0) { $0 + $1.spec.count }
         var prefixes = [String]()
         var result = [Layer]()
         let pool: DecodePool?

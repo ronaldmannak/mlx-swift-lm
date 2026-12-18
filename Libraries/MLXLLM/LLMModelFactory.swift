@@ -756,8 +756,15 @@ public final class LLMModelFactory: GenericModelFactory {
         do {
             let modelConfigData = try configuration.applyingInkling2CacheMode(
                 to: configData, modelType: baseConfig.modelType)
-            model = try await typeRegistry.createModel(
-                configuration: modelConfigData, modelType: baseConfig.modelType)
+            if let plan = configuration.qwen4ExpertPlan {
+                let pages = try plan.open(configuration, data: modelConfigData)
+                let args = try JSONDecoder.json5().decode(
+                    Qwen4ExpConfiguration.self, from: modelConfigData)
+                model = Qwen4ExpModel(args, pages: pages)
+            } else {
+                model = try await typeRegistry.createModel(
+                    configuration: modelConfigData, modelType: baseConfig.modelType)
+            }
         } catch let error as DecodingError {
             throw ModelFactoryError.configurationDecodingError(
                 configurationURL.lastPathComponent, configuration.name, error)
@@ -811,8 +818,11 @@ public final class LLMModelFactory: GenericModelFactory {
         async let tokenizerTask = tokenizerLoader.load(
             from: configuration.tokenizerDirectory)
 
+        if let plan = configuration.qwen4ExpertPlan {
+            mutableConfiguration.qwen4NGramPolicy = .fileBacked(plan.ngrams)
+        }
         try await loadModelWeights(
-            model: model, configuration: configuration, baseConfig: baseConfig)
+            model: model, configuration: mutableConfiguration, baseConfig: baseConfig)
 
         let tokenizer = try await tokenizerTask
 
