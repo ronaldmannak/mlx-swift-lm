@@ -1,0 +1,312 @@
+// Copyright © 2026 PicoMLX
+
+import Foundation
+import MLX
+import MLXLMCommon
+
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
+
+/// File-backed, two-projection MXFP4 experts for the Nano oQ4e checkpoint.
+final class NanoPages {
+    static func invalid(_ key: String) -> ModelFactoryError {
+        .invalidConfiguration("Invalid Nano expert checkpoint: " + key)
+    }
+
+    final class Mapping: @unchecked Sendable {
+        let address: UnsafeMutableRawPointer
+        let count: Int
+        let start: Int
+        let header: [String: Any]
+
+        init(_ url: URL) throws {
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            var statInfo = stat()
+            guard fstat(file.fileDescriptor, &statInfo) == 0, statInfo.st_size > 8,
+                let bytes = try file.read(upToCount: 8), bytes.count == 8
+            else {
+                throw invalid(url.lastPathComponent)
+            }
+            let length = bytes.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).littleEndian }
+            guard length < 100_000_000, length <= statInfo.st_size - 8,
+                let data = try file.read(upToCount: Int(length)), data.count == Int(length),
+                let header = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                let ptr = mmap(
+                    nil, Int(statInfo.st_size), PROT_READ, MAP_PRIVATE, file.fileDescriptor, 0),
+                ptr != MAP_FAILED
+            else { throw invalid(url.lastPathComponent) }
+            self.header = header
+            address = ptr
+            count = Int(statInfo.st_size)
+            start = 8 + Int(length)
+        }
+        deinit { munmap(address, count) }
+    }
+
+    struct Tensor: Sendable {
+        let mapping: Mapping
+        let offset: Int
+        let stride: Int
+        let dtype: DType
+        let shape: [Int]
+
+        init(_ file: Mapping, _ key: String, _ shape: [Int], _ dtype: DType) throws {
+            guard let field = file.header[key] as? [String: Any],
+                field["dtype"] as? String == (dtype == .uint32 ? "U32" : "U8"),
+                field["shape"] as? [Int] == shape,
+                let range = field["data_offsets"] as? [Int], range.count == 2,
+                range[0] >= 0, range[1] >= range[0], range[1] <= file.count - file.start,
+                range[1] - range[0] == shape.reduce(dtype.size, *)
+            else { throw invalid(key) }
+            mapping = file
+            offset = file.start + range[0]
+            self.shape = shape
+            self.dtype = dtype
+            stride = (range[1] - range[0]) / shape[0]
+        }
+
+    }
+
+    // A bank remains alive until MLX releases its last lazy view.
+    final class Bank: @unchecked Sendable {
+        let capacity: Int
+        let address: UnsafeMutableRawPointer
+        let count: Int
+        init(_ capacity: Int, bytes: Int) {
+            self.capacity = capacity
+            let page = Int(getpagesize())
+            count = (capacity * bytes + page - 1) / page * page
+            address = .allocate(byteCount: count, alignment: page)
+        }
+        func views(_ tensors: [Tensor]) -> [MLXArray] {
+            let buffer = MLXArray(rawPointer: address, [count], dtype: .uint8) {
+                [self] in withExtendedLifetime(self) {}
+            }
+            var offset = 0
+            return tensors.map { t in
+                let end = offset + capacity * t.stride
+                defer { offset = end }
+                return buffer[offset ..< end].view(dtype: t.dtype).reshaped(
+                    capacity, t.shape[1], t.shape[2])
+            }
+        }
+        deinit { address.deallocate() }
+    }
+
+    struct Slots {
+        let capacity: Int
+        private var assigned = [Int: Int]()
+        private var order = [Int]()
+        init(_ capacity: Int) { self.capacity = capacity }
+
+        // Protect the entire union of both rows before replacing a cold entry.
+        mutating func select(_ ids: [Int]) -> (rows: [Int], copies: [(Int, Int)]) {
+            let needed = Set(ids)
+            precondition(needed.count <= capacity)
+            var rows = [Int]()
+            var copies = [(Int, Int)]()
+            for id in ids {
+                let slot: Int
+                if let existing = assigned[id] {
+                    slot = existing
+                    order.removeAll { $0 == id }
+                } else {
+                    if assigned.count < capacity {
+                        slot = assigned.count
+                    } else {
+                        let victim = order.firstIndex { !needed.contains($0) }!
+                        slot = assigned.removeValue(forKey: order.remove(at: victim))!
+                    }
+                    assigned[id] = slot
+                    copies.append((id, slot))
+                }
+                rows.append(slot)
+                order.append(id)
+            }
+            return (rows, copies)
+        }
+    }
+
+    // Apply pressure changes on the next decode call. The notification thread
+    // must never mutate a bank while an MLX command still references it.
+    final class Pressure: @unchecked Sendable {
+        private let lock = NSLock()
+        private var divisor = 1
+        #if canImport(Darwin)
+        private let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.normal, .warning, .critical], queue: .global(qos: .utility))
+        init() {
+            source.setEventHandler { [weak self] in
+                guard let self else { return }
+                let events = source.data
+                lock.withLock {
+                    divisor = events.contains(.critical) ? 0 : events.contains(.warning) ? 2 : 1
+                }
+            }
+            source.activate()
+        }
+        deinit { source.cancel() }
+        #endif
+        func adjust(_ budget: Int) -> Int {
+            lock.withLock { divisor == 0 ? 0 : budget / divisor }
+        }
+    }
+
+    final class Layer {
+        let pressure: Pressure
+        let tensors: [Tensor]
+        let prefetch: Bool
+        let bytes: Int
+        let limit: Float
+        let budget: Int
+        let lock = NSLock()
+        private var bank: Bank?
+        private var slots = Slots(0)
+        private var packed: [MLXArray] = []
+        private var previous: MLXArray?
+        private var requests = 0
+        private var misses = 0
+
+        init(tensors: [Tensor], budget: Int, prefetch: Bool, limit: Float, pressure: Pressure) {
+            self.pressure = pressure
+            self.tensors = tensors
+            bytes = tensors.reduce(0) { $0 + $1.stride }
+            self.budget = budget
+            self.prefetch = prefetch
+            self.limit = limit
+        }
+
+        var stats: (Int, Int, Int) { lock.withLock { (requests, misses, bank?.count ?? 0) } }
+
+        func project(_ latent: MLXArray, indices: MLXArray) -> MLXArray {
+            func run(_ weights: [MLXArray], _ routes: MLXArray) -> MLXArray {
+                var x = expandedDimensions(latent, axes: [-2, -3])
+                var idx = routes
+                let sorted = indices.size >= 16
+                var inverse: MLXArray?
+                if sorted { (x, idx, inverse) = gatherSort(x: x, indices: routes) }
+                func matmul(_ y: MLXArray, _ start: Int) -> MLXArray {
+                    MLX.gatherQuantizedMM(
+                        y, weights[start], scales: weights[start + 1],
+                        rhsIndices: idx, transpose: true, groupSize: 32, bits: 4, mode: .mxfp4,
+                        sortedIndices: sorted)
+                }
+                x = matmul(squaredReLU(matmul(x, 0), limit: limit), 2)
+                if let inverse { x = scatterUnsort(x: x, invOrder: inverse, shape: routes.shape) }
+                return x.squeezed(axis: -2)
+            }
+            // Stage only the union for this prefill layer, outside the decode LRU.
+            // Feeding an entire file mapping to Metal can fault unused pages in.
+            func transient(_ ids: [Int]) -> MLXArray {
+                let unique = Set(ids).sorted()
+                var offsets = Array(repeating: Int32(0), count: 512)
+                for (slot, id) in unique.enumerated() { offsets[id] = Int32(slot) }
+                let routes = MLXArray(ids.map { offsets[$0] }).asType(indices.dtype).reshaped(
+                    indices.shape)
+                let storage = Bank(unique.count, bytes: bytes)
+                let parts = tensors
+                DispatchQueue.concurrentPerform(iterations: unique.count) { row in
+                    var dst = storage.address
+                    for t in parts {
+                        (dst + row * t.stride).copyMemory(
+                            from: t.mapping.address + (t.offset + unique[row] * t.stride),
+                            byteCount: t.stride)
+                        dst += t.stride * storage.capacity
+                    }
+                }
+                let output = run(storage.views(parts), routes)
+                eval(output)
+                return output
+            }
+            let ids = indices.asArray(Int32.self).map(Int.init)
+            guard latent.dim(1) == 1 else { return transient(ids) }
+            return lock.withLock {
+                if let previous { eval(previous) }
+                let available = max(
+                    0, Memory.memoryLimit - Memory.activeMemory - Memory.cacheMemory)
+                // Share half of remaining MLX headroom over the 28 routed layers.
+                let headroom = max(0, available - (2 << 30)) / (2 * 28)
+                let target = min(
+                    512, min(pressure.adjust(budget), (bank?.count ?? 0) + headroom) / bytes)
+                guard target >= Set(ids).count else {
+                    bank = nil
+                    packed = []
+                    previous = nil
+                    slots = Slots(0)
+                    requests += Set(ids).count
+                    misses += Set(ids).count
+                    return transient(ids)
+                }
+                if bank == nil || slots.capacity != target {
+                    let allocation = Bank(target, bytes: bytes)
+                    packed = allocation.views(tensors)
+                    bank = allocation
+                    slots = Slots(target)
+                }
+                let selection = slots.select(ids)
+                let copies = selection.copies
+                let storage = bank!
+                let parts = tensors
+                requests += Set(ids).count
+                misses += copies.count
+                DispatchQueue.concurrentPerform(iterations: copies.count) { index in
+                    let (id, row) = copies[index]
+                    var dst = storage.address
+                    for t in parts {
+                        (dst + row * t.stride).copyMemory(
+                            from: t.mapping.address + (t.offset + id * t.stride),
+                            byteCount: t.stride)
+                        dst += t.stride * storage.capacity
+                    }
+                }
+                let routes = MLXArray(selection.rows.map(Int32.init)).asType(indices.dtype)
+                    .reshaped(indices.shape)
+                let out = run(packed, routes)
+                previous = out
+                return out
+            }
+        }
+    }
+
+    let layers: [Int: Layer]
+
+    init(directory: URL, args: NemoChonkConfiguration, budget: Int, prefetch: Bool) throws {
+        guard args.moe.numExperts == 512, args.moe.expertHiddenDim == 4096,
+            args.moe.expertLatentDim == 768, args.moe.numExpertsPerTok == 10, budget >= 0,
+            args.blocks.filter({ $0.last == "E" }).count == 28
+        else { throw NanoPages.invalid("expected Nano") }
+        let raw = try Data(
+            contentsOf: directory.appendingPathComponent("model.safetensors.index.json"))
+        struct Index: Decodable { let weight_map: [String: String] }
+        let index = try JSONDecoder().decode(Index.self, from: raw).weight_map
+        let pressure = Pressure()
+        var mapped = [String: Mapping]()
+        var layers = [Int: Layer]()
+        for (i, block) in args.blocks.enumerated() where block.last == "E" {
+            var tensors = [Tensor]()
+            for (part, input, output) in [("w1", 768, 4096), ("w2", 4096, 768)] {
+                let prefix = "language_model.model.layers.\(i).mlp.switch_mlp.\(part)"
+                for (suffix, divisor, dtype) in [
+                    ("weight", 8, DType.uint32), ("scales", 32, DType.uint8),
+                ] {
+                    let key = prefix + "." + suffix
+                    guard let name = index[key], !name.contains("/"), name.hasSuffix(".safetensors")
+                    else { throw Self.invalid(key) }
+                    if mapped[name] == nil {
+                        mapped[name] = try Mapping(directory.appendingPathComponent(name))
+                    }
+                    tensors.append(
+                        try Tensor(mapped[name]!, key, [512, output, input / divisor], dtype))
+                }
+            }
+            layers[i] = Layer(
+                tensors: tensors, budget: budget / 28, prefetch: prefetch,
+                limit: args.squaredReluTanhClampScale, pressure: pressure)
+        }
+        self.layers = layers
+    }
+}
