@@ -128,6 +128,13 @@ package struct Qwen4ExpertPages {
         deinit { munmap(base, size) }
 
         static func open(_ url: URL) throws -> Shard? {
+            try open(url) { name in
+                name.contains(".mlp.switch_mlp.") && !name.hasPrefix("mtp.")
+                    && !name.hasPrefix("model.mtp.")
+            }
+        }
+
+        static func open(_ url: URL, matching: (String) -> Bool) throws -> Shard? {
             #if os(macOS)
             let file = try FileHandle(forReadingFrom: url)
             var info = stat()
@@ -143,10 +150,7 @@ package struct Qwen4ExpertPages {
             else { throw invalid("bad header") }
             let start = Int(n) + 8
             var header = [String: Spec]()
-            for (name, value) in fields
-            where name.contains(".mlp.switch_mlp.") && !name.hasPrefix("mtp.")
-                && !name.hasPrefix("model.mtp.")
-            {
+            for (name, value) in fields where matching(name) {
                 guard let entry = value as? [String: Any],
                     let dtype = entry["dtype"] as? String,
                     let shape = entry["shape"] as? [Int], shape.count == 3,

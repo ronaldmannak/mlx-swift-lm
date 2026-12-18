@@ -1,9 +1,9 @@
 # Inkling 2 Mini expert streaming feasibility
 
-This benchmark keeps the model resident and measures the work a file-backed
-reader would need to do. The ordinary loader, KV cache policy and compiled
-decode path remain unchanged. Use a Mac that can hold the resident model to
-capture routes. Replay only needs a trace and the matching local checkpoint.
+Compare resident inference with an experimental file-backed oQ3e reader.
+The ordinary loader, KV cache policy and compiled resident decode path
+remain unchanged. Capture routes on a Mac that can hold the resident model.
+Replay only needs a trace and the matching local checkpoint.
 
 ## Reproduce
 
@@ -51,7 +51,44 @@ the OS page cache and Python overhead. It does not measure physical SSD
 throughput, GPU packing, contention or inference with streamed weights.
 A fresh process can reuse warm file pages.
 
-## Initial results
+## File-backed inference
+
+The package-only `stream` mode reads the six packed expert arrays from
+local oQ3e shards. Keep the files immutable throughout the run. The last
+argument sets the decode budget in MiB (27–4096). Compare equal prompt
+files, actual step sizes, output counts and MLX allocator limits.
+
+```sh
+export INKLING_BENCH_MLX_CACHE_MIB=512
+/usr/bin/time -l "$bench" "$MODEL" resident 4096 256 "$B/code4096.json" > "$B/control.json"
+/usr/bin/time -l "$bench" "$MODEL" stream 4096 256 "$B/code4096.json" 3072 > "$B/3g.json"
+/usr/bin/time -l "$bench" "$MODEL" stream 4096 256 "$B/code4096.json" 4096 > "$B/4g.json"
+```
+
+Check `tokenSHA256` first. Use the peak footprint reported by macOS alongside
+`peakMLXBytes`. The latter omits reusable MLX allocations and file cache.
+The environment setting only affects this executable and applies to all modes.
+
+For one fresh request, the reader picks a step up to 4,096 using the smaller
+of physical RAM, the recommended GPU working set and the MLX limit. It
+deducts loaded allocations, estimated BF16 KV history and 1,280 MiB of
+headroom. The remaining space must fit both phases separately. Prefill
+allows 512 MiB of scratch and 1.5 MiB per token based on the sweep below.
+This heuristic does not model other apps or guarantee a fit on 16 GB.
+
+Multi-token visits copy each selected expert once into a reusable 128-row
+bank. The unchanged expert axis preserves sorted kernel selection. The
+first one-token visit releases that bank. A shared LRU maps physical layer
+and expert IDs into persistent decode rows. The previous down projection
+finishes before any row is reused. The output stage runs outside the compiled
+trace so each visit sees fresh routes.
+
+`reader.groupedBytes` counts logical copies for multi-token visits.
+`reader.decodeRequests` and `reader.decodeMisses` include all one-token
+forwards including a prompt tail or an extra pipelined sample. These can
+differ slightly from the trimmed replay. Neither counter measures SSD I/O.
+
+## Initial resident results
 
 On an M5 Max with 128 GiB, macOS 27.2.1, Xcode 27.2 and AC power, all three
 4,096-token prompts produced the same 256 token IDs across all four modes
@@ -110,12 +147,35 @@ OS file cache. The iterator sometimes reserves a final one-token step.
 | 16,384 | 8,192 | 35.59 | 9.00 | 17.01 |
 | 16,384 | 16,384 | 17.98 | 4.60 | 33.85 |
 
-## Decision
+## Mapped reader measurements
 
-Start the library reader with one LRU keyed by physical layer and expert ID.
-Try 3 and 4 GiB ceilings, bypass it for grouped prompt visits, and choose
-the largest safe prefill step up to 4,096. A full 16K chunk reached 33.85 GiB
-with resident weights. Do not extrapolate that setting to smaller Macs.
+M5 Max, 128 GiB, Release, original checkpoint, per-loop KV, greedy decoding,
+no drafter. MLX allocator cache capped at 512 MiB in every mode. Each 4K
+row reports medians over three prompts with 256 generated tokens, repeated
+in reverse order. The 16K code prompt had one run per mode with 64 generated
+tokens. Each used a 4,096 ceiling. All 21 runs matched the resident output
+hash for their prompt. Time to first token excludes model load.
+
+| Input | Experts | First token (s) | Decode (tok/s) | Peak footprint (GiB) | Max RSS (GiB) | Hits |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 4K | Resident | 2.41 | 66.59 | 17.72 | 11.61 | — |
+| 4K | 3 GiB | 3.14 | 28.60 | 8.32 | 13.88 | 85.62% |
+| 4K | 4 GiB | 3.15 | 29.00 | 8.30 | 14.81 | 91.25% |
+| 16K | Resident | 9.92 | 63.01 | 15.77 | 11.61 | — |
+| 16K | 3 GiB | 12.36 | 27.13 | 6.20 | 13.95 | 81.37% |
+| 16K | 4 GiB | 12.30 | 27.35 | 7.13 | 14.88 | 85.67% |
+
+The two prompt lengths use different prefill schedules. At exactly 4K,
+the iterator processes the entire input at once. At 16K it chunks and
+reserves a final one-token step. The 4K peak can exceed the 16K peak.
+
+Model allocations after loading dropped from 11.53 to 1.56 GiB. The
+4 GiB bank copied a median 112 MiB per single-token forward at 4K.
+Without the allocator cap, a separate 4K sweep retained about 9 GiB of
+unused MLX allocations and reached a 15.4 GiB footprint with that bank.
+The OS can also keep the whole checkpoint in its file cache on this host.
+Mapped pages contribute to RSS, which measures different memory from the
+macOS footprint. Neither figure establishes behavior on a 16 GB Mac.
 
 The separate serial read replay at 4 GiB took 4.1–4.8 ms per decode step and
 0.67–3.64 seconds per 4K prompt on this host. The weights could fit in the
@@ -124,9 +184,8 @@ spend 73 ms reading 112 MiB per token, leaving 127 ms for everything else.
 The same device would spend about 12 seconds on one 17.46 GiB 4K sweep, or
 75 seconds with 512-token chunks. These estimates assume no overlap.
 
-Keep this experiment in the library until a real reader demonstrates a memory
-or context gain over resident Inkling and matches greedy IDs on the control
-Mac. Check measured 4K time to first token after load (≤30 s), decode (≥5
+Keep this experiment in the library pending target-device tests.
+Check measured 4K time to first token after load (≤30 s), decode (≥5
 tokens/s), sustained pressure and swap on 16 GB hardware. Separate cold and
 warm file-cache measurements. Record the SSD, power and thermal conditions.
 Use a fixed quality set if comparing against a different resident model.

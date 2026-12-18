@@ -7,7 +7,7 @@ import MLXLLM
 import MLXLMCommon
 
 private enum Mode: String {
-    case resident, eager, sync, trace
+    case resident, eager, sync, trace, stream
 }
 private enum Failure: Error {
     case usage, invalidPrompt, unsupportedCheckpoint, incompleteGeneration
@@ -22,8 +22,9 @@ private func now() -> Double { ProcessInfo.processInfo.systemUptime }
 
 private func run() throws {
     let args = CommandLine.arguments
-    guard args.count == 6, let mode = Mode(rawValue: args[2]),
-        let step = Int(args[3]), step > 0, step <= 16_384,
+    guard args.count >= 6, let mode = Mode(rawValue: args[2]),
+        args.count == (mode == .stream ? 7 : 6),
+        let ceiling = Int(args[3]), ceiling > 0, ceiling <= 16_384,
         let limit = Int(args[4]), (2 ... 4096).contains(limit)
     else { throw Failure.usage }
     let directory = URL(fileURLWithPath: args[1])
@@ -39,12 +40,26 @@ private func run() throws {
         prompt.allSatisfy({ (0 ..< config.text.unpaddedVocabularySize).contains($0) })
     else { throw Failure.invalidPrompt }
 
+    if let value = ProcessInfo.processInfo.environment["INKLING_BENCH_MLX_CACHE_MIB"] {
+        guard let mib = Int(value), (0 ... 65536).contains(mib) else { throw Failure.usage }
+        Memory.cacheLimit = mib << 20
+    }
     let start = now()
-    let model = Inkling2Model(config)
+    let pages: Inkling2ExpertPages?
+    if mode == .stream {
+        guard let mib = Int(args[6]), (27 ... 4096).contains(mib)
+        else { throw Failure.usage }
+        pages = try Inkling2ExpertPages(
+            directory: directory, configuration: config,
+            quantization: quantization, cacheBytes: mib << 20)
+    } else {
+        pages = nil
+    }
+    let model = Inkling2Model(config, pages: pages)
     try loadWeights(modelDirectory: directory, model: model, perLayerQuantization: quantization)
     model.train(false)
     var routes = [Routes]()
-    if mode != .resident {
+    if mode != .resident && mode != .stream {
         model.model.languageModel.observeExpertRoutes { layer, selected in
             if mode == .eager { return }
             if mode == .sync {
@@ -55,6 +70,26 @@ private func run() throws {
         }
     }
     let loaded = now()
+    let loadedBytes = Memory.activeMemory
+    var step = ceiling
+    if let pages {
+        let physical = Int(clamping: ProcessInfo.processInfo.physicalMemory)
+        let budget = min(
+            physical, GPU.maxRecommendedWorkingSetBytes() ?? physical, Memory.memoryLimit)
+        let text = config.text
+        let length = prompt.count + limit
+        let kv = model.model.languageModel.layerVisits.reduce(0) { bytes, layer in
+            let sliding = text.isSliding(layer)
+            let tokens = sliding ? min(text.slidingWindow, length) : length
+            let width =
+                sliding ? text.slidingKVHeads * text.slidingHeadDim : text.kvHeads * text.headDim
+            return bytes + 4 * tokens * width
+        }
+        step = try Inkling2ExpertPages.prefillStep(
+            ceiling: ceiling,
+            available: budget - loadedBytes - Memory.cacheMemory - kv,
+            decodeBytes: pages.decodeBudget)
+    }
     var batch = BatchTokenIterator(
         model: model, maxTokens: limit, prefill: .init(stepSize: step))
     let request = now()
@@ -86,6 +121,10 @@ private func run() throws {
         "peakMLXBytes": Memory.peakMemory, "endCacheBytes": Memory.cacheMemory,
         "tokenSHA256": hash.map { String(format: "%02x", $0) }.joined(),
     ]
+    result["mlxCacheLimit"] = Memory.cacheLimit
+    result["loadedMLXBytes"] = loadedBytes
+    result["endMLXBytes"] = Memory.activeMemory
+    if let pages { result["reader"] = pages.statistics }
     if mode == .trace {
         result["routes"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(routes))
     }

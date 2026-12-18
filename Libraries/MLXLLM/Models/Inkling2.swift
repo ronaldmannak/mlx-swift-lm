@@ -18,8 +18,8 @@ import MLXNN
 public final class Inkling2Backbone: Module {
     @ModuleInfo(key: "language_model") public var languageModel: Inkling2TextModel
 
-    init(_ args: Inkling2TextConfiguration) {
-        _languageModel.wrappedValue = Inkling2TextModel(args)
+    init(_ args: Inkling2TextConfiguration, pages: Inkling2ExpertPages?) {
+        _languageModel.wrappedValue = Inkling2TextModel(args, pages: pages)
     }
 }
 
@@ -30,10 +30,17 @@ public final class Inkling2Model: Module, LLMModel {
     @ModuleInfo(key: "model") public var model: Inkling2Backbone
     @ModuleInfo(key: "lm_head") var lmHead: Linear
 
-    public init(_ args: Inkling2Configuration) {
+    private let expertNamespaces: [String]
+
+    public convenience init(_ args: Inkling2Configuration) {
+        self.init(args, pages: nil)
+    }
+
+    package init(_ args: Inkling2Configuration, pages: Inkling2ExpertPages?) {
+        expertNamespaces = pages?.namespaces ?? []
         configuration = args
         vocabularySize = args.text.unpaddedVocabularySize
-        _model.wrappedValue = Inkling2Backbone(args.text)
+        _model.wrappedValue = Inkling2Backbone(args.text, pages: pages)
         _lmHead.wrappedValue = Linear(args.text.hiddenSize, args.text.vocabularySize, bias: false)
     }
 
@@ -65,7 +72,7 @@ public final class Inkling2Model: Module, LLMModel {
 
     /// The vision tower is never read.
     public var excludedCheckpointNamespaces: [String] {
-        ["model.visual", "vision_tower", "model.vision_tower"]
+        ["model.visual", "vision_tower", "model.vision_tower"] + expertNamespaces
     }
 
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
