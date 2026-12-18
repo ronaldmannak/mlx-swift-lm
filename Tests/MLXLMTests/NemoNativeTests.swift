@@ -23,6 +23,7 @@ struct NemoNativeTests {
         #expect(model.reasoningConfig?.startDelimiter == "[THINK]")
         #expect(model.reasoningConfig?.endDelimiter == "[/THINK]")
         #expect(model.reasoningConfig?.isSpecialToken == true)
+        #expect(model.toolCallFormat == .mistral)
         data["tied_embeddings"] = true
         #expect(throws: ModelFactoryError.self) {
             try NemoChonkModel(mlxConfiguration: JSONSerialization.data(withJSONObject: data))
