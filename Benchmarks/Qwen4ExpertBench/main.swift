@@ -6,7 +6,7 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 
-private enum Mode: String { case resident, eager, sync, trace, streamed, staged }
+private enum Mode: String { case resident, eager, sync, trace, streamed, staged, persistent }
 private enum Failure: Error {
     case usage, invalidPrompt, unsupportedCheckpoint, incompleteGeneration
 }
@@ -42,13 +42,13 @@ private func run() throws {
     }
     let start = now()
     let pages: Qwen4ExpertPages?
-    if mode == .streamed || mode == .staged {
+    if mode == .streamed || mode == .staged || mode == .persistent {
         guard let quantization = base.perLayerQuantization else {
             throw Failure.unsupportedCheckpoint
         }
         pages = try Qwen4ExpertPages(
             directory: directory, configuration: config, quantization: quantization,
-            stageDecode: mode == .staged)
+            decode: mode == .persistent ? .persistent : mode == .staged ? .staged : .mapped)
     } else {
         pages = nil
     }

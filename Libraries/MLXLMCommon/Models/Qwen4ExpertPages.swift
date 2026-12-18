@@ -19,9 +19,13 @@ package struct Qwen4ExpertPages {
         .invalidConfiguration("Qwen 4 expert pages: \(detail)")
     }
 
+    package enum DecodeMode {
+        case mapped, staged, persistent
+    }
+
     package init(
         directory: URL, configuration: Qwen4ExpConfiguration,
-        quantization: BaseConfiguration.PerLayerQuantization, stageDecode: Bool = false
+        quantization: BaseConfiguration.PerLayerQuantization, decode: DecodeMode = .mapped
     ) throws {
         let text = configuration.text
         guard text.hiddenLayers == 40, text.numExperts == 256, text.hiddenSize == 2048,
@@ -38,7 +42,7 @@ package struct Qwen4ExpertPages {
         }
         var prefixes = [String]()
         var result = [Layer]()
-        let pool = stageDecode ? DecodePool() : nil
+        let pool = decode == .mapped ? nil : DecodePool(persistent: decode == .persistent)
         for layer in 0 ..< text.hiddenLayers {
             let suffix = "layers.\(layer).mlp.switch_mlp."
             guard
@@ -210,10 +214,18 @@ package struct Qwen4ExpertPages {
         }
     }
 
-    /// Shared across layers. Only the final MLX release returns a buffer to the free list.
+    /// One pool per model. The staged path recycles only after the final MLX release.
     final class DecodePool: @unchecked Sendable {
         private let lock = NSLock()
         private var idle = [Buffer]()
+        private let persistent: Bool
+        private let decodeLock = NSLock()
+        private var storage: (buffer: Buffer, array: MLXArray)?
+        private var lastOutput: MLXArray?
+
+        init(persistent: Bool = false) {
+            self.persistent = persistent
+        }
 
         private final class Buffer: @unchecked Sendable {
             let base: UnsafeMutableRawPointer
@@ -229,6 +241,11 @@ package struct Qwen4ExpertPages {
         }
 
         func stage(_ tensors: [Tensor], ids: [Int]) -> [MLXArray] {
+            precondition(!persistent)
+            return prepare(tensors, ids: ids)
+        }
+
+        private func prepare(_ tensors: [Tensor], ids: [Int]) -> [MLXArray] {
             precondition(tensors.count == 9 && !ids.isEmpty)
             var size = 0
             let starts = tensors.map { tensor in
@@ -236,7 +253,7 @@ package struct Qwen4ExpertPages {
                 size += tensor.stride * ids.count
                 return offset
             }
-            let cached = lock.withLock { idle.popLast() }
+            let cached = storage?.buffer ?? lock.withLock { idle.popLast() }
             let buffer = cached.flatMap { $0.capacity >= size ? $0 : nil } ?? Buffer(bytes: size)
 
             // Each worker owns one route and projection, including scales and biases.
@@ -251,32 +268,53 @@ package struct Qwen4ExpertPages {
                         to: buffer.base + starts[j] + row * t.stride)
                 }
             }
-            let storage = MLXArray(rawPointer: buffer.base, [buffer.capacity], dtype: .uint8) {
-                [self, buffer] in
-                lock.withLock {
-                    if idle.count < 2 { idle.append(buffer) }
+            let bytes: MLXArray
+            if persistent {
+                if let storage, storage.buffer === buffer {
+                    bytes = storage.array
+                } else {
+                    // The last view may outlive the model. Capture the allocation only.
+                    bytes = MLXArray(rawPointer: buffer.base, [buffer.capacity], dtype: .uint8) {
+                        [buffer] in withExtendedLifetime(buffer) {}
+                    }
+                    storage = (buffer, bytes)
+                }
+            } else {
+                bytes = MLXArray(rawPointer: buffer.base, [buffer.capacity], dtype: .uint8) {
+                    [self, buffer] in
+                    lock.withLock {
+                        if idle.count < 2 { idle.append(buffer) }
+                    }
                 }
             }
             return tensors.enumerated().map { i, t in
-                storage[starts[i] ..< starts[i] + t.stride * ids.count]
+                bytes[starts[i] ..< starts[i] + t.stride * ids.count]
                     .view(dtype: t.spec.dtype == "U32" ? .uint32 : .bfloat16)
                     .reshaped([ids.count, t.spec.shape[1], t.spec.shape[2]])
             }
         }
-    }
 
-    struct Layer {
-        let gate: Projection
-        let up: Projection
-        let down: Projection
-        var pool: DecodePool?
-
-        private func decode(_ expanded: MLXArray, indices: MLXArray, pool: DecodePool) -> MLXArray {
+        func decode(_ expanded: MLXArray, indices: MLXArray, tensors: [Tensor]) -> MLXArray {
             let ids = indices.asArray(Int32.self).map { Int($0) }
-            let tensors = [gate, up, down].flatMap { [$0.weight, $0.scales, $0.biases] }
-            let weights = pool.stage(tensors, ids: ids)
+            guard persistent else {
+                return project(expanded, indices: indices, weights: stage(tensors, ids: ids))
+            }
+            return decodeLock.withLock {
+                // The down projection depends on all three weight groups. Finish it
+                // before overwriting any bytes, including for an unevaluated caller.
+                if let lastOutput { eval(lastOutput) }
+                let weights = prepare(tensors, ids: ids)
+                let result = project(expanded, indices: indices, weights: weights)
+                lastOutput = result
+                return result
+            }
+        }
+
+        private func project(_ expanded: MLXArray, indices: MLXArray, weights: [MLXArray])
+            -> MLXArray
+        {
             // Copies preserve the original route order, even for repeated expert IDs.
-            let slots = MLXArray(0 ..< ids.count).asType(indices.dtype).reshaped(indices.shape)
+            let slots = MLXArray(0 ..< indices.size).asType(indices.dtype).reshaped(indices.shape)
             func project(_ x: MLXArray, _ start: Int) -> MLXArray {
                 MLX.gatherQuantizedMM(
                     x, weights[start], scales: weights[start + 1], biases: weights[start + 2],
@@ -287,12 +325,21 @@ package struct Qwen4ExpertPages {
             return project(activated, 6).squeezed(axis: -2)
         }
 
+    }
+
+    struct Layer {
+        let gate: Projection
+        let up: Projection
+        let down: Projection
+        var pool: DecodePool?
+
         func project(_ x: MLXArray, indices: MLXArray) -> (
             output: MLXArray, inverseOrder: MLXArray?
         ) {
             let expanded = MLX.expandedDimensions(x, axes: [-2, -3])
             if let pool, x.size == x.dim(-1) {
-                return (decode(expanded, indices: indices, pool: pool), nil)
+                let tensors = [gate, up, down].flatMap { [$0.weight, $0.scales, $0.biases] }
+                return (pool.decode(expanded, indices: indices, tensors: tensors), nil)
             }
             let sorted = shouldSortExpertRoutes(routeCount: indices.size, quantized: true)
             let (input, routes, inverse) =

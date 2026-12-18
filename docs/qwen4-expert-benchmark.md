@@ -56,3 +56,15 @@ export QWEN4_BENCH_MLX_CACHE_MIB=512
 Both use tiled prefill for multiple rows. For one row, including a final prompt position evaluated alone, `staged` reads the selected IDs on the host and copies the packed projections in parallel from the read-only mappings. One aligned buffer holds the eight selected experts in route order (13.5 MiB). The shared pool retains up to two idle buffers (27 MiB). Pending MLX work owns its buffers separately until the final view is released. The pool reuses storage only. Every step copies the selected weights again.
 
 Report wired memory changes as well as peak process footprint. Run warm and verified cold trials separately. Synchronous page faults on a small Mac can change the relative cost of staging. This mode is available only in the benchmark.
+
+## Persistent MLX buffer
+
+Use `persistent` to compare retaining the MLX array with the `staged` mode that retains just the allocation.
+
+```sh
+export QWEN4_BENCH_MLX_CACHE_MIB=512
+/usr/bin/time -l "$bench" "$MODEL" staged 4096 256 prompt.json
+/usr/bin/time -l "$bench" "$MODEL" persistent 4096 256 prompt.json
+```
+
+The serial single-row path keeps one 13.5 MiB MLX buffer across layers. Each call finishes the previous down projection before writing new bytes. Its result depends on the gate, up and down weights. The MLX array retains the backing allocation even if the model is released with work pending. Every layer still copies its eight selected experts. Multi-row prefill continues to use tiles. This benchmark does not enable concurrent requests or change the public model initializer.
