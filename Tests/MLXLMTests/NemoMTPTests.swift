@@ -57,8 +57,8 @@ struct NemoMTPTests {
         }
     }
 
-    @Test(arguments: [1, 2])
-    func greedy(rows: Int) throws {
+    @Test(arguments: [1, 2], [1, 2, 3, 4])
+    func greedy(rows: Int, depth: Int) throws {
         let target = try NemoChonkTests.makeModel()
         target.train(false)
         let cfg = target.configuration
@@ -68,7 +68,8 @@ struct NemoMTPTests {
         let prompts = Array([[3, 7, 11], [5, 9, 17]].prefix(rows))
         let cache = try target.newCache(parameters: nil)
         var x = MLXArray(prompts.flatMap { $0 }).reshaped(rows, -1)
-        let iterator = try NemoChonkMTPGreedyIterator(predictor: predictor, prompts: prompts)
+        let iterator = try NemoChonkMTPGreedyIterator(
+            predictor: predictor, prompts: prompts, draftCount: depth)
         for _ in 0 ..< 9 {
             x = argMax(target(x, cache: cache)[0..., -1, 0...], axis: -1).reshaped(rows, 1)
             #expect(iterator.next() == x.asArray(Int.self))

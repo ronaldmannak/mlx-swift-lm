@@ -155,7 +155,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     public private(set) var accepted = 0
     public private(set) var rounds = 0
 
-    public init(predictor: NemoChonkPredictor, prompts: [[Int]], draftCount: Int = 3) throws {
+    public init(predictor: NemoChonkPredictor, prompts: [[Int]], draftCount: Int = 1) throws {
         let target = predictor.target
         guard (1 ... 4).contains(draftCount), (1 ... 2).contains(prompts.count),
             let first = prompts.first, !first.isEmpty,
