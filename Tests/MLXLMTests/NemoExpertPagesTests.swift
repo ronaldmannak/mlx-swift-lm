@@ -6,6 +6,56 @@ import Testing
 @testable import MLXLLM
 
 struct NemoExpertPagesTests {
+    @Test(arguments: [1, 2])
+    func verificationLargerThanBank(rows: Int) throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+        var arrays = [String: MLXArray]()
+        var keys = [String]()
+        for i in 0 ..< 2 {
+            let matrix = MLXRandom.normal([12, 256, 256], key: MLXRandom.key(UInt64(i))) / 32
+            let (w, scales, _) = quantized(
+                matrix.asType(.bfloat16), groupSize: 32, bits: 4, mode: .mxfp4)
+            arrays["w\(i)"] = w
+            arrays["s\(i)"] = scales
+            keys += ["w\(i)", "s\(i)"]
+        }
+        try save(arrays: arrays, url: url)
+        let file = try NemoExpertPages.Mapping(url)
+        let tensors = try keys.map { key in
+            let array = try #require(arrays[key])
+            return try NemoExpertPages.Tensor(file, key, array.shape, array.dtype)
+        }
+        let bytes = tensors.reduce(0) { $0 + $1.stride }
+        func makeLayer(_ slots: Int) -> NemoExpertPages.Layer {
+            NemoExpertPages.Layer(
+                tensors: tensors, budget: slots * bytes, layerCount: 1, prefetch: true, limit: 16,
+                pressure: NemoExpertPages.Pressure())
+        }
+        let layer = makeLayer(8)
+        // Groups of two positions touch 0...7 then 4...11. The last position
+        // reuses four slots and must survive the preceding bank overwrite.
+        let k = 4 / rows
+        var ids = [Int32]()
+        for row in 0 ..< rows {
+            for start in [0, 4, 4, 8, 8] {
+                for i in 0 ..< k { ids.append(Int32(start + row * k + i)) }
+            }
+        }
+        let routes = MLXArray(ids).asType(.uint32).reshaped(rows, 5, k)
+        let x = MLXRandom.normal([rows, 5, 256], key: MLXRandom.key(51)).asType(.bfloat16)
+        let expected = makeLayer(0).project(x, indices: routes, verifying: true)
+        let actual = layer.project(x, indices: routes, verifying: true)
+        #expect(arrayEqual(actual, expected).item(Bool.self))
+        #expect(layer.stats.0 == 20)
+        #expect(layer.stats.1 == 12)
+        #expect(layer.staged.decode == 12 * bytes)
+        let last = layer.project(x[0..., 4..., 0...], indices: routes[0..., 4..., 0...])
+        #expect(arrayEqual(last, expected[0..., 4..., 0...]).item(Bool.self))
+        #expect(layer.stats.1 == 12)
+    }
+
     @Test func protectEntireBatch() {
         var cache = NemoExpertPages.Slots(3)
         #expect(cache.select([1, 2, 3]).rows == [0, 1, 2])
