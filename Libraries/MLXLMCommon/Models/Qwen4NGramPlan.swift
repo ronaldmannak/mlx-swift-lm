@@ -62,7 +62,7 @@ public struct Qwen4NGramPlan: Sendable, Equatable {
 
     let layers: [Int: Layer]
     let names: Set<String>
-    fileprivate let files: [URL]
+    let files: [URL]
     fileprivate let fileBytes: Int
 
     /// Packed weights, scales and biases that need no resident allocation.

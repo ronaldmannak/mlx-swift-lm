@@ -529,6 +529,15 @@ final class Qwen4MoETests: XCTestCase {
         return (resident, backed)
     }
 
+    func testExpertStreamingRequiresSupportedLayoutAndBudget() throws {
+        let directory = try nGramCheckpoint(sharded: false).directory
+        XCTAssertNil(ModelConfiguration(directory: directory).qwen4ExpertPlan)
+        XCTAssertNotNil(try Qwen4NGramPlan.prepare(in: directory))
+        for budget in [-1, 0, 2160 << 20, (2160 << 20) + 1] {
+            XCTAssertThrowsError(try Qwen4ExpertPlan.prepare(in: directory, cacheBytes: budget))
+        }
+    }
+
     func testNGramPolicySurvivesConfigurationResolution() throws {
         let checkpoint = try nGramCheckpoint(sharded: false)
         let directory = checkpoint.directory
