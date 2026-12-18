@@ -189,3 +189,69 @@ Check measured 4K time to first token after load (≤30 s), decode (≥5
 tokens/s), sustained pressure and swap on 16 GB hardware. Separate cold and
 warm file-cache measurements. Record the SSD, power and thermal conditions.
 Use a fixed quality set if comparing against a different resident model.
+
+## Separating disk reads from file-cache hits
+
+Select the transfer path for `stream` with `INKLING_BENCH_IO`.
+
+- `mapped` (default) copies from the validated read-only mapping.
+- `positional` uses `pread` into the same reusable buffers.
+- `uncached` also sets macOS `F_NOCACHE` on the reader's file descriptors.
+
+Both positional modes retry interrupted reads, loop over partial reads and
+retain the immutable mapping as a fallback. The expert budget and MLX
+allocator setting are independent of this switch. A new process or
+`F_NOCACHE` alone cannot establish that the file pages were cold.
+
+On macOS, `prefillDiskBytes` and `decodeDiskBytes` are deltas of the
+process's `ri_diskio_bytesread` counter from request insertion to first
+token and from first token through final synchronization. They exclude
+model load, include other disk activity attributed to the process, and
+can reflect pipelining across that boundary. They are omitted if unavailable.
+Use them alongside the logical copy counters and macOS footprint and RSS.
+
+For a fresh file identity, make a temporary APFS clone on the same volume
+for each trial and verify the disk counter. The example assumes a local
+checkpoint directory with regular shard files. Symlinks can still point
+at warm originals.
+
+```sh
+trial=$(mktemp -d)
+cp -cR "$MODEL" "$trial/checkpoint"
+export INKLING_BENCH_MLX_CACHE_MIB=512
+INKLING_BENCH_IO=positional /usr/bin/time -l "$bench" \
+  "$trial/checkpoint" stream 4096 256 "$B/code4096.json" 4096
+```
+
+Remove the temporary clone after the benchmark exits. Compare each run's
+token hash with the matching resident baseline.
+
+### Fresh-clone results
+
+Same 128 GiB M5 Max, code prompts, 4,096 prefill ceiling, 512 MiB MLX
+allocator cache, 4 GiB expert bank. Each run used a separate APFS clone.
+The 4K trials ran in both orders (mapped, positional, uncached and the
+reverse) with 256 output tokens. The 16K trials ran once with 64 output
+tokens. All matched the corresponding resident greedy hash.
+
+| Input | Transfer | First token (s) | Decode (tok/s) | Max RSS (GiB) | Disk to first token (GiB) | Disk during decode (GiB) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 4K | mapped | 5.23–9.56 | 29.47–33.87 | 14.81 | 9.35–9.36 | 0.27 |
+| 4K | positional | 3.79–4.01 | 16.30–32.63 | 5.21 | 9.31 | 0.29 |
+| 4K | uncached | 4.19–4.54 | 20.39–22.15 | 5.21 | 16.36 | 20.38 |
+| 16K | positional | 13.69 | 13.71 | 5.21 | 9.50 | 0.17 |
+| 16K | uncached | 16.51 | 9.83 | 5.21 | 51.66 | 7.87 |
+
+The 4K footprint was 8.29–8.32 GiB across transfer modes. Positional
+reads avoided mapping the source pages into the process working set,
+but the OS could still cache them. Timings varied considerably. A separate
+mapped trial on the original files took 30.60 s to first token with
+9.36 GiB of attributed reads. Do not assume that fresh clones capture
+the worst case or that these timings transfer to smaller machines.
+
+For the first low-memory trial, try positional reads and 4 GiB of expert
+storage. Include uncached mode as a disk-heavy comparison. In one 4K
+uncached trial, shrinking to 3 GiB increased decode disk reads to 31.66 GiB
+and lowered decode to 15.45 tok/s. The 4K footprint remained 8.30 GiB
+because prefill dominated. Measure sustained swap and pressure on target
+hardware before deciding on a shipping policy.

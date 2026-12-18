@@ -6,6 +6,22 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 
+#if os(macOS)
+import Darwin
+
+private func diskBytes() -> UInt64? {
+    var usage = rusage_info_v2()
+    let rc = withUnsafeMutablePointer(to: &usage) { p in
+        p.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+            proc_pid_rusage(getpid(), RUSAGE_INFO_V2, $0)
+        }
+    }
+    return rc == 0 ? usage.ri_diskio_bytesread : nil
+}
+#else
+private func diskBytes() -> UInt64? { nil }
+#endif
+
 private enum Mode: String {
     case resident, eager, sync, trace, stream
 }
@@ -46,12 +62,14 @@ private func run() throws {
     }
     let start = now()
     let pages: Inkling2ExpertPages?
+    let io = ProcessInfo.processInfo.environment["INKLING_BENCH_IO"] ?? "mapped"
     if mode == .stream {
+        guard let readMode = Inkling2ExpertPages.ReadMode(rawValue: io) else { throw Failure.usage }
         guard let mib = Int(args[6]), (27 ... 4096).contains(mib)
         else { throw Failure.usage }
         pages = try Inkling2ExpertPages(
             directory: directory, configuration: config,
-            quantization: quantization, cacheBytes: mib << 20)
+            quantization: quantization, cacheBytes: mib << 20, readMode: readMode)
     } else {
         pages = nil
     }
@@ -92,6 +110,8 @@ private func run() throws {
     }
     var batch = BatchTokenIterator(
         model: model, maxTokens: limit, prefill: .init(stepSize: step))
+    let initialDisk = diskBytes()
+    var firstDisk: UInt64?
     let request = now()
     _ = batch.insert(prompt: prompt)
     var first = 0.0
@@ -100,7 +120,10 @@ private func run() throws {
         for event in events {
             switch event {
             case .token(_, let token):
-                if tokens.isEmpty { first = now() }
+                if tokens.isEmpty {
+                    first = now()
+                    firstDisk = diskBytes()
+                }
                 tokens.append(token)
             case .failed(_, let error): throw error
             default: break
@@ -109,6 +132,7 @@ private func run() throws {
     }
     batch.synchronizeGeneration()
     let end = now()
+    let finalDisk = diskBytes()
     guard tokens.count == limit else { throw Failure.incompleteGeneration }
     let hash = SHA256.hash(data: try JSONEncoder().encode(tokens))
     var result: [String: Any] = [
@@ -124,7 +148,16 @@ private func run() throws {
     result["mlxCacheLimit"] = Memory.cacheLimit
     result["loadedMLXBytes"] = loadedBytes
     result["endMLXBytes"] = Memory.activeMemory
-    if let pages { result["reader"] = pages.statistics }
+    if let pages {
+        result["reader"] = pages.statistics
+        result["readMode"] = io
+    }
+    if let initialDisk, let firstDisk, let finalDisk, initialDisk <= firstDisk,
+        firstDisk <= finalDisk
+    {
+        result["prefillDiskBytes"] = firstDisk - initialDisk
+        result["decodeDiskBytes"] = finalDisk - firstDisk
+    }
     if mode == .trace {
         result["routes"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(routes))
     }
