@@ -146,6 +146,9 @@ public struct ModelConfiguration: Sendable {
     /// Opt into text-only Qwen 4 expert streaming. This plan also selects file-backed n-grams.
     public var qwen4ExpertPlan: Qwen4ExpertPlan?
 
+    /// File-backed Inkling 2 Mini oQ3e experts for local text inference.
+    public var inkling2ExpertPlan: Inkling2ExpertPlan?
+
     /// Components to never load, such as ``ModelComponent/vision`` for text-only use.
     ///
     /// Their weights are never read, and inputs that need them fail. You do not need this to
@@ -255,6 +258,7 @@ public struct ModelConfiguration: Sendable {
             weightFileSelection: weightFileSelection,
             qwen4NGramPolicy: qwen4NGramPolicy,
             qwen4ExpertPlan: qwen4ExpertPlan,
+            inkling2ExpertPlan: inkling2ExpertPlan,
             excludedComponents: excludedComponents,
             tensorParallelGroup: tensorParallelGroup,
             inkling2RecurrentKVCacheMode: inkling2RecurrentKVCacheMode)
@@ -313,6 +317,7 @@ extension ModelConfiguration: Equatable {
             && lhs.weightFileSelection == rhs.weightFileSelection
             && lhs.qwen4NGramPolicy == rhs.qwen4NGramPolicy
             && lhs.qwen4ExpertPlan == rhs.qwen4ExpertPlan
+            && lhs.inkling2ExpertPlan == rhs.inkling2ExpertPlan
             && lhs.excludedComponents == rhs.excludedComponents
             && lhs.generationConfig == rhs.generationConfig
             && lhs.tensorParallelGroup === rhs.tensorParallelGroup
