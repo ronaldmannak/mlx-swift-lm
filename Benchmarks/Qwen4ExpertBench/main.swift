@@ -6,7 +6,7 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 
-private enum Mode: String { case resident, eager, sync, trace }
+private enum Mode: String { case resident, eager, sync, trace, streamed }
 private enum Failure: Error {
     case usage, invalidPrompt, unsupportedCheckpoint, incompleteGeneration
 }
@@ -36,14 +36,28 @@ private func run() throws {
     guard !prompt.isEmpty, prompt.allSatisfy({ (0 ..< config.text.vocabularySize).contains($0) })
     else { throw Failure.invalidPrompt }
 
+    if let value = ProcessInfo.processInfo.environment["QWEN4_BENCH_MLX_CACHE_MIB"] {
+        guard let mib = Int(value), (0 ... 65536).contains(mib) else { throw Failure.usage }
+        Memory.cacheLimit = mib << 20
+    }
     let start = now()
-    let model = Qwen4ExpModel(config)
+    let pages: Qwen4ExpertPages?
+    if mode == .streamed {
+        guard let quantization = base.perLayerQuantization else {
+            throw Failure.unsupportedCheckpoint
+        }
+        pages = try Qwen4ExpertPages(
+            directory: directory, configuration: config, quantization: quantization)
+    } else {
+        pages = nil
+    }
+    let model = Qwen4ExpModel(config, pages: pages)
     try loadWeights(
         modelDirectory: directory, model: model,
         perLayerQuantization: base.perLayerQuantization, qwen4NGramPolicy: .fileBacked(plan))
     model.train(false)
     var routes = [Routes]()
-    if mode != .resident {
+    if mode != .resident && mode != .streamed {
         model.qwen4Backbone.observeExpertRoutes { layer, selected in
             if mode == .eager { return }
             if mode == .sync {
@@ -81,7 +95,7 @@ private func run() throws {
         "topK": config.text.numExpertsPerTok,
         "loadSeconds": loaded - start, "ttft": first - request,
         "decodeTPS": Double(limit - 1) / (end - first),
-        "peakMLXBytes": Memory.peakMemory,
+        "peakMLXBytes": Memory.peakMemory, "endCacheBytes": Memory.cacheMemory,
         "tokenSHA256": hash.map { String(format: "%02x", $0) }.joined(),
     ]
     if mode == .trace {

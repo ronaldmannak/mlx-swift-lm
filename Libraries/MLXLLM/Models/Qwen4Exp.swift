@@ -21,13 +21,20 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     @ModuleInfo(key: "model") private var model: Qwen4ExpModelInner
     @ModuleInfo(key: "lm_head") private var lmHead: Linear?
 
-    public init(_ args: Qwen4ExpConfiguration) {
+    private let expertNamespaces: [String]
+
+    public convenience init(_ args: Qwen4ExpConfiguration) {
+        self.init(args, pages: nil)
+    }
+
+    package init(_ args: Qwen4ExpConfiguration, pages: Qwen4ExpertPages?) {
+        expertNamespaces = pages?.namespaces ?? []
         let text = args.text
         configuration = text
         imagePlaceholderID = args.imageTokenId
         vocabularySize = text.vocabularySize
         kvHeads = Array(repeating: text.kvHeads, count: text.hiddenLayers)
-        _model.wrappedValue = Qwen4ExpModelInner(text)
+        _model.wrappedValue = Qwen4ExpModelInner(text, pages: pages)
         if !text.tieWordEmbeddings {
             _lmHead.wrappedValue = Linear(text.hiddenSize, text.vocabularySize, bias: false)
         }
@@ -68,7 +75,7 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
         try model.prepareFusedProjections()
     }
 
-    public var excludedCheckpointNamespaces: [String] { ["mtp", "model.mtp"] }
+    public var excludedCheckpointNamespaces: [String] { ["mtp", "model.mtp"] + expertNamespaces }
 
     public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
         try prepareCheckpoint(.init(weights: weights)).weights
