@@ -59,7 +59,7 @@ struct NemoMTPTests {
         }
     }
 
-    @Test(arguments: [1, 2], [1, 2, 3, 4])
+    @Test(arguments: [1, 2], [0, 1, 2, 3, 4])
     func greedy(rows: Int, depth: Int) throws {
         let target = try NemoChonkTests.makeModel()
         target.train(false)
@@ -71,15 +71,75 @@ struct NemoMTPTests {
         let cache = try target.newCache(parameters: nil)
         var x = MLXArray(prompts.flatMap { $0 }).reshaped(rows, -1)
         let iterator = try NemoChonkMTPGreedyIterator(
-            predictor: predictor, prompts: prompts, draftCount: depth)
-        for _ in 0 ..< 9 {
+            predictor: predictor, prompts: prompts, policy: depth == 0 ? .adaptive : .fixed(depth))
+        for _ in 0 ..< (depth == 0 ? 64 : 9) {
             x = argMax(target(x, cache: cache)[0..., -1, 0...], axis: -1).reshaped(rows, 1)
             #expect(iterator.next() == x.asArray(Int.self))
         }
+        if depth == 0 {
+            #expect(iterator.roundsByDepth[0] >= 9)
+            #expect(iterator.roundsByDepth[1] > 0)
+        } else {
+            #expect(iterator.roundsByDepth[depth] == iterator.rounds)
+        }
+        #expect(iterator.roundsByDepth.reduce(0, +) == iterator.rounds)
+        let drafted = iterator.roundsByDepth.enumerated().reduce(0) { $0 + $1.offset * $1.element }
+        #expect(iterator.proposed == rows * drafted)
         #expect(iterator.proposed > 0)
         #expect(iterator.accepted < iterator.proposed)
         #expect(throws: ModelFactoryError.self) {
             try NemoChonkMTPGreedyIterator(predictor: predictor, prompts: prompts, draftCount: 5)
+        }
+    }
+
+    @Test func adaptiveDepth() {
+        var controller = NemoDraftController(limit: 3)
+        func run(_ rounds: Int, kept: Int, cost: UInt64) {
+            for _ in 0 ..< rounds {
+                controller.observe(kept: kept, nanoseconds: cost)
+            }
+        }
+        run(9, kept: 1, cost: 100)
+        #expect(controller.depth == 1)
+        // The first probe includes deferred predictor work.
+        run(1, kept: 2, cost: 10_000)
+        run(8, kept: 2, cost: 160)
+        #expect(controller.depth == 2)
+        run(8, kept: 3, cost: 210)
+        #expect(controller.depth == 3)
+        run(8, kept: 4, cost: 320)
+        #expect(controller.depth == 2)
+        // Even perfect acceptance can't justify slower decode.
+        run(8, kept: 3, cost: 330)
+        #expect(controller.depth == 0)
+        run(31, kept: 1, cost: 100)
+        #expect(controller.depth == 0)
+        run(1, kept: 1, cost: 100)
+        #expect(controller.depth == 1)
+    }
+
+    @Test func refreshGreedyCost() {
+        var controller = NemoDraftController(limit: 1)
+        for _ in 0 ..< 9 { controller.observe(kept: 1, nanoseconds: 100) }
+        for _ in 0 ..< 33 { controller.observe(kept: 2, nanoseconds: 160) }
+        #expect(controller.depth == 0)
+        for _ in 0 ..< 8 { controller.observe(kept: 1, nanoseconds: 70) }
+        #expect(controller.depth == 1)
+        for _ in 0 ..< 9 { controller.observe(kept: 2, nanoseconds: 160) }
+        #expect(controller.depth == 0)
+    }
+
+    @Test func adaptiveDepthRequiresAcceptanceAndSavings() {
+        for limit in [1, 3] {
+            var controller = NemoDraftController(limit: limit)
+            for _ in 0 ..< 9 { controller.observe(kept: 1, nanoseconds: 100) }
+            for _ in 0 ..< 9 { controller.observe(kept: 1, nanoseconds: 80) }
+            #expect(controller.depth == 1)
+            for _ in 0 ..< 8 { controller.observe(kept: 2, nanoseconds: 160) }
+            #expect(controller.depth == min(2, limit))
+            let kept = controller.depth + 1
+            for _ in 0 ..< 8 { controller.observe(kept: kept, nanoseconds: UInt64(kept * 98)) }
+            #expect(controller.depth == 0)
         }
     }
 

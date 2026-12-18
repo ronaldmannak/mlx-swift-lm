@@ -1063,6 +1063,10 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
         kvHeads = Array(repeating: args.numKeyValueHeads, count: args.blocks.count)
     }
 
+    var isTensorParallel: Bool {
+        model.layers.contains { ($0.mlp as? NemoMoE)?.rankGroup != nil }
+    }
+
     func embedForPrediction(_ tokens: MLXArray) -> MLXArray { model.embedTokens(tokens) }
     func predictionHidden(_ ids: MLXArray, cache: [KVCache], verification: NemoVerification? = nil)
         -> MLXArray
