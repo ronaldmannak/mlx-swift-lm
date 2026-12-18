@@ -33,9 +33,24 @@ final class Inkling2ExpertPagesTests: XCTestCase {
     }
 
     func testLoopReuseAndEvictionPreserveLazyOutputs() throws {
+        try verifyReuse(.mapped)
+    }
+
+    func testPositionalReadsPreserveLazyOutputs() throws {
+        try verifyReuse(.positional)
+        try verifyReuse(.uncached)
+    }
+
+    private func verifyReuse(_ mode: Pages.ReadMode) throws {
         let fixtures = try [fixture(0), fixture(1)]
+        if mode == .uncached {
+            for (tensors, _) in fixtures {
+                XCTAssertEqual(fcntl(tensors[0].shard.file.fileDescriptor, F_NOCACHE, 1), 0)
+            }
+        }
         let layout = fixtures[0].0
-        let pool = Pages.Pool(layout: layout, cacheBytes: 8 * layout.reduce(0) { $0 + $1.stride })
+        let pool = Pages.Pool(
+            layout: layout, cacheBytes: 8 * layout.reduce(0) { $0 + $1.stride }, readMode: mode)
         let ids = (0 ..< 8).map(Int32.init)
         var pending = [(MLXArray, MLXArray)]()
         for (index, routes) in [

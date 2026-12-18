@@ -11,6 +11,28 @@ import Glibc
 
 /// Inference-only reader for local, immutable oQ3e Mini shards. One pool per model.
 package struct Inkling2ExpertPages {
+    package enum ReadMode: String, Sendable {
+        case mapped, positional, uncached
+
+        func read(_ tensor: Tensor, id: Int, into destination: UnsafeMutableRawPointer) {
+            let offset = tensor.spec.offset + id * tensor.stride
+            if self != .mapped {
+                let fd = tensor.shard.file.fileDescriptor
+                var done = 0
+                while done < tensor.stride {
+                    let n = pread(
+                        fd, destination + done, tensor.stride - done, off_t(offset + done))
+                    if n < 0 && errno == EINTR { continue }
+                    guard n > 0 else { break }
+                    done += n
+                }
+                if done == tensor.stride { return }
+            }
+            // Keep the validated mapping as a fallback for unavailable positional I/O.
+            tensor.shard.copy(at: offset, count: tensor.stride, to: destination)
+        }
+    }
+
     typealias Tensor = Qwen4ExpertPages.Tensor
     let layers: [Layer]
     package let decodeBudget: Int
@@ -24,7 +46,8 @@ package struct Inkling2ExpertPages {
 
     package init(
         directory: URL, configuration: Inkling2Configuration,
-        quantization: BaseConfiguration.PerLayerQuantization, cacheBytes: Int
+        quantization: BaseConfiguration.PerLayerQuantization, cacheBytes: Int,
+        readMode: ReadMode = .mapped
     ) throws {
         let text = configuration.text
         guard configuration.modelType == "inkling2_loop", text.loop != nil,
@@ -42,6 +65,11 @@ package struct Inkling2ExpertPages {
                         $0.contains(".mlp.experts.")
                     })
             else { continue }
+            #if os(macOS)
+            if readMode == .uncached && fcntl(shard.file.fileDescriptor, F_NOCACHE, 1) != 0 {
+                throw Self.invalid("unable to set F_NOCACHE on expert shard")
+            }
+            #endif
             for (name, spec) in shard.header {
                 guard tensors[name] == nil else { throw Self.invalid("duplicate \(name)") }
                 tensors[name] = Tensor(shard: shard, spec: spec)
@@ -52,7 +80,7 @@ package struct Inkling2ExpertPages {
             try Self.take(&tensors, name: name, quantization: quantization)
         }
         guard tensors.isEmpty else { throw Self.invalid("unexpected routed weights") }
-        let pool = Pool(layout: weights[0], cacheBytes: cacheBytes)
+        let pool = Pool(layout: weights[0], cacheBytes: cacheBytes, readMode: readMode)
         self.pool = pool
         decodeBudget = cacheBytes
         namespaces = names
@@ -149,7 +177,7 @@ package struct Inkling2ExpertPages {
             eval(weights)
         }
 
-        func fill(_ tensors: [Tensor], copies: [(id: Int, row: Int)]) {
+        func fill(_ tensors: [Tensor], using mode: ReadMode, copies: [(id: Int, row: Int)]) {
             let buffers = self.buffers
             // Each worker owns a distinct projection and destination row.
             DispatchQueue.concurrentPerform(iterations: copies.count * 2) { i in
@@ -157,9 +185,7 @@ package struct Inkling2ExpertPages {
                 let start = (i % 2) * 3
                 for j in start ..< start + 3 {
                     let t = tensors[j]
-                    t.shard.copy(
-                        at: t.spec.offset + id * t.stride, count: t.stride,
-                        to: buffers[j].address + row * t.stride)
+                    mode.read(t, id: id, into: buffers[j].address + row * t.stride)
                 }
             }
         }
@@ -176,6 +202,7 @@ package struct Inkling2ExpertPages {
 
     final class Pool {
         private let lock = NSLock()
+        private let readMode: ReadMode
         private let experts: Int
         private let stride: Int
         private var slots: Qwen4ExpertPages.ExpertSlots
@@ -186,7 +213,8 @@ package struct Inkling2ExpertPages {
         private var misses = 0
         private var grouped = 0
 
-        init(layout: [Tensor], cacheBytes: Int) {
+        init(layout: [Tensor], cacheBytes: Int, readMode: ReadMode = .mapped) {
+            self.readMode = readMode
             experts = layout[0].spec.shape[0]
             stride = layout.reduce(0) { $0 + $1.stride }
             slots = .init(max(8, cacheBytes / stride))
@@ -217,7 +245,9 @@ package struct Inkling2ExpertPages {
                     let bank = decode ?? Bank(tensors, rows: slots.capacity)
                     decode = bank
                     let selected = slots.select(ids.map { layer * experts + $0 })
-                    bank.fill(tensors, copies: selected.copies.map { ($0.id % experts, $0.row) })
+                    bank.fill(
+                        tensors, using: readMode,
+                        copies: selected.copies.map { ($0.id % experts, $0.row) })
                     requests += ids.count
                     misses += selected.copies.count
                     let rows = MLXArray(selected.rows.map(Int32.init))
@@ -228,7 +258,7 @@ package struct Inkling2ExpertPages {
                     let bank = prompt ?? Bank(tensors, rows: experts)
                     prompt = bank
                     let unique = Set(ids).sorted()
-                    bank.fill(tensors, copies: unique.map { ($0, $0) })
+                    bank.fill(tensors, using: readMode, copies: unique.map { ($0, $0) })
                     grouped += unique.count
                     result = project(bank, indices)
                 }
