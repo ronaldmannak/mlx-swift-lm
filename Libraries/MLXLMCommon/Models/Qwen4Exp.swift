@@ -1506,19 +1506,25 @@ private final class Qwen4ExpMLP: Module, UnaryLayer {
 }
 
 private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+    var routeObserver: ((MLXArray) -> Void)?
+
     let topK: Int
 
     @ModuleInfo(key: "gate") var gate: Linear
-    @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU
+    let pages: Qwen4ExpertPages.Layer?
+    @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU?
     @ModuleInfo(key: "shared_expert") var sharedExpert: Qwen4ExpMLP
     @ModuleInfo(key: "shared_expert_gate") var sharedExpertGate: Linear
 
-    init(_ args: Qwen4ExpTextConfiguration) {
+    init(_ args: Qwen4ExpTextConfiguration, pages: Qwen4ExpertPages.Layer?) {
+        self.pages = pages
         topK = args.numExpertsPerTok
         _gate.wrappedValue = Linear(args.hiddenSize, args.numExperts, bias: false)
-        _switchMLP.wrappedValue = SwitchGLU(
-            inputDims: args.hiddenSize, hiddenDims: args.moeIntermediateSize,
-            numExperts: args.numExperts)
+        if pages == nil {
+            _switchMLP.wrappedValue = SwitchGLU(
+                inputDims: args.hiddenSize, hiddenDims: args.moeIntermediateSize,
+                numExperts: args.numExperts)
+        }
         _sharedExpert.wrappedValue = Qwen4ExpMLP(
             dimensions: args.hiddenSize, hiddenDimensions: args.sharedExpertIntermediateSize)
         _sharedExpertGate.wrappedValue = Linear(args.hiddenSize, 1, bias: false)
@@ -1529,13 +1535,18 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
 
     func shard(group: MLXDistributed.Group) throws {
         sharedProjection.invalidate()
+        guard let switchMLP else { throw Qwen4ExpertPages.invalid("cannot shard streamed experts") }
         try shardInPlace(switchMLP, predicate: expertSharding, group: group)
         try shardInPlace(sharedExpert, predicate: expertSharding, group: group)
         shardingGroup = group
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        guard !training, x.size == x.dim(-1), shardingGroup == nil else { return forward(x) }
+        guard !training, x.size == x.dim(-1), shardingGroup == nil, pages == nil,
+            routeObserver == nil
+        else {
+            return forward(x)
+        }
         // Decoding runs as one compiled trace, which merges the elementwise steps.
         let fused = fusionState
         if tracedWithFusion != fused {
@@ -1568,7 +1579,8 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         let topLogits: MLXArray
         let packed: Qwen4ExpBatchRoutes?
         if !training, Qwen4ServingOptions.current.moe, shardingGroup == nil,
-            type(of: switchMLP) == SwitchGLU.self, switchMLP.activationProduct != nil,
+            let switchMLP, type(of: switchMLP) == SwitchGLU.self,
+            switchMLP.activationProduct != nil,
             switchMLP.upProj is QuantizedSwitchLinear,
             shouldSortExpertRoutes(routeCount: x.dim(0) * topK, quantized: true)
         {
@@ -1589,6 +1601,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
                 argPartition(-logits, kth: topK - 1, axis: -1)[.ellipsis, ..<topK])
             topLogits = takeAlong(logits, indices, axis: -1)
         }
+        routeObserver?(indices)
         let shared: MLXArray
         let sharedGate: MLXArray
         if let projected = sharedProjection(x, sharedProjections) {
@@ -1600,16 +1613,25 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         }
 
         let sorted: (output: MLXArray, inverseOrder: MLXArray)?
-        if let packed {
-            sorted = packed.project(x, using: switchMLP)
-        } else if shouldSortExpertRoutes(
-            routeCount: indices.size, quantized: switchMLP.upProj is QuantizedSwitchLinear)
-        {
-            sorted = switchMLP.sortedExpertOutputs(x, indices)
+        let routed: MLXArray
+        if let pages {
+            let result = pages.project(x, indices: indices)
+            routed = result.output
+            sorted = result.inverseOrder.map { (routed, $0) }
+        } else if let switchMLP {
+            if let packed {
+                sorted = packed.project(x, using: switchMLP)
+            } else if shouldSortExpertRoutes(
+                routeCount: indices.size, quantized: switchMLP.upProj is QuantizedSwitchLinear)
+            {
+                sorted = switchMLP.sortedExpertOutputs(x, indices)
+            } else {
+                sorted = nil
+            }
+            routed = sorted?.output ?? switchMLP(x, indices)
         } else {
-            sorted = nil
+            preconditionFailure("missing Qwen expert source")
         }
-        let routed = sorted?.output ?? switchMLP(x, indices)
         let order = sorted?.inverseOrder ?? MLXArray.arange(0, indices.size, dtype: .uint32)
 
         let y: MLXArray
@@ -2068,14 +2090,14 @@ private final class Qwen4ExpDecoderLayer: Module {
     @ModuleInfo(key: "attn_hyper_connection") var attnHyperConnection: Qwen4ExpGatedResidual
     @ModuleInfo(key: "mlp_hyper_connection") var mlpHyperConnection: Qwen4ExpGatedResidual
 
-    init(_ args: Qwen4ExpTextConfiguration, layerIndex: Int) {
+    init(_ args: Qwen4ExpTextConfiguration, layerIndex: Int, pages: Qwen4ExpertPages.Layer? = nil) {
         isLinear = args.layerTypes[layerIndex] == "linear_attention"
         if isLinear {
             _linearAttn.wrappedValue = Qwen4ExpGatedDeltaNet(args)
         } else {
             _selfAttn.wrappedValue = Qwen4ExpAttention(args)
         }
-        _mlp.wrappedValue = Qwen4ExpSparseMoeBlock(args)
+        _mlp.wrappedValue = Qwen4ExpSparseMoeBlock(args, pages: pages)
         // `ple_layer_ids` counts layers from 1.
         if let pleIndex = args.pleLayerIds.firstIndex(of: layerIndex + 1) {
             _ple.wrappedValue = Qwen4ExpPLELayer(args, pleLayerIndex: pleIndex)
@@ -2095,7 +2117,9 @@ private final class Qwen4ExpDecoderLayer: Module {
     ) -> MLXArray {
         // Decoding one token runs the layer as compiled traces, which merge the elementwise
         // steps. The attention and its caches stay outside: the caches grow every token.
-        if !training, h.dim(1) == 1, convMask == nil, ple == nil, mlp.shardingGroup == nil {
+        if !training, h.dim(1) == 1, convMask == nil, ple == nil, mlp.shardingGroup == nil,
+            mlp.routeObserver == nil, mlp.pages == nil
+        {
             if isLinear, let cache = cache as? ArraysCache, cache.currentLengths == nil {
                 return decodeLinearLayer(h, cache: cache)
             }
@@ -2215,6 +2239,14 @@ private final class Qwen4ExpDecoderLayer: Module {
 }
 
 package final class Qwen4ExpModelInner: Module {
+    /// Benchmark only. Install before inference. Both compiled paths would capture the
+    /// callback at trace time instead of reporting each token's routing decision.
+    package func observeExpertRoutes(_ observe: @escaping (Int, MLXArray) -> Void) {
+        for (index, layer) in layers.enumerated() {
+            layer.mlp.routeObserver = { observe(index, $0) }
+        }
+    }
+
     let configuration: Qwen4ExpTextConfiguration
     let hc: Int
     let firstAttention: Int
@@ -2226,14 +2258,16 @@ package final class Qwen4ExpModelInner: Module {
     @ModuleInfo(key: "hyper_connection_mixer") fileprivate var hyperConnectionMixer:
         Qwen4ExpGatedResidual
 
-    package init(_ args: Qwen4ExpTextConfiguration) {
+    package init(_ args: Qwen4ExpTextConfiguration, pages: Qwen4ExpertPages? = nil) {
         configuration = args
         hc = args.hcCount
         firstAttention = args.layerTypes.firstIndex(of: "full_attention")!
         firstLinear = args.layerTypes.firstIndex(of: "linear_attention")!
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabularySize, dimensions: args.hiddenSize)
-        layers = (0 ..< args.hiddenLayers).map { Qwen4ExpDecoderLayer(args, layerIndex: $0) }
+        layers = (0 ..< args.hiddenLayers).map {
+            Qwen4ExpDecoderLayer(args, layerIndex: $0, pages: pages?.layers[$0])
+        }
         _hyperConnectionMixer.wrappedValue = Qwen4ExpGatedResidual(args, useCombine: false)
         // Prompt cache files name the indexer key cache.
         Qwen4ExpIndexerKeyCache.register()
@@ -2268,7 +2302,10 @@ package final class Qwen4ExpModelInner: Module {
             }
         }
         for layer in layers {
-            try validate(layer.mlp.switchMLP.downProj, width: routedWidth)
+            guard let resident = layer.mlp.switchMLP else {
+                throw Qwen4ExpertPages.invalid("cannot shard streamed experts")
+            }
+            try validate(resident.downProj, width: routedWidth)
             try validate(layer.mlp.sharedExpert.downProj, width: sharedWidth)
         }
     }

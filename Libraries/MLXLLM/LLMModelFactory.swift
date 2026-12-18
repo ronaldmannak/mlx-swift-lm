@@ -69,7 +69,7 @@ public enum LLMTypeRegistry {
         "qwen3": createQwen3CompatibleModel,
         "qwen3_moe": create(Qwen3MoEConfiguration.self, Qwen3MoEModel.init),
         "qwen3_next": create(Qwen3NextConfiguration.self, Qwen3NextModel.init),
-        "qwen3_5": create(Qwen35Configuration.self, Qwen35Model.init),
+        "qwen3_5": { try makeQwenOrNoema($0) },
         "qwen3_5_moe": create(Qwen35Configuration.self, Qwen35MoEModel.init),
         "qwen3_5_text": create(Qwen35TextConfiguration.self, Qwen35TextModel.init),
         "qwen3_8": create(Qwen35Configuration.self, Qwen35Model.init),
@@ -758,8 +758,15 @@ public final class LLMModelFactory: GenericModelFactory {
         do {
             let modelConfigData = try configuration.applyingInkling2CacheMode(
                 to: configData, modelType: baseConfig.modelType)
-            model = try await typeRegistry.createModel(
-                configuration: modelConfigData, modelType: baseConfig.modelType)
+            if let plan = configuration.qwen4ExpertPlan {
+                let pages = try plan.open(configuration, data: modelConfigData)
+                let args = try JSONDecoder.json5().decode(
+                    Qwen4ExpConfiguration.self, from: modelConfigData)
+                model = Qwen4ExpModel(args, pages: pages)
+            } else {
+                model = try await typeRegistry.createModel(
+                    configuration: modelConfigData, modelType: baseConfig.modelType)
+            }
         } catch let error as DecodingError {
             throw ModelFactoryError.configurationDecodingError(
                 configurationURL.lastPathComponent, configuration.name, error)
@@ -813,8 +820,11 @@ public final class LLMModelFactory: GenericModelFactory {
         async let tokenizerTask = tokenizerLoader.load(
             from: configuration.tokenizerDirectory)
 
+        if let plan = configuration.qwen4ExpertPlan {
+            mutableConfiguration.qwen4NGramPolicy = .fileBacked(plan.ngrams)
+        }
         try await loadModelWeights(
-            model: model, configuration: configuration, baseConfig: baseConfig)
+            model: model, configuration: mutableConfiguration, baseConfig: baseConfig)
 
         let tokenizer = try await tokenizerTask
 

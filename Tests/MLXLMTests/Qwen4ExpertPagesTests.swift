@@ -1,0 +1,271 @@
+// Copyright © 2026 PicoMLX. All rights reserved.
+
+#if os(macOS)
+import Foundation
+import MLX
+import XCTest
+
+@testable import MLXLMCommon
+
+final class Qwen4ExpertPagesTests: XCTestCase {
+    private typealias Pages = Qwen4ExpertPages
+    private let prefix = "model.layers.0.mlp.switch_mlp.gate_proj."
+    private let count = 65
+    private let width = 128
+
+    private func file(overlap: Bool = false, truncated: Bool = false) throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: url) }
+        // Start on an odd byte and give every expert a distinct packed matrix.
+        var payload = Data([0])
+        var header: [String: Any] = [
+            "pad": ["dtype": "U8", "shape": [1], "data_offsets": [0, 1]]
+        ]
+        func append(_ key: String, _ dtype: String, _ cols: Int, _ bytes: Data) {
+            let offset = overlap && key == "scales" ? 1 : payload.count
+            payload.append(bytes)
+            header[prefix + key] = [
+                "dtype": dtype, "shape": [count, width, cols],
+                "data_offsets": [offset, offset + bytes.count],
+            ]
+        }
+        let packed = (0 ..< count).reduce(into: Data()) { result, id in
+            result.append(Data(repeating: UInt8(id), count: width * width / 2))
+        }
+        append("weight", "U32", width / 8, packed)
+        // BF16 scale 1/128 and bias zero.
+        let n = count * width * (width / 64)
+        append("scales", "BF16", width / 64, Data((0 ..< n).flatMap { _ in [UInt8(0), 0x3c] }))
+        append("biases", "BF16", width / 64, Data(repeating: 0, count: 2 * n))
+        var json = try JSONSerialization.data(withJSONObject: header)
+        if !json.count.isMultiple(of: 2) { json.append(32) }
+        var size = UInt64(json.count).littleEndian
+        var data = withUnsafeBytes(of: &size) { Data($0) }
+        data.append(json)
+        data.append(payload)
+        if truncated { data.removeLast() }
+        try data.write(to: url)
+        return url
+    }
+
+    private func projection(_ url: URL) throws -> Pages.Projection {
+        let file = try XCTUnwrap(Pages.Shard.open(url))
+        func tensor(_ name: String) throws -> Pages.Tensor {
+            Pages.Tensor(shard: file, spec: try XCTUnwrap(file.header[prefix + name]))
+        }
+        return try Pages.Projection(
+            weight: tensor("weight"), scales: tensor("scales"),
+            biases: tensor("biases"))
+    }
+
+    func testUnalignedRepeatedSlicesOutliveReader() throws {
+        let url = try file()
+        let pending = try projection(url).weight.batch([64, 0, 17, 64])
+        let bytes = pending.asData().data
+        let stride = width * width / 2
+        for (row, id) in [64, 0, 17, 64].enumerated() {
+            XCTAssertEqual(
+                bytes[row * stride ..< (row + 1) * stride],
+                Data(repeating: UInt8(id), count: stride))
+        }
+        let single = try projection(url).weight.batch([3])
+        XCTAssertEqual(single.asData().data, Data(repeating: 3, count: stride))
+    }
+
+    func testTiledRoutesMatchOneGatherIncludingLastPartialTile() throws {
+        let proj = try projection(file())
+        let layer = Pages.Layer(gate: proj, up: proj, down: proj)
+        // Exercise both sides of the resident matrix threshold. In the longer
+        // case, the last expert has fewer than 16 routes in its own tile.
+        for tokens in [10, 40] {
+            let x = MLXArray.ones([1, tokens, width], dtype: .bfloat16)
+            let routes = MLXArray((0 ..< tokens * 8).map { Int32((37 * $0) % count) }).reshaped(
+                1, tokens, 8)
+            let result = layer.project(x, indices: routes)
+            let expanded = MLX.expandedDimensions(x, axes: [-2, -3])
+            let (rows, sorted, inverse) = gatherSort(x: expanded, indices: routes)
+            let full = Array(0 ..< count)
+            let gate = proj.project(rows, full, sorted, sorted: true)
+            let expected = proj.project(compiledSiluProduct(gate, gate), full, sorted, sorted: true)
+            XCTAssertEqual(
+                try XCTUnwrap(result.inverseOrder).asArray(Int32.self), inverse.asArray(Int32.self))
+            XCTAssertEqual(result.output.shape, expected.shape)
+            XCTAssertEqual(result.output.asData().data, expected.asData().data)
+        }
+    }
+
+    func testDecodePreservesRouteOrderAndDuplicates() throws {
+        let proj = try projection(file())
+        let layer = Pages.Layer(gate: proj, up: proj, down: proj)
+        let x = MLXArray.ones([1, 1, width], dtype: .bfloat16)
+        let expanded = MLX.expandedDimensions(x, axes: [-2, -3])
+        let full = Array(0 ..< count)
+        for ids: [Int32] in [[64, 3, 64, 0, 6, 1, 61, 4], Array(repeating: 7, count: 8)] {
+            let routes = MLXArray(ids).reshaped(1, 1, 8)
+            let result = layer.project(x, indices: routes)
+            let gate = proj.project(expanded, full, routes, sorted: false)
+            let expected = proj.project(
+                compiledSiluProduct(gate, gate), full, routes, sorted: false)
+            XCTAssertNil(result.inverseOrder)
+            XCTAssertEqual(result.output.shape, [1, 1, 8, width])
+            XCTAssertEqual(result.output.asData().data, expected.asData().data)
+        }
+    }
+
+    func testStagedDecodeMatchesMappedRoutesAndLeavesPrefillUnchanged() throws {
+        let p = try projection(file())
+        let mapped = Pages.Layer(gate: p, up: p, down: p)
+        let staged = Pages.Layer(gate: p, up: p, down: p, pool: Pages.DecodePool())
+        let routes: [[Int32]] = [
+            [64, 3, 64, 0, 6, 1, 61, 4], Array(repeating: 7, count: 8),
+            (0 ..< 80).map { Int32(($0 * 37) % count) },
+            [3, 2, 1, 5, 64, 6, 7, 8],
+        ]
+        for ids in routes {
+            let rows = ids.count / 8
+            let x = MLXArray.ones([1, rows, width], dtype: .bfloat16)
+            let indices = MLXArray(ids).reshaped(1, rows, 8)
+            let reference = mapped.project(x, indices: indices)
+            let result = staged.project(x, indices: indices)
+            XCTAssertEqual(result.output.shape, reference.output.shape)
+            XCTAssertEqual(result.output.asData().data, reference.output.asData().data)
+            XCTAssertEqual(
+                result.inverseOrder?.asArray(Int32.self),
+                reference.inverseOrder?.asArray(Int32.self))
+        }
+    }
+
+    func testPendingStagedViewsRetainDistinctStorageAcrossLayers() throws {
+        let p = try projection(file())
+        let tensors = [p, p, p].flatMap { [$0.weight, $0.scales, $0.biases] }
+        let pool = Pages.DecodePool()
+        let ids = [64, 0, 17, 64, 9, 2, 1, 5]
+        let first = pool.stage(tensors, ids: ids)
+        let second = pool.stage(tensors, ids: ids.reversed())
+        for i in tensors.indices {
+            XCTAssertEqual(second[i].asData().data, tensors[i].batch(ids.reversed()).asData().data)
+            XCTAssertEqual(first[i].asData().data, tensors[i].batch(ids).asData().data)
+        }
+    }
+
+    func testPersistentBufferWaitsForLazyAndScheduledOutputsBeforeReuse() throws {
+        let p = try projection(file())
+        let reference = Pages.Layer(gate: p, up: p, down: p)
+        let x = MLXArray.ones([1, 1, width], dtype: .bfloat16)
+        let routes = [
+            [64, 3, 64, 0, 6, 1, 61, 4], Array(repeating: 7, count: 8),
+            [4, 3, 2, 1, 0, 63, 6, 8],
+        ].map { MLXArray($0.map(Int32.init)).reshaped(1, 1, 8) }
+        let expected = routes.map { reference.project(x, indices: $0).output.asData().data }
+        XCTAssertNotEqual(expected[0], expected[1])
+
+        weak var released: Pages.DecodePool?
+        func pending() -> [MLXArray] {
+            let pool = Pages.DecodePool(persistent: true)
+            released = pool
+            let first = Pages.Layer(gate: p, up: p, down: p, pool: pool)
+            let second = Pages.Layer(gate: p, up: p, down: p, pool: pool)
+            let lazy = first.project(x, indices: routes[0]).output
+            let scheduled = second.project(x, indices: routes[1]).output
+            asyncEval(scheduled)
+            let last = first.project(x, indices: routes[2]).output
+            return [lazy, scheduled, last]
+        }
+
+        let outputs = pending()
+        XCTAssertNil(released)
+        for i in outputs.indices.reversed() {
+            XCTAssertEqual(outputs[i].asData().data, expected[i])
+        }
+    }
+
+    func testAdaptiveCapacityRespectsPhysicalMemoryHeadroomAndBudget() {
+        let gib = 1 << 30
+        let unit = Pages.AdaptiveCache.bytesPerSlot
+        func slots(_ ram: Int, _ spare: Int, _ budget: Int) -> Int {
+            Pages.AdaptiveCache.capacity(
+                physical: ram * gib, available: spare * gib, budget: budget)
+        }
+        XCTAssertEqual(32 * unit, 2160 << 20)
+        XCTAssertEqual(slots(16, 16, 32 * unit), 0)
+        XCTAssertEqual(slots(24, 16, 32 * unit), 16)
+        XCTAssertEqual(slots(32, 16, 32 * unit), 32)
+        XCTAssertEqual(slots(64, 16, 0), 0)
+        XCTAssertEqual(slots(64, 16, 8 * unit - 1), 0)
+        XCTAssertEqual(slots(64, 16, 8 * unit), 8)
+        XCTAssertEqual(slots(64, 2, 32 * unit), 0)
+        XCTAssertEqual(slots(64, 6, 32 * unit), 8)
+        XCTAssertEqual(slots(64, 10, 32 * unit), 16)
+    }
+
+    func testAdaptiveCacheRechecksHeadroomAndIsolatesPhysicalLayers() throws {
+        let cache = Pages.AdaptiveCache(budget: 2160 << 20, monitor: false) { allocated in
+            (64 << 30, allocated == 0 ? 16 << 30 : 2 << 30)
+        }
+        let first = try XCTUnwrap(cache.pool(for: 0))
+        let second = try XCTUnwrap(cache.pool(for: 1))
+        XCTAssertFalse(first === second)
+        XCTAssertEqual(cache.statistics["layers"], 2)
+        for _ in 0 ..< 63 { XCTAssertTrue(cache.pool(for: 0) === first) }
+        XCTAssertNil(cache.pool(for: 0))
+        XCTAssertEqual(cache.statistics["layers"], 0)
+        XCTAssertEqual(cache.statistics["trims"], 1)
+    }
+
+    func testEvictionProtectsLaterRoutesAndPreservesDuplicates() {
+        var slots = Pages.ExpertSlots(3)
+        XCTAssertEqual(slots.select([0, 1, 2]).rows, [0, 1, 2])
+        let mixed = slots.select([3, 0, 3])
+        XCTAssertEqual(mixed.rows, [1, 0, 1])
+        XCTAssertEqual(mixed.copies.map { $0.id }, [3])
+        XCTAssertTrue(slots.select([2, 3, 0]).copies.isEmpty)
+        XCTAssertEqual(slots.select([1, 0]).rows, [2, 0])
+    }
+
+    func testPressureDropsCachedExpertsWithoutInvalidatingPendingOutput() throws {
+        let cache = Pages.AdaptiveCache(budget: 540 << 20, monitor: false) { _ in
+            (32 << 30, 16 << 30)
+        }
+        let p = try projection(file())
+        let mapped = Pages.Layer(gate: p, up: p, down: p)
+        let layer = Pages.Layer(
+            gate: p, up: p, down: p,
+            pool: Pages.DecodePool(persistent: true), cache: cache)
+        let x = MLXArray.ones([1, 1, width], dtype: .bfloat16)
+        let a = MLXArray((0 ..< 8).map(Int32.init)).reshaped(1, 1, 8)
+        let b = MLXArray([Int32(8), 7, 6, 5, 4, 3, 2, 0]).reshaped(1, 1, 8)
+        let cold = layer.project(x, indices: a).output
+        let mixed = layer.project(x, indices: b).output
+        let hit = layer.project(x, indices: b).output
+        XCTAssertEqual(cache.statistics["hits"], 15)
+        XCTAssertEqual(cache.statistics["requests"], 24)
+        cache.adjust(to: .warning)
+        XCTAssertEqual(cache.statistics["layers"], 0)
+        let fallback = layer.project(x, indices: a).output
+        XCTAssertEqual(cache.statistics["hits"], 15)
+        XCTAssertEqual(cache.statistics["requests"], 32)
+        let expectedA = mapped.project(x, indices: a).output.asData().data
+        let expectedB = mapped.project(x, indices: b).output.asData().data
+        XCTAssertEqual(fallback.asData().data, expectedA)
+        XCTAssertEqual(hit.asData().data, expectedB)
+        XCTAssertEqual(mixed.asData().data, expectedB)
+        XCTAssertEqual(cold.asData().data, expectedA)
+
+        cache.adjust(to: .normal)
+        for _ in 0 ..< 64 { XCTAssertNil(cache.pool(for: 0)) }
+        XCTAssertNotNil(cache.pool(for: 0))
+        XCTAssertEqual(layer.project(x, indices: b).output.asData().data, expectedB)
+        XCTAssertEqual(cache.statistics["hits"], 15)
+        cache.adjust(to: .critical)
+        XCTAssertNil(cache.pool(for: 0))
+        XCTAssertEqual(cache.statistics["trims"], 2)
+    }
+
+    func testRejectsOverlappingAndTruncatedSpans() throws {
+        let overlap = try file(overlap: true)
+        let short = try file(truncated: true)
+        XCTAssertThrowsError(try Pages.Shard.open(overlap))
+        XCTAssertThrowsError(try Pages.Shard.open(short))
+    }
+}
+#endif

@@ -191,6 +191,15 @@ let package = Package(
             exclude: ["README.md"]
         ),
         .executableTarget(
+            name: "Qwen4ExpertBench",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXLLM",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Benchmarks/Qwen4ExpertBench"
+        ),
+        .executableTarget(
             name: "Qwen4PrefixBench",
             dependencies: [
                 "MLXLMCommon",
