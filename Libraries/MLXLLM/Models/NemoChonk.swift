@@ -199,6 +199,29 @@ public struct NemoChonkConfiguration: Codable, Sendable, ModelConfigurationValid
     }
 }
 
+// Keep the time axis out of the matrix rows during verification. This selects
+// the same reduction as a decode step while broadcasting one set of weights.
+func nemoProject(_ layer: Linear, _ x: MLXArray, verifying: Bool) -> MLXArray {
+    guard verifying else { return layer(x) }
+    if x.dim(0) == 1, type(of: layer) == QuantizedLinear.self, let q = layer as? QuantizedLinear,
+        q.mode == .affine, q.bias == nil
+    {
+        let y = quantizedMM(
+            x.swappedAxes(0, 1), expandedDimensions(q.weight, axis: 0),
+            scales: expandedDimensions(q.scales, axis: 0),
+            biases: q.biases.map { expandedDimensions($0, axis: 0) },
+            groupSize: q.groupSize, bits: q.bits, mode: q.mode)
+        return y.swappedAxes(0, 1)
+    }
+    return nemoSteps(x) { layer($0) }
+}
+
+// Materialize strided two-row slices so MLX sees the usual decode batch.
+private func nemoSteps(_ x: MLXArray, _ step: (MLXArray) -> MLXArray) -> MLXArray {
+    concatenated(
+        (0 ..< x.dim(1)).map { i in step(x[0..., i ..< (i + 1), 0...].contiguous()) }, axis: 1)
+}
+
 // MARK: - Gated DeltaProduct
 
 private let computeDecay: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXArray = compile(
@@ -281,7 +304,7 @@ final class NemoGDP: Module {
         }
     }
 
-    private func project(_ x: MLXArray) -> (
+    private func project(_ x: MLXArray, verifying: Bool) -> (
         qkv: MLXArray, gate: MLXArray, decay: MLXArray, beta: MLXArray
     ) {
         // Larger matmuls can change the reduction order when the output width changes.
@@ -291,9 +314,10 @@ final class NemoGDP: Module {
             let parts = split(fused(x), indices: [channels, end, end + gdp.nQkHeads], axis: -1)
             return (parts[0], parts[1], parts[2], parts[3])
         }
+        func apply(_ layer: Linear) -> MLXArray { nemoProject(layer, x, verifying: verifying) }
         return (
-            concatenated([qProj(x), kProj(x), vProj(x)], axis: -1),
-            oGate(x), decayProj(x), betaProj(x)
+            concatenated([apply(qProj), apply(kProj), apply(vProj)], axis: -1),
+            apply(oGate), apply(decayProj), apply(betaProj)
         )
     }
 
@@ -306,7 +330,21 @@ final class NemoGDP: Module {
         let dk = gdp.qkHeadDim
         let dv = gdp.vHeadDim
         let r = gdp.numHouseholder
-        let (qkv, gate, decayInput, betaInput) = project(x)
+        // Preserve the single-step kernel when the checkpoint can fuse GDP.
+        if let verification, let cache, !training, b == 1,
+            inputProjection.fused != nil
+                || (dtBias.dtype == x.dtype && dk == 128 && dv == 64 && r == 3)
+        {
+            var snapshots = [[MLXArray]]()
+            let result = nemoSteps(x) { step in
+                let y = self(step, cache: cache)
+                snapshots.append(cache.state)
+                return y
+            }
+            verification.record(cache, snapshots: snapshots)
+            return result
+        }
+        let (qkv, gate, decayInput, betaInput) = project(x, verifying: verification != nil)
         let history =
             cache?[0]
             ?? MLXArray.zeros([b, gdp.convKernelSize - 1, qkv.dim(-1)], dtype: qkv.dtype)
@@ -353,8 +391,9 @@ final class NemoGDP: Module {
             cache?[1] = next
         }
         let gated = y * silu(gate).reshaped(b, t, h, dv)
-        return oProj(
-            MLXFast.rmsNorm(gated, weight: .mlxNone, eps: eps).reshaped(b, t, h * dv) * oNorm)
+        let normalized =
+            MLXFast.rmsNorm(gated, weight: .mlxNone, eps: eps).reshaped(b, t, h * dv) * oNorm
+        return nemoProject(oProj, normalized, verifying: verification != nil)
     }
 }
 
@@ -714,8 +753,9 @@ private final class NemoMLP: Module {
         limit = args.squaredReluTanhClampScale
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        w2(squaredReLU(w1(x), limit: limit))
+    func callAsFunction(_ x: MLXArray, verifying: Bool) -> MLXArray {
+        let hidden = squaredReLU(nemoProject(w1, x, verifying: verifying), limit: limit)
+        return nemoProject(w2, hidden, verifying: verifying)
     }
 }
 
@@ -776,7 +816,16 @@ private final class NemoMoE: Module {
         _shared.wrappedValue = NemoMLP(args, width: moe.expertHiddenDim)
     }
 
-    func route(_ shortcut: MLXArray) -> (MLXArray, MLXArray) {
+    func route(_ shortcut: MLXArray, verifying: Bool = false) -> (MLXArray, MLXArray) {
+        if verifying {
+            // Fused decode routing and bulk partition can order ties differently.
+            let rows = (0 ..< shortcut.dim(1)).map { i in
+                route(shortcut[0..., i ..< (i + 1), 0...].contiguous())
+            }
+            return (
+                concatenated(rows.map { $0.0 }, axis: 1), concatenated(rows.map { $0.1 }, axis: 1)
+            )
+        }
         let logits = gate(shortcut).asType(.float32)
         let probs = sigmoid(logits)
         let selection = (moe.routerBiasSpace == "logit" ? logits : probs) + routerBiases
@@ -802,9 +851,9 @@ private final class NemoMoE: Module {
         _ x: MLXArray, shortcut: MLXArray,
         early: (MLXArray, MLXArray)?, verifying: Bool = false
     ) -> MLXArray {
-        let (indices, weights) = early ?? route(shortcut)
-        let common = shared(x)
-        let latent = down(shortcut)
+        let (indices, weights) = early ?? route(shortcut, verifying: verifying)
+        let common = shared(x, verifying: verifying)
+        let latent = nemoProject(down, shortcut, verifying: verifying)
         let y: MLXArray
         if let pages {
             if x.dim(1) == 1 {
@@ -816,7 +865,7 @@ private final class NemoMoE: Module {
         }
         var routed = (y * weights[.ellipsis, .newAxis]).sum(axis: -2)
         if let rankGroup { routed = MLXDistributed.allSum(routed, group: rankGroup) }
-        return common + up(norm(routed))
+        return common + nemoProject(up, norm(routed), verifying: verifying)
     }
 }
 
@@ -905,7 +954,12 @@ private final class NemoBlock: Module {
         if let linear {
             update = linear(x, cache: cache as? MambaCache, verification: verification)
         } else if let attention {
-            update = attention(x, cache: cache as? CacheList)
+            if verification != nil {
+                // Each query must score exactly its own causal prefix, including at the sparse cutoff.
+                update = nemoSteps(x) { attention($0, cache: cache as? CacheList) }
+            } else {
+                update = attention(x, cache: cache as? CacheList)
+            }
         } else {
             preconditionFailure("Missing NemoChonk attention layer")
         }
@@ -921,7 +975,7 @@ private final class NemoBlock: Module {
         guard let dense = mlp as? NemoMLP else {
             preconditionFailure("Missing NemoChonk feed-forward layer")
         }
-        return ffnConnection.write(y, dense(input))
+        return ffnConnection.write(y, dense(input, verifying: verification != nil))
     }
 }
 

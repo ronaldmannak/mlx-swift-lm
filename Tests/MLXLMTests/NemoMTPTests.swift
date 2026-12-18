@@ -21,21 +21,23 @@ struct NemoMTPTests {
         let all = target.predictionHidden(batch, cache: caches, verification: log)
         eval(all)
         log.commit(kept, count: 4, cache: caches)
-        let real = target.predictionHidden(batch[0..., ..<kept], cache: ref)
+        // The verifier must match the arithmetic of successive decode steps.
+        let real = concatenated(
+            (0 ..< kept).map { i in
+                target.predictionHidden(batch[0..., i ..< (i + 1)], cache: ref)
+            }, axis: 1)
         let next = MLXArray([4]).reshaped(1, 1)
-        // A single accepted position uses the vector matmul path on the reference side.
-        let tolerance = kept == 1 ? MatmulPrecision.splitTolerance : 1e-4
-        #expect(abs(all[0..., ..<kept, 0...] - real).max().item(Float.self) < tolerance)
+        #expect(arrayEqual(all[0..., ..<kept, 0...], real).item(Bool.self))
         for (left, right) in zip(caches, ref) {
             #expect(left.state.count == right.state.count)
             for (a, b) in zip(left.state, right.state) {
                 try #require(a.shape == b.shape)
-                #expect(abs(a - b).max().item(Float.self) < tolerance)
+                #expect(arrayEqual(a, b).item(Bool.self))
             }
         }
         let committed = target(next, cache: caches)
         let replay = target(next, cache: ref)
-        #expect(abs(committed - replay).max().item(Float.self) < tolerance)
+        #expect(arrayEqual(committed, replay).item(Bool.self))
     }
 
     @Test func savedRecurrentStates() {
@@ -78,6 +80,44 @@ struct NemoMTPTests {
         #expect(iterator.accepted < iterator.proposed)
         #expect(throws: ModelFactoryError.self) {
             try NemoChonkMTPGreedyIterator(predictor: predictor, prompts: prompts, draftCount: 5)
+        }
+    }
+
+    @Test(arguments: [4, 6, 8], [1, 2])
+    func verificationProjection(bits: Int, rows: Int) {
+        let weight = MLXRandom.normal([1024, 2048], key: MLXRandom.key(17)).asType(.bfloat16)
+        let layer = QuantizedLinear(weight: weight, bias: nil, groupSize: 64, bits: bits)
+        let x = MLXRandom.normal([rows, 5, 2048], key: MLXRandom.key(23)).asType(.bfloat16)
+        let expected = concatenated(
+            (0 ..< 5).map { i in
+                layer(x[0..., i ..< (i + 1), 0...].contiguous())
+            }, axis: 1)
+        let actual = nemoProject(layer, x, verifying: true)
+        #expect(arrayEqual(actual, expected).item(Bool.self))
+    }
+
+    @Test(arguments: [1, 2, 3, 4])
+    func fusedRollback(kept: Int) throws {
+        let json = NemoChonkTests.configJSON
+            .replacingOccurrences(of: "\"qk_head_dim\": 32", with: "\"qk_head_dim\": 128")
+            .replacingOccurrences(of: "\"v_head_dim\": 32", with: "\"v_head_dim\": 64")
+        let cfg = try JSONDecoder().decode(NemoChonkConfiguration.self, from: Data(json.utf8))
+        let layer = withRandomState(MLXRandom.RandomState(seed: 17)) { NemoGDP(cfg) }
+        layer.train(false)
+        let x = MLXRandom.normal([1, 4, cfg.hiddenSize], key: MLXRandom.key(39))
+        let accepted = MambaCache()
+        let reference = MambaCache()
+        let log = NemoVerification()
+        let all = layer(x, cache: accepted, verification: log)
+        log.commit(kept, count: 4, cache: [accepted])
+        let expected = concatenated(
+            (0 ..< kept).map { i in
+                layer(x[0..., i ..< (i + 1), 0...], cache: reference)
+            }, axis: 1)
+        #expect(arrayEqual(all[0..., ..<kept, 0...], expected).item(Bool.self))
+        try #require(accepted.state.count == 2 && reference.state.count == 2)
+        for (a, b) in zip(accepted.state, reference.state) {
+            #expect(arrayEqual(a, b).item(Bool.self))
         }
     }
 
