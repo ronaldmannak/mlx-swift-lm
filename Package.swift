@@ -191,15 +191,6 @@ let package = Package(
             exclude: ["README.md"]
         ),
         .executableTarget(
-            name: "NanoExpertBench",
-            dependencies: [
-                "MLXLMCommon",
-                "MLXLLM",
-                .product(name: "MLX", package: "mlx-swift"),
-            ],
-            path: "Benchmarks/NanoExpertBench"
-        ),
-        .executableTarget(
             name: "Qwen4PrefixBench",
             dependencies: [
                 "MLXLMCommon",
@@ -207,6 +198,15 @@ let package = Package(
                 .product(name: "MLX", package: "mlx-swift"),
             ],
             path: "Benchmarks/Qwen4PrefixBench"
+        ),
+        .executableTarget(
+            name: "NanoExpertBench",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXLLM",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Benchmarks/NanoExpertBench"
         ),
         // PicoMLX fork only: one rank of the two-rank tensor-parallel decode check that
         // Tests/ShardedDecodeParity/run.sh launches.
