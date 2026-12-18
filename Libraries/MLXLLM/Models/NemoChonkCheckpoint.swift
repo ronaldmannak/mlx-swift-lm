@@ -19,7 +19,7 @@ extension NemoChonkModel {
         let args = try parseConfig(data)
         let pages = try NemoExpertPages(
             directory: directory, args: args, budget: cacheBytes, prefetch: prefetch,
-            quantization: base.perLayerQuantization)
+            quantization: base.perLayerQuantization, wrapped: base.modelType == "mistral_large5")
         let model = NemoChonkModel(args, pages: pages)
         try loadWeights(
             modelDirectory: directory, model: model, perLayerQuantization: base.perLayerQuantization
@@ -27,7 +27,24 @@ extension NemoChonkModel {
         return model
     }
     private static func parseConfig(_ data: Data) throws -> NemoChonkConfiguration {
+        if let args = try? JSONDecoder.json5().decode(NemoChonkConfiguration.self, from: data) {
+            try args.validateModelConfiguration()
+            return args
+        }
         let root = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        if var native = root, native["text_config"] == nil {
+            // Native Mistral exports count sublayers and use the original dimension names.
+            for (key, alias) in [
+                "hidden_size": "dim", "num_hidden_layers": "n_layers",
+                "intermediate_size": "hidden_dim",
+                "num_attention_heads": "n_heads", "num_key_value_heads": "n_kv_heads",
+                "rms_norm_eps": "norm_eps", "tie_word_embeddings": "tied_embeddings",
+            ] where native[key] == nil { native[key] = native[alias] }
+            let args = try JSONDecoder().decode(
+                NemoChonkConfiguration.self, from: JSONSerialization.data(withJSONObject: native))
+            try args.validateModelConfiguration()
+            return args
+        }
         guard var config = root?["text_config"] as? [String: Any],
             let pattern = config["hybrid_layer_pattern"] as? String,
             let count = config["num_hidden_layers"] as? Int,

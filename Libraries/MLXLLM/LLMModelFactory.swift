@@ -49,7 +49,7 @@ public enum LLMTypeRegistry {
 
     /// Shared instance with default model types.
     public static let shared: ModelTypeRegistry<LanguageModel> = .init(creators: [
-        "nemochonk": create(NemoChonkConfiguration.self, NemoChonkModel.init),
+        "nemochonk": { try NemoChonkModel(mlxConfiguration: $0) },
         "mistral_large5": { try NemoChonkModel(mlxConfiguration: $0) },
         "mistral": create(LlamaConfiguration.self, LlamaModel.init),
         "mixtral": create(MixtralConfiguration.self, MixtralModel.init),
@@ -810,8 +810,17 @@ public final class LLMModelFactory: GenericModelFactory {
         }
 
         // Load tokenizer and weights in parallel
-        async let tokenizerTask = tokenizerLoader.load(
-            from: configuration.tokenizerDirectory)
+        let directory = configuration.tokenizerDirectory
+        let tekken = directory.appendingPathComponent("tekken.json")
+        let native =
+            baseConfig.modelType == "nemochonk"
+            && !FileManager.default.fileExists(
+                atPath: directory.appendingPathComponent("tokenizer.json").path)
+            && FileManager.default.fileExists(atPath: tekken.path)
+        async let tokenizerTask: any Tokenizer =
+            native
+            ? NemoTekken(data: Data(contentsOf: tekken))
+            : tokenizerLoader.load(from: directory)
 
         try await loadModelWeights(
             model: model, configuration: configuration, baseConfig: baseConfig)

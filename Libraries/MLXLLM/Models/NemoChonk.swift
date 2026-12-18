@@ -975,7 +975,7 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
 
     public var excludedCheckpointNamespaces: [String] {
         let experts =
-            pages?.layers.keys.map { "language_model.model.layers.\($0).mlp.switch_mlp" } ?? []
+            pages.map { bank in bank.layers.keys.map { "\(bank.root).\($0).mlp.switch_mlp" } } ?? []
         return ["mtp", "language_model.mtp", "vision_tower", "multi_modal_projector"] + experts
     }
 
