@@ -103,6 +103,30 @@ final class Qwen4MoETests: XCTestCase {
 
     // MARK: - Configuration and registries
 
+    func testRouteObserverSeesEachDecodeLayerEveryStep() throws {
+        let config = try JSONDecoder.json5().decode(
+            Qwen4ExpConfiguration.self, from: configurationData)
+        let model = Qwen4ExpModel(config)
+        try load(model, try model.sanitize(weights: referenceCheckpoint()))
+        model.train(false)
+        var observed = [Int]()
+        model.qwen4Backbone.observeExpertRoutes { index, routes in
+            observed.append(index)
+            XCTAssertEqual(routes.size, config.text.numExpertsPerTok)
+            XCTAssertTrue(
+                routes.asArray(Int32.self).allSatisfy {
+                    (0 ..< config.text.numExperts).contains(Int($0))
+                })
+        }
+        let cache = try model.newCache(parameters: nil)
+        for token in [1, 2, 3] {
+            eval(model(MLXArray([Int32(token)]).reshaped(1, 1), cache: cache))
+        }
+        XCTAssertEqual(
+            observed,
+            Array(repeating: Array(0 ..< config.text.hiddenLayers), count: 3).flatMap { $0 })
+    }
+
     func testRegistriesCreateBothModels() async throws {
         let vlm = try await VLMTypeRegistry.shared.createModel(
             configuration: configurationData, modelType: "qwen4_moe")

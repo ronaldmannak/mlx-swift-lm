@@ -1506,6 +1506,8 @@ private final class Qwen4ExpMLP: Module, UnaryLayer {
 }
 
 private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+    var routeObserver: ((MLXArray) -> Void)?
+
     let topK: Int
 
     @ModuleInfo(key: "gate") var gate: Linear
@@ -1535,7 +1537,9 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        guard !training, x.size == x.dim(-1), shardingGroup == nil else { return forward(x) }
+        guard !training, x.size == x.dim(-1), shardingGroup == nil, routeObserver == nil else {
+            return forward(x)
+        }
         // Decoding runs as one compiled trace, which merges the elementwise steps.
         let fused = fusionState
         if tracedWithFusion != fused {
@@ -1589,6 +1593,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
                 argPartition(-logits, kth: topK - 1, axis: -1)[.ellipsis, ..<topK])
             topLogits = takeAlong(logits, indices, axis: -1)
         }
+        routeObserver?(indices)
         let shared: MLXArray
         let sharedGate: MLXArray
         if let projected = sharedProjection(x, sharedProjections) {
@@ -2095,7 +2100,9 @@ private final class Qwen4ExpDecoderLayer: Module {
     ) -> MLXArray {
         // Decoding one token runs the layer as compiled traces, which merge the elementwise
         // steps. The attention and its caches stay outside: the caches grow every token.
-        if !training, h.dim(1) == 1, convMask == nil, ple == nil, mlp.shardingGroup == nil {
+        if !training, h.dim(1) == 1, convMask == nil, ple == nil, mlp.shardingGroup == nil,
+            mlp.routeObserver == nil
+        {
             if isLinear, let cache = cache as? ArraysCache, cache.currentLengths == nil {
                 return decodeLinearLayer(h, cache: cache)
             }
@@ -2215,6 +2222,14 @@ private final class Qwen4ExpDecoderLayer: Module {
 }
 
 package final class Qwen4ExpModelInner: Module {
+    /// Benchmark only. Install before inference. Both compiled paths would capture the
+    /// callback at trace time instead of reporting each token's routing decision.
+    package func observeExpertRoutes(_ observe: @escaping (Int, MLXArray) -> Void) {
+        for (index, layer) in layers.enumerated() {
+            layer.mlp.routeObserver = { observe(index, $0) }
+        }
+    }
+
     let configuration: Qwen4ExpTextConfiguration
     let hc: Int
     let firstAttention: Int
