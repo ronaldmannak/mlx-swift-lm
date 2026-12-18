@@ -42,3 +42,17 @@ Only run the resident control where it fits. The optional environment variable c
 The prototype excludes the routed projections from ordinary loading. It sorts prefill routes, gathers each selected expert once per layer per forward into tiles of up to 64 experts and restores route order for the existing reduction. Each full tile holds 108 MiB of packed tensors before temporary buffers. The final tile may need padding to preserve the matrix kernel selected by MLX 0.32.5. Recheck parity when changing MLX versions. During decode the reader copies the selected IDs to the CPU and advises the kernel of the byte ranges. Read-only, file-backed views retain the mapping through GPU completion. The selected bytes are still copied into aligned batches.
 
 There is no application-level expert LRU in this first measurement. The OS can retain pages between steps. The benchmark does not enable speculative decoding, multi-user serving, model replacement or training. A fast run on a large-memory machine with warm pages says little about a cold SSD on a 16 GB Mac. Keep production admission and defaults unchanged until that hardware test passes.
+
+## Reusable decode buffer
+
+Compare `staged` against `streamed` with the same checkpoint, prompt IDs, prefill ceiling and MLX cache limit. Alternate the order across trials and compare the output hashes.
+
+```sh
+export QWEN4_BENCH_MLX_CACHE_MIB=512
+/usr/bin/time -l "$bench" "$MODEL" streamed 4096 256 prompt.json
+/usr/bin/time -l "$bench" "$MODEL" staged 4096 256 prompt.json
+```
+
+Both use tiled prefill for multiple rows. For one row, including a final prompt position evaluated alone, `staged` reads the selected IDs on the host and copies the packed projections in parallel from the read-only mappings. One aligned buffer holds the eight selected experts in route order (13.5 MiB). The shared pool retains up to two idle buffers (27 MiB). Pending MLX work owns its buffers separately until the final view is released. The pool reuses storage only. Every step copies the selected weights again.
+
+Report wired memory changes as well as peak process footprint. Run warm and verified cold trials separately. Synchronous page faults on a small Mac can change the relative cost of staging. This mode is available only in the benchmark.

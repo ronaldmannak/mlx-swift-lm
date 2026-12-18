@@ -112,6 +112,42 @@ final class Qwen4ExpertPagesTests: XCTestCase {
         }
     }
 
+    func testStagedDecodeMatchesMappedRoutesAndLeavesPrefillUnchanged() throws {
+        let p = try projection(file())
+        let mapped = Pages.Layer(gate: p, up: p, down: p)
+        let staged = Pages.Layer(gate: p, up: p, down: p, pool: Pages.DecodePool())
+        let routes: [[Int32]] = [
+            [64, 3, 64, 0, 6, 1, 61, 4], Array(repeating: 7, count: 8),
+            (0 ..< 80).map { Int32(($0 * 37) % count) },
+            [3, 2, 1, 5, 64, 6, 7, 8],
+        ]
+        for ids in routes {
+            let rows = ids.count / 8
+            let x = MLXArray.ones([1, rows, width], dtype: .bfloat16)
+            let indices = MLXArray(ids).reshaped(1, rows, 8)
+            let reference = mapped.project(x, indices: indices)
+            let result = staged.project(x, indices: indices)
+            XCTAssertEqual(result.output.shape, reference.output.shape)
+            XCTAssertEqual(result.output.asData().data, reference.output.asData().data)
+            XCTAssertEqual(
+                result.inverseOrder?.asArray(Int32.self),
+                reference.inverseOrder?.asArray(Int32.self))
+        }
+    }
+
+    func testPendingStagedViewsRetainDistinctStorageAcrossLayers() throws {
+        let p = try projection(file())
+        let tensors = [p, p, p].flatMap { [$0.weight, $0.scales, $0.biases] }
+        let pool = Pages.DecodePool()
+        let ids = [64, 0, 17, 64, 9, 2, 1, 5]
+        let first = pool.stage(tensors, ids: ids)
+        let second = pool.stage(tensors, ids: ids.reversed())
+        for i in tensors.indices {
+            XCTAssertEqual(second[i].asData().data, tensors[i].batch(ids.reversed()).asData().data)
+            XCTAssertEqual(first[i].asData().data, tensors[i].batch(ids).asData().data)
+        }
+    }
+
     func testRejectsOverlappingAndTruncatedSpans() throws {
         let overlap = try file(overlap: true)
         let short = try file(truncated: true)
