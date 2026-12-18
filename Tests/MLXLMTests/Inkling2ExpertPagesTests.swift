@@ -94,6 +94,39 @@ final class Inkling2ExpertPagesTests: XCTestCase {
             try Pages.prefillStep(ceiling: 4096, available: 5 * gib, decodeBytes: 4 * gib))
     }
 
+    func testPlanRejectsMissingExperts() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(
+            component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        try Data("{}".utf8).write(to: directory.appending(component: "config.json"))
+        try save(
+            arrays: ["unrelated": MLXArray([1])],
+            url: directory.appending(component: "model.safetensors"))
+        XCTAssertThrowsError(try Inkling2ExpertPlan.prepare(in: directory, cacheBytes: 4 << 30))
+    }
+
+    func testLocalPlanSurvivesResolutionAndRejectsChangedLoad() throws {
+        guard let path = ProcessInfo.processInfo.environment["PICO_INKLING_STREAM"] else {
+            throw XCTSkip("Set PICO_INKLING_STREAM to the local oQ3e directory")
+        }
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        let data = try Data(contentsOf: directory.appending(component: "config.json"))
+        let plan = try Inkling2ExpertPlan.prepare(in: directory, cacheBytes: 4 << 30)
+        XCTAssertEqual(plan.offloadedBytes, 24 * 445_906_944)
+        XCTAssertGreaterThanOrEqual(plan.bufferBytes, (4 << 30) + 445_906_944)
+        var config = ModelConfiguration(directory: directory)
+        let resident = config
+        config.inkling2ExpertPlan = plan
+        XCTAssertNotEqual(config, resident)
+        var resolved = config.resolved(modelDirectory: directory, tokenizerDirectory: directory)
+        XCTAssertEqual(resolved.inkling2ExpertPlan, plan)
+        XCTAssertEqual(try plan.open(resolved, data: data).layers.count, 24)
+        XCTAssertThrowsError(try plan.open(resolved, data: data + Data([32])))
+        resolved.weightFileSelection = .none
+        XCTAssertThrowsError(try plan.open(resolved, data: data))
+    }
+
     func testRejectsWrongShapeAndQuantization() throws {
         let (layout, _) = try fixture(0)
         let name = "model.layers.0.mlp.experts"

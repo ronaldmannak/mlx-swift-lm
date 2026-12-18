@@ -8,34 +8,13 @@ import Foundation
 public struct Qwen4ExpertPlan: Sendable, Equatable {
     package let ngrams: Qwen4NGramPlan
     private let config: Data
-    private let shards: [ShardIdentity]
+    private let shards: [ExpertShardIdentity]
 
     /// Packed weights omitted from the resident model, including the n-gram tables.
     public let offloadedBytes: Int
     /// Reserve this much additional memory for decode buffers and cached experts.
     public var bufferBytes: Int { cacheBytes + (14 << 20) }
     private let cacheBytes: Int
-
-    private struct ShardIdentity: Sendable, Equatable {
-        let device: UInt64
-        let inode: UInt64
-        let size: UInt64
-        let modified: Date
-
-        init(_ url: URL) throws {
-            let attributes = try FileManager.default.attributesOfItem(
-                atPath: url.resolvingSymlinksInPath().path)
-            guard let device = attributes[.systemNumber] as? NSNumber,
-                let inode = attributes[.systemFileNumber] as? NSNumber,
-                let size = attributes[.size] as? NSNumber,
-                let modified = attributes[.modificationDate] as? Date
-            else { throw Qwen4ExpertPages.invalid("missing shard metadata") }
-            self.device = device.uint64Value
-            self.inode = inode.uint64Value
-            self.size = size.uint64Value
-            self.modified = modified
-        }
-    }
 
     /// Validate all projections before reducing the weight reservation. The cache
     /// adapts to live headroom within this caller-supplied ceiling.
@@ -44,7 +23,7 @@ public struct Qwen4ExpertPlan: Sendable, Equatable {
             let ngrams = try Qwen4NGramPlan.prepare(in: directory)
         else { throw Qwen4ExpertPages.invalid("unsupported checkpoint or cache budget") }
         let config = try Data(contentsOf: directory.appendingPathComponent("config.json"))
-        let shards = try ngrams.files.map(ShardIdentity.init)
+        let shards = try ngrams.files.map(ExpertShardIdentity.init)
         let pages = try makePages(directory, config, .mapped)
         return Self(
             ngrams: ngrams, config: config, shards: shards,
@@ -72,8 +51,29 @@ public struct Qwen4ExpertPlan: Sendable, Equatable {
         guard configuration.tensorParallelGroup == nil,
             configuration.weightFileSelection == .automatic,
             data == config, try safetensorWeightURLs(in: directory) == ngrams.files,
-            try ngrams.files.map(ShardIdentity.init) == shards
+            try ngrams.files.map(ExpertShardIdentity.init) == shards
         else { throw Qwen4ExpertPages.invalid("checkpoint or loading mode changed") }
         return try Self.makePages(directory, data, .adaptive(budget: cacheBytes))
+    }
+}
+
+struct ExpertShardIdentity: Sendable, Equatable {
+    let device: UInt64
+    let inode: UInt64
+    let size: UInt64
+    let modified: Date
+
+    init(_ url: URL) throws {
+        let attributes = try FileManager.default.attributesOfItem(
+            atPath: url.resolvingSymlinksInPath().path)
+        guard let device = attributes[.systemNumber] as? NSNumber,
+            let inode = attributes[.systemFileNumber] as? NSNumber,
+            let size = attributes[.size] as? NSNumber,
+            let modified = attributes[.modificationDate] as? Date
+        else { throw ModelFactoryError.invalidConfiguration("Missing expert shard metadata") }
+        self.device = device.uint64Value
+        self.inode = inode.uint64Value
+        self.size = size.uint64Value
+        self.modified = modified
     }
 }
