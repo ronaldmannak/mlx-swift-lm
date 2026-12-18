@@ -97,6 +97,7 @@ extension Inkling2SparseMoE {
 
         let (batch, dimensions) = (x.dim(0), x.dim(2))
         let (indices, weights) = router(x)
+        routeObserver?(indices)
         let routes = indices.asType(.uint32).reshaped(batch, router.topK)
         let activations = inkling2FusedExpertGateUp(
             x.reshaped(batch, dimensions), experts: gateUp, indices: routes,

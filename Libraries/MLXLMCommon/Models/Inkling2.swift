@@ -441,6 +441,7 @@ final class Inkling2SparseMoE: Module {
 
     /// The group the experts are split across, once the block holds a shard.
     var shardingGroup: MLXDistributed.Group?
+    var routeObserver: ((MLXArray) -> Void)?
 
     init(_ args: Inkling2TextConfiguration) {
         _router.wrappedValue = Inkling2Router(args)
@@ -449,6 +450,7 @@ final class Inkling2SparseMoE: Module {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let (indices, weights) = router(x)
+        routeObserver?(indices)
         let outputs = experts(x, indices: indices)
         guard let shardingGroup else {
             return combine(outputs, weights: weights, dtype: x.dtype)
@@ -1500,8 +1502,12 @@ package final class Inkling2DecoderLayer: Module {
             queries: input[1], keys: keys, values: values, positionBias: input[4],
             sinks: input[5], queryPositions: positions, storedKeyPositions: stored,
             keyOrder: Inkling2Attention.keyOrder(cache.keyValues, writing: L))
-        let output = outputTrace(
-            self, [x, input[0], attended, input[6], states[2], states[3]] + extras)
+        let arguments = [x, input[0], attended, input[6], states[2], states[3]] + extras
+        // Host callbacks must see each visit, not just the first trace construction.
+        let output =
+            mlp.routeObserver == nil
+            ? outputTrace(self, arguments)
+            : decodeOutput(arguments, keepWindows: cache.rewinds)
 
         cache.commit([input[8], input[9], output[2], output[3]], length: L)
         return (output[0], output[1])
@@ -1543,6 +1549,16 @@ public final class Inkling2TextModel: Module {
     @ModuleInfo(key: "final_input") var finalInput: Inkling2DepthQuery
     @ModuleInfo(key: "norm") var norm: RMSNorm
     @ModuleInfo(key: "message_input") var messageInput: Inkling2MessageInput?
+
+    /// Benchmark instrumentation. Install only on an idle model. All loop passes
+    /// report the same physical layer index for a given set of weights.
+    package func observeExpertRoutes(_ observer: ((Int, MLXArray) -> Void)?) {
+        for (index, layer) in layers.enumerated() {
+            layer.mlp.routeObserver = observer.map { callback in
+                { ids in callback(index, ids) }
+            }
+        }
+    }
 
     package init(_ args: Inkling2TextConfiguration) {
         configuration = args
