@@ -147,7 +147,7 @@ struct Inkling2FusionCompatibilityTests {
             #expect(!fused.training && !reference.training)
             #expect(fused.configuration.text.headDim == 128)
             #expect(
-                fused.model.languageModel.layers[0].mlp.experts.gateUpProjection
+                fused.model.languageModel.layers[0].mlp.experts?.gateUpProjection
                     is Inkling2ScaledSwitchLinear)
             let fusedCache = try fused.newCache(parameters: nil)
             let referenceCache = try reference.newCache(parameters: nil)

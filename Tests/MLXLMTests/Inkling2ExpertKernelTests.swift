@@ -34,24 +34,25 @@ struct Inkling2ExpertKernelTests {
         mode: QuantizationMode = .nvfp4, bits: Int = 4, groupSize: Int = 16
     ) throws -> Inkling2SparseMoE {
         let model = Inkling2SparseMoE(try configuration())
+        let experts = try #require(model.experts)
         model.router.update(
             parameters: ModuleParameters.unflattened([
                 "weight": MLXRandom.normal([6, 128]) * 0.1,
                 "e_score_correction_bias": MLXRandom.normal([6]) * 0.1,
             ]))
-        model.experts.gateUpProjection.update(
+        experts.gateUpProjection.update(
             parameters: ModuleParameters.unflattened([
                 "weight": (MLXRandom.normal([6, 128, 128]) * 0.1).asType(.bfloat16)
             ]))
-        model.experts.downProjection.update(
+        experts.downProjection.update(
             parameters: ModuleParameters.unflattened([
                 "weight": (MLXRandom.normal([6, 128, 64]) * 0.1).asType(.bfloat16)
             ]))
         quantize(model: model) { _, module in
             module is SwitchLinear ? (groupSize, bits, mode) : nil
         }
-        if let gate = model.experts.gateUpProjection as? Inkling2ScaledSwitchLinear,
-            let down = model.experts.downProjection as? Inkling2ScaledSwitchLinear
+        if let gate = experts.gateUpProjection as? Inkling2ScaledSwitchLinear,
+            let down = experts.downProjection as? Inkling2ScaledSwitchLinear
         {
             gate.update(
                 parameters: ModuleParameters.unflattened([
@@ -87,7 +88,8 @@ struct Inkling2ExpertKernelTests {
                 x, residual: residual, state: state, convolutionWeight: convolutionWeight,
                 keepWindow: keepWindow))
         let (indices, weights) = model.router(x)
-        let outputs = model.experts(x, indices: indices)
+        let experts = try #require(model.experts)
+        let outputs = experts(x, indices: indices)
         let combined = model.combine(outputs, weights: weights, dtype: x.dtype)
         let convolution = Inkling2ShortConvolution(dimensions: 128, kernelSize: 4)
         convolution.conv1d.update(
@@ -136,6 +138,7 @@ struct Inkling2ExpertKernelTests {
     func mixedExpertFormats() throws {
         MLXRandom.seed(822)
         let model = try model()
+        let experts = try #require(model.experts)
         let down = SwitchLinear(inputDims: 64, outputDims: 128, numExperts: 6, bias: false)
         down.update(
             parameters: ModuleParameters.unflattened([
@@ -143,7 +146,7 @@ struct Inkling2ExpertKernelTests {
             ]))
         let quantizedDown = QuantizedSwitchLinear(
             down, groupSize: 32, bits: 8, mode: .mxfp8)
-        model.experts.update(
+        experts.update(
             modules: ModuleChildren(values: ["down_proj": .value(quantizedDown)]))
         model.train(false)
         let x = MLXRandom.normal([1, 1, 128]).asType(.bfloat16)
@@ -163,6 +166,7 @@ struct Inkling2ExpertKernelTests {
     func fallbackGuards() throws {
         MLXRandom.seed(823)
         let model = try model()
+        let experts = try #require(model.experts)
         let x = MLXArray.ones([1, 1, 128]).asType(.bfloat16)
         let state = MLXArray.zeros([1, 3, 128])
         let convolution = MLXArray.zeros([128, 4, 1]).asType(.bfloat16)
@@ -185,17 +189,17 @@ struct Inkling2ExpertKernelTests {
         #expect(Device.withDefaultDevice(.cpu) { attempt(x) == nil })
 
         let dense = SwitchLinear(inputDims: 128, outputDims: 128, numExperts: 6, bias: false)
-        model.experts.update(modules: ModuleChildren(values: ["gate_up_proj": .value(dense)]))
+        experts.update(modules: ModuleChildren(values: ["gate_up_proj": .value(dense)]))
         model.train(false)
         #expect(attempt(x) == nil)
         let custom = Inkling2CustomExpertProjection(
             dense, groupSize: 16, bits: 4, mode: .nvfp4)
-        model.experts.update(modules: ModuleChildren(values: ["gate_up_proj": .value(custom)]))
+        experts.update(modules: ModuleChildren(values: ["gate_up_proj": .value(custom)]))
         model.train(false)
         #expect(attempt(x) == nil)
         let unsupported = QuantizedSwitchLinear(
             dense, groupSize: 64, bits: 2, mode: .affine)
-        model.experts.update(
+        experts.update(
             modules: ModuleChildren(values: ["gate_up_proj": .value(unsupported)]))
         model.train(false)
         #expect(attempt(x) == nil)

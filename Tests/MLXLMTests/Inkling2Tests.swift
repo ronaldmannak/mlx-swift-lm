@@ -980,7 +980,7 @@ struct Inkling2Tests {
             let input = tokens([1, 10])
             #expect(maxDifference(reloaded(input, cache: nil), model(input, cache: nil)) < 1e-5)
             #expect(
-                reloaded.model.languageModel.layers[0].mlp.experts.gateUpProjection
+                reloaded.model.languageModel.layers[0].mlp.experts?.gateUpProjection
                     is Inkling2ScaledSwitchLinear)
         }
     }
@@ -1026,7 +1026,7 @@ struct Inkling2Tests {
             let input = tokens([1, 10])
             #expect(maxDifference(reloaded(input, cache: nil), model(input, cache: nil)) < 1e-5)
             #expect(
-                reloaded.model.languageModel.layers[0].mlp.experts.gateUpProjection
+                reloaded.model.languageModel.layers[0].mlp.experts?.gateUpProjection
                     is Inkling2ScaledSwitchLinear)
         }
     }

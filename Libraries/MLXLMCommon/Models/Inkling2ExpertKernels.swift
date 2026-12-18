@@ -77,7 +77,7 @@ extension Inkling2SparseMoE {
         _ x: MLXArray, residual: MLXArray, state: MLXArray?, convolutionWeight: MLXArray,
         keepWindow: Bool
     ) -> (MLXArray, MLXArray)? {
-        guard inkling2UsesKernels(), !training, !router.training, !experts.training,
+        guard inkling2UsesKernels(), !training, !router.training, let experts, !experts.training,
             shardingGroup == nil,
             x.ndim == 3, x.dim(1) == 1, x.dim(0) > 0,
             [.bfloat16, .float16].contains(x.dtype), residual.shape == x.shape,
