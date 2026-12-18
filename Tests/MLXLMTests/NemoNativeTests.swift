@@ -19,6 +19,10 @@ struct NemoNativeTests {
             mlxConfiguration: JSONSerialization.data(withJSONObject: data))
         #expect(native.configuration.hiddenSize == 128)
         #expect(native.configuration.blocks == ["M-", "*E", "ME"])
+        let model: any LLMModel = native
+        #expect(model.reasoningConfig?.startDelimiter == "[THINK]")
+        #expect(model.reasoningConfig?.endDelimiter == "[/THINK]")
+        #expect(model.reasoningConfig?.isSpecialToken == true)
         data["tied_embeddings"] = true
         #expect(throws: ModelFactoryError.self) {
             try NemoChonkModel(mlxConfiguration: JSONSerialization.data(withJSONObject: data))
@@ -27,6 +31,17 @@ struct NemoNativeTests {
     @Test func tekkenV15() throws {
         guard let file = ProcessInfo.processInfo.environment["NEMO_TEKKEN"] else { return }
         let tokenizer = try NemoTekken(data: Data(contentsOf: URL(fileURLWithPath: file)))
+        #expect(tokenizer.convertIdToToken(1032) == "Ġ")
+        #expect(tokenizer.convertIdToToken(34) == "[THINK]")
+        #expect(tokenizer.convertIdToToken(262144) == nil)
+        for id in 0 ..< 262144 {
+            guard let piece = tokenizer.convertIdToToken(id),
+                tokenizer.convertTokenToId(piece) == id
+            else {
+                Issue.record("Failed to round trip token \(id)")
+                return
+            }
+        }
         let unicode = "Café 👩🏽‍💻 漢字 1234567 \n"
         #expect(
             tokenizer.encode(text: unicode) == [

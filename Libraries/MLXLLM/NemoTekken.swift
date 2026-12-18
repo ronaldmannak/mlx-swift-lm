@@ -141,9 +141,38 @@ struct NemoTekken: Tokenizer {
         }
         return String(decoding: bytes, as: UTF8.self)
     }
-    func convertTokenToId(_ token: String) -> Int? { controls[token] ?? ranks[Data(token.utf8)] }
+    // Expose byte-level BPE pieces to grammar and bias clients. A piece may
+    // contain only part of a UTF-8 sequence, even when the decoded text is valid.
+    private static let alphabet: [Unicode.Scalar] = {
+        var next = 256
+        return (0 ... 255).map { byte in
+            switch byte {
+            case 33 ... 126, 161 ... 172, 174 ... 255: return Unicode.Scalar(byte)!
+            default:
+                defer { next += 1 }
+                return Unicode.Scalar(next)!
+            }
+        }
+    }()
+    private static let bytes = Dictionary(
+        uniqueKeysWithValues: alphabet.enumerated().map { ($0.element, UInt8($0.offset)) })
+
+    func convertTokenToId(_ token: String) -> Int? {
+        if let id = controls[token] { return id }
+        var data = Data()
+        for scalar in token.unicodeScalars {
+            guard let byte = Self.bytes[scalar] else { return nil }
+            data.append(byte)
+        }
+        return ranks[data]
+    }
+
     func convertIdToToken(_ id: Int) -> String? {
-        pieces.indices.contains(id) ? String(data: pieces[id], encoding: .utf8) : nil
+        guard pieces.indices.contains(id) else { return nil }
+        if id < controls.count { return String(decoding: pieces[id], as: UTF8.self) }
+        var text = String.UnicodeScalarView()
+        for byte in pieces[id] { text.append(Self.alphabet[Int(byte)]) }
+        return String(text)
     }
 
     func applyChatTemplate(
