@@ -49,6 +49,8 @@ public enum LLMTypeRegistry {
 
     /// Shared instance with default model types.
     public static let shared: ModelTypeRegistry<LanguageModel> = .init(creators: [
+        "nemochonk": create(NemoChonkConfiguration.self, NemoChonkModel.init),
+        "mistral_large5": { try NemoChonkModel(mlxConfiguration: $0) },
         "mistral": create(LlamaConfiguration.self, LlamaModel.init),
         "mixtral": create(MixtralConfiguration.self, MixtralModel.init),
         "llama": create(LlamaConfiguration.self, LlamaModel.init),
