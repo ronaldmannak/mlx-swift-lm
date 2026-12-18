@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXNN
 import Testing
 
 @testable import MLXLLM
@@ -81,10 +82,13 @@ struct SabiNoemaTests {
 }
 
 extension SabiNoemaTests {
-    @Test func raggedBatchAndExtraction() throws {
+    @Test(arguments: [false, true]) func raggedBatchAndExtraction(packed: Bool) throws {
         let model = try withRandomState(MLXRandom.RandomState(seed: 11)) {
             try Self.model()
         }
+        // Match the conversion's affine 4-bit backbone. The mixer remains FP32.
+        if packed { quantize(model: model, groupSize: 32, bits: 4) }
+        eval(model)
         let prompts: [[Int32]] = [[3, 17, 42, 8, 29, 51], [7, 18, 32]]
         let rows = try prompts.map { _ in try model.newCache(parameters: nil) }
         for (tokens, cache) in zip(prompts, rows) {
@@ -99,7 +103,10 @@ extension SabiNoemaTests {
             })
         func compare(_ actual: MLXArray, _ expected: MLXArray) {
             let scale = abs(expected).max().item(Float.self)
-            #expect(abs(actual - expected).max().item(Float.self) < scale * 0.005)
+            // Switching from one row to two changes matmul kernels. The
+            // unquantized fixture drifts up to 0.78% over the 96 visits.
+            let tolerance: Float = packed ? 0.005 : 0.01
+            #expect(abs(actual - expected).max().item(Float.self) < scale * tolerance)
             #expect(
                 argMax(actual, axis: -1).asArray(Int32.self)
                     == argMax(expected, axis: -1).asArray(Int32.self))
