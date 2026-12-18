@@ -648,6 +648,35 @@ private func isAvailable(_ array: MLXArray) -> Bool {
 @Suite(.serialized)
 struct Inkling2Tests {
 
+    @Test("Route observation follows physical visits across cached steps and can be removed")
+    func observeLoopRoutes() throws {
+        let model = try makeInkling2(loop: true)
+        model.train(false)
+        let backbone = model.model.languageModel
+        let cache = try model.newCache(parameters: nil)
+        func forward(_ ids: [Int32]) {
+            eval(model(MLXArray(ids).reshaped(1, ids.count), cache: cache))
+        }
+        forward([1, 2])
+        forward([3])
+        var layers = [Int]()
+        var routes = [[Int32]]()
+        backbone.observeExpertRoutes { layer, ids in
+            layers.append(layer)
+            routes.append(ids.asArray(Int32.self))
+        }
+        forward([4])
+        forward([5])
+        forward([6, 7])
+        backbone.observeExpertRoutes(nil)
+        forward([8])
+        let visits = [0, 1, 2, 3, 4, 5, 3, 4, 5, 3, 4, 5, 6, 7]
+        #expect(layers == visits + visits + visits)
+        #expect(routes.prefix(2 * visits.count).allSatisfy { $0.count == 2 })
+        #expect(routes.suffix(visits.count).allSatisfy { $0.count == 4 })
+        #expect(routes.joined().allSatisfy { (0 ..< 4).contains($0) })
+    }
+
     @Test("A forward pass returns float32 logits over the unpadded vocabulary")
     func forwardShapes() throws {
         for loop in [false, true] {
