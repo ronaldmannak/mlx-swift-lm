@@ -469,6 +469,7 @@ private final class NemoIndexerCache: BaseKVCache, AuxiliaryKVCache, BatchableKV
 
     override var state: [MLXArray] {
         get {
+            if let batch { return batch.innerState() }
             guard let keys else { return [] }
             return [keys[.ellipsis, ..<offset, 0...]]
         }
@@ -493,7 +494,7 @@ private final class NemoIndexerCache: BaseKVCache, AuxiliaryKVCache, BatchableKV
 
     override func copy() -> any KVCache {
         let cache = NemoIndexerCache(headDim: headDim)
-        cache.state = state
+        if batch == nil { cache.state = state }
         cache.batch = batch?.copy() as? BatchKVCache
         cache.offset = offset
         return cache

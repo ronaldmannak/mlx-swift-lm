@@ -5,6 +5,16 @@ import Testing
 @testable import MLXLLM
 
 struct NemoBatchTests {
+    @Test func indexEvaluationBeforeSparseCutoff() throws {
+        let model = try NemoChonkTests.makeModel()
+        let rows = try (0 ..< 2).map { _ in try model.newCache(parameters: nil) }
+        let merged = try rows[0].indices.map { i in try mergeCaches(rows.map { $0[i] }) }
+        eval(model(MLXArray([Int32(3), 4]).reshaped(2, 1), cache: merged))
+        let index = try #require((merged[1] as? CacheList)?[1])
+        #expect(index.state.first?.dim(0) == 2)
+        #expect(!index.copy().state.isEmpty)
+    }
+
     @Test func unequalPrefixes() throws {
         let model = try NemoChonkTests.makeModel()
         let a = try model.newCache(parameters: nil)
