@@ -44,6 +44,9 @@ import MLXLMCommon
             let rows = prompts.count
             var x = MLXArray(prompts.flatMap { $0 }).reshaped(rows, -1)
             var output = [[Int]]()
+            let nemo = model as? NemoChonkModel
+            let initialBytes = nemo?.stagedExpertBytes
+            let initialStats = nemo?.expertStatistics
             let begin = Date()
             var first = begin
             for i in 0 ..< limit {
@@ -54,7 +57,22 @@ import MLXLMCommon
                 if i == 0 { first = Date() }
             }
             let seconds = Date().timeIntervalSince(first)
-            if let m = model as? NemoChonkModel { print("stats", m.expertStatistics) }
+            if let nemo, let initialBytes, let initialStats {
+                let stats = nemo.expertStatistics
+                let bytes = nemo.stagedExpertBytes
+                print(
+                    "stats",
+                    (
+                        requests: stats.requests - initialStats.requests,
+                        misses: stats.misses - initialStats.misses, allocated: stats.allocated
+                    ))
+                print(
+                    "staged_bytes",
+                    (
+                        prefill: bytes.prefill - initialBytes.prefill,
+                        decode: bytes.decode - initialBytes.decode
+                    ))
+            }
             print(
                 "ttft", first.timeIntervalSince(begin), "decode",
                 Double(rows * (limit - 1)) / seconds, "peak", Memory.peakMemory, "tokens", output)

@@ -17,8 +17,9 @@ extension NemoChonkModel {
         let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
         let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
         let args = try parseConfig(data)
-        let pages = try NanoPages(
-            directory: directory, args: args, budget: cacheBytes, prefetch: prefetch)
+        let pages = try NemoExpertPages(
+            directory: directory, args: args, budget: cacheBytes, prefetch: prefetch,
+            quantization: base.perLayerQuantization)
         let model = NemoChonkModel(args, pages: pages)
         try loadWeights(
             modelDirectory: directory, model: model, perLayerQuantization: base.perLayerQuantization
