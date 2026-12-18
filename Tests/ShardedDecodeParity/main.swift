@@ -82,8 +82,40 @@ func parityReport(whole: [MLXArray], sharded: [MLXArray], gateRows: Int) -> [Str
     ]
 }
 
+func makeNoema(packed: Bool, split: Bool) async throws -> SabiNoemaModel {
+    MLXRandom.seed(11)
+    let config = """
+        {"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text",
+        "hidden_size":64,"num_hidden_layers":64,"vocab_size":128,"intermediate_size":128,
+        "num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,
+        "linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":16,
+        "linear_value_head_dim":16,"linear_conv_kernel_dim":4,"full_attention_interval":4,
+        "tie_word_embeddings":false},
+        "loopres_config":{"num_loops":2,"max_loops":3,"state_policy":"A_FULL",
+        "mixer_type":"loopres","loop_start":16,"loop_end":48,"lora_rank":0,
+        "loopres_include_prelude":true,"loopres_exit_attn":true,"loopres_window":2,
+        "loopres_query_rank":128,"loopres_num_heads":8,"loopres_granularity":"superblock"}}
+        """
+    let model =
+        try await LLMTypeRegistry.shared.createModel(
+            configuration: Data(config.utf8), modelType: "qwen3_5") as! SabiNoemaModel
+    model.train(false)
+    if packed { quantize(model: model, groupSize: 32, bits: 4) }
+    eval(model)
+    if split { try model.shard(group: group) }
+    return model
+}
+
 func runParity() async throws {
     var report: [String: Any] = try ["rank": group.rank, "size": group.size]
+    for packed in [false, true] {
+        let whole = try await decode(makeNoema(packed: packed, split: false), batched: true)
+        let sharded = try await makeNoema(packed: packed, split: true)
+        let key = "language_model.model.layers.0.mlp.gate_proj.weight"
+        let rows = sharded.parameters().flattened().first { $0.0 == key }?.1.dim(0) ?? 0
+        report["noema, \(packed ? "4-bit" : "float")"] = try parityReport(
+            whole: whole, sharded: decode(sharded, batched: true), gateRows: rows)
+    }
     for architecture in ["dense", "moe", "deepseek_v41"] {
         let deepseek = architecture == "deepseek_v41"
         let dense = architecture == "dense"

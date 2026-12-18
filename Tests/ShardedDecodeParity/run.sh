@@ -78,6 +78,8 @@ for report in reports:
     for precision in ("float", "4-bit", "mixed 4/8-bit", "oMLX MXFP4/8"):
         assert len(report[f"deepseek_v41, {precision}"]["tokens"]) == 18, report
     assert len(report["deepseek_v41, image"]["tokens"]) == 2, report
+    for precision in ("float", "4-bit"):
+        assert len(report[f"noema, {precision}"]["tokens"]) == 18, report
     for key, result in report.items():
         if key in ("rank", "size"):
             continue
@@ -87,7 +89,8 @@ for report in reports:
             failures.append(f"{label}: sharded logits differ by {result['relativeDifference']}")
         if result["tokens"] != result["wholeTokens"]:
             failures.append(f"{label}: sharded tokens differ from the whole model's")
-        if result["gateRows"] != expected_rows[key.split(",")[0]]:
+        architecture = key.split(",")[0]
+        if result["gateRows"] != (64 if architecture == "noema" else expected_rows[architecture]):
             failures.append(f"{label}: holds {result['gateRows']} gate rows")
 for key in reports[0]:
     if key not in ("rank", "size") and reports[0][key]["tokens"] != reports[1][key]["tokens"]:
