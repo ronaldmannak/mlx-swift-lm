@@ -13,10 +13,16 @@ where
         & KVCacheDimensionProvider
 {
     private let decoder: Decoder
+    // Retain a discoverable child so Module.innerState and memory reports include the tower.
+    private let vision: Module
     private let encode: (LMInput) throws -> TensorParallelImageInput
 
-    init(_ decoder: Decoder, encode: @escaping (LMInput) throws -> TensorParallelImageInput) {
+    init(
+        _ decoder: Decoder, vision: Module,
+        encode: @escaping (LMInput) throws -> TensorParallelImageInput
+    ) {
         self.decoder = decoder
+        self.vision = vision
         self.encode = encode
         super.init()
         train(false)
