@@ -32,6 +32,13 @@ struct NemoNativeTests {
     @Test func tekkenV15() throws {
         guard let file = ProcessInfo.processInfo.environment["NEMO_TEKKEN"] else { return }
         let tokenizer = try NemoTekken(data: Data(contentsOf: URL(fileURLWithPath: file)))
+        let parts: [[String: any Sendable]] = [
+            ["type": "image"], ["type": "text", "text": "Describe this."], ["type": "image_url"],
+        ]
+        let ids = try tokenizer.applyChatTemplate(
+            messages: [["role": "user", "content": parts]], tools: nil, additionalContext: nil)
+        #expect(ids.filter { $0 == 10 }.count == 2)
+        #expect(!tokenizer.encode(text: "[IMG]").contains(10))
         #expect(tokenizer.convertIdToToken(1032) == "Ġ")
         #expect(tokenizer.convertIdToToken(34) == "[THINK]")
         #expect(tokenizer.convertIdToToken(262144) == nil)
