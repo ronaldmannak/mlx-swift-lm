@@ -337,7 +337,63 @@ final class NemoGDP: Module {
 // MARK: - Sparse attention
 
 // Sparse attention needs every index key, but no values or pooled blocks.
-private final class NemoIndexerCache: BaseKVCache, AuxiliaryKVCache {
+private final class NemoIndexerCache: BaseKVCache, AuxiliaryKVCache, BatchableKVCache {
+    // Mirror the attention batch's padding and admission through the same row operations.
+    // Index keys have no values, so use a single placeholder channel per position.
+    private var batch: BatchKVCache?
+
+    private static func placeholder(_ key: MLXArray) -> MLXArray {
+        MLXArray.zeros([key.dim(0), 1, key.dim(2), 1], dtype: key.dtype)
+    }
+
+    static func merge(_ caches: [any KVCache]) throws -> any BatchableKVCache {
+        guard let rows = caches as? [NemoIndexerCache], let first = rows.first,
+            rows.allSatisfy({ $0.headDim == first.headDim && $0.batch == nil })
+        else { throw ModelFactoryError.invalidConfiguration("Incompatible Nemo index rows") }
+        let storage: [any KVCache] = rows.map { row in
+            let cache = KVCacheSimple()
+            if let key = row.state.first {
+                _ = cache.update(keys: key, values: placeholder(key))
+            }
+            return cache
+        }
+        let merged = NemoIndexerCache(headDim: first.headDim)
+        merged.batch = try BatchKVCache.merge(storage) as? BatchKVCache
+        merged.offset = merged.batch?.offset ?? 0
+        return merged
+    }
+
+    func filter(batchIndices: MLXArray) {
+        batch?.filter(batchIndices: batchIndices)
+        offset = batch?.offset ?? 0
+    }
+    func validateExtension(other: any KVCache) throws {
+        guard let batch, let other = other as? NemoIndexerCache, headDim == other.headDim,
+            let addition = other.batch
+        else {
+            throw ModelFactoryError.invalidConfiguration("Incompatible Nemo index batches")
+        }
+        try batch.validateExtension(other: addition)
+    }
+    func extend(other: any KVCache) {
+        guard let batch, let addition = (other as? NemoIndexerCache)?.batch else {
+            preconditionFailure("Expected validated Nemo index batches")
+        }
+        batch.extend(other: addition)
+        offset = batch.offset
+    }
+    func extract(_ index: Int) -> any KVCache {
+        let row = NemoIndexerCache(headDim: headDim)
+        row.state = Array(batch?.extract(index).state.prefix(1) ?? [])
+        return row
+    }
+    override func prepare(lengths: [Int]?) { batch?.prepare(lengths: lengths) }
+    override func prepare(lengths: MLXArray?) { batch?.prepare(lengths: lengths) }
+    override func finalize() {
+        batch?.finalize()
+        if let batch { offset = batch.offset }
+    }
+
     override class var serializedClassName: String? { "MLXLLM.NemoIndexerCache" }
     static let registration = Result { try registerKVCacheType(NemoIndexerCache.self) }
 
@@ -388,6 +444,11 @@ private final class NemoIndexerCache: BaseKVCache, AuxiliaryKVCache {
     }
 
     func append(_ new: MLXArray) -> MLXArray {
+        if let batch {
+            let (result, _) = batch.update(keys: new, values: Self.placeholder(new))
+            offset = batch.offset
+            return result
+        }
         let end = offset + new.dim(2)
         let buffer: MLXArray
         if let keys, end <= keys.dim(2) {
@@ -404,10 +465,11 @@ private final class NemoIndexerCache: BaseKVCache, AuxiliaryKVCache {
         return buffer[.ellipsis, ..<end, 0...]
     }
 
-    override func innerState() -> [MLXArray] { [keys].compactMap { $0 } }
+    override func innerState() -> [MLXArray] { batch?.innerState() ?? [keys].compactMap { $0 } }
 
     override var state: [MLXArray] {
         get {
+            if let batch { return batch.innerState() }
             guard let keys else { return [] }
             return [keys[.ellipsis, ..<offset, 0...]]
         }
@@ -420,6 +482,11 @@ private final class NemoIndexerCache: BaseKVCache, AuxiliaryKVCache {
     override var isTrimmable: Bool { true }
 
     override func trim(_ n: Int) -> Int {
+        if let batch {
+            let count = batch.trim(n)
+            offset = batch.offset
+            return count
+        }
         let count = Swift.min(offset, Swift.max(0, n))
         offset -= count
         return count
@@ -427,7 +494,9 @@ private final class NemoIndexerCache: BaseKVCache, AuxiliaryKVCache {
 
     override func copy() -> any KVCache {
         let cache = NemoIndexerCache(headDim: headDim)
-        cache.state = state
+        if batch == nil { cache.state = state }
+        cache.batch = batch?.copy() as? BatchKVCache
+        cache.offset = offset
         return cache
     }
 }
@@ -514,7 +583,23 @@ private final class NemoAttention: Module {
         let offset = kv?.offset ?? 0
         let n = offset + t
         let y: MLXArray
-        if n <= topK {
+        let padding =
+            (kv as? BatchKVCache)?.leftPadding
+            ?? (kv as? BatchQuantizedKVCache)?.leftPadding
+        if let padding {
+            let keys = indexer.keys(x, cache: indexCache)
+            let valid = MLXArray(0 ..< n).reshaped(1, 1, 1, n) .>= padding.reshaped(-1, 1, 1, 1)
+            var mask = valid & createCausalMask(n: t, offset: offset)
+            if n > topK {
+                let indices = indexer(x, keys: keys, mask: mask)
+                let selected = putAlong(
+                    MLXArray.zeros([b, 1, t, n], dtype: .bool), indices,
+                    values: MLXArray(true), axis: -1)
+                mask = selected & mask
+            }
+            y = attentionWithCacheUpdate(
+                queries: q, keys: k, values: v, cache: kv, scale: scale, mask: .array(mask))
+        } else if n <= topK {
             // Every causal key fits. Save index keys for later decode without scoring them.
             if indexCache != nil { _ = indexer.keys(x, cache: indexCache) }
             y = attentionWithCacheUpdate(
@@ -644,6 +729,7 @@ private final class NemoExperts: Module {
 }
 
 private final class NemoMoE: Module {
+    var rankGroup: MLXDistributed.Group?
     let moe: NemoChonkConfiguration.MoE
     @ModuleInfo var gate: Linear
     @ParameterInfo(key: "router_biases") var routerBiases: MLXArray
@@ -685,7 +771,9 @@ private final class NemoMoE: Module {
         weights = weights / (weights.sum(axis: -1, keepDims: true) + 1e-20)
         weights = (weights * moe.routedScale).asType(shortcut.dtype)
         let y = experts(down(shortcut), indices: indices)
-        return shared(x) + up(norm((y * weights[.ellipsis, .newAxis]).sum(axis: -2)))
+        var routed = (y * weights[.ellipsis, .newAxis]).sum(axis: -2)
+        if let rankGroup { routed = MLXDistributed.allSum(routed, group: rankGroup) }
+        return shared(x) + up(norm(routed))
     }
 }
 
@@ -853,4 +941,35 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
     }
 
     public var loraLayers: [Module] { model.layers }
+}
+
+extension NemoChonkModel: BatchDecodableModel, ResumablePrefillModel {}
+
+extension NemoChonkModel: TensorParallelModel {
+    /// Split each routed expert's inner width. Replicate the mixer and routing
+    /// so both ranks see the same shortcut and keep the single KV head intact.
+    public func shard(group: MLXDistributed.Group) throws {
+        try validateShardable(self)
+        let size = try group.size
+        let width = configuration.moe.expertHiddenDim
+        try requireDivisible(["expert width": width], by: size)
+        let layers = model.layers.compactMap { $0.mlp as? NemoMoE }
+        for layer in layers {
+            guard layer.rankGroup == nil else { throw TensorParallelError.alreadySharded }
+            if let q = layer.experts.w2 as? any Quantized,
+                !(width / size).isMultiple(of: q.groupSize)
+            {
+                throw ShardingError.quantizationGroup(
+                    inputDimensions: width, groupSize: q.groupSize, across: size)
+            }
+        }
+        for layer in layers {
+            try shardInPlace(
+                layer.experts,
+                predicate: { name, value in
+                    (name.hasPrefix("w2.") ? -1 : value.ndim - 2, .count(1))
+                }, group: group)
+            layer.rankGroup = group
+        }
+    }
 }

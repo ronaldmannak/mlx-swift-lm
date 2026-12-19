@@ -184,6 +184,39 @@ func runParity() async throws {
         }
     }
 
+    for packed in [false, true] {
+        func nano(_ split: Bool) throws -> NemoChonkModel {
+            MLXRandom.seed(11)
+            let args = try JSONDecoder().decode(
+                NemoChonkConfiguration.self,
+                from: Data(
+                    """
+                    {"model_type": "nemochonk", "vocab_size": 256, "hidden_size": 128, "intermediate_size": 256,
+                    "num_hidden_layers": 6, "num_attention_heads": 4, "num_key_value_heads": 1,
+                    "head_dim": 32, "rms_norm_eps": 1e-05,
+                    "hybrid_layer_pattern": "M-*EME", "squared_relu_tanh_clamp_scale": 16.0,
+                    "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 32, "v_head_dim": 32,
+                    "conv_kernel_size": 4, "num_householder": 3},
+                    "dsa": {"topk": 4, "n_heads": 2,
+                    "head_dim": 32, "norm_eps": 1e-06},
+                    "moe": {"num_experts": 8, "num_experts_per_tok": 2, "routed_scale": 3.16,
+                    "expert_hidden_dim": 64, "expert_latent_dim": 32,
+                    "renorm_strategy": "NORMALIZED_SIGMOID", "router_bias_space": "score"},
+                    "residual": {"wide_residual": {"num_residuals": 3}}}
+                    """.utf8))
+            let model = NemoChonkModel(args)
+            if packed { quantize(model: model, groupSize: 32, bits: 4) }
+            if split { try model.shard(group: group) }
+            model.train(false)
+            return model
+        }
+        let whole = try decode(nano(false), batched: true)
+        let sharded = try nano(true)
+        let key = "model.layers.1.mlp.switch_mlp.w1.weight"
+        let rows = sharded.parameters().flattened().first { $0.0 == key }?.1.dim(1) ?? 0
+        report["nano, \(packed ? "4-bit" : "float")"] = try parityReport(
+            whole: whole, sharded: decode(sharded, batched: true), gateRows: rows)
+    }
     report["deepseek_v41, image"] = try await deepseekImageParity(group: group)
     report["muse_glimmer, float"] = try museParity(group: group, quantized: false)
     report["muse_glimmer, 4-bit"] = try museParity(group: group, quantized: true)

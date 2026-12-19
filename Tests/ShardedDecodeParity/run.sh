@@ -78,7 +78,7 @@ python3 -I - "$work/rank0.json" "$work/rank1.json" <<'PY'
 import json, sys
 
 reports = [json.load(open(path)) for path in sys.argv[1:]]
-expected_rows = {"dense": 64, "moe": 32, "deepseek_v41": 32, "muse_glimmer": 32}
+expected_rows = {"dense": 64, "moe": 32, "deepseek_v41": 32, "muse_glimmer": 32, "nano": 32}
 failures = []
 for report in reports:
     assert report["size"] == 2, report
