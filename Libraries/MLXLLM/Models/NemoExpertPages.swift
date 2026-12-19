@@ -205,10 +205,10 @@ final class NemoExpertPages {
         }
 
         func project(_ latent: MLXArray, indices: MLXArray, verifying: Bool = false) -> MLXArray {
-            func run(_ weights: [MLXArray], _ routes: MLXArray) -> MLXArray {
-                var x = expandedDimensions(latent, axes: [-2, -3])
+            func run(_ input: MLXArray, _ weights: [MLXArray], _ routes: MLXArray) -> MLXArray {
+                var x = expandedDimensions(input, axes: [-2, -3])
                 var idx = routes
-                let sorted = indices.size >= 16
+                let sorted = routes.size >= 16
                 var inverse: MLXArray?
                 if sorted { (x, idx, inverse) = gatherSort(x: x, indices: routes) }
                 func matmul(_ y: MLXArray, _ start: Int) -> MLXArray {
@@ -240,7 +240,7 @@ final class NemoExpertPages {
                         dst += t.stride * storage.capacity
                     }
                 }
-                let output = run(storage.views(parts), routes)
+                let output = run(latent, storage.views(parts), routes)
                 eval(output)
                 return output
             }
@@ -258,7 +258,10 @@ final class NemoExpertPages {
                 let headroom = max(0, available - (2 << 30)) / (2 * layerCount)
                 let target = min(
                     512, min(pressure.adjust(budget), (bank?.count ?? 0) + headroom) / bytes)
-                guard target >= distinct else {
+                let steps = latent.dim(1)
+                let perStep = indices.size / steps
+                let splitBlock = verifying && target < distinct && target >= perStep
+                guard target >= distinct || splitBlock else {
                     // A verification block can exceed the bank even when one step fits.
                     if verifying, let bank, target >= bank.capacity {
                         requests += distinct
@@ -279,27 +282,50 @@ final class NemoExpertPages {
                     bank = allocation
                     slots = Slots(target)
                 }
-                let selection = slots.select(ids)
-                let copies = selection.copies
-                let storage = bank!
-                let parts = tensors
-                requests += distinct
-                misses += copies.count
-                DispatchQueue.concurrentPerform(iterations: copies.count) { index in
-                    let (id, row) = copies[index]
-                    var dst = storage.address
-                    for t in parts {
-                        t.mapping.copy(
-                            to: dst + row * t.stride, offset: t.offset + id * t.stride,
-                            bytes: t.stride)
-                        dst += t.stride * storage.capacity
+                func cached(_ input: MLXArray, ids: [Int], count: Int) -> MLXArray {
+                    let selection = slots.select(ids)
+                    let copies = selection.copies
+                    let storage = bank!
+                    let parts = tensors
+                    requests += count
+                    misses += copies.count
+                    DispatchQueue.concurrentPerform(iterations: copies.count) { index in
+                        let (id, row) = copies[index]
+                        var dst = storage.address
+                        for t in parts {
+                            t.mapping.copy(
+                                to: dst + row * t.stride, offset: t.offset + id * t.stride,
+                                bytes: t.stride)
+                            dst += t.stride * storage.capacity
+                        }
                     }
+                    let routes = MLXArray(selection.rows.map(Int32.init)).asType(indices.dtype)
+                        .reshaped(input.dim(0), input.dim(1), indices.dim(-1))
+                    let out = run(input, packed, routes)
+                    previous = out
+                    return out
                 }
-                let routes = MLXArray(selection.rows.map(Int32.init)).asType(indices.dtype)
-                    .reshaped(indices.shape)
-                let out = run(packed, routes)
-                previous = out
-                return out
+                guard splitBlock else { return cached(latent, ids: ids, count: distinct) }
+
+                // An entire draft can exceed the bank. Keep consecutive positions together
+                // and reuse slots across groups without another GPU route readback.
+                let width = target / perStep
+                let k = indices.dim(-1)
+                var outputs = [MLXArray]()
+                for start in stride(from: 0, to: steps, by: width) {
+                    if start > 0, let previous { eval(previous) }
+                    let end = min(steps, start + width)
+                    var group = [Int]()
+                    for row in 0 ..< latent.dim(0) {
+                        let offset = row * steps
+                        group.append(
+                            contentsOf: ids[((offset + start) * k) ..< ((offset + end) * k)])
+                    }
+                    outputs.append(
+                        cached(
+                            latent[0..., start ..< end, 0...], ids: group, count: Set(group).count))
+                }
+                return concatenated(outputs, axis: 1)
             }
         }
     }

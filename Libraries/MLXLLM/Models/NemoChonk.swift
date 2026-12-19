@@ -856,7 +856,7 @@ private final class NemoMoE: Module {
         let latent = nemoProject(down, shortcut, verifying: verifying)
         let y: MLXArray
         if let pages {
-            if x.dim(1) == 1 {
+            if x.dim(1) == 1 || (verifying && early != nil) {
                 if early != nil { asyncEval(common, latent) } else { eval(common, latent, indices) }
             }
             y = pages.project(latent, indices: indices, verifying: verifying)
@@ -940,12 +940,13 @@ private final class NemoBlock: Module {
         // The shortcut reads the incoming streams, independent of this block's mixer.
         var early: (MLXArray, MLXArray)?
         var shortcutInput: MLXArray?
-        if streams.dim(1) == 1, let moe = mlp as? NemoMoE, moe.pages?.prefetch == true,
+        if streams.dim(1) == 1 || verification != nil, let moe = mlp as? NemoMoE,
+            moe.pages?.prefetch == true,
             let shortcutNorm, let shortcutWeight
         {
             let input = shortcutNorm(readStreams(streams, shortcutWeight))
             shortcutInput = input
-            let route = moe.route(input)
+            let route = moe.route(input, verifying: verification != nil)
             asyncEval(route.0)
             early = route
         }
