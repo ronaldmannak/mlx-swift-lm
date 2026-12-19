@@ -138,6 +138,14 @@ final class NemoVision: Module, BaseLanguageModel {
         train(false)
     }
 
+    func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        let key = "vision_tower.patch_conv.weight"
+        guard let conv = weights[key], conv.shape == [2048, 3, 14, 14] else { return weights }
+        var result = weights
+        result[key] = conv.transposed(0, 2, 3, 1)
+        return result
+    }
+
     func encode(_ input: LMInput) throws -> TensorParallelImageInput {
         guard let image = input.image, let frames = image.frames, !frames.isEmpty,
             image.pixels.ndim == 2, image.pixels.dim(1) == 3,
@@ -178,7 +186,7 @@ extension ModelContext {
             throw VLMError.processing("Incompatible Mistral image token IDs")
         }
         let tower = try NemoVision(directory: directory, width: decoder.imageFeatureWidth)
-        model = ProjectedVisionModel(decoder, encode: tower.encode)
+        model = ProjectedVisionModel(decoder, vision: tower, encode: tower.encode)
         processor = NemoImageProcessor(tokenizer: tokenizer, text: processor)
     }
 }
