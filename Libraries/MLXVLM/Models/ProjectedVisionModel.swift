@@ -45,7 +45,10 @@ where
     }
 
     public func encodeImages(_ input: LMInput) throws -> TensorParallelImageInput {
-        _ = try imagePrompt(input)
+        let ids = input.text.tokens
+        guard input.audio == nil, input.video == nil, input.image != nil, input.text.masksNothing,
+            ids.size > 0, ids.ndim == 1 || (ids.ndim == 2 && ids.dim(0) == 1)
+        else { throw VLMError.processing("Expected one unpadded visual prompt") }
         return try encode(input)
     }
 
