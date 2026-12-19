@@ -38,16 +38,20 @@ import MLXLMCommon
             batches = try JSONDecoder().decode([[[Int]]].self, from: dataSet)
         }
         let stopAtEOS = args.count == 9 && args[8] == "eos"
-        let depths = args.count > 7 ? args[7].split(separator: ",").map { Int($0) ?? -1 } : [0]
-        guard !depths.isEmpty, !batches.isEmpty, depths.allSatisfy({ (0 ... 4).contains($0) }),
+        let depths = (args.count > 7 ? args[7] : "0").split(
+            separator: ",", omittingEmptySubsequences: false)
+        guard !batches.isEmpty,
+            depths.allSatisfy({ ["0", "1", "2", "3", "4", "auto"].contains($0) }),
             args.count < 9 || stopAtEOS
         else {
             throw ModelFactoryError.invalidConfiguration(
-                "Expected depths 0...4 separated by commas and optional eos")
+                "Expected depths 0...4 or auto separated by commas and optional eos")
         }
         var head: NemoChonkPredictor?
         for depth in depths {
-            if depth > 0 && head == nil {
+            let policy: NemoChonkDraftPolicy? =
+                depth == "0" ? nil : Int(depth).map(NemoChonkDraftPolicy.fixed) ?? .adaptive
+            if policy != nil && head == nil {
                 guard let target = model as? NemoChonkModel else {
                     throw ModelFactoryError.invalidConfiguration("Expected a NemoChonk target")
                 }
@@ -58,14 +62,15 @@ import MLXLMCommon
             for (index, prompts) in batches.enumerated() {
                 print("batch", index, "depth", depth)
                 try run(
-                    model: model, head: head, prompts: prompts, depth: depth, limit: limit,
+                    model: model, head: head, prompts: prompts, policy: policy, limit: limit,
                     repeats: repeats, stopAtEOS: stopAtEOS)
             }
         }
     }
 
     static func run(
-        model: any LanguageModel, head: NemoChonkPredictor?, prompts: [[Int]], depth: Int,
+        model: any LanguageModel, head: NemoChonkPredictor?, prompts: [[Int]],
+        policy: NemoChonkDraftPolicy?,
         limit: Int, repeats: Int, stopAtEOS: Bool
     ) throws {
         guard let first = prompts.first, !first.isEmpty, prompts.count <= (stopAtEOS ? 1 : 2),
@@ -88,12 +93,13 @@ import MLXLMCommon
             var first = begin
             var visible: Double?
             var inReasoning = false
-            let iterator =
-                try depth > 0
-                ? head.map {
-                    try NemoChonkMTPGreedyIterator(
-                        predictor: $0, prompts: prompts, draftCount: depth)
-                } : nil
+            let iterator: NemoChonkMTPGreedyIterator?
+            if let policy, let head {
+                iterator = try NemoChonkMTPGreedyIterator(
+                    predictor: head, prompts: prompts, policy: policy)
+            } else {
+                iterator = nil
+            }
             for i in 0 ..< limit {
                 if let iterator, let step = iterator.next() {
                     output.append(step)
@@ -121,6 +127,7 @@ import MLXLMCommon
                 print(
                     "rounds", iterator.rounds, "proposed", iterator.proposed, "accepted",
                     iterator.accepted)
+                print("rounds_by_depth", iterator.roundsByDepth)
             }
             if let visible { print("visible", visible) }
             if let nemo, let initialBytes, let initialStats {

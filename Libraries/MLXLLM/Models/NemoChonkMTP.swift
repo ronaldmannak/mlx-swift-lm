@@ -1,5 +1,6 @@
 // Copyright © 2026 PicoMLX
 
+import Dispatch
 import Foundation
 import MLX
 import MLXLMCommon
@@ -147,12 +148,78 @@ final class NemoVerification {
     }
 }
 
+/// Draft selection for one generation. Fixed depths accept 1...4.
+public enum NemoChonkDraftPolicy: Sendable {
+    case fixed(Int)
+    /// Measure local decode cost, including target verification. Single rank only.
+    case adaptive
+}
+
+/// Compare wall time per committed position, including the bonus token. A batch
+/// counts only the prefix accepted by all rows. Caller delays never enter the clock.
+struct NemoDraftController {
+    private(set) var depth = 0
+    private let limit: Int
+    private var costs = [Double](repeating: 0, count: 4)
+    private var warmup = true
+    private var rounds = 0
+    private var positions = 0
+    private var elapsed = 0.0
+    private var cooldown = 0
+    private var draftWindows = 0
+
+    init(limit: Int) {
+        self.limit = min(max(limit, 1), 3)
+    }
+
+    mutating func observe(kept: Int, nanoseconds: UInt64) {
+        // Exclude first-use kernels and the one-time predictor catch-up after a pause.
+        if warmup {
+            warmup = false
+            return
+        }
+        rounds += 1
+        positions += kept
+        elapsed += Double(nanoseconds)
+        guard rounds == 8 else { return }
+        let cost = elapsed / Double(positions)
+        let highAcceptance = (positions - rounds) * 4 >= 3 * rounds * depth
+        costs[depth] = cost
+        rounds = 0
+        positions = 0
+        elapsed = 0
+
+        draftWindows = depth == 0 ? 0 : draftWindows + 1
+        // Require a 5% saving to pay for probing and catching up. Back off
+        // for three additional windows before retrying an expensive depth.
+        if depth > 0 && cost >= costs[0] * 0.95 {
+            depth = 0
+            cooldown = 3
+        } else if draftWindows == 4 {
+            // Refresh the reference when cache warmth or system load changes.
+            depth = 0
+            cooldown = 0
+        } else if depth > 1 && cost >= costs[depth - 1] * 0.95 {
+            depth -= 1
+            cooldown = 3
+        } else if cooldown > 0 {
+            cooldown -= 1
+        } else if depth < limit && (depth == 0 || highAcceptance) {
+            warmup = depth == 0
+            depth += 1
+        }
+    }
+}
+
 /// Greedy speculative decoding for one or two equal-length text prompts.
 /// Each step yields one token per row. The caller handles EOS and output limits.
 /// A batch commits only the prefix verified for every row.
 public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     private let predictor: NemoChonkPredictor
-    private let depth: Int
+    private let fixedDepth: Int
+    private var controller: NemoDraftController?
+    private var deferredTokens = [MLXArray]()
+    private var deferredHidden = [MLXArray]()
     private let cache: [KVCache]
     private let history: CacheList
     private let rows: Int
@@ -163,9 +230,35 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     public private(set) var accepted = 0
     public private(set) var rounds = 0
 
-    public init(predictor: NemoChonkPredictor, prompts: [[Int]], draftCount: Int = 1) throws {
+    /// Index zero counts ordinary target steps during adaptive decoding.
+    public private(set) var roundsByDepth = [Int](repeating: 0, count: 5)
+
+    public convenience init(predictor: NemoChonkPredictor, prompts: [[Int]], draftCount: Int = 1)
+        throws
+    {
+        try self.init(predictor: predictor, prompts: prompts, policy: .fixed(draftCount))
+    }
+
+    public init(predictor: NemoChonkPredictor, prompts: [[Int]], policy: NemoChonkDraftPolicy)
+        throws
+    {
         let target = predictor.target
-        guard (1 ... 4).contains(draftCount), (1 ... 2).contains(prompts.count),
+        switch policy {
+        case .fixed(let depth):
+            guard (1 ... 4).contains(depth) else {
+                throw ModelFactoryError.invalidConfiguration("Expected NemoChonk draft depth 1...4")
+            }
+            fixedDepth = depth
+        case .adaptive:
+            // Independent timing decisions could desynchronize collective calls.
+            guard !target.isTensorParallel else {
+                throw ModelFactoryError.invalidConfiguration(
+                    "Adaptive draft depth requires one rank")
+            }
+            fixedDepth = 0
+            controller = NemoDraftController(limit: target.configuration.mtp?.depth ?? 3)
+        }
+        guard (1 ... 2).contains(prompts.count),
             let first = prompts.first, !first.isEmpty,
             prompts.allSatisfy({
                 $0.count == first.count
@@ -173,10 +266,9 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             })
         else {
             throw ModelFactoryError.invalidConfiguration(
-                "Expected one or two aligned NemoChonk prompts and depth 1...4")
+                "Expected one or two aligned NemoChonk prompts")
         }
         self.predictor = predictor
-        self.depth = draftCount
         rows = prompts.count
         cache = try target.newCache(parameters: nil)
         history = predictor.head.layer.newCache()
@@ -193,7 +285,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         seed = predictor.advance(shifted, previous: h, history: history)[0..., (-1)..., 0...]
     }
 
-    private func propose() -> MLXArray {
+    private func propose(depth: Int) -> MLXArray {
         var hidden = seed
         var proposals = [bonus]
         for i in 0 ..< depth {
@@ -208,7 +300,32 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
 
     public func next() -> [Int]? {
         if !pending.isEmpty { return pending.removeFirst() }
-        let block = propose()
+        let depth = controller?.depth ?? fixedDepth
+        let start = controller == nil ? 0 : DispatchTime.now().uptimeNanoseconds
+        rounds += 1
+        roundsByDepth[depth] += 1
+        if depth == 0 {
+            let target = predictor.target
+            let hidden = target.predictionHidden(bonus, cache: cache)
+            bonus = argMax(target.lmHead(hidden), axis: -1).asType(.int32)
+            let step = bonus.asArray(Int.self)
+            controller?.observe(kept: 1, nanoseconds: DispatchTime.now().uptimeNanoseconds - start)
+            // Delay draft work during greedy decoding. At most 32 verified pairs
+            // accumulate before the next probe, regardless of generation length.
+            deferredTokens.append(bonus)
+            deferredHidden.append(hidden)
+            return step
+        }
+        if !deferredTokens.isEmpty {
+            seed =
+                predictor.advance(
+                    concatenated(deferredTokens, axis: 1),
+                    previous: concatenated(deferredHidden, axis: 1),
+                    history: history)[0..., (-1)..., 0...]
+            deferredTokens.removeAll()
+            deferredHidden.removeAll()
+        }
+        let block = propose(depth: depth)
         let verification = NemoVerification()
         let target = predictor.target
         let hidden = target.predictionHidden(block, cache: cache, verification: verification)
@@ -227,7 +344,6 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             matched += 1
         }
         let kept = matched + 1
-        rounds += 1
         proposed += rows * depth
         accepted += rows * matched
         verification.commit(kept, count: width, cache: cache)
@@ -245,6 +361,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         seed =
             predictor.advance(verified, previous: hidden[0..., ..<kept, 0...], history: history)[
                 0..., (-1)..., 0...]
+        controller?.observe(kept: kept, nanoseconds: DispatchTime.now().uptimeNanoseconds - start)
         return pending.removeFirst()
     }
 }
