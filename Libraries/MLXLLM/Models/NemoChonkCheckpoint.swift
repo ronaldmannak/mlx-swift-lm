@@ -8,6 +8,24 @@ extension NemoChonkModel {
     // oMLX stores the text configuration under the vision wrapper. Its layer count
     // describes blocks, while the original NemoChonk pattern counts both sublayers.
     convenience init(mlxConfiguration data: Data) throws {
+        self.init(try Self.parseConfig(data))
+    }
+    /// Create the model and load the same immutable snapshot for both resident and routed tensors.
+    public static func streaming(directory: URL, cacheBytes: Int, prefetch: Bool) throws
+        -> NemoChonkModel
+    {
+        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+        let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
+        let args = try parseConfig(data)
+        let pages = try NanoPages(
+            directory: directory, args: args, budget: cacheBytes, prefetch: prefetch)
+        let model = NemoChonkModel(args, pages: pages)
+        try loadWeights(
+            modelDirectory: directory, model: model, perLayerQuantization: base.perLayerQuantization
+        )
+        return model
+    }
+    private static func parseConfig(_ data: Data) throws -> NemoChonkConfiguration {
         let root = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         guard var config = root?["text_config"] as? [String: Any],
             let pattern = config["hybrid_layer_pattern"] as? String,
@@ -47,7 +65,7 @@ extension NemoChonkModel {
         guard args.blocks.count == count else {
             throw ModelFactoryError.invalidConfiguration("Mistral 5 block count mismatch")
         }
-        self.init(args)
+        return args
     }
 
     public func prepareCheckpoint(_ source: ModelCheckpoint) throws -> ModelCheckpoint {
@@ -69,6 +87,7 @@ extension NemoChonkModel {
         for (key, tensor) in source.weights {
             guard key.hasPrefix("language_model.") else { continue }
             var name = String(key.dropFirst("language_model.".count))
+            if pages != nil && name.contains(".mlp.switch_mlp.") { continue }
             if name.hasPrefix("mtp.") { continue }
             let fields = name.split(separator: ".")
             let layer = fields.count > 2 && fields[1] == "layers" ? Int(fields[2]) : nil

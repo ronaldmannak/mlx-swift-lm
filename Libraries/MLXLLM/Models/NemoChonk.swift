@@ -674,7 +674,7 @@ private let clampedSquaredReLU: @Sendable (MLXArray, MLXArray) -> MLXArray = com
     return y * y
 }
 
-private func squaredReLU(_ x: MLXArray, limit: Float) -> MLXArray {
+func squaredReLU(_ x: MLXArray, limit: Float) -> MLXArray {
     if limit > 0 { return clampedSquaredReLU(x, MLXArray(limit).asType(x.dtype)) }
     let y = maximum(x, 0)
     return y * y
@@ -736,10 +736,12 @@ private final class NemoMoE: Module {
     @ModuleInfo(key: "routed_expert_down_proj") var down: Linear
     @ModuleInfo(key: "routed_expert_up_proj") var up: Linear
     @ModuleInfo(key: "routed_expert_norm") var norm: RMSNorm
-    @ModuleInfo(key: "switch_mlp") var experts: NemoExperts
+    @ModuleInfo(key: "switch_mlp") var experts: NemoExperts?
+    let pages: NanoPages.Layer?
     @ModuleInfo(key: "shared_experts") var shared: NemoMLP
 
-    init(_ args: NemoChonkConfiguration) {
+    init(_ args: NemoChonkConfiguration, pages: NanoPages.Layer?) {
+        self.pages = pages
         let moe = args.moe
         self.moe = moe
         _gate.wrappedValue = Linear(args.hiddenSize, moe.numExperts, bias: false)
@@ -747,11 +749,11 @@ private final class NemoMoE: Module {
         _down.wrappedValue = Linear(args.hiddenSize, moe.expertLatentDim, bias: false)
         _up.wrappedValue = Linear(moe.expertLatentDim, args.hiddenSize, bias: false)
         _norm.wrappedValue = RMSNorm(dimensions: moe.expertLatentDim, eps: args.rmsNormEps)
-        _experts.wrappedValue = NemoExperts(args)
+        if pages == nil { _experts.wrappedValue = NemoExperts(args) }
         _shared.wrappedValue = NemoMLP(args, width: moe.expertHiddenDim)
     }
 
-    func callAsFunction(_ x: MLXArray, shortcut: MLXArray) -> MLXArray {
+    func route(_ shortcut: MLXArray) -> (MLXArray, MLXArray) {
         let logits = gate(shortcut).asType(.float32)
         let probs = sigmoid(logits)
         let selection = (moe.routerBiasSpace == "logit" ? logits : probs) + routerBiases
@@ -770,10 +772,28 @@ private final class NemoMoE: Module {
         }
         weights = weights / (weights.sum(axis: -1, keepDims: true) + 1e-20)
         weights = (weights * moe.routedScale).asType(shortcut.dtype)
-        let y = experts(down(shortcut), indices: indices)
+        return (indices, weights)
+    }
+
+    func callAsFunction(
+        _ x: MLXArray, shortcut: MLXArray,
+        early: (MLXArray, MLXArray)?
+    ) -> MLXArray {
+        let (indices, weights) = early ?? route(shortcut)
+        let common = shared(x)
+        let latent = down(shortcut)
+        let y: MLXArray
+        if let pages {
+            if x.dim(1) == 1 {
+                if early != nil { asyncEval(common, latent) } else { eval(common, latent, indices) }
+            }
+            y = pages.project(latent, indices: indices)
+        } else {
+            y = experts!(latent, indices: indices)
+        }
         var routed = (y * weights[.ellipsis, .newAxis]).sum(axis: -2)
         if let rankGroup { routed = MLXDistributed.allSum(routed, group: rankGroup) }
-        return shared(x) + up(norm(routed))
+        return common + up(norm(routed))
     }
 }
 
@@ -820,7 +840,7 @@ private final class NemoBlock: Module {
     @ModuleInfo(key: "shortcut_pre_norm") var shortcutNorm: RMSNorm?
     @ModuleInfo var mlp: Module?
 
-    init(_ args: NemoChonkConfiguration, block: String) {
+    init(_ args: NemoChonkConfiguration, block: String, pages: NanoPages.Layer?) {
         func norm() -> RMSNorm { RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps) }
         _inputNorm.wrappedValue = norm()
         _attnConnection.wrappedValue = NemoConnection(args.streams)
@@ -835,7 +855,7 @@ private final class NemoBlock: Module {
             if block.last == "E" {
                 _shortcutNorm.wrappedValue = norm()
                 _shortcutWeight.wrappedValue = MLXArray.ones([args.streams]) / Float(args.streams)
-                _mlp.wrappedValue = NemoMoE(args)
+                _mlp.wrappedValue = NemoMoE(args, pages: pages)
             } else {
                 _mlp.wrappedValue = NemoMLP(args, width: args.intermediateSize)
             }
@@ -843,6 +863,18 @@ private final class NemoBlock: Module {
     }
 
     func callAsFunction(_ streams: MLXArray, cache: KVCache?) -> MLXArray {
+        // The shortcut reads the incoming streams, independent of this block's mixer.
+        var early: (MLXArray, MLXArray)?
+        var shortcutInput: MLXArray?
+        if streams.dim(1) == 1, let moe = mlp as? NemoMoE, moe.pages?.prefetch == true,
+            let shortcutNorm, let shortcutWeight
+        {
+            let input = shortcutNorm(readStreams(streams, shortcutWeight))
+            shortcutInput = input
+            let route = moe.route(input)
+            asyncEval(route.0)
+            early = route
+        }
         let x = inputNorm(readStreams(streams, attnConnection.readWeight))
         let update: MLXArray
         if let linear {
@@ -857,8 +889,8 @@ private final class NemoBlock: Module {
         let input = postNorm(readStreams(y, ffnConnection.readWeight))
         if let moe = mlp as? NemoMoE, let shortcutNorm, let shortcutWeight {
             // Routed experts read the pre-attention streams, shared experts the updated ones.
-            let shortcut = shortcutNorm(readStreams(streams, shortcutWeight))
-            return ffnConnection.write(y, moe(input, shortcut: shortcut))
+            let shortcut = shortcutInput ?? shortcutNorm(readStreams(streams, shortcutWeight))
+            return ffnConnection.write(y, moe(input, shortcut: shortcut, early: early))
         }
         guard let dense = mlp as? NemoMLP else {
             preconditionFailure("Missing NemoChonk feed-forward layer")
@@ -873,10 +905,12 @@ private final class NemoChonkModelInner: Module {
     @ParameterInfo(key: "head_read_weight") var headReadWeight: MLXArray
     let norm: RMSNorm
 
-    init(_ args: NemoChonkConfiguration) {
+    init(_ args: NemoChonkConfiguration, pages: NanoPages?) {
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabSize, dimensions: args.hiddenSize)
-        layers = args.blocks.map { NemoBlock(args, block: $0) }
+        layers = args.blocks.enumerated().map {
+            NemoBlock(args, block: $0.element, pages: pages?.layers[$0.offset])
+        }
         _headReadWeight.wrappedValue = MLXArray.ones([args.streams]) / Float(args.streams)
         norm = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
     }
@@ -896,10 +930,13 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
     public let kvHeads: [Int]
     let configuration: NemoChonkConfiguration
 
-    public init(_ args: NemoChonkConfiguration) {
+    let pages: NanoPages?
+    public convenience init(_ args: NemoChonkConfiguration) { self.init(args, pages: nil) }
+    init(_ args: NemoChonkConfiguration, pages: NanoPages?) {
+        self.pages = pages
         configuration = args
         _ = NemoIndexerCache.registration
-        model = NemoChonkModelInner(args)
+        model = NemoChonkModelInner(args, pages: pages)
         _lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabSize, bias: false)
         kvHeads = Array(repeating: args.numKeyValueHeads, count: args.blocks.count)
     }
@@ -937,9 +974,17 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
     }
 
     public var excludedCheckpointNamespaces: [String] {
-        ["mtp", "language_model.mtp", "vision_tower", "multi_modal_projector"]
+        let experts =
+            pages?.layers.keys.map { "language_model.model.layers.\($0).mlp.switch_mlp" } ?? []
+        return ["mtp", "language_model.mtp", "vision_tower", "multi_modal_projector"] + experts
     }
 
+    public var expertStatistics: (requests: Int, misses: Int, allocated: Int) {
+        pages?.layers.values.reduce((0, 0, 0)) { sum, layer in
+            let stats = layer.stats
+            return (sum.0 + stats.0, sum.1 + stats.1, sum.2 + stats.2)
+        } ?? (0, 0, 0)
+    }
     public var loraLayers: [Module] { model.layers }
 }
 
@@ -949,6 +994,7 @@ extension NemoChonkModel: TensorParallelModel {
     /// Split each routed expert's inner width. Replicate the mixer and routing
     /// so both ranks see the same shortcut and keep the single KV head intact.
     public func shard(group: MLXDistributed.Group) throws {
+        guard pages == nil else { throw NanoPages.invalid("Streaming requires one rank") }
         try validateShardable(self)
         let size = try group.size
         let width = configuration.moe.expertHiddenDim
@@ -956,7 +1002,7 @@ extension NemoChonkModel: TensorParallelModel {
         let layers = model.layers.compactMap { $0.mlp as? NemoMoE }
         for layer in layers {
             guard layer.rankGroup == nil else { throw TensorParallelError.alreadySharded }
-            if let q = layer.experts.w2 as? any Quantized,
+            if let q = layer.experts?.w2 as? any Quantized,
                 !(width / size).isMultiple(of: q.groupSize)
             {
                 throw ShardingError.quantizationGroup(
@@ -965,7 +1011,7 @@ extension NemoChonkModel: TensorParallelModel {
         }
         for layer in layers {
             try shardInPlace(
-                layer.experts,
+                layer.experts!,
                 predicate: { name, value in
                     (name.hasPrefix("w2.") ? -1 : value.ndim - 2, .count(1))
                 }, group: group)

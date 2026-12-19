@@ -218,6 +218,15 @@ let package = Package(
             ],
             path: "Benchmarks/Qwen4PrefixBench"
         ),
+        .executableTarget(
+            name: "NanoExpertBench",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXLLM",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Benchmarks/NanoExpertBench"
+        ),
         // PicoMLX fork only: one rank of the two-rank tensor-parallel decode check that
         // Tests/ShardedDecodeParity/run.sh launches.
         .executableTarget(
