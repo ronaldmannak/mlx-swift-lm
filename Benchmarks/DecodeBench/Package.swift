@@ -10,13 +10,16 @@ let package = Package(
     platforms: [.macOS(.v14)],
     dependencies: [.package(name: "mlx-swift-lm", path: library)],
     targets: [
+        .target(name: "DecodeBenchSupport"),
+        .testTarget(name: "DecodeBenchTests", dependencies: ["DecodeBenchSupport"]),
         .executableTarget(
             name: "decodebench",
             dependencies: [
+                "DecodeBenchSupport",
                 .product(name: "MLXLLM", package: "mlx-swift-lm"),
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
                 .product(name: "BenchmarkHelpers", package: "mlx-swift-lm"),
             ]
-        )
+        ),
     ]
 )

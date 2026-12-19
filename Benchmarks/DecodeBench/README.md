@@ -9,7 +9,8 @@ swift run -c release --package-path Benchmarks/DecodeBench decodebench <model di
     [prefill step: the model's default]
 ```
 
-- **Decode rate:** counts only the batch steps in which every row decodes and no prompt is prefilled. With resumable prefill, the steps that also feed a prefill chunk are reported as overlap steps.
+- **Decode rate** counts steps where every row generates a token after its first and no prompt is prefilled. The timer runs continuously between steps and includes event handling. Steps that also feed a prefill chunk are reported separately. Earlier versions timed only iterator calls, which could overstate throughput.
+- **Synthetic prompts** use the loaded model’s vocabulary. Models with at least 21,000 tokens keep the original seeded sequence. Smaller models sample from their full vocabulary.
 - **Time to first token:** covers the prefill.
 - **Prompt lengths:**
   - `equal` gives every row a prompt of the prompt length.

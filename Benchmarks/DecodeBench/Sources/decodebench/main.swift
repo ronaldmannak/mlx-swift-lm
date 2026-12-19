@@ -34,6 +34,7 @@
 // against a checkout without `BatchTokenIterator`.
 
 import BenchmarkHelpers
+import DecodeBenchSupport
 import Foundation
 import MLX
 import MLXLLM
@@ -64,7 +65,7 @@ let arrivalLength: Int? =
     : lengthsName.hasPrefix("arrival:") ? Int(lengthsName.dropFirst("arrival:".count)) : nil
 let prefillStep = arguments.count > 8 ? Int(arguments[8]) : nil
 let prefill = PrefillParameters(stepSize: prefillStep)
-guard !batchSizes.isEmpty,
+guard !batchSizes.isEmpty, promptLength > 0, decodeTokens > 0, decodeTokens < Int.max,
     ["equal", "mixed"].contains(lengthsName) || (arrivalLength ?? 0) > 0,
     arguments.count <= 8 || (prefillStep ?? 0) > 0
 else {
@@ -78,6 +79,16 @@ else {
 let context = try await LLMModelFactory.shared.load(
     from: modelDirectory, using: NoOpTokenizerLoader())
 let model = context.model
+// Query the loaded model with token zero before constructing any synthetic prompts.
+// The no-op tokenizer has no vocabulary and models can supply configuration defaults.
+let vocabularySize = try model.nextTokenLogits(
+    LMInput.Text(tokens: MLXArray.zeros([1, 1], type: Int32.self)),
+    cache: model.newCache(parameters: nil), state: nil
+).logits.dim(-1)
+guard vocabularySize > 0 else {
+    print("The model returned an empty vocabulary.")
+    exit(1)
+}
 print("model: \(modelDirectory.lastPathComponent)")
 #if SINGLE_ONLY
 print(
@@ -104,11 +115,7 @@ print(
 
 /// A fixed pseudo-random prompt, so every round and every checkout decodes the same tokens.
 @MainActor func prompt(seed: UInt64, length: Int = promptLength) -> [Int32] {
-    var state = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
-    return (0 ..< length).map { _ in
-        state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
-        return Int32(1000 + (state >> 33) % 20000)
-    }
+    syntheticPrompt(seed: seed, length: length, vocabularySize: vocabularySize)
 }
 
 func seconds(
@@ -172,13 +179,8 @@ struct Run {
     let ids = iterator.insert(prompts: prompts.map { $0.map { Int($0) } })
     var tokens = [[Int]](repeating: [], count: prompts.count)
     var firstToken: Double?
-    var steadySteps = 0
-    var steadySeconds = 0.0
-    var run = Run(tokensPerSecond: 0, firstToken: 0, tokens: [])
-    while true {
-        let stepStart = ContinuousClock.now
-        guard let events = try iterator.next() else { break }
-        let stepSeconds = seconds(since: stepStart)
+    var timing = BatchTiming(start: .now)
+    while let events = try iterator.next() {
         var decoded = 0
         var prefilled = false
         var firstTokens = false
@@ -200,18 +202,15 @@ struct Run {
                 break
             }
         }
-        if decoded > 0, firstToken == nil { firstToken = seconds(since: start) }
-        if prefilled, decoded > 0 {
-            run.overlapSteps += 1
-            run.overlapSeconds += stepSeconds
-        } else if !prefilled, !firstTokens, decoded == prompts.count {
-            steadySteps += 1
-            steadySeconds += stepSeconds
-        }
+        let end = ContinuousClock.now
+        if decoded > 0, firstToken == nil { firstToken = seconds(from: start, to: end) }
+        timing.record(
+            decoded: decoded, rows: prompts.count, prefilled: prefilled,
+            firstTokens: firstTokens, at: end)
     }
     // With resumable prefill the rows join one step apart, so a short run can end its first
     // rows before the last one decodes.
-    guard steadySteps > 0 else {
+    guard timing.steadySteps > 0 else {
         print(
             "batch(\(prompts.count)): no step decoded every row without a prefill chunk, so there "
                 + "is no steady decode rate. Ask for more decode tokens than the rows and their "
@@ -219,9 +218,9 @@ struct Run {
         exit(1)
     }
     return Run(
-        tokensPerSecond: Double(steadySteps) / steadySeconds,
+        tokensPerSecond: Double(timing.steadySteps) / (timing.steadyTime / .seconds(1)),
         firstToken: firstToken ?? seconds(since: start), tokens: tokens,
-        overlapSteps: run.overlapSteps, overlapSeconds: run.overlapSeconds)
+        overlapSteps: timing.overlapSteps, overlapSeconds: timing.overlapTime / .seconds(1))
 }
 
 /// The prompts of a batch: row 0 is the single-sequence prompt and every other row has its
