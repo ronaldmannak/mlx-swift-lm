@@ -34,13 +34,19 @@ private let deltaProductKernel = MLXFast.metalKernel(
             for (int i = 0; i < width; ++i) value += s[i] * float(q[head * D + lane * width + i]);
             value = simd_sum(value);
             if (lane == 0) y[head * V + row] = InT(value);
+            if constexpr (Capture) {
+                for (int i = 0; i < width; ++i) next[t * Stride + offset + i] = s[i];
+            }
         }
-        for (int i = 0; i < width; ++i) next[offset + i] = s[i];
+        if constexpr (!Capture) {
+            for (int i = 0; i < width; ++i) next[offset + i] = s[i];
+        }
         """
 )
 
 func nemoDeltaProduct(
-    q: MLXArray, k: MLXArray, v: MLXArray, decay: MLXArray, beta: MLXArray, state: MLXArray
+    q: MLXArray, k: MLXArray, v: MLXArray, decay: MLXArray, beta: MLXArray, state: MLXArray,
+    capture: Bool = false
 ) -> (MLXArray, MLXArray) {
     let b = q.dim(0)
     let t = q.dim(1)
@@ -51,11 +57,16 @@ func nemoDeltaProduct(
     if Device.defaultDevice().deviceType == .gpu && d.isMultiple(of: 32) {
         let outputs = deltaProductKernel(
             [q, k, v, decay, beta, state, MLXArray(t)],
-            template: [("InT", q.dtype), ("H", h), ("D", d), ("V", valueDim), ("R", r)],
+            template: [
+                ("InT", q.dtype), ("H", h), ("D", d), ("V", valueDim), ("R", r),
+                ("Capture", capture), ("Stride", state.size),
+            ],
             grid: (32, valueDim, b * h), threadGroup: (32, 4, 1),
-            outputShapes: [[b, t, h, valueDim], state.shape], outputDTypes: [q.dtype, .float32])
+            outputShapes: [[b, t, h, valueDim], capture ? [t] + state.shape : state.shape],
+            outputDTypes: [q.dtype, .float32])
         return (outputs[0], outputs[1])
     }
+    var states = [MLXArray]()
     var current = state
     var result = [MLXArray]()
     for i in 0 ..< t {
@@ -66,9 +77,10 @@ func nemoDeltaProduct(
             let delta = (value - (current * key).sum(axis: -1)) * beta[0..., j, 0..., .newAxis]
             current = current + key * delta[.ellipsis, .newAxis]
         }
+        if capture { states.append(current) }
         result.append((current * q[0..., i, 0..., .newAxis, 0...]).sum(axis: -1))
     }
-    return (stacked(result, axis: 1).asType(q.dtype), current)
+    return (stacked(result, axis: 1).asType(q.dtype), capture ? stacked(states, axis: 0) : current)
 }
 
 // One threadgroup per GDP head. The 8 SIMD groups share normalized queries and keys,

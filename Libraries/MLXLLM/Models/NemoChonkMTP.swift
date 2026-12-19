@@ -1,0 +1,241 @@
+// Copyright © 2026 PicoMLX
+
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+
+/// A separately loaded prediction head. The embedding table and vocabulary
+/// projection belong to the target. Each generation owns its own draft history.
+public final class NemoChonkPredictor {
+    let target: NemoChonkModel
+    let head: NemoPredictionHead
+
+    public init(target: NemoChonkModel, directory: URL) throws {
+        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+        let args = try NemoChonkModel.parseConfig(data)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard try encoder.encode(target.configuration) == encoder.encode(args),
+            let mtp = args.mtp, mtp.nLayers == 1, mtp.depth > 0,
+            mtp.normStrategy == "megatron", mtp.isMoE,
+            mtp.dsa.nHeads > 0, mtp.dsa.headDim > 0, mtp.dsa.normEps > 0,
+            mtp.dsa.topK > 0, (mtp.dsa.ropeHeadDim ?? 0) == 0
+        else {
+            throw ModelFactoryError.invalidConfiguration("Incompatible NemoChonk prediction head")
+        }
+        let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
+        self.target = target
+        head = NemoPredictionHead(
+            args, dsa: mtp.dsa, shortcut: mtp.shortcutMoE == true,
+            quantization: base.perLayerQuantization)
+        try loadCheckpointComponent(
+            head, from: directory,
+            prefix: base.modelType == "mistral_large5" ? "language_model.mtp" : "mtp")
+        head.train(false)
+    }
+
+    init(target: NemoChonkModel, head: NemoPredictionHead) {
+        self.target = target
+        self.head = head
+    }
+
+    func advance(_ token: MLXArray, previous: MLXArray, history: CacheList) -> MLXArray {
+        head(target.embedForPrediction(token), previous: previous, cache: history)
+    }
+}
+
+final class NemoPredictionHead: Module, BaseLanguageModel {
+    @ModuleInfo(key: "norm_e") var normE: RMSNorm
+    @ModuleInfo(key: "norm_h") var normH: RMSNorm
+    @ModuleInfo var linear: Linear
+    @ModuleInfo var layer: NemoPredictionLayer
+    @ModuleInfo(key: "out_norm") var outNorm: RMSNorm
+    private let quantization: BaseConfiguration.PerLayerQuantization?
+    private let heads: Int
+    private let dim: Int
+
+    init(
+        _ args: NemoChonkConfiguration, dsa: NemoChonkConfiguration.DSA,
+        shortcut: Bool, quantization: BaseConfiguration.PerLayerQuantization?
+    ) {
+        self.quantization = quantization
+        heads = args.numAttentionHeads
+        dim = args.headDim
+        func norm() -> RMSNorm { RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps) }
+        _normE.wrappedValue = norm()
+        _normH.wrappedValue = norm()
+        _linear.wrappedValue = Linear(2 * args.hiddenSize, args.hiddenSize, bias: false)
+        _layer.wrappedValue = NemoPredictionLayer(args, dsa: dsa, shortcut: shortcut)
+        _outNorm.wrappedValue = norm()
+    }
+
+    func callAsFunction(_ embeddings: MLXArray, previous: MLXArray, cache: CacheList) -> MLXArray {
+        let combined = concatenated([normE(embeddings), normH(previous)], axis: -1)
+        return outNorm(layer(linear(combined), cache: cache))
+    }
+
+    func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var quant = quantization
+        quant?.perLayerQuantization = [:]
+        var weights = [String: MLXArray]()
+        for (key, tensor) in checkpoint.weights {
+            let native = key.hasPrefix("mtp.")
+            let prefix = native ? "mtp." : "language_model.mtp."
+            guard key.hasPrefix(prefix) else { continue }
+            var name = String(key.dropFirst(prefix.count))
+            if !native {
+                name = name.replacingOccurrences(of: "layers.0.", with: "layer.")
+                    .replacingOccurrences(of: "mlp.shortcut_norm.", with: "shortcut_pre_norm.")
+                    .replacingOccurrences(of: "eagle_linear.", with: "linear.")
+                if name == "norm.weight" { name = "out_norm.weight" }
+            }
+            func put(_ k: String, _ value: MLXArray) throws {
+                guard weights.updateValue(value, forKey: k) == nil else {
+                    throw ModelFactoryError.invalidConfiguration("Duplicate prediction tensor \(k)")
+                }
+                if k.hasSuffix(".scales") {
+                    quant?.perLayerQuantization[String(k.dropLast(7))] =
+                        quantization?.perLayerQuantization[String(key.dropLast(7))]
+                }
+            }
+            if name.contains(".qkv_proj.") {
+                guard tensor.ndim > 0, tensor.dim(0) == dim * (heads + 2) else {
+                    throw ModelFactoryError.invalidConfiguration("Invalid MTP projection \(name)")
+                }
+                let parts = split(tensor, indices: [dim * heads, dim * (heads + 1)], axis: 0)
+                for (projection, part) in zip(["q_proj", "k_proj", "v_proj"], parts) {
+                    try put(name.replacingOccurrences(of: "qkv_proj", with: projection), part)
+                }
+            } else {
+                try put(name, tensor)
+            }
+        }
+        return ModelCheckpoint(weights: weights, perLayerQuantization: quant)
+    }
+}
+
+/// Verification appends every proposed position at once. Only the accepted
+/// prefix may survive in the convolution, recurrent and attention histories.
+final class NemoVerification {
+    private var saved = [(MambaCache, MLXArray, MLXArray)]()
+    func record(_ cache: MambaCache, history: MLXArray, states: MLXArray) {
+        saved.append((cache, history, states))
+    }
+
+    func commit(_ kept: Int, count: Int, cache: [KVCache]) {
+        precondition(kept > 0 && kept <= count)
+        for (recurrence, history, states) in saved {
+            let width = history.dim(1) - count
+            recurrence[0] = history[0..., kept ..< (kept + width), 0...]
+            recurrence[1] = states[kept - 1]
+        }
+        if kept < count {
+            for case let attention as CacheList in cache {
+                let removed = attention.trim(count - kept)
+                precondition(removed == count - kept)
+            }
+        }
+    }
+}
+
+/// Greedy speculative decoding for one or two equal-length text prompts.
+/// Each step yields one token per row. The caller handles EOS and output limits.
+/// A batch commits only the prefix verified for every row.
+public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
+    private let predictor: NemoChonkPredictor
+    private let depth: Int
+    private let cache: [KVCache]
+    private let history: CacheList
+    private let rows: Int
+    private var pending: [[Int]]
+    private var bonus: MLXArray
+    private var seed: MLXArray
+    public private(set) var proposed = 0
+    public private(set) var accepted = 0
+    public private(set) var rounds = 0
+
+    public init(predictor: NemoChonkPredictor, prompts: [[Int]], draftCount: Int = 1) throws {
+        let target = predictor.target
+        guard (1 ... 4).contains(draftCount), (1 ... 2).contains(prompts.count),
+            let first = prompts.first, !first.isEmpty,
+            prompts.allSatisfy({
+                $0.count == first.count
+                    && $0.allSatisfy { (0 ..< target.configuration.vocabSize).contains($0) }
+            })
+        else {
+            throw ModelFactoryError.invalidConfiguration(
+                "Expected one or two aligned NemoChonk prompts and depth 1...4")
+        }
+        self.predictor = predictor
+        self.depth = draftCount
+        rows = prompts.count
+        cache = try target.newCache(parameters: nil)
+        history = predictor.head.layer.newCache()
+        let ids = MLXArray(prompts.flatMap { $0 }).reshaped(rows, -1)
+        let h = target.predictionHidden(ids, cache: cache)
+        let input = quantizedVocabularyProjectionInput(h, projection: target.lmHead)
+        let firstToken = argMax(target.lmHead(input)[0..., -1, 0...], axis: -1).asType(.int32)
+            .reshaped(rows, 1)
+        pending = [firstToken.asArray(Int.self)]
+        bonus = firstToken
+        let shifted =
+            first.count == 1
+            ? firstToken : concatenated([ids[0..., 1...].asType(.int32), firstToken], axis: 1)
+        seed = predictor.advance(shifted, previous: h, history: history)[0..., (-1)..., 0...]
+    }
+
+    private func propose() -> MLXArray {
+        var hidden = seed
+        var proposals = [bonus]
+        for i in 0 ..< depth {
+            let token = argMax(predictor.target.lmHead(hidden), axis: -1).asType(.int32)
+            proposals.append(token)
+            if i + 1 < depth {
+                hidden = predictor.advance(token, previous: hidden, history: history)
+            }
+        }
+        return concatenated(proposals, axis: 1)
+    }
+
+    public func next() -> [Int]? {
+        if !pending.isEmpty { return pending.removeFirst() }
+        let block = propose()
+        let verification = NemoVerification()
+        let target = predictor.target
+        let hidden = target.predictionHidden(block, cache: cache, verification: verification)
+        let choices = argMax(target.lmHead(hidden), axis: -1).asType(.int32)
+        let tokens = stacked([block, choices], axis: 0).asArray(Int32.self)
+        let width = depth + 1
+        let base = rows * width
+        var matched = 0
+        for i in 0 ..< depth {
+            if !(0 ..< rows).allSatisfy({ row in
+                tokens[row * width + i + 1] == tokens[base + row * width + i]
+            }) {
+                break
+            }
+            matched += 1
+        }
+        let kept = matched + 1
+        rounds += 1
+        proposed += rows * depth
+        accepted += rows * matched
+        verification.commit(kept, count: width, cache: cache)
+        for i in 0 ..< kept {
+            pending.append((0 ..< rows).map { Int(tokens[base + $0 * width + i]) })
+        }
+        // Rebuild the draft tail with verified target states. The speculative
+        // hidden states are not valid context, even for a correct token.
+        if depth > 1 {
+            let removed = history.trim(depth - 1)
+            precondition(removed == depth - 1)
+        }
+        let verified = choices[0..., ..<kept]
+        bonus = verified[0..., (-1)...]
+        seed =
+            predictor.advance(verified, previous: hidden[0..., ..<kept, 0...], history: history)[
+                0..., (-1)..., 0...]
+        return pending.removeFirst()
+    }
+}

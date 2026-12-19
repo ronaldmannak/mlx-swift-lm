@@ -26,7 +26,7 @@ extension NemoChonkModel {
         )
         return model
     }
-    private static func parseConfig(_ data: Data) throws -> NemoChonkConfiguration {
+    static func parseConfig(_ data: Data) throws -> NemoChonkConfiguration {
         if let args = try? JSONDecoder.json5().decode(NemoChonkConfiguration.self, from: data) {
             try args.validateModelConfiguration()
             return args
@@ -53,6 +53,7 @@ extension NemoChonkModel {
             config["n_shared_experts"] as? Int == 1,
             config["wide_residual_max_forget"] as? Double == 0.1
         else { throw ModelFactoryError.invalidConfiguration("Unsupported Mistral 5 layout") }
+        config["mtp"] = config["mtp_config"]
         config["num_hidden_layers"] = pattern.count
         config["squared_relu_tanh_clamp_scale"] = config["activation_tanh_clamp_scale"]
         var gdp = [String: Any]()
