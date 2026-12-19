@@ -785,6 +785,28 @@ struct MuseGlimmerPreprocessingTests {
 
 @Suite("MuseGlimmer forward shapes")
 struct MuseGlimmerForwardTests {
+    @Test("Stable projections preserve single-row math, bias and prompt processing")
+    func stableDecodeRows() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 42)) {
+            let layer = QuantizedLinear(512, 256, bias: true, groupSize: 64, bits: 4)
+            let stable = MuseRowLinear(
+                weight: layer.weight, bias: layer.bias, scales: layer.scales, biases: layer.biases,
+                groupSize: layer.groupSize, bits: layer.bits)
+            let x = MLXRandom.normal([16, 1, 512])
+            let expected = concatenated((0 ..< 16).map { layer(x[$0 ..< $0 + 1]) })
+            #expect(arrayEqual(stable(x), expected).item(Bool.self))
+            let prompt = x.reshaped(1, 16, 512)
+            #expect(arrayEqual(stable(prompt), layer(prompt)).item(Bool.self))
+            let model = try Self.model()
+            #expect(model.enableRowStableDecode() == 0)
+            quantize(model: model, groupSize: 32, bits: 4) { _, layer in
+                guard let linear = layer as? Linear else { return false }
+                return linear.shape.1 % 32 == 0
+            }
+            #expect(model.enableRowStableDecode() > 0)
+            #expect(model.enableRowStableDecode() == 0)
+        }
+    }
 
     /// A tiny randomly-initialized model: enough layers to cover one full
     /// sliding/full cycle plus a full final layer, small enough to run in a unit
