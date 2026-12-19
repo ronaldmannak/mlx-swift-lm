@@ -10,10 +10,10 @@ import Darwin
 import Glibc
 #endif
 
-/// File-backed, two-projection MXFP4 experts for the Nano oQ4e checkpoint.
-final class NanoPages {
+/// File-backed, two-projection MXFP4 experts for the Nano and Flash oQ4e checkpoints.
+final class NemoExpertPages {
     static func invalid(_ key: String) -> ModelFactoryError {
-        .invalidConfiguration("Invalid Nano expert checkpoint: " + key)
+        .invalidConfiguration("Invalid NemoChonk expert checkpoint: " + key)
     }
 
     final class Mapping: @unchecked Sendable {
@@ -22,9 +22,14 @@ final class NanoPages {
         let start: Int
         let header: [String: Any]
 
-        init(_ url: URL) throws {
+        // Flash's routed weights exceed the file cache on a 128 GB Mac.
+        // Keep the shard open for concurrent, explicit-offset reads into the bank.
+        private let reader: FileHandle?
+
+        init(_ url: URL, direct: Bool = false) throws {
             let file = try FileHandle(forReadingFrom: url)
-            defer { try? file.close() }
+            reader = direct ? file : nil
+            defer { if !direct { try? file.close() } }
             var statInfo = stat()
             guard fstat(file.fileDescriptor, &statInfo) == 0, statInfo.st_size > 8,
                 let bytes = try file.read(upToCount: 8), bytes.count == 8
@@ -44,6 +49,14 @@ final class NanoPages {
             count = Int(statInfo.st_size)
             start = 8 + Int(length)
         }
+        func copy(to dst: UnsafeMutableRawPointer, offset: Int, bytes: Int) {
+            if let reader, pread(reader.fileDescriptor, dst, bytes, off_t(offset)) == bytes {
+                return
+            }
+            // Nano uses the mapped path. It also covers short or interrupted reads.
+            dst.copyMemory(from: address + offset, byteCount: bytes)
+        }
+
         deinit { munmap(address, count) }
     }
 
@@ -83,15 +96,14 @@ final class NanoPages {
             address = .allocate(byteCount: count, alignment: page)
         }
         func views(_ tensors: [Tensor]) -> [MLXArray] {
-            let buffer = MLXArray(rawPointer: address, [count], dtype: .uint8) {
-                [self] in withExtendedLifetime(self) {}
-            }
+            // A full Flash layer is 5.58 GiB. A flat UInt8 shape overflows
+            // MLX's Int32 dimensions. All four projections are page-aligned.
             var offset = 0
             return tensors.map { t in
-                let end = offset + capacity * t.stride
-                defer { offset = end }
-                return buffer[offset ..< end].view(dtype: t.dtype).reshaped(
-                    capacity, t.shape[1], t.shape[2])
+                defer { offset += capacity * t.stride }
+                return MLXArray(
+                    rawPointer: address + offset, [capacity, t.shape[1], t.shape[2]], dtype: t.dtype
+                ) { [self] in withExtendedLifetime(self) {} }
             }
         }
         deinit { address.deallocate() }
@@ -163,6 +175,7 @@ final class NanoPages {
         let bytes: Int
         let limit: Float
         let budget: Int
+        let layerCount: Int
         let lock = NSLock()
         private var bank: Bank?
         private var slots = Slots(0)
@@ -170,8 +183,13 @@ final class NanoPages {
         private var previous: MLXArray?
         private var requests = 0
         private var misses = 0
+        private var prefillBytes = 0
 
-        init(tensors: [Tensor], budget: Int, prefetch: Bool, limit: Float, pressure: Pressure) {
+        init(
+            tensors: [Tensor], budget: Int, layerCount: Int, prefetch: Bool, limit: Float,
+            pressure: Pressure
+        ) {
+            self.layerCount = layerCount
             self.pressure = pressure
             self.tensors = tensors
             bytes = tensors.reduce(0) { $0 + $1.stride }
@@ -181,6 +199,10 @@ final class NanoPages {
         }
 
         var stats: (Int, Int, Int) { lock.withLock { (requests, misses, bank?.count ?? 0) } }
+
+        var staged: (prefill: Int, decode: Int) {
+            lock.withLock { (prefillBytes, misses * bytes) }
+        }
 
         func project(_ latent: MLXArray, indices: MLXArray) -> MLXArray {
             func run(_ weights: [MLXArray], _ routes: MLXArray) -> MLXArray {
@@ -212,9 +234,9 @@ final class NanoPages {
                 DispatchQueue.concurrentPerform(iterations: unique.count) { row in
                     var dst = storage.address
                     for t in parts {
-                        (dst + row * t.stride).copyMemory(
-                            from: t.mapping.address + (t.offset + unique[row] * t.stride),
-                            byteCount: t.stride)
+                        t.mapping.copy(
+                            to: dst + row * t.stride, offset: t.offset + unique[row] * t.stride,
+                            bytes: t.stride)
                         dst += t.stride * storage.capacity
                     }
                 }
@@ -223,22 +245,26 @@ final class NanoPages {
                 return output
             }
             let ids = indices.asArray(Int32.self).map(Int.init)
-            guard latent.dim(1) == 1 else { return transient(ids) }
+            let distinct = Set(ids).count
+            guard latent.dim(1) == 1 else {
+                lock.withLock { prefillBytes += distinct * bytes }
+                return transient(ids)
+            }
             return lock.withLock {
                 if let previous { eval(previous) }
                 let available = max(
                     0, Memory.memoryLimit - Memory.activeMemory - Memory.cacheMemory)
-                // Share half of remaining MLX headroom over the 28 routed layers.
-                let headroom = max(0, available - (2 << 30)) / (2 * 28)
+                // Share half of remaining MLX headroom over all routed layers.
+                let headroom = max(0, available - (2 << 30)) / (2 * layerCount)
                 let target = min(
                     512, min(pressure.adjust(budget), (bank?.count ?? 0) + headroom) / bytes)
-                guard target >= Set(ids).count else {
+                guard target >= distinct else {
                     bank = nil
                     packed = []
                     previous = nil
                     slots = Slots(0)
-                    requests += Set(ids).count
-                    misses += Set(ids).count
+                    requests += distinct
+                    misses += distinct
                     return transient(ids)
                 }
                 if bank == nil || slots.capacity != target {
@@ -251,15 +277,15 @@ final class NanoPages {
                 let copies = selection.copies
                 let storage = bank!
                 let parts = tensors
-                requests += Set(ids).count
+                requests += distinct
                 misses += copies.count
                 DispatchQueue.concurrentPerform(iterations: copies.count) { index in
                     let (id, row) = copies[index]
                     var dst = storage.address
                     for t in parts {
-                        (dst + row * t.stride).copyMemory(
-                            from: t.mapping.address + (t.offset + id * t.stride),
-                            byteCount: t.stride)
+                        t.mapping.copy(
+                            to: dst + row * t.stride, offset: t.offset + id * t.stride,
+                            bytes: t.stride)
                         dst += t.stride * storage.capacity
                     }
                 }
@@ -274,11 +300,36 @@ final class NanoPages {
 
     let layers: [Int: Layer]
 
-    init(directory: URL, args: NemoChonkConfiguration, budget: Int, prefetch: Bool) throws {
-        guard args.moe.numExperts == 512, args.moe.expertHiddenDim == 4096,
-            args.moe.expertLatentDim == 768, args.moe.numExpertsPerTok == 10, budget >= 0,
-            args.blocks.filter({ $0.last == "E" }).count == 28
-        else { throw NanoPages.invalid("expected Nano") }
+    struct Layout {
+        let width: Int
+        let latent: Int
+        let layerCount: Int
+
+        init(width: Int, latent: Int, layerCount: Int) throws {
+            switch (width, latent, layerCount) {
+            case (4096, 768, 28), (7168, 1536, 36): break
+            default: throw invalid("expected Nano or Flash expert dimensions")
+            }
+            self.width = width
+            self.latent = latent
+            self.layerCount = layerCount
+        }
+
+        var projections: [(String, Int, Int)] {
+            [("w1", latent, width), ("w2", width, latent)]
+        }
+    }
+
+    init(
+        directory: URL, args: NemoChonkConfiguration, budget: Int, prefetch: Bool,
+        quantization: BaseConfiguration.PerLayerQuantization?
+    ) throws {
+        guard args.moe.numExperts == 512, args.moe.numExpertsPerTok == 10, budget >= 0
+        else { throw Self.invalid("unsupported routing or cache size") }
+        let blocks = args.blocks
+        let layout = try Layout(
+            width: args.moe.expertHiddenDim, latent: args.moe.expertLatentDim,
+            layerCount: blocks.filter { $0.last == "E" }.count)
         let raw = try Data(
             contentsOf: directory.appendingPathComponent("model.safetensors.index.json"))
         struct Index: Decodable { let weight_map: [String: String] }
@@ -286,10 +337,13 @@ final class NanoPages {
         let pressure = Pressure()
         var mapped = [String: Mapping]()
         var layers = [Int: Layer]()
-        for (i, block) in args.blocks.enumerated() where block.last == "E" {
+        for (i, block) in blocks.enumerated() where block.last == "E" {
             var tensors = [Tensor]()
-            for (part, input, output) in [("w1", 768, 4096), ("w2", 4096, 768)] {
+            for (part, input, output) in layout.projections {
                 let prefix = "language_model.model.layers.\(i).mlp.switch_mlp.\(part)"
+                guard let format = quantization?.quantization(layer: prefix),
+                    format.mode == .mxfp4, format.groupSize == 32, format.bits == 4
+                else { throw Self.invalid(prefix) }
                 for (suffix, divisor, dtype) in [
                     ("weight", 8, DType.uint32), ("scales", 32, DType.uint8),
                 ] {
@@ -297,14 +351,16 @@ final class NanoPages {
                     guard let name = index[key], !name.contains("/"), name.hasSuffix(".safetensors")
                     else { throw Self.invalid(key) }
                     if mapped[name] == nil {
-                        mapped[name] = try Mapping(directory.appendingPathComponent(name))
+                        mapped[name] = try Mapping(
+                            directory.appendingPathComponent(name), direct: layout.width == 7168)
                     }
                     tensors.append(
                         try Tensor(mapped[name]!, key, [512, output, input / divisor], dtype))
                 }
             }
             layers[i] = Layer(
-                tensors: tensors, budget: budget / 28, prefetch: prefetch,
+                tensors: tensors, budget: budget / layout.layerCount, layerCount: layout.layerCount,
+                prefetch: prefetch,
                 limit: args.squaredReluTanhClampScale, pressure: pressure)
         }
         self.layers = layers

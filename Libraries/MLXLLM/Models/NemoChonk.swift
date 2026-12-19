@@ -737,10 +737,10 @@ private final class NemoMoE: Module {
     @ModuleInfo(key: "routed_expert_up_proj") var up: Linear
     @ModuleInfo(key: "routed_expert_norm") var norm: RMSNorm
     @ModuleInfo(key: "switch_mlp") var experts: NemoExperts?
-    let pages: NanoPages.Layer?
+    let pages: NemoExpertPages.Layer?
     @ModuleInfo(key: "shared_experts") var shared: NemoMLP
 
-    init(_ args: NemoChonkConfiguration, pages: NanoPages.Layer?) {
+    init(_ args: NemoChonkConfiguration, pages: NemoExpertPages.Layer?) {
         self.pages = pages
         let moe = args.moe
         self.moe = moe
@@ -840,7 +840,7 @@ private final class NemoBlock: Module {
     @ModuleInfo(key: "shortcut_pre_norm") var shortcutNorm: RMSNorm?
     @ModuleInfo var mlp: Module?
 
-    init(_ args: NemoChonkConfiguration, block: String, pages: NanoPages.Layer?) {
+    init(_ args: NemoChonkConfiguration, block: String, pages: NemoExpertPages.Layer?) {
         func norm() -> RMSNorm { RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps) }
         _inputNorm.wrappedValue = norm()
         _attnConnection.wrappedValue = NemoConnection(args.streams)
@@ -905,7 +905,7 @@ private final class NemoChonkModelInner: Module {
     @ParameterInfo(key: "head_read_weight") var headReadWeight: MLXArray
     let norm: RMSNorm
 
-    init(_ args: NemoChonkConfiguration, pages: NanoPages?) {
+    init(_ args: NemoChonkConfiguration, pages: NemoExpertPages?) {
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabSize, dimensions: args.hiddenSize)
         layers = args.blocks.enumerated().map {
@@ -930,9 +930,9 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
     public let kvHeads: [Int]
     let configuration: NemoChonkConfiguration
 
-    let pages: NanoPages?
+    let pages: NemoExpertPages?
     public convenience init(_ args: NemoChonkConfiguration) { self.init(args, pages: nil) }
-    init(_ args: NemoChonkConfiguration, pages: NanoPages?) {
+    init(_ args: NemoChonkConfiguration, pages: NemoExpertPages?) {
         self.pages = pages
         configuration = args
         _ = NemoIndexerCache.registration
@@ -979,6 +979,14 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
         return ["mtp", "language_model.mtp", "vision_tower", "multi_modal_projector"] + experts
     }
 
+    // Logical copies into staging memory. OS-cached pages do not require an SSD read.
+    package var stagedExpertBytes: (prefill: Int, decode: Int) {
+        pages?.layers.values.reduce((0, 0)) { sum, layer in
+            let counts = layer.staged
+            return (sum.0 + counts.prefill, sum.1 + counts.decode)
+        } ?? (0, 0)
+    }
+
     public var expertStatistics: (requests: Int, misses: Int, allocated: Int) {
         pages?.layers.values.reduce((0, 0, 0)) { sum, layer in
             let stats = layer.stats
@@ -994,7 +1002,7 @@ extension NemoChonkModel: TensorParallelModel {
     /// Split each routed expert's inner width. Replicate the mixer and routing
     /// so both ranks see the same shortcut and keep the single KV head intact.
     public func shard(group: MLXDistributed.Group) throws {
-        guard pages == nil else { throw NanoPages.invalid("Streaming requires one rank") }
+        guard pages == nil else { throw NemoExpertPages.invalid("Streaming requires one rank") }
         try validateShardable(self)
         let size = try group.size
         let width = configuration.moe.expertHiddenDim
