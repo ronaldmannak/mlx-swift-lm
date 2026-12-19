@@ -921,6 +921,51 @@ struct MuseGlimmerForwardTests {
         }
     }
 
+    @Test("Grouped DFlash forwards emitted reasoning and answer counts to the token stream")
+    func groupedDFlashReasoning() async throws {
+        // Count the first two emitted tokens, regardless of draft acceptance.
+        struct Counter: LogitProcessor, GenerationReasoningTokenCounting {
+            var emitted = 0
+            var generationReasoningTokenCount: Int? { min(2, emitted) }
+            mutating func prompt(_ prompt: MLXArray) {}
+            func process(logits: MLXArray) -> MLXArray { logits }
+            mutating func didSample(token: MLXArray) {}
+            mutating func didEmit(token: Int) { emitted += 1 }
+        }
+        let batch = WindowedMTPBatch()
+        let (tracked, other) = try withRandomState(MLXRandom.RandomState(seed: 123)) {
+            let model = try Self.model()
+            let draft = try MuseGlimmerDFlashDraftModel(
+                configuration: Data(Self.tinyDFlashJSON.utf8))
+            func row(_ components: GenerationComponents) throws -> any TokenIteratorProtocol {
+                batch.insert(
+                    try MTPSpeculativeTokenIterator(
+                        input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: model,
+                        drafter: draft, parameters: .init(maxTokens: 6, temperature: 0),
+                        blockSize: 4, components: components))
+            }
+            return (try row(.init(logitProcessorFactory: { Counter() })), try row(.init()))
+        }
+        #expect(tracked.reasoningTokenCount == 0)
+        var sibling = other
+        #expect(sibling.reasoningTokenCount == nil)
+        _ = sibling.next()
+        let (events, producer) = generateTokenTask(
+            promptTokenCount: 3, modelConfiguration: .init(id: "test/muse"),
+            tokenizer: MuseGlimmerStubTokenizer(), iterator: tracked)
+        var completion: GenerateCompletionInfo?
+        for await event in events {
+            if case .info(let info) = event { completion = info }
+        }
+        await producer.value
+        #expect(batch.peakVerificationRows == 2)
+        #expect(completion?.reasoningTokenCount == 2)
+        #expect(completion?.answerTokenCount == 4)
+        #expect(sibling.reasoningTokenCount == nil)
+        while sibling.next() != nil {}
+        sibling.synchronizeGeneration()
+    }
+
     @Test("Finalizing a grouped row early leaves the sibling's generation intact")
     func retireGroupedDFlash() throws {
         try withRandomState(MLXRandom.RandomState(seed: 193)) {

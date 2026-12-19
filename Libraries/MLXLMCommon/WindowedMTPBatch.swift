@@ -90,6 +90,7 @@ public final class WindowedMTPBatch: @unchecked Sendable {
         }
 
         var tokenCount: Int { group.lock.withLock { base.tokenCount } }
+        var reasoningTokenCount: Int? { group.lock.withLock { base.reasoningTokenCount } }
         var state: LMOutput.State? { group.lock.withLock { base.state } }
         var lastLogProbabilities: DeferredTokenLogProbabilities? {
             group.lock.withLock { base.lastLogProbabilities }
