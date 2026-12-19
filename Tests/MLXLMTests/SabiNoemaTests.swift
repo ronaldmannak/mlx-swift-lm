@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXNN
 import Testing
 
 @testable import MLXLLM
@@ -77,5 +78,42 @@ struct SabiNoemaTests {
         try FileManager.default.createDirectory(at: adapter, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         #expect(throws: ModelFactoryError.self) { try rejectSeparateLoopResAdapter(in: directory) }
+    }
+}
+
+extension SabiNoemaTests {
+    @Test(arguments: [false, true]) func raggedBatchAndExtraction(packed: Bool) throws {
+        let model = try withRandomState(MLXRandom.RandomState(seed: 11)) {
+            try Self.model()
+        }
+        // Match the conversion's affine 4-bit backbone. The mixer remains FP32.
+        if packed { quantize(model: model, groupSize: 32, bits: 4) }
+        eval(model)
+        let prompts: [[Int32]] = [[3, 17, 42, 8, 29, 51], [7, 18, 32]]
+        let rows = try prompts.map { _ in try model.newCache(parameters: nil) }
+        for (tokens, cache) in zip(prompts, rows) {
+            eval(model(MLXArray(tokens).reshaped(1, -1), cache: cache))
+        }
+        let merged = try rows[0].indices.map { i in try mergeCaches(rows.map { $0[i] }) }
+        let input = MLXArray([Int32(7), 9]).reshaped(2, 1)
+        let batched = model(input, cache: merged)
+        let solo = concatenated(
+            rows.indices.map { i in
+                model(input[i ..< i + 1], cache: rows[i])
+            })
+        func compare(_ actual: MLXArray, _ expected: MLXArray) {
+            let scale = abs(expected).max().item(Float.self)
+            // Switching from one row to two changes matmul kernels. The
+            // unquantized fixture drifts up to 0.78% over the 96 visits.
+            let tolerance: Float = packed ? 0.005 : 0.01
+            #expect(abs(actual - expected).max().item(Float.self) < scale * tolerance)
+            #expect(
+                argMax(actual, axis: -1).asArray(Int32.self)
+                    == argMax(expected, axis: -1).asArray(Int32.self))
+        }
+        compare(batched, solo)
+        let resumed = merged.map { $0.extract(1) }
+        let next = MLXArray([Int32(11)]).reshaped(1, 1)
+        compare(model(next, cache: resumed), model(next, cache: rows[1]))
     }
 }

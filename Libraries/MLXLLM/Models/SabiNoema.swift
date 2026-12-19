@@ -186,3 +186,11 @@ public final class SabiNoemaModel: Module, LLMModel, KVCacheDimensionProvider {
         return result
     }
 }
+
+extension SabiNoemaModel: BatchDecodableModel, ResumablePrefillModel, TensorParallelModel {
+    /// Shard the physical blocks exactly once. Each rank sees the reduced hidden
+    /// states at all nine routing sites, so the depth mixer stays replicated.
+    public func shard(group: MLXDistributed.Group) throws {
+        try languageModel.shard(group: group)
+    }
+}
