@@ -16,7 +16,7 @@ struct NemoImageProcessor: UserInputProcessor {
             throw VLMError.processing("Invalid Mistral image dimensions")
         }
         let scale = min(1, 1540 / max(size.width, size.height))
-        func edge(_ x: CGFloat) -> Int { max(1, Int(ceil(x * scale / 28))) * 28 }
+        func edge(_ x: CGFloat) -> Int { min(55, max(1, Int(ceil(x * scale / 28)))) * 28 }
         return THW(1, edge(size.height), edge(size.width))
     }
 
@@ -107,8 +107,9 @@ final class NemoVision: Module, BaseLanguageModel {
     }
 
     init(directory: URL, width: Int) throws {
-        let config = try JSONDecoder().decode(
-            Config.self, from: Data(contentsOf: directory.appendingPathComponent("config.json")))
+        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+        let config = try JSONDecoder().decode(Config.self, from: data)
+        let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
         let v = config.vision_config
         guard v.modelType == "pixtral", v.hiddenSize == 2048, v.numHiddenLayers == 30,
             v.numAttentionHeads == 16, v.headDim == 128, v.imageSize == 1540, v.numChannels == 3,
@@ -122,7 +123,8 @@ final class NemoVision: Module, BaseLanguageModel {
         _projector.wrappedValue = .init(width: width)
         super.init()
         try loadCheckpointComponent(
-            self, from: directory, namespaces: ["vision_tower", "multi_modal_projector"])
+            self, from: directory, namespaces: ["vision_tower", "multi_modal_projector"],
+            quantization: base.perLayerQuantization)
         train(false)
     }
 
