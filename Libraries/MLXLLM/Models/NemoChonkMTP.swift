@@ -118,6 +118,11 @@ final class NemoPredictionHead: Module, BaseLanguageModel {
 /// Verification appends every proposed position at once. Only the accepted
 /// prefix may survive in the convolution, recurrent and attention histories.
 final class NemoVerification {
+    private var fused = [(MambaCache, [[MLXArray]])]()
+    func record(_ cache: MambaCache, snapshots: [[MLXArray]]) {
+        fused.append((cache, snapshots))
+    }
+
     private var saved = [(MambaCache, MLXArray, MLXArray)]()
     func record(_ cache: MambaCache, history: MLXArray, states: MLXArray) {
         saved.append((cache, history, states))
@@ -125,6 +130,9 @@ final class NemoVerification {
 
     func commit(_ kept: Int, count: Int, cache: [KVCache]) {
         precondition(kept > 0 && kept <= count)
+        for (recurrence, snapshots) in fused {
+            recurrence.state = snapshots[kept - 1]
+        }
         for (recurrence, history, states) in saved {
             let width = history.dim(1) - count
             recurrence[0] = history[0..., kept ..< (kept + width), 0...]
@@ -204,7 +212,8 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         let verification = NemoVerification()
         let target = predictor.target
         let hidden = target.predictionHidden(block, cache: cache, verification: verification)
-        let choices = argMax(target.lmHead(hidden), axis: -1).asType(.int32)
+        let choices = argMax(nemoProject(target.lmHead, hidden, verifying: true), axis: -1).asType(
+            .int32)
         let tokens = stacked([block, choices], axis: 0).asArray(Int32.self)
         let width = depth + 1
         let base = rows * width
