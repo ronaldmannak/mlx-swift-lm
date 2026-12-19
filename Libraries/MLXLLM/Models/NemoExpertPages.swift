@@ -299,6 +299,7 @@ final class NemoExpertPages {
     }
 
     let layers: [Int: Layer]
+    let root: String
 
     struct Layout {
         let width: Int
@@ -322,8 +323,9 @@ final class NemoExpertPages {
 
     init(
         directory: URL, args: NemoChonkConfiguration, budget: Int, prefetch: Bool,
-        quantization: BaseConfiguration.PerLayerQuantization?
+        quantization: BaseConfiguration.PerLayerQuantization?, wrapped: Bool
     ) throws {
+        root = wrapped ? "language_model.model.layers" : "model.layers"
         guard args.moe.numExperts == 512, args.moe.numExpertsPerTok == 10, budget >= 0
         else { throw Self.invalid("unsupported routing or cache size") }
         let blocks = args.blocks
@@ -340,7 +342,7 @@ final class NemoExpertPages {
         for (i, block) in blocks.enumerated() where block.last == "E" {
             var tensors = [Tensor]()
             for (part, input, output) in layout.projections {
-                let prefix = "language_model.model.layers.\(i).mlp.switch_mlp.\(part)"
+                let prefix = "\(root).\(i).mlp.switch_mlp.\(part)"
                 guard let format = quantization?.quantization(layer: prefix),
                     format.mode == .mxfp4, format.groupSize == 32, format.bits == 4
                 else { throw Self.invalid(prefix) }

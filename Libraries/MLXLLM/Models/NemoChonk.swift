@@ -925,6 +925,14 @@ private final class NemoChonkModelInner: Module {
 /// A text-only NemoChonk model with recurrent and sparse attention blocks.
 /// Checkpoint loading skips the optional multi-token prediction weights under `mtp.*`.
 public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel {
+    public var toolCallFormat: ToolCallFormat? { .mistral }
+
+    public var reasoningConfig: ReasoningConfig? {
+        ReasoningConfig(
+            startDelimiter: "[THINK]", endDelimiter: "[/THINK]",
+            promptStrategy: .alwaysOn, isSpecialToken: true)
+    }
+
     private let model: NemoChonkModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear
     public let kvHeads: [Int]
@@ -975,7 +983,7 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
 
     public var excludedCheckpointNamespaces: [String] {
         let experts =
-            pages?.layers.keys.map { "language_model.model.layers.\($0).mlp.switch_mlp" } ?? []
+            pages.map { bank in bank.layers.keys.map { "\(bank.root).\($0).mlp.switch_mlp" } } ?? []
         return ["mtp", "language_model.mtp", "vision_tower", "multi_modal_projector"] + experts
     }
 
