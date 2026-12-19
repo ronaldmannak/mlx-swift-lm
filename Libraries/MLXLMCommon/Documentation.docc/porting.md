@@ -595,6 +595,27 @@ public class GemmaModel: Module, LLMModel, KVCacheDimensionProvider {
 }
 ```
 
+### Optional speculative verification
+
+A target with a specialized short-block kernel can adopt ``SpeculativeVerificationModel``.
+Both ``SpeculativeTokenIterator`` and ``MTPSpeculativeTokenIterator`` pass a current
+token followed by the draft proposals. For input `[current, a, b]`, the three
+predictions check `a`, check `b`, and supply a bonus if both match. The first
+mismatch supplies the correction. Each position can see only its causal prefix.
+
+- Return `.logits` in either mode. In `.greedy` mode you can instead return
+  `.greedyTokens` with the same IDs and tie breaking as the regular argmax.
+- Return `nil` before any writes for unsupported widths, devices or cache layouts.
+  The iterator then runs the usual forward once. A pending multi-token prompt
+  tail always takes the usual path.
+- Use only the cache passed to the hook. It may be staged for this round.
+  Preserve the forward state, including requested hidden features and shared KV.
+  Let the iterator commit the current input and the accepted draft prefix.
+
+Check a new kernel against the regular path with rejection at every position,
+full acceptance, and an early stop while tokens are still queued. Compare emitted
+IDs, cache contents, and the next round after a rejected suffix.
+
 ### Registration
 
 The last step before we can use the model is to register the types so that everything can be found from the configuration file.

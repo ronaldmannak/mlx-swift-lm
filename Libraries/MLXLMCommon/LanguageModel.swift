@@ -446,8 +446,8 @@ public protocol LanguageModel: BaseLanguageModel, ChatConventionsProviding {
     /// Evaluate all input positions when only the final position's logits are needed.
     ///
     /// Implementations may omit earlier logit rows, but must preserve cache updates and
-    /// output state. The default uses the regular forward. Scoring and speculative
-    /// verification must use the regular forward when they need multiple positions.
+    /// output state. The default uses the regular forward. For multiple positions use
+    /// the regular forward or ``SpeculativeVerificationModel`` during speculation.
     func nextTokenLogits(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?)
         -> LMOutput
 

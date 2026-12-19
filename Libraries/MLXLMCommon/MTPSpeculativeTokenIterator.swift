@@ -18,7 +18,12 @@ enum MTPInitializationError: Error, LocalizedError {
 func batchedGreedyMTPVerification(
     logits: MLXArray, draftTokens: MLXArray
 ) -> (tokens: [Int], accepted: Int, finalToken: MLXArray) {
-    let targetTokens = argMax(logits, axis: -1)
+    matchGreedyProposals(targetTokens: argMax(logits, axis: -1), draftTokens: draftTokens)
+}
+
+private func matchGreedyProposals(
+    targetTokens: MLXArray, draftTokens: MLXArray
+) -> (tokens: [Int], accepted: Int, finalToken: MLXArray) {
     // Materialize drafts and target samples together with one GPU readback.
     let tokens = concatenated([draftTokens.asType(targetTokens.dtype), targetTokens])
         .asArray(Int.self)
@@ -712,16 +717,26 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let verifyStart = verifyInput.tokens.dim(0) - (numDraft + 1)
         verifyState[mtpCacheCheckpointIndexKey] = nativeHybridRewind ? 1 : nil
         let verifyCache = nativeHybridRewind ? mainCache : round!.caches
-        let mainResult = mainModel(
-            verifyInput[text: .newAxis], cache: verifyCache, state: verifyState)
-        let mainLogits = mainResult.logits
+        let mainResult = mainModel.speculativeVerification(
+            verifyInput[text: .newAxis], draftCount: numDraft, cache: verifyCache,
+            state: verifyState,
+            sampler: sampler, processor: processor, logProbabilityTopK: logProbabilityTopK)
         mainState = mainResult.state
 
         var accepted = 0
         let emittedFinalToken: MLXArray
         // Other processors can depend on didSample updates between rows.
-        if sampler is ArgMaxSampler, processor == nil || processor is SuppressTokensProcessor {
-            var logits = mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...]
+        switch mainResult {
+        case .greedyTokens(let ids, _):
+            let result = matchGreedyProposals(
+                targetTokens: ids.squeezed(axis: 0), draftTokens: flatDraftTokens)
+            pendingTokens.append(contentsOf: result.tokens)
+            accepted = result.accepted
+            emittedFinalToken = result.finalToken
+        case .logits(let output)
+        where sampler is ArgMaxSampler
+            && (processor == nil || processor is SuppressTokensProcessor):
+            var logits = output.logits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...]
             logits = processor?.process(logits: logits) ?? logits
             let result = batchedGreedyMTPVerification(
                 logits: logits, draftTokens: flatDraftTokens)
@@ -730,7 +745,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             recordLogProbabilities(
                 of: [MLXArray(result.tokens)], sampledFrom: [logits[0 ..< (accepted + 1)]])
             emittedFinalToken = result.finalToken
-        } else {
+        case .logits(let output):
+            let mainLogits = output.logits
             eval(flatDraftTokens)
             let draftTokensList = flatDraftTokens.asArray(Int.self)
 

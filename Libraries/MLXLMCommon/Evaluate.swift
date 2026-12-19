@@ -1869,34 +1869,43 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         let verifyTokens = [y.tokens] + draftTokens
         let verifyInput = LMInput.Text(tokens: concatenated(verifyTokens))
         let verifyStart = verifyInput.tokens.dim(0) - (numDraft + 1)
-        let mainResult = mainModel(
-            verifyInput[text: .newAxis], cache: round?.caches ?? mainCache, state: state)
+        let mainResult = mainModel.speculativeVerification(
+            verifyInput[text: .newAxis], draftCount: numDraft, cache: round?.caches ?? mainCache,
+            state: state, sampler: sampler, processor: processor,
+            logProbabilityTopK: logProbabilityTopK)
         if round == nil {
             mainCacheStorage.commitProcessedTokens(verifyInput.cacheSequenceLength)
         }
-        let mainLogits = mainResult.logits
         state = mainResult.state
 
         let mainTokens: MLXArray
-        let verifyLogits: MLXArray
-        if var verifyProcessor = processor?.copy() {
-            // Process each position sequentially so that the processor sees tokens sampled at earlier positions
-            var sampled = [MLXArray]()
-            var processed = [MLXArray]()
-            for i in 0 ..< (numDraft + 1) {
-                var logits = mainLogits[0..., verifyStart + i, 0...]
-                logits = verifyProcessor.process(logits: logits)
-                let token = sampler.sample(logits: logits)
-                verifyProcessor.didSample(token: token)
-                sampled.append(token)
-                processed.append(logits)
+        let verifyLogits: MLXArray?
+        switch mainResult {
+        case .greedyTokens(let ids, _):
+            mainTokens = ids.squeezed(axis: 0)
+            verifyLogits = nil
+        case .logits(let output):
+            let mainLogits = output.logits
+            if var verifyProcessor = processor?.copy() {
+                // Process each position sequentially so that the processor sees tokens sampled at earlier positions
+                var sampled = [MLXArray]()
+                var processed = [MLXArray]()
+                for i in 0 ..< (numDraft + 1) {
+                    var logits = mainLogits[0..., verifyStart + i, 0...]
+                    logits = verifyProcessor.process(logits: logits)
+                    let token = sampler.sample(logits: logits)
+                    verifyProcessor.didSample(token: token)
+                    sampled.append(token)
+                    processed.append(logits)
+                }
+                mainTokens = concatenated(sampled)
+                verifyLogits = concatenated(processed)
+            } else {
+                // Batch-sample all verify tokens from main model in one operation
+                let logits = mainLogits[0..., verifyStart..., 0...].squeezed(axis: 0)
+                verifyLogits = logits
+                mainTokens = sampler.sample(logits: logits)
             }
-            mainTokens = concatenated(sampled)
-            verifyLogits = concatenated(processed)
-        } else {
-            // Batch-sample all verify tokens from main model in one operation
-            verifyLogits = mainLogits[0..., verifyStart..., 0...].squeezed(axis: 0)
-            mainTokens = sampler.sample(logits: verifyLogits)
         }
 
         // Compare and accept proposed tokens
@@ -1919,8 +1928,10 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         let finalToken = mainTokens[accepted ... accepted]
         processor?.didSample(token: finalToken)
         pendingTokens.append(mainTokensList[accepted])
-        recordLogProbabilities(
-            of: [mainTokens[0 ... accepted]], sampledFrom: [verifyLogits[0 ... accepted]])
+        if let verifyLogits {
+            recordLogProbabilities(
+                of: [mainTokens[0 ... accepted]], sampledFrom: [verifyLogits[0 ... accepted]])
+        }
         mainCommittedPendingTokenCount = accepted
         // When every draft is accepted the draft cache still trails the main
         // cache by one accepted token; `draftY` carries that token into the

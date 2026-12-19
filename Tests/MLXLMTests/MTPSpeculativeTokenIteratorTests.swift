@@ -1172,7 +1172,7 @@ func testTrimSharedKVStateNoOpOnNilStateAndAbsentKey() {
 /// It writes real K/V through whatever caches it is handed and emits `sharedKV` from what those
 /// caches returned, clamped per layer type exactly as the Gemma 4 emit hook does. So the cache
 /// machinery under test is exercised rather than simulated.
-private final class PositionScriptedMainModel: Module, LanguageModel, KVCacheDimensionProvider {
+private class PositionScriptedMainModel: Module, LanguageModel, KVCacheDimensionProvider {
     static let vocabularySize = 32
 
     /// Which of `prepare`'s two shapes this model returns, and whether it emits drafter state
@@ -1341,6 +1341,123 @@ private func runGreedy(
     var tokens = [Int]()
     while let token = iter.next() { tokens.append(token) }
     return tokens
+}
+
+private final class BlockVerificationTarget: PositionScriptedMainModel, SpeculativeVerificationModel
+{
+    var decline = false
+    private(set) var modes = [SpeculativeVerificationMode]()
+    private(set) var widths = [Int]()
+
+    func verifyBlock(
+        _ input: LMInput.Text, cache: [KVCache], state: LMOutput.State?,
+        mode: SpeculativeVerificationMode
+    ) -> SpeculativeVerificationResult? {
+        modes.append(mode)
+        widths.append(input.tokens.dim(-1))
+        if decline { return nil }
+        let output = self(input, cache: cache, state: state)
+        switch mode {
+        case .logits: return .logits(output)
+        case .greedy: return .greedyTokens(argMax(output.logits, axis: -1), state: output.state)
+        }
+    }
+}
+
+@Suite(.serialized)
+struct SpeculativeVerificationTests {
+    @Test(arguments: [2, 4, 8], [false, true])
+    func mtpCommitsOnlyAcceptedState(blockSize: Int, decline: Bool) throws {
+        let script = mixedAcceptanceScript(drafted: 7)
+        let target = BlockVerificationTarget(script: script, slidingWindow: 8)
+        target.decline = decline
+        let reference = PositionScriptedMainModel(script: script, slidingWindow: 8)
+        let actual = try runMTP(
+            model: target, drafter: MockDrafter(), prompt: [1, 2, 3], maxTokens: 48,
+            blockSize: blockSize)
+        let expected = try runMTP(
+            model: reference, drafter: MockDrafter(), prompt: [1, 2, 3], maxTokens: 48,
+            blockSize: blockSize)
+
+        #expect(target.modes.count > 1)
+        #expect(target.modes.allSatisfy { $0 == .greedy })
+        #expect(target.widths.first == blockSize)
+        #expect(target.forwardCallCount == reference.forwardCallCount)
+        #expect(actual.tokens == expected.tokens)
+        #expect(actual.iterator.passthroughReason == nil)
+        #expect(actual.iterator.acceptedCount > 0)
+        #expect(actual.iterator.acceptedCount < actual.iterator.proposedCount)
+        #expect(
+            actual.iterator.speculativeDecodingTelemetry
+                == expected.iterator.speculativeDecodingTelemetry)
+        for (a, b) in zip(actual.iterator.mainCache, expected.iterator.mainCache) {
+            #expect(a.offset == b.offset)
+            #expect(a.state.count == b.state.count)
+            for (x, y) in zip(a.state, b.state) {
+                #expect(x.shape == y.shape)
+                #expect(x.asArray(Float.self) == y.asArray(Float.self))
+            }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func externalDraftPreservesPromptTailAndLogProbabilities(report: Bool) throws {
+        let script = mixedAcceptanceScript(drafted: 7)
+        let model = BlockVerificationTarget(script: script, slidingWindow: 8)
+        let baseline = PositionScriptedMainModel(script: script, slidingWindow: 8)
+        func iterator(_ target: PositionScriptedMainModel) throws -> SpeculativeTokenIterator {
+            try SpeculativeTokenIterator(
+                input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: target,
+                draftModel: PositionScriptedMainModel(script: [7], slidingWindow: 64),
+                parameters: GenerateParameters(
+                    maxTokens: 32, temperature: 0, logProbabilities: report ? 0 : nil),
+                numDraftTokens: 3)
+        }
+        var actual = try iterator(model)
+        var expected = try iterator(baseline)
+        for index in 0 ..< 32 {
+            let next = actual.next()
+            let token = try #require(next)
+            #expect(token == expected.next())
+            if index == 0 { #expect(model.modes.isEmpty) }
+            if report {
+                let probabilities = try #require(actual.lastLogProbabilities).materialize()
+                #expect(probabilities == expected.lastLogProbabilities?.materialize())
+                #expect(probabilities.chosen.token == token)
+            }
+        }
+        actual.finalizeGeneration()
+        expected.finalizeGeneration()
+        #expect(model.modes.count > 1)
+        #expect(model.widths.allSatisfy { (2 ... 4).contains($0) })
+        #expect(model.modes.allSatisfy { $0 == (report ? .logits : .greedy) })
+        #expect(actual.mainCache.map { $0.offset } == expected.mainCache.map { $0.offset })
+        #expect(actual.speculativeDecodingTelemetry == expected.speculativeDecodingTelemetry)
+    }
+
+    @Test
+    func mtpRequiresLogitsForSamplingProcessingAndReporting() throws {
+        for parameters in [
+            GenerateParameters(maxTokens: 12, temperature: 0.5, seed: 42),
+            GenerateParameters(maxTokens: 12, temperature: 0, repetitionPenalty: 1.1),
+            GenerateParameters(maxTokens: 12, temperature: 0, logProbabilities: 2),
+        ] {
+            let target = BlockVerificationTarget(script: [7], slidingWindow: 8)
+            var iterator = try MTPSpeculativeTokenIterator(
+                input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: target,
+                drafter: MockDrafter(), parameters: parameters, blockSize: 4)
+            for _ in 0 ..< 12 {
+                let next = iterator.next()
+                let token = try #require(next)
+                if parameters.logProbabilities != nil {
+                    let log = try #require(iterator.lastLogProbabilities).materialize()
+                    #expect(log.chosen.token == token)
+                }
+            }
+            #expect(!target.modes.isEmpty)
+            #expect(target.modes.allSatisfy { $0 == .logits })
+        }
+    }
 }
 
 private struct SequentialGreedyVerificationProcessor: LogitProcessor {
