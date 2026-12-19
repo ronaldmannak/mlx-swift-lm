@@ -3,7 +3,7 @@
 import Foundation
 import MLXLMCommon
 
-/// Text tokenizer for native NemoChonk snapshots that ship only Tekken v15.
+/// Tokenizer for native NemoChonk snapshots that ship only Tekken v15.
 struct NemoTekken: Tokenizer {
     private struct File: Decodable {
         struct Entry: Decodable {
@@ -179,7 +179,7 @@ struct NemoTekken: Tokenizer {
         messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
         additionalContext: [String: any Sendable]?
     ) throws -> [Int] {
-        let invalid = ModelFactoryError.invalidConfiguration("Expected NemoChonk text messages")
+        let invalid = ModelFactoryError.invalidConfiguration("Expected NemoChonk messages")
         var result = [Int]()
         func mark(_ name: String) throws {
             guard let id = controls[name] else { throw invalid }
@@ -197,6 +197,11 @@ struct NemoTekken: Tokenizer {
                 append(text)
             } else if let chunks = message["content"] as? [[String: any Sendable]] {
                 for chunk in chunks {
+                    if let kind = chunk["type"] as? String, kind == "image" || kind == "image_url" {
+                        guard message["role"] as? String == "user" else { throw invalid }
+                        try mark("[IMG]")
+                        continue
+                    }
                     guard chunk["type"] as? String == "text", let text = chunk["text"] as? String
                     else { throw invalid }
                     append(text)
