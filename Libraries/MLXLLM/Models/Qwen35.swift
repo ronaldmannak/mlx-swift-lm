@@ -1527,3 +1527,9 @@ extension Qwen35TextModel {
     public var toolCallFormat: ToolCallFormat? { .qwen35 }
     public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.qwen35 }
 }
+
+extension Qwen35Model: CheckpointSidecarLoading {
+    package func loadCheckpointSidecars(directory: URL) throws {
+        try rejectSeparateLoopResAdapter(in: directory)
+    }
+}
