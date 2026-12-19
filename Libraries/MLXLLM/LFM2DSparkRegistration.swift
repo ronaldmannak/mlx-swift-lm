@@ -7,7 +7,11 @@ import MLXLMCommon
 /// block-drafter factory.
 public enum LFM2DSparkRegistration {
     public static func register() async {
-        await MTPDrafterTypeRegistry.shared.registerModelType(
+        await register(in: MTPDrafterTypeRegistry.shared)
+    }
+
+    package static func register(in registry: ModelTypeRegistry<any MTPDrafterModel>) async {
+        await registry.registerModelType(
             "qwen3",
             matches: { data in
                 guard

@@ -17,6 +17,7 @@ public struct MuseGlimmerDFlashConfiguration: Decodable, Sendable {
         let ropeTheta: Float
         let ropeType: String
     }
+    fileprivate static let supportedArchitectures = ["DFlash2DraftModel"]
     let architectures, layerTypes: [String]
     let ropeParameters: Rope
     let isCausal, attentionBias: Bool
@@ -33,7 +34,7 @@ public struct MuseGlimmerDFlashConfiguration: Decodable, Sendable {
         let c = try decoder.decode(Self.self, from: data)
         let d = c.dflashConfig
         let ids = d.targetLayerIds
-        guard c.architectures == ["DFlash2DraftModel"], !c.isCausal, !c.attentionBias,
+        guard c.architectures == supportedArchitectures, !c.isCausal, !c.attentionBias,
             c.hiddenAct == "silu", c.ropeParameters.ropeType == "default",
             c.ropeParameters.ropeTheta > 0, c.rmsNormEps > 0,
             (1 ... 128).contains(c.numHiddenLayers), c.layerTypes.count == c.numHiddenLayers,
@@ -357,10 +358,20 @@ public final class MuseGlimmerDFlashDraftModel: Module, WindowedMTPDrafterModel 
 
 public enum MuseGlimmerDFlashRegistration {
     public static func register() async {
-        // Meta names the backbone qwen3. Only the drafter registry sees this
-        // mapping and the configuration must identify DFlash2DraftModel.
-        await MTPDrafterTypeRegistry.shared.registerModelType("qwen3") { data in
-            try MuseGlimmerDFlashDraftModel(configuration: data)
-        }
+        await register(in: MTPDrafterTypeRegistry.shared)
+    }
+
+    package static func register(in registry: ModelTypeRegistry<any MTPDrafterModel>) async {
+        // LFM2 DSpark also uses qwen3. Select the architecture before decoding
+        // fields specific to the Muse assistant.
+        await registry.registerModelType(
+            "qwen3",
+            matches: { data in
+                let object =
+                    try? JSONSerialization.jsonObject(with: data, options: .json5Allowed)
+                    as? [String: Any]
+                return object?["architectures"] as? [String] == Config.supportedArchitectures
+            },
+            creator: { data in try MuseGlimmerDFlashDraftModel(configuration: data) })
     }
 }

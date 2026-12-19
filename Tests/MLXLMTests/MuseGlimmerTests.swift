@@ -6,6 +6,9 @@ import MLX
 import MLXNN
 import Testing
 
+import class MLXLLM.LFM2DSparkDraftModel
+import enum MLXLLM.LFM2DSparkRegistration
+
 @testable import MLXLMCommon
 @testable import MLXVLM
 
@@ -824,19 +827,44 @@ struct MuseGlimmerForwardTests {
         return MuseGlimmer(configuration)
     }
 
+    private static let tinyDFlashJSON = """
+        {"architectures":["DFlash2DraftModel"],"model_type":"qwen3",
+         "hidden_size":32,"intermediate_size":64,"num_hidden_layers":2,
+         "num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,
+         "rope_parameters":{"rope_theta":500000,"rope_type":"default"},
+         "rms_norm_eps":0.00001,"vocab_size":64,"max_position_embeddings":131072,
+         "hidden_act":"silu","attention_bias":false,"is_causal":false,"num_target_layers":5,
+         "sliding_window":8,"layer_types":["sliding_attention","sliding_attention"],
+         "dflash_config":{"block_size":4,"mask_token_id":63,"target_layer_ids":[1,3],
+         "conv_kernel_size":2,"conv_group_size":4,"selector_rank":8,"selector_top_k":4}}
+        """
+
+    @Test(
+        "Muse and LFM2 share the qwen3 drafter type in either registration order",
+        arguments: [true, false])
+    func sharedDrafterType(museFirst: Bool) async throws {
+        let registry = ModelTypeRegistry<any MTPDrafterModel>()
+        if museFirst {
+            await MuseGlimmerDFlashRegistration.register(in: registry)
+            await LFM2DSparkRegistration.register(in: registry)
+        } else {
+            await LFM2DSparkRegistration.register(in: registry)
+            await MuseGlimmerDFlashRegistration.register(in: registry)
+        }
+
+        let unrelated = Data(#"{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3"}"#.utf8)
+        #expect(await !registry.contains("qwen3", configuration: unrelated))
+        let muse = try await registry.createModel(
+            configuration: Data(Self.tinyDFlashJSON.utf8), modelType: "qwen3")
+        #expect(muse is MuseGlimmerDFlashDraftModel)
+        let lfm = try await registry.createModel(
+            configuration: Data(tinyLFM2DSparkJSON.utf8), modelType: "qwen3")
+        #expect(lfm is LFM2DSparkDraftModel)
+    }
+
     @Test("Muse DFlash-2 validates the architecture and taps and verifies across window rollover")
     func dflash() throws {
-        let json = """
-            {"architectures":["DFlash2DraftModel"],"model_type":"qwen3",
-             "hidden_size":32,"intermediate_size":64,"num_hidden_layers":2,
-             "num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,
-             "rope_parameters":{"rope_theta":500000,"rope_type":"default"},
-             "rms_norm_eps":0.00001,"vocab_size":64,"max_position_embeddings":131072,
-             "hidden_act":"silu","attention_bias":false,"is_causal":false,"num_target_layers":5,
-             "sliding_window":8,"layer_types":["sliding_attention","sliding_attention"],
-             "dflash_config":{"block_size":4,"mask_token_id":63,"target_layer_ids":[1,3],
-             "conv_kernel_size":2,"conv_group_size":4,"selector_rank":8,"selector_top_k":4}}
-            """
+        let json = Self.tinyDFlashJSON
         for invalid in [
             json.replacingOccurrences(of: "[1,3]", with: "[1,5]"),
             json.replacingOccurrences(of: "DFlash2DraftModel", with: "Qwen3ForCausalLM"),

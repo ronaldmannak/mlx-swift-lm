@@ -31,7 +31,7 @@ private let tinyLFM2DSparkTargetJSON = """
     }
     """
 
-private let tinyLFM2DSparkJSON = """
+let tinyLFM2DSparkJSON = """
     {
       "architectures": ["Lfm2DSparkDraftModel"],
       "model_type": "qwen3",
