@@ -50,6 +50,14 @@ struct NemoVisionTests {
             try NemoVision(directory: directory, width: width == 3072 ? 5632 : 3072)
         }
         let tower = try NemoVision(directory: directory, width: width)
+        let key = "vision_tower.patch_conv.weight"
+        let conv = MLXArray.zeros([2048, 3, 14, 14])
+        let converted = tower.sanitize(weights: [key: conv])
+        #expect(converted[key]?.shape == [2048, 14, 14, 3])
+        #expect(tower.sanitize(weights: converted)[key]?.shape == [2048, 14, 14, 3])
+        let wrapped = ProjectedVisionModel(
+            try NemoChonkTests.makeModel(), vision: tower, encode: tower.encode)
+        #expect(wrapped.parameters().flattened().contains { $0.0 == "vision." + key })
         let frame = THW(1, 56, 84)
         let ids = try NemoImageProcessor.expand([1, 10, 5], frames: [frame])
         let pixels = MLXArray.ones([56 * 84, 3])
