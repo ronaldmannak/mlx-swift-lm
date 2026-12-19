@@ -485,13 +485,21 @@ public func loadWeights(
 package func loadCheckpointComponent(
     _ model: BaseLanguageModel, from directory: URL, prefix: String
 ) throws {
+    try loadCheckpointComponent(model, from: directory, namespaces: [prefix])
+}
+
+package func loadCheckpointComponent(
+    _ model: BaseLanguageModel, from directory: URL, namespaces: [String]
+) throws {
     let urls = try safetensorWeightURLs(in: directory)
-    let checkpoint = try loadModelCheckpoint(urls: urls) { $0.hasPrefix(prefix + ".") }
+    let checkpoint = try loadModelCheckpoint(urls: urls) { key in
+        namespaces.contains { key.hasPrefix($0 + ".") }
+    }
     guard !checkpoint.weights.isEmpty else {
         throw CocoaError(
             .fileReadCorruptFile,
             userInfo: [
-                NSLocalizedDescriptionKey: "Missing checkpoint component \(prefix)"
+                NSLocalizedDescriptionKey: "Missing checkpoint component \(namespaces)"
             ])
     }
     try applyCheckpoint(model.prepareCheckpoint(checkpoint), to: model)

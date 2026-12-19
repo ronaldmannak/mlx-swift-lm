@@ -1028,7 +1028,13 @@ private final class NemoChonkModelInner: Module {
     func callAsFunction(
         _ tokens: MLXArray, cache: [KVCache]?, verification: NemoVerification? = nil
     ) -> MLXArray {
-        var streams = expandedDimensions(embedTokens(tokens), axis: 2)
+        return run(embedTokens(tokens), cache: cache, verification: verification)
+    }
+
+    func run(_ embeddings: MLXArray, cache: [KVCache]?, verification: NemoVerification? = nil)
+        -> MLXArray
+    {
+        var streams = expandedDimensions(embeddings, axis: 2)
         for (i, layer) in layers.enumerated() {
             streams = layer(streams, cache: cache?[i], verification: verification)
         }
@@ -1036,7 +1042,7 @@ private final class NemoChonkModelInner: Module {
     }
 }
 
-/// A text-only NemoChonk model with recurrent and sparse attention blocks.
+/// NemoChonk decoder with recurrent and sparse attention blocks.
 /// Checkpoint loading skips the optional multi-token prediction weights under `mtp.*`.
 public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel {
     public var toolCallFormat: ToolCallFormat? { .mistral }
@@ -1131,7 +1137,20 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
 
 extension NemoChonkModel: BatchDecodableModel, ResumablePrefillModel {}
 
-extension NemoChonkModel: TensorParallelModel {
+extension NemoChonkModel: TensorParallelImageModel {
+    public var imageFeatureWidth: Int { configuration.hiddenSize }
+    public var imagePositionWidth: Int { 0 }
+    public var imagePlaceholderID: Int { 10 }
+
+    public func imageLogits(tokens: MLXArray, input: TensorParallelImageInput, cache: [KVCache])
+        -> MLXArray
+    {
+        let embeddings = model.embedTokens(tokens)
+        input.insert(into: embeddings)
+        let hidden = model.run(embeddings, cache: cache.isEmpty ? nil : cache)
+        return lmHead(quantizedVocabularyProjectionInput(hidden, projection: lmHead))
+    }
+
     /// Split each routed expert's inner width. Replicate the mixer and routing
     /// so both ranks see the same shortcut and keep the single KV head intact.
     public func shard(group: MLXDistributed.Group) throws {
