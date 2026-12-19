@@ -12,6 +12,7 @@ struct NemoVisionTests {
             NemoImageProcessor.grid)
         let ids = try NemoImageProcessor.expand([1, 10, 5, 10, 7], frames: frames)
         #expect(ids == [1, 10, 10, 13, 5, 10, 12, 10, 13, 7])
+        #expect(try NemoImageProcessor.grid(CGSize(width: 2400, height: 1600)).w == 1540)
         #expect(throws: VLMError.self) { try NemoImageProcessor.expand([10], frames: frames) }
         #expect(throws: VLMError.self) { try NemoImageProcessor.grid(.zero) }
     }

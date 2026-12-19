@@ -489,10 +489,11 @@ package func loadCheckpointComponent(
 }
 
 package func loadCheckpointComponent(
-    _ model: BaseLanguageModel, from directory: URL, namespaces: [String]
+    _ model: BaseLanguageModel, from directory: URL, namespaces: [String],
+    quantization: BaseConfiguration.PerLayerQuantization? = nil
 ) throws {
     let urls = try safetensorWeightURLs(in: directory)
-    let checkpoint = try loadModelCheckpoint(urls: urls) { key in
+    var checkpoint = try loadModelCheckpoint(urls: urls) { key in
         namespaces.contains { key.hasPrefix($0 + ".") }
     }
     guard !checkpoint.weights.isEmpty else {
@@ -502,6 +503,7 @@ package func loadCheckpointComponent(
                 NSLocalizedDescriptionKey: "Missing checkpoint component \(namespaces)"
             ])
     }
+    checkpoint.perLayerQuantization = quantization
     try applyCheckpoint(model.prepareCheckpoint(checkpoint), to: model)
     materializeModelForInference(model)
 }
