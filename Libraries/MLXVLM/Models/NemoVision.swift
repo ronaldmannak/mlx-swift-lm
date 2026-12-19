@@ -30,6 +30,11 @@ struct NemoImageProcessor: UserInputProcessor {
             }
             guard index < frames.count else { throw VLMError.imageRequired }
             let frame = frames[index]
+            guard frame.t == 1, (28 ... 1540).contains(frame.h), (28 ... 1540).contains(frame.w),
+                frame.h % 28 == 0, frame.w % 28 == 0
+            else {
+                throw VLMError.processing("Invalid Mistral frame")
+            }
             for _ in 0 ..< frame.h / 28 {
                 result += repeatElement(10, count: frame.w / 28)
                 result.append(12)
@@ -102,7 +107,10 @@ final class NemoVision: Module, BaseLanguageModel {
     @ModuleInfo(key: "multi_modal_projector") private var projector: NemoProjector
 
     private struct Config: Decodable {
+        struct Text: Decodable { let hidden_size: Int }
+        let text_config: Text
         let vision_config: PixtralVisionConfiguration
+        let projector_gelu_tanh_approximate, add_pre_mm_projector_layer_norm: Bool
         let spatial_merge_size, image_token_index, image_break_token_id, image_end_token_id: Int
     }
 
@@ -115,7 +123,9 @@ final class NemoVision: Module, BaseLanguageModel {
             v.numAttentionHeads == 16, v.headDim == 128, v.imageSize == 1540, v.numChannels == 3,
             v.intermediateSize == 6144, v.patchSize == 14, config.spatial_merge_size == 2,
             config.image_token_index == 10, config.image_break_token_id == 12,
-            config.image_end_token_id == 13, width == 3072
+            config.image_end_token_id == 13, config.projector_gelu_tanh_approximate,
+            config.add_pre_mm_projector_layer_norm, width == config.text_config.hidden_size,
+            width == 3072 || width == 5632
         else {
             throw VLMError.processing("Incompatible Mistral 5 vision configuration")
         }
@@ -168,6 +178,12 @@ extension ModelContext {
     public mutating func enableNemoVision(directory: URL) throws {
         guard let decoder = model as? NemoChonkModel else {
             throw VLMError.processing("Expected Mistral 5")
+        }
+        guard tokenizer.convertTokenToId("[IMG]") == 10,
+            tokenizer.convertTokenToId("[IMG_BREAK]") == 12,
+            tokenizer.convertTokenToId("[IMG_END]") == 13
+        else {
+            throw VLMError.processing("Incompatible Mistral image token IDs")
         }
         let tower = try NemoVision(directory: directory, width: decoder.imageFeatureWidth)
         model = ProjectedVisionModel(decoder, vision: tower, encode: tower.encode)
