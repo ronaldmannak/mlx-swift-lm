@@ -9,6 +9,12 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 import MLXNN
+import MLXVLM
+
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--muse-checkpoint" {
+    try await reportMuseCheckpoint(at: URL(fileURLWithPath: CommandLine.arguments[2]))
+    exit(0)
+}
 
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--qwen4-checkpoint" {
     try await reportQwen4Checkpoint(at: URL(fileURLWithPath: CommandLine.arguments[2]))
@@ -106,6 +112,72 @@ func makeNoema(packed: Bool, split: Bool) async throws -> SabiNoemaModel {
     return model
 }
 
+/// Keep the image tower local to the host's forward pass. The member receives
+/// only the merged row and both ranks resume ordinary text decoding afterward.
+func museParity(group: MLXDistributed.Group, quantized: Bool) throws -> [String: Any] {
+    let json = """
+        {"model_type":"muse_glimmer","image_token_id":7,"video_token_id":8,
+         "out_hidden_size":128,"projector_hidden_size":32,
+         "text_config":{"hidden_size":64,"num_hidden_layers":5,"num_attention_heads":4,
+          "num_key_value_heads":2,"head_dim":16,"intermediate_size":128,
+          "sliding_window":8,"vocab_size":64},
+         "vision_config":{"hidden_size":32,"intermediate_size":64,"num_attention_heads":2,
+          "num_hidden_layers":2,"patch_size":14,"patch_temporal":2,"merge_size":2,
+          "pos_emb_height":32,"pos_emb_width":32}}
+        """
+    let config = try JSONDecoder().decode(MuseGlimmerConfiguration.self, from: Data(json.utf8))
+    func make(member: Bool = false) -> MuseGlimmer {
+        MLXRandom.seed(17)
+        let model = MuseGlimmer(config, languageOnly: member)
+        if quantized {
+            quantize(
+                model: model, groupSize: 32, bits: 4, mode: .affine,
+                filter: { path, module in
+                    path.hasPrefix("language_model.") && module is Linear
+                })
+        }
+        eval(model)
+        return model
+    }
+    let reference = make()
+    let model = try make(member: group.rank != 0)
+    try model.shard(group: group)
+    let tokens = MLXArray([Int32(1), 2, 7, 3, 4]).reshaped(1, -1)
+    let input = LMInput(
+        text: .init(tokens: tokens),
+        image: .init(
+            pixels: .ones([4, 2 * 3 * 14 * 14]), frames: [THW(1, 2, 2)]))
+    let cache = try reference.newCache(parameters: nil)
+    guard
+        case .logits(let result) = try reference.prepare(
+            input, cache: cache, state: nil,
+            prefill: PrefillParameters(stepSize: 2))
+    else {
+        throw ModelFactoryError.invalidConfiguration("Expected Muse image logits")
+    }
+    let local = try group.rank == 0 ? model.encodeImages(input).features : MLXArray.zeros([1, 64])
+    let features = MLXDistributed.allSum(local, group: group)
+    let image = TensorParallelImageInput(features: features, indices: [2], positions: nil)
+    let shardCache = try model.newCache(parameters: nil)
+    var whole = [result.logits[0, -1]]
+    var sharded = [MLXArray]()
+    for range in [0 ..< 2, 2 ..< 4, 4 ..< 5] {
+        let logits = model.imageLogits(
+            tokens: tokens[0..., range], input: image.slice(range), cache: shardCache)
+        eval(shardCache)
+        if range.upperBound == 5 { sharded.append(logits[0, -1]) }
+    }
+    for i in 0 ..< 8 {
+        let next = MLXArray([Int32(i + 9)]).reshaped(1, 1)
+        whole.append(reference(next, cache: cache)[0, -1])
+        sharded.append(model(next, cache: shardCache)[0, -1])
+        eval(whole, sharded)
+    }
+    let key = "language_model.model.layers.0.self_attn.gate_proj.weight"
+    let rows = model.parameters().flattened().first { $0.0 == key }?.1.dim(0) ?? 0
+    return parityReport(whole: whole, sharded: sharded, gateRows: rows)
+}
+
 func runParity() async throws {
     var report: [String: Any] = try ["rank": group.rank, "size": group.size]
     for packed in [false, true] {
@@ -144,7 +216,42 @@ func runParity() async throws {
         }
     }
 
+    for packed in [false, true] {
+        func nano(_ split: Bool) throws -> NemoChonkModel {
+            MLXRandom.seed(11)
+            let args = try JSONDecoder().decode(
+                NemoChonkConfiguration.self,
+                from: Data(
+                    """
+                    {"model_type": "nemochonk", "vocab_size": 256, "hidden_size": 128, "intermediate_size": 256,
+                    "num_hidden_layers": 6, "num_attention_heads": 4, "num_key_value_heads": 1,
+                    "head_dim": 32, "rms_norm_eps": 1e-05,
+                    "hybrid_layer_pattern": "M-*EME", "squared_relu_tanh_clamp_scale": 16.0,
+                    "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 32, "v_head_dim": 32,
+                    "conv_kernel_size": 4, "num_householder": 3},
+                    "dsa": {"topk": 4, "n_heads": 2,
+                    "head_dim": 32, "norm_eps": 1e-06},
+                    "moe": {"num_experts": 8, "num_experts_per_tok": 2, "routed_scale": 3.16,
+                    "expert_hidden_dim": 64, "expert_latent_dim": 32,
+                    "renorm_strategy": "NORMALIZED_SIGMOID", "router_bias_space": "score"},
+                    "residual": {"wide_residual": {"num_residuals": 3}}}
+                    """.utf8))
+            let model = NemoChonkModel(args)
+            if packed { quantize(model: model, groupSize: 32, bits: 4) }
+            if split { try model.shard(group: group) }
+            model.train(false)
+            return model
+        }
+        let whole = try decode(nano(false), batched: true)
+        let sharded = try nano(true)
+        let key = "model.layers.1.mlp.switch_mlp.w1.weight"
+        let rows = sharded.parameters().flattened().first { $0.0 == key }?.1.dim(1) ?? 0
+        report["nano, \(packed ? "4-bit" : "float")"] = try parityReport(
+            whole: whole, sharded: decode(sharded, batched: true), gateRows: rows)
+    }
     report["deepseek_v41, image"] = try await deepseekImageParity(group: group)
+    report["muse_glimmer, float"] = try museParity(group: group, quantized: false)
+    report["muse_glimmer, 4-bit"] = try museParity(group: group, quantized: true)
     let json = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
     print(String(decoding: json, as: UTF8.self))
 }

@@ -77,7 +77,7 @@ extension Inkling2SparseMoE {
         _ x: MLXArray, residual: MLXArray, state: MLXArray?, convolutionWeight: MLXArray,
         keepWindow: Bool
     ) -> (MLXArray, MLXArray)? {
-        guard inkling2UsesKernels(), !training, !router.training, !experts.training,
+        guard inkling2UsesKernels(), !training, !router.training, let experts, !experts.training,
             shardingGroup == nil,
             x.ndim == 3, x.dim(1) == 1, x.dim(0) > 0,
             [.bfloat16, .float16].contains(x.dtype), residual.shape == x.shape,
@@ -97,6 +97,7 @@ extension Inkling2SparseMoE {
 
         let (batch, dimensions) = (x.dim(0), x.dim(2))
         let (indices, weights) = router(x)
+        routeObserver?(indices)
         let routes = indices.asType(.uint32).reshaped(batch, router.topK)
         let activations = inkling2FusedExpertGateUp(
             x.reshaped(batch, dimensions), experts: gateUp, indices: routes,

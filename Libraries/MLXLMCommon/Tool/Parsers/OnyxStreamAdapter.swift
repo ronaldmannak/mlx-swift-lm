@@ -152,7 +152,8 @@ private struct OnyxFrameParser {
         let recipient = String(recipientField.dropFirst(3))
         switch recipient {
         case "self": return OnyxHeader(recipient: .reasoning)
-        case "user": return OnyxHeader(recipient: .user)
+        // Glimmer 1.5 can send a visible progress update before a tool call.
+        case "user", "commentary": return OnyxHeader(recipient: .user)
         case "": return OnyxHeader(recipient: .unknown)
         default: return OnyxHeader(recipient: .tool(recipient))
         }

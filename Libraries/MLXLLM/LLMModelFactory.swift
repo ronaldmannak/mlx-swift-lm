@@ -49,6 +49,8 @@ public enum LLMTypeRegistry {
 
     /// Shared instance with default model types.
     public static let shared: ModelTypeRegistry<LanguageModel> = .init(creators: [
+        "nemochonk": create(NemoChonkConfiguration.self, NemoChonkModel.init),
+        "mistral_large5": { try NemoChonkModel(mlxConfiguration: $0) },
         "mistral": create(LlamaConfiguration.self, LlamaModel.init),
         "mixtral": create(MixtralConfiguration.self, MixtralModel.init),
         "llama": create(LlamaConfiguration.self, LlamaModel.init),
@@ -756,7 +758,12 @@ public final class LLMModelFactory: GenericModelFactory {
         do {
             let modelConfigData = try configuration.applyingInkling2CacheMode(
                 to: configData, modelType: baseConfig.modelType)
-            if let plan = configuration.qwen4ExpertPlan {
+            if let plan = configuration.inkling2ExpertPlan {
+                let pages = try plan.open(configuration, data: configData)
+                let args = try JSONDecoder.json5().decode(
+                    Inkling2Configuration.self, from: modelConfigData)
+                model = Inkling2Model(args, pages: pages)
+            } else if let plan = configuration.qwen4ExpertPlan {
                 let pages = try plan.open(configuration, data: modelConfigData)
                 let args = try JSONDecoder.json5().decode(
                     Qwen4ExpConfiguration.self, from: modelConfigData)
@@ -855,6 +862,7 @@ public final class LLMModelFactory: GenericModelFactory {
             inkling2RecurrentKVCacheMode: mutableConfiguration.inkling2RecurrentKVCacheMode)
         // Kept so a caller can tell the model holds a share.
         modelConfig.tensorParallelGroup = configuration.tensorParallelGroup
+        modelConfig.inkling2ExpertPlan = configuration.inkling2ExpertPlan
 
         let processor: any UserInputProcessor =
             if model is DeepseekV41Model {
