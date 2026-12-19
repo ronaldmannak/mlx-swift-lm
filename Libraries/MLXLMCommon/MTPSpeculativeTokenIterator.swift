@@ -884,6 +884,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         if maintainingDrafterState {
             stepState = stepState ?? LMOutput.State()
             stepState?[mtpEmitFlagKey] = true
+            stepState?[mtpTargetLayerIdsKey] = drafter.targetLayerIds
         }
         let result = mainModel(y[text: .newAxis], cache: mainCache, state: stepState)
         mainState = result.state

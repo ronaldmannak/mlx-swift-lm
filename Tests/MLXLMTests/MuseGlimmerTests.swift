@@ -824,6 +824,58 @@ struct MuseGlimmerForwardTests {
         return MuseGlimmer(configuration)
     }
 
+    @Test("Muse DFlash-2 validates the architecture and taps and verifies across window rollover")
+    func dflash() throws {
+        let json = """
+            {"architectures":["DFlash2DraftModel"],"model_type":"qwen3",
+             "hidden_size":32,"intermediate_size":64,"num_hidden_layers":2,
+             "num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,
+             "rope_parameters":{"rope_theta":500000,"rope_type":"default"},
+             "rms_norm_eps":0.00001,"vocab_size":64,"max_position_embeddings":131072,
+             "hidden_act":"silu","attention_bias":false,"is_causal":false,"num_target_layers":5,
+             "sliding_window":8,"layer_types":["sliding_attention","sliding_attention"],
+             "dflash_config":{"block_size":4,"mask_token_id":63,"target_layer_ids":[1,3],
+             "conv_kernel_size":2,"conv_group_size":4,"selector_rank":8,"selector_top_k":4}}
+            """
+        for invalid in [
+            json.replacingOccurrences(of: "[1,3]", with: "[1,5]"),
+            json.replacingOccurrences(of: "DFlash2DraftModel", with: "Qwen3ForCausalLM"),
+        ] {
+            #expect(throws: (any Error).self) {
+                _ = try MuseGlimmerDFlashDraftModel(configuration: Data(invalid.utf8))
+            }
+        }
+        let target = try Self.model()
+        let draft = try MuseGlimmerDFlashDraftModel(configuration: Data(json.utf8))
+        try draft.validateCompatibility(with: target)
+        let tokens = MLXArray(Int32(1) ... Int32(13))
+        let parameters = GenerateParameters(
+            maxTokens: 12, temperature: 0, prefill: .init(stepSize: 3))
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = true
+        state[mtpTargetLayerIdsKey] = draft.targetLayerIds
+        let prepared = try target.prepare(
+            LMInput(tokens: tokens), cache: target.newCache(parameters: nil),
+            state: state, prefill: parameters.prefill)
+        guard case .logits(let result) = prepared else {
+            Issue.record("Expected logits")
+            return
+        }
+        #expect(result.state?[mtpLastHiddenStatesKey]?.shape == [1, 7, 64])
+        var ordinary = try TokenIterator(
+            input: LMInput(tokens: tokens), model: target, parameters: parameters)
+        var verified = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: tokens), mainModel: target,
+            drafter: draft, parameters: parameters, blockSize: 4)
+        for _ in 0 ..< 12 {
+            let expected = ordinary.next()
+            let actual = verified.next()
+            #expect(actual == expected)
+        }
+        #expect(verified.proposedDraftTokens > 0)
+        #expect(verified.passthroughReason == nil)
+    }
+
     /// Regression test: the text-only path once returned 2-D embeddings, so the
     /// prefill chunked along the hidden dimension instead of the sequence and
     /// crashed inside MLX. Both paths must produce `[1, length, hidden]`.
@@ -1327,6 +1379,8 @@ struct MuseGlimmerAgenticProtocolTests {
         let tokens = [
             tokenizer.id(" to=self"), tokenizer.message, tokenizer.id("private plan"),
             tokenizer.eom,
+            tokenizer.start, tokenizer.id("assistant to=commentary"), tokenizer.message,
+            tokenizer.id("Checking the forecast."), tokenizer.eom,
             tokenizer.start, tokenizer.id("assistant to=weather.get"), tokenizer.message,
             tokenizer.id(payload), tokenizer.eot,
         ]
@@ -1344,6 +1398,8 @@ struct MuseGlimmerAgenticProtocolTests {
 
         #expect(events.contains(.reasoning("private plan")))
         #expect(!events.contains(.response("private plan")))
+        #expect(events.contains(.response("Checking the forecast.")))
+        #expect(!events.contains { if case .protocolError = $0 { true } else { false } })
         let calls = events.compactMap { event -> ToolCall? in
             if case .toolCall(let call) = event { return call }
             return nil
