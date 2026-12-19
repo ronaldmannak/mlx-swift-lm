@@ -621,13 +621,17 @@ final class Qwen35Attention: Module {
 
     func callAsFunction(
         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?,
-        positionOffset: Int? = nil
+        positionOffset: Int? = nil, media: (Qwen4ExpMRoPE, MLXArray)? = nil
     ) -> MLXArray {
         let (q, gate, k, values) = projectPreRope(x)
 
         let offset = positionOffset.map(RoPEOffset.scalar) ?? cache?.ropeOffset
-        let queries = applyRotaryPosition(rope, to: q, offset: offset)
-        let keys = applyRotaryPosition(rope, to: k, offset: offset)
+        let queries =
+            media.map { $0.0(q, positions: $0.1) }
+            ?? applyRotaryPosition(rope, to: q, offset: offset)
+        let keys =
+            media.map { $0.0(k, positions: $0.1) }
+            ?? applyRotaryPosition(rope, to: k, offset: offset)
 
         let output = attentionWithCacheUpdate(
             queries: queries,
@@ -819,12 +823,13 @@ final class Qwen35DecoderLayer: Module {
         ssmMask: MLXArray?,
         cache: KVCache?,
         positionOffset: Int? = nil,
+        media: (Qwen4ExpMRoPE, MLXArray)? = nil,
         checkpointAfter: Int? = nil
     ) -> MLXArray {
         // Single-token unmasked decode runs the layer as one traced function
         // (two for full attention, split at the KV write), a sharded layer's
         // collectives included. Everything else takes the general body below.
-        if x.dim(1) == 1, ssmMask == nil {
+        if x.dim(1) == 1, ssmMask == nil, media == nil {
             if isLinear, let mambaCache = cache as? MambaCache {
                 return decodeLinearLayer(x, cache: mambaCache)
             }
@@ -841,7 +846,7 @@ final class Qwen35DecoderLayer: Module {
         } else {
             r = selfAttn!(
                 inputLayerNorm(x), mask: attentionMask, cache: cache,
-                positionOffset: positionOffset)
+                positionOffset: positionOffset, media: media)
         }
 
         let h = x + r
