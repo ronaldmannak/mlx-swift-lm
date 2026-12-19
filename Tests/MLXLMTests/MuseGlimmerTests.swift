@@ -884,6 +884,70 @@ struct MuseGlimmerForwardTests {
         #expect(lfm is LFM2DSparkDraftModel)
     }
 
+    @Test("Grouped Muse proposals and verification preserve ragged rows and independent stops")
+    func groupedDFlash() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 123)) {
+            let target = try Self.model()
+            let draft = try MuseGlimmerDFlashDraftModel(
+                configuration: Data(Self.tinyDFlashJSON.utf8))
+            let batch = WindowedMTPBatch()
+            var rows = [any TokenIteratorProtocol]()
+            var expected = [[Int]]()
+            for index in 0 ..< 8 {
+                let tokens = MLXArray((0 ..< (3 + index)).map { Int32($0 + index) })
+                let params = GenerateParameters(maxTokens: index + 7, temperature: 0)
+                var reference = try TokenIterator(
+                    input: LMInput(tokens: tokens), model: target, parameters: params)
+                var ids = [Int]()
+                while let id = reference.next() { ids.append(id) }
+                expected.append(ids)
+                rows.append(
+                    batch.insert(
+                        try MTPSpeculativeTokenIterator(
+                            input: LMInput(tokens: tokens), mainModel: target, drafter: draft,
+                            parameters: params, blockSize: 4)))
+            }
+            for step in 0 ..< 15 {
+                for i in rows.indices {
+                    let actual = rows[i].next()
+                    let want = step < expected[i].count ? expected[i][step] : nil
+                    #expect(actual == want)
+                }
+            }
+            #expect(batch.peakVerificationRows == 8)
+            #expect(batch.groupedRounds >= 2)
+            #expect(
+                rows.allSatisfy { ($0 as? any MTPStatsCollecting)?.proposedDraftTokens ?? 0 > 0 })
+        }
+    }
+
+    @Test("Finalizing a grouped row early leaves the sibling's generation intact")
+    func retireGroupedDFlash() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 193)) {
+            let model = try Self.model()
+            let draft = try MuseGlimmerDFlashDraftModel(
+                configuration: Data(Self.tinyDFlashJSON.utf8))
+            let batch = WindowedMTPBatch()
+            func stream() throws -> any TokenIteratorProtocol {
+                batch.insert(
+                    try MTPSpeculativeTokenIterator(
+                        input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: model,
+                        drafter: draft,
+                        parameters: .init(maxTokens: 10, temperature: 0), blockSize: 4))
+            }
+            var cancelled = try #require(try stream() as? any GenerationFinalizingTokenIterator)
+            var sibling = try stream()
+            for _ in 0 ..< 2 { #expect(cancelled.next() == sibling.next()) }
+            #expect(batch.peakVerificationRows == 2)
+            cancelled.finalizeGeneration()
+            let rounds = batch.groupedRounds
+            #expect(cancelled.next() == nil)
+            while sibling.next() != nil {}
+            #expect(sibling.tokenCount == 10)
+            #expect(batch.groupedRounds == rounds)
+        }
+    }
+
     @Test("Muse DFlash-2 validates the architecture and taps and verifies across window rollover")
     func dflash() throws {
         let json = Self.tinyDFlashJSON
