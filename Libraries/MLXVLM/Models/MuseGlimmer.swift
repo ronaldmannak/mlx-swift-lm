@@ -400,8 +400,10 @@ private class MuseGlimmerTextAttention: Module {
     /// False on full-attention layers, whose `layer_rope_theta` is 0 (NoPE).
     let useRope: Bool
     let isSliding: Bool
+    let slidingWindow: Int
 
     init(_ config: MuseGlimmerTextConfiguration, layerIndex: Int) {
+        slidingWindow = config.slidingWindow
         self.heads = config.attentionHeads
         self.kvHeads = config.kvHeads
         self.headDimensions = config.headDimensions
@@ -462,14 +464,19 @@ private class MuseGlimmerTextAttention: Module {
             keys = applyRotaryPosition(rope, to: keys, offset: offset)
         }
 
-        var output = attentionWithCacheUpdate(
-            queries: queries,
-            keys: keys,
-            values: values,
-            cache: cache,
-            scale: scale,
-            mask: mask
-        )
+        var output: MLXArray
+        if isSliding, length == 1, let batch = cache as? BatchRotatingKVCache,
+            let padding = batch.decodePadding(windowSize: slidingWindow)
+        {
+            // Start the reduction at each row's first real key, as in solo decode.
+            let (k, v) = batch.update(keys: keys, values: values)
+            output = MLXFast.scaledDotProductAttention(
+                queries: queries, keys: k, values: v, scale: scale, leftPadding: padding)
+        } else {
+            output = attentionWithCacheUpdate(
+                queries: queries, keys: keys, values: values, cache: cache, scale: scale, mask: mask
+            )
+        }
         output = output.transposed(0, 2, 1, 3).reshaped(batch, length, -1)
 
         // Gate is computed from the layer input, not the attention output.
