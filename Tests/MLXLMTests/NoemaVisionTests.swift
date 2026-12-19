@@ -14,6 +14,11 @@ struct NoemaVisionTests {
         #expect(positions[2].asArray(Int.self) == [4, 4, 4])
         #expect(positions[5].asArray(Int.self) == [4, 5, 5])
         #expect(positions[7].asArray(Int.self) == [7, 7, 7])
+        let data = TensorParallelImageInput(
+            features: .ones([4, 8]), indices: indices, positions: positions)
+        let warm = data.slice(4 ..< 8).afterPrefix(17)
+        #expect(warm.indices == [0, 1])
+        #expect(warm.positions?[3].asArray(Int.self) == [24, 24, 24])
         let (_, video) = try NoemaVision.layout(ids: ids, frames: [THW(2, 2, 4)], patches: 16)
         #expect(video[5].asArray(Int.self) == [5, 4, 5])
         #expect(throws: VLMError.self) {

@@ -33,7 +33,7 @@ final class NoemaVision {
         let vision_config: Qwen3VLConfiguration.VisionConfiguration
         let image_token_id, video_token_id, vision_start_token_id, vision_end_token_id: Int
     }
-    private let tower: Qwen3VLVision.VisionModel
+    let tower: Qwen3VLVision.VisionModel
     let processor: Qwen3VLProcessorConfiguration
 
     init(directory: URL) throws {
@@ -126,7 +126,7 @@ extension ModelContext {
             tokenizer.convertTokenToId("<|video_pad|>") == 248057
         else { throw VLMError.processing("Expected Noema 1.5 vision vocabulary") }
         let vision = try NoemaVision(directory: directory)
-        model = ProjectedVisionModel(decoder, encode: vision.encode)
+        model = ProjectedVisionModel(decoder, vision: vision.tower, encode: vision.encode)
         processor = NoemaProcessor(
             text: processor, visual: Qwen3VLProcessor(vision.processor, tokenizer: tokenizer))
     }
