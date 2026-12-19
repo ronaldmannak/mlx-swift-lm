@@ -355,6 +355,20 @@ private class MuseCenteredRMSNorm: Module, UnaryLayer {
 
 // MARK: - Text tower
 
+/// Give each decode row a one-row matrix dimension without duplicating weights.
+final class MuseRowLinear: QuantizedLinear {
+    override func callAsFunction(_ x: MLXArray) -> MLXArray {
+        guard x.ndim == 3, x.dim(0) > 1, x.dim(1) == 1 else {
+            return super.callAsFunction(x)
+        }
+        let result = quantizedMM(
+            x, weight.expandedDimensions(axis: 0),
+            scales: scales.expandedDimensions(axis: 0), biases: biases?.expandedDimensions(axis: 0),
+            groupSize: groupSize, bits: bits, mode: mode)
+        return bias.map { result + $0 } ?? result
+    }
+}
+
 private class MuseGlimmerTextMLP: Module, UnaryLayer {
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
@@ -1176,6 +1190,28 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         self._perceptionEmbNorm.wrappedValue = MuseRMSNormNoScale(
             eps: config.textConfiguration.rmsNormEps)
         super.init()
+    }
+
+    /// Prefer single-row arithmetic for concurrent 4-bit text decode. Call once after loading
+    /// a local model, before sharing it. This can reduce throughput. Attention, prefill and
+    /// speculative blocks are unchanged, so this is not a guarantee of deterministic output.
+    @discardableResult
+    public func enableRowStableDecode() -> Int {
+        var replacements = [(String, Module)]()
+        for (path, module) in languageModel.leafModules().flattened() {
+            guard let linear = module as? QuantizedLinear, type(of: linear) == QuantizedLinear.self,
+                linear.mode == .affine, linear.bits == 4, linear.globalScale == nil
+            else { continue }
+            let replacement = MuseRowLinear(
+                weight: linear.weight, bias: linear.bias, scales: linear.scales,
+                biases: linear.biases, groupSize: linear.groupSize, bits: linear.bits)
+            replacement.train(linear.training)
+            replacements.append((path, replacement))
+        }
+        if !replacements.isEmpty {
+            languageModel.update(modules: ModuleChildren.unflattened(replacements))
+        }
+        return replacements.count
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
