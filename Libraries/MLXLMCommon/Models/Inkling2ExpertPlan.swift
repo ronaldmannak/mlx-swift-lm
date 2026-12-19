@@ -1,0 +1,58 @@
+// Copyright © 2026 PicoMLX. All rights reserved.
+
+import Foundation
+
+/// A validated local oQ3e Mini checkpoint. Keep its shards immutable through generation.
+/// Each text load creates a private bank of expert rows shared by all loop passes.
+public struct Inkling2ExpertPlan: Sendable, Equatable {
+    private let config: Data
+    private let files: [URL]
+    private let shards: [ExpertShardIdentity]
+    private let cacheBytes: Int
+
+    /// Packed expert tensors excluded from normal weight loading.
+    public let offloadedBytes: Int
+
+    /// Include prompt scratch even when an earlier request filled the decode bank.
+    public var bufferBytes: Int { cacheBytes + scratchBytes + (1 << 20) }
+    private let scratchBytes: Int
+
+    public static func prepare(in directory: URL, cacheBytes: Int) throws -> Self {
+        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+        let files = try safetensorWeightURLs(in: directory)
+        let shards = try files.map(ExpertShardIdentity.init)
+        let pages = try makePages(directory: directory, data: data, cacheBytes: cacheBytes)
+        let bytes = pages.layers.map { $0.tensors.reduce(0) { $0 + $1.spec.count } }
+        return Self(
+            config: data, files: files, shards: shards, cacheBytes: cacheBytes,
+            offloadedBytes: bytes.reduce(0, +), scratchBytes: bytes.max() ?? 0)
+    }
+
+    private static func makePages(directory: URL, data: Data, cacheBytes: Int) throws
+        -> Inkling2ExpertPages
+    {
+        let decoder = JSONDecoder.json5()
+        let config = try decoder.decode(Inkling2Configuration.self, from: data)
+        guard
+            let quantization = try decoder.decode(BaseConfiguration.self, from: data)
+                .perLayerQuantization
+        else {
+            throw Inkling2ExpertPages.invalid("missing quantization")
+        }
+        return try Inkling2ExpertPages(
+            directory: directory, configuration: config,
+            quantization: quantization, cacheBytes: cacheBytes, readMode: .positional)
+    }
+
+    package func open(_ configuration: ResolvedModelConfiguration, data: Data) throws
+        -> Inkling2ExpertPages
+    {
+        let directory = configuration.modelDirectory
+        guard configuration.tensorParallelGroup == nil, configuration.qwen4ExpertPlan == nil,
+            configuration.weightFileSelection == .automatic, data == config,
+            try safetensorWeightURLs(in: directory) == files,
+            try files.map(ExpertShardIdentity.init) == shards
+        else { throw Inkling2ExpertPages.invalid("checkpoint or loading mode changed") }
+        return try Self.makePages(directory: directory, data: data, cacheBytes: cacheBytes)
+    }
+}

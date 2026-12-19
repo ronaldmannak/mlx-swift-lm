@@ -366,20 +366,30 @@ final class Inkling2Experts: Module {
 
     /// `[..., k, D]` expert outputs for `x` `[..., D]` and `indices` `[..., k]`.
     func callAsFunction(_ x: MLXArray, indices: MLXArray) -> MLXArray {
+        Self.project(
+            x, indices: indices, quantized: gateUpProjection is QuantizedSwitchLinear,
+            gateCap: gateCap, upCap: upCap, gateUp: gateUpProjection.callAsFunction,
+            down: downProjection.callAsFunction)
+    }
+
+    static func project(
+        _ x: MLXArray, indices: MLXArray, quantized: Bool, gateCap: Float, upCap: Float,
+        gateUp: (MLXArray, MLXArray, Bool) -> MLXArray,
+        down: (MLXArray, MLXArray, Bool) -> MLXArray
+    ) -> MLXArray {
         var x = expandedDimensions(x, axes: [-2, -3])
-        let sort = shouldSortExpertRoutes(
-            routeCount: indices.size, quantized: gateUpProjection is QuantizedSwitchLinear)
+        let sort = shouldSortExpertRoutes(routeCount: indices.size, quantized: quantized)
         var routes = indices
         var inverseOrder = MLXArray()
         if sort {
             (x, routes, inverseOrder) = gatherSort(x: x, indices: indices)
         }
-        let gateUp = gateUpProjection(x, routes, sortedIndices: sort)
+        let gateUp = gateUp(x, routes, sort)
         let activated = softcappedSwiGLU(
             gate: gateUp[.ellipsis, .stride(from: 0, by: 2)],
             up: gateUp[.ellipsis, .stride(from: 1, by: 2)],
             gateCap: gateCap, upCap: upCap)
-        var y = downProjection(activated, routes, sortedIndices: sort)
+        var y = down(activated, routes, sort)
         if sort {
             y = scatterUnsort(x: y, invOrder: inverseOrder, shape: indices.shape)
         }
@@ -437,18 +447,26 @@ final class Inkling2Router: Module {
 
 final class Inkling2SparseMoE: Module {
     @ModuleInfo(key: "gate") var router: Inkling2Router
-    @ModuleInfo(key: "experts") var experts: Inkling2Experts
+    @ModuleInfo(key: "experts") var experts: Inkling2Experts?
+    let pages: Inkling2ExpertPages.Layer?
 
     /// The group the experts are split across, once the block holds a shard.
     var shardingGroup: MLXDistributed.Group?
+    var routeObserver: ((MLXArray) -> Void)?
 
-    init(_ args: Inkling2TextConfiguration) {
+    init(_ args: Inkling2TextConfiguration, pages: Inkling2ExpertPages.Layer? = nil) {
+        self.pages = pages
         _router.wrappedValue = Inkling2Router(args)
-        _experts.wrappedValue = Inkling2Experts(args)
+        if pages == nil { _experts.wrappedValue = Inkling2Experts(args) }
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let (indices, weights) = router(x)
+        routeObserver?(indices)
+        if let pages {
+            return combine(pages(x, indices: indices), weights: weights, dtype: x.dtype)
+        }
+        guard let experts else { preconditionFailure("Missing Inkling experts") }
         let outputs = experts(x, indices: indices)
         guard let shardingGroup else {
             return combine(outputs, weights: weights, dtype: x.dtype)
@@ -1181,7 +1199,7 @@ package final class Inkling2DecoderLayer: Module {
     @ModuleInfo(key: "v_message_gate") var valueMessageGate: Inkling2MessageGate?
     @ModuleInfo(key: "mlp_message_gate") var mlpMessageGate: Inkling2MessageGate?
 
-    init(_ args: Inkling2TextConfiguration, index: Int) {
+    init(_ args: Inkling2TextConfiguration, index: Int, pages: Inkling2ExpertPages.Layer? = nil) {
         self.index = index
         isSliding = args.isSliding(index)
         isBlockBoundary = index % args.layersPerResidualBlock == 0
@@ -1193,7 +1211,7 @@ package final class Inkling2DecoderLayer: Module {
                 dimensions: dim, queries: isSliding ? 1 : 3)
         }
         _mlpInput.wrappedValue = Inkling2DepthQuery(dimensions: dim)
-        _mlp.wrappedValue = Inkling2SparseMoE(args)
+        _mlp.wrappedValue = Inkling2SparseMoE(args, pages: pages)
         _postAttentionNorm.wrappedValue = RMSNorm(dimensions: dim, eps: eps)
         _postAttentionConvolution.wrappedValue = Inkling2ShortConvolution(
             dimensions: dim, kernelSize: args.convKernelSize)
@@ -1500,8 +1518,12 @@ package final class Inkling2DecoderLayer: Module {
             queries: input[1], keys: keys, values: values, positionBias: input[4],
             sinks: input[5], queryPositions: positions, storedKeyPositions: stored,
             keyOrder: Inkling2Attention.keyOrder(cache.keyValues, writing: L))
-        let output = outputTrace(
-            self, [x, input[0], attended, input[6], states[2], states[3]] + extras)
+        let arguments = [x, input[0], attended, input[6], states[2], states[3]] + extras
+        // Host callbacks must see each visit, not just the first trace construction.
+        let output =
+            mlp.routeObserver == nil && mlp.pages == nil
+            ? outputTrace(self, arguments)
+            : decodeOutput(arguments, keepWindows: cache.rewinds)
 
         cache.commit([input[8], input[9], output[2], output[3]], length: L)
         return (output[0], output[1])
@@ -1544,7 +1566,17 @@ public final class Inkling2TextModel: Module {
     @ModuleInfo(key: "norm") var norm: RMSNorm
     @ModuleInfo(key: "message_input") var messageInput: Inkling2MessageInput?
 
-    package init(_ args: Inkling2TextConfiguration) {
+    /// Benchmark instrumentation. Install only on an idle model. All loop passes
+    /// report the same physical layer index for a given set of weights.
+    package func observeExpertRoutes(_ observer: ((Int, MLXArray) -> Void)?) {
+        for (index, layer) in layers.enumerated() {
+            layer.mlp.routeObserver = observer.map { callback in
+                { ids in callback(index, ids) }
+            }
+        }
+    }
+
+    package init(_ args: Inkling2TextConfiguration, pages: Inkling2ExpertPages? = nil) {
         configuration = args
         layerVisits = args.layerVisits
         if args.recurrentKVCacheMode == .lastLoop {
@@ -1560,7 +1592,9 @@ public final class Inkling2TextModel: Module {
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabularySize, dimensions: args.hiddenSize)
         _embedNorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
-        layers = (0 ..< args.hiddenLayers).map { Inkling2DecoderLayer(args, index: $0) }
+        layers = (0 ..< args.hiddenLayers).map {
+            Inkling2DecoderLayer(args, index: $0, pages: pages?.layers[$0])
+        }
         _finalInput.wrappedValue = Inkling2DepthQuery(dimensions: args.hiddenSize)
         _norm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
         if let loop = args.loop {
@@ -1838,19 +1872,24 @@ extension Inkling2TextModel {
                 "sliding key-value heads": args.slidingKVHeads,
             ], by: size)
         // A shard of a quantized expert must hold whole quantization groups.
-        for layer in layers {
-            let down = layer.mlp.experts.downProjection
+        let projections = try layers.map { layer in
+            guard let experts = layer.mlp.experts else {
+                throw ModelFactoryError.invalidConfiguration(
+                    "Cannot shard streamed Inkling experts")
+            }
+            let down = experts.downProjection
             let groupSize = (down as? QuantizedSwitchLinear)?.groupSize ?? 1
             try requireDivisible(
                 ["expert width in groups of \(groupSize)": args.intermediateSize / groupSize],
                 by: size)
+            return experts
         }
 
         func part(_ array: MLXArray, axis: Int) -> MLXArray {
             contiguous(array.split(parts: size, axis: axis)[rank])
         }
 
-        for layer in layers {
+        for (layer, experts) in zip(layers, projections) {
             let attention = layer.attention
             try attention.shardLinears(
                 allToSharded: ["q_proj", "k_proj", "v_proj", "r_proj", "gate_proj", "sink_proj"],
@@ -1878,7 +1917,6 @@ extension Inkling2TextModel {
             attention.heads /= size
             attention.kvHeads /= size
 
-            let experts = layer.mlp.experts
             try shardInPlace(
                 experts.gateUpProjection, predicate: inkling2ExpertSharding(down: false),
                 group: group)

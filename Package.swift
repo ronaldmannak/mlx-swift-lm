@@ -191,6 +191,25 @@ let package = Package(
             exclude: ["README.md"]
         ),
         .executableTarget(
+            name: "Inkling2ExpertBench",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXLLM",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Benchmarks/Inkling2ExpertBench",
+            exclude: ["README.md", "prompts.py", "replay.py", "test_replay.py"]
+        ),
+        .executableTarget(
+            name: "Qwen4ExpertBench",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXLLM",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Benchmarks/Qwen4ExpertBench"
+        ),
+        .executableTarget(
             name: "Qwen4PrefixBench",
             dependencies: [
                 "MLXLMCommon",
