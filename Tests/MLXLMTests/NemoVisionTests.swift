@@ -45,6 +45,9 @@ struct NemoVisionTests {
         let directory = URL(fileURLWithPath: path)
         let config = try Data(contentsOf: directory.appendingPathComponent("config.json"))
         let width = try NemoChonkModel.parseConfig(config).hiddenSize
+        #expect(throws: VLMError.self) {
+            try NemoVision(directory: directory, width: width == 3072 ? 5632 : 3072)
+        }
         let tower = try NemoVision(directory: directory, width: width)
         let frame = THW(1, 56, 84)
         let ids = try NemoImageProcessor.expand([1, 10, 5], frames: [frame])
