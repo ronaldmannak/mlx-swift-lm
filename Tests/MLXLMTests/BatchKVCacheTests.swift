@@ -722,6 +722,67 @@ struct BatchedDecodeParityTests {
         }
     }
 
+    @Test("Mixed Mistral 3 caches preserve each row’s scaling across admission and removal")
+    func mistral3MixedAttentionScaling() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let config = try JSONDecoder().decode(
+                Mistral3TextConfiguration.self,
+                from: Data(
+                    """
+                    {
+                      "model_type": "ministral3", "hidden_size": 32, "num_hidden_layers": 2,
+                      "intermediate_size": 64, "num_attention_heads": 4, "num_key_value_heads": 2,
+                      "head_dim": 8, "rms_norm_eps": 1e-5, "vocab_size": 64,
+                      "sliding_window": 32, "layer_types": ["full_attention", "sliding_attention"],
+                      "rope_parameters": {
+                        "rope_theta": 10000.0, "llama_4_scaling_beta": 0.75,
+                        "original_max_position_embeddings": 8
+                      }
+                    }
+                    """.utf8))
+            #expect(config.ropeParameters?["llama_4_scaling_beta"]?.asFloat() == 0.75)
+            #expect(config.ropeParameters?["original_max_position_embeddings"]?.asInt() == 8)
+            let model = withRandomState(MLXRandom.RandomState(seed: 299)) {
+                Mistral3TextModel(config)
+            }
+            let caches = try model.newCache(parameters: nil)
+            try #require(caches.count == 2)
+            #expect(caches[0] is KVCacheSimple)
+            #expect(caches[1] is RotatingKVCache)
+            try expectScalingLifecycle(model, prompts: [Array(1 ... 24), [7, 11, 13, 17]])
+        }
+    }
+
+    @Test("Phi 3 ragged prefill and merged decode match independent rows")
+    func phi3() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let config = try JSONDecoder().decode(
+                Phi3Configuration.self,
+                from: Data(
+                    """
+                    {"hidden_size": 32, "num_hidden_layers": 2, "intermediate_size": 64,
+                     "num_attention_heads": 4, "num_key_value_heads": 2, "rms_norm_eps": 1e-5,
+                     "vocab_size": 64, "max_position_embeddings": 128,
+                     "original_max_position_embeddings": 128}
+                    """.utf8))
+            let model = withRandomState(MLXRandom.RandomState(seed: 150)) { Phi3Model(config) }
+            try expectBatchedRowsMatchSingles(model)
+            try expectMergedRowsMatchSingles(model)
+        }
+    }
+
+    @Test("Gemma 4 text decode after merging caches matches independent rows")
+    func gemma4Text() throws {
+        try Device.withDefaultDevice(.cpu) {
+            var config = try Gemma4TextTests.configuration(attentionKEqV: false)
+            config.numKvSharedLayers = 0
+            let model = withRandomState(MLXRandom.RandomState(seed: 151)) {
+                Gemma4TextModel(config)
+            }
+            try expectMergedRowsMatchSingles(model)
+        }
+    }
+
     @Test("Nemotron Labs Diffusion AR scaling follows each ragged row")
     func nemotronLabsScaling() throws {
         try Device.withDefaultDevice(.cpu) {
@@ -848,13 +909,15 @@ private func tinyMistral3Text(beta: Float?) -> Mistral3TextModel {
 }
 
 /// Ragged positions cross scaling bands in batches both smaller than and equal to the head count.
-private func expectScalingLifecycle(_ model: any LanguageModel) throws {
+private func expectScalingLifecycle(
+    _ model: any LanguageModel, prompts: [[Int32]] = [[1, 2, 3], [4, 5, 6, 7, 8, 9, 10]]
+) throws {
     func prefill(_ prompt: [Int32]) throws -> [KVCache] {
         let cache = try model.newCache(parameters: nil)
         eval(model(MLXArray(prompt)[.newAxis], cache: cache))
         return cache
     }
-    var singles = try [[Int32(1), 2, 3], [4, 5, 6, 7, 8, 9, 10]].map(prefill)
+    var singles = try prompts.map(prefill)
     let batch = try singles[0].indices.map { layer in
         try mergeCaches(singles.map { $0[layer].copy() })
     }
@@ -864,8 +927,12 @@ private func expectScalingLifecycle(_ model: any LanguageModel) throws {
             MLXArray(tokens.flatMap { $0 }).reshaped([tokens.count, length]), cache: batch)
         for row in tokens.indices {
             let expected = model(MLXArray(tokens[row])[.newAxis], cache: singles[row])
+            let actual = output[row ..< row + 1]
+            #expect(actual.shape == expected.shape)
             #expect(
-                maxAbsDifference(output[row ..< row + 1], expected) < 1e-4,
+                arrayEqual(argMax(actual, axis: -1), argMax(expected, axis: -1)).item(Bool.self))
+            #expect(
+                maxAbsDifference(actual, expected) < 1e-4,
                 "row \(row), chunk length \(length)")
         }
     }

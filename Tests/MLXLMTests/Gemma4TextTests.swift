@@ -95,7 +95,7 @@ struct Gemma4TextTests {
         #expect(nextLogits.shape == [1, 1, 32])
     }
 
-    private static func configuration(attentionKEqV: Bool) throws -> Gemma4TextConfiguration {
+    static func configuration(attentionKEqV: Bool) throws -> Gemma4TextConfiguration {
         let json = """
             {
               "model_type": "gemma4_text",

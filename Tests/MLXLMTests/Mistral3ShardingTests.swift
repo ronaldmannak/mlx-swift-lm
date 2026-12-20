@@ -33,12 +33,38 @@ final class Mistral3ShardingTests: XCTestCase {
         let model = try makeModel(quantized: true)
         try model.shard(group: MLXDistributed.initialize())
 
+        XCTAssertEqual(model.model.layers.count, 2)
         for layer in model.model.layers {
             XCTAssertTrue(layer.attention.wq is QuantizedAllToShardedLinear)
+            XCTAssertTrue(layer.attention.wk is QuantizedAllToShardedLinear)
+            XCTAssertTrue(layer.attention.wv is QuantizedAllToShardedLinear)
             XCTAssertTrue(layer.attention.wo is QuantizedShardedToAllLinear)
             XCTAssertTrue(layer.mlp.gate is QuantizedAllToShardedLinear)
+            XCTAssertTrue(layer.mlp.up is QuantizedAllToShardedLinear)
             XCTAssertTrue(layer.mlp.down is QuantizedShardedToAllLinear)
         }
+    }
+
+    func testUnfusedAdapterInLastLayerLeavesTheWholeModelIntact() throws {
+        let model = try makeModel(quantized: false)
+        let rank = 4
+        let adapter = LoRAContainer(
+            configuration: .init(
+                numLayers: 1,
+                loraParameters: .init(rank: rank, scale: 1, keys: ["self_attn.q_proj"])),
+            parameters: ModuleParameters.unflattened([
+                "model.layers.1.self_attn.q_proj.lora_a": MLXArray.ones([64, rank]),
+                "model.layers.1.self_attn.q_proj.lora_b": MLXArray.ones([rank, 64]),
+            ]))
+        try adapter.load(into: model)
+        let adapted = try shardingLogits(model)
+        let firstProjection = model.model.layers[0].attention.wq
+
+        XCTAssertThrowsError(try model.shard(group: MLXDistributed.initialize())) { error in
+            XCTAssertEqual(error as? TensorParallelError, .unfusedAdapters)
+        }
+        XCTAssertTrue(model.model.layers[0].attention.wq === firstProjection)
+        assertClose(try shardingLogits(model), adapted, tolerance: 0, "after sharding refusal")
     }
 
     func testIndivisibleHeadsAreRefusedBeforeAnythingIsSharded() throws {
