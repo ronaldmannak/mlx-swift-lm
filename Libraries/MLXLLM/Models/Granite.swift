@@ -94,7 +94,7 @@ class GraniteMLP: Module, UnaryLayer {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        down(silu(gate(x)) * up(x))
+        down(swiGLU(gate(x), up(x)))
     }
 }
 
@@ -168,6 +168,7 @@ public class GraniteModelInner: Module {
 public class GraniteModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
     let logitsScaling: Float
 
     public let model: GraniteModelInner
@@ -197,6 +198,14 @@ public class GraniteModel: Module, LLMModel, KVCacheDimensionProvider {
         }
 
         return out / logitsScaling
+    }
+
+    public func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        let logits = nextTokenVocabularyProjection(
+            model(input.tokens, cache: cache), head: lmHead, embedding: model.embedTokens)
+        return .init(logits: logits / logitsScaling)
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {

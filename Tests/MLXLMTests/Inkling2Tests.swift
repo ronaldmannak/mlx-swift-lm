@@ -14,7 +14,7 @@ import XCTest
 @testable import MLXLMCommon
 @testable import MLXVLM
 
-private func inkling2ConfigJSON(
+func inkling2ConfigJSON(
     loop: Bool, gateRank: Int = 8, vision: Bool = false, cacheMode: String? = nil,
     loopStart: Int = 3
 ) -> String {

@@ -102,6 +102,8 @@ public struct ResolvedModelConfiguration: Sendable {
     /// - ``ModelConfiguration/excludedComponents``
     public var excludedComponents: Set<ModelComponent>
 
+    /// Storage for supported frozen, lookup-only embedding tables.
+    public var embeddingStorage: EmbeddingStoragePolicy
     /// The distributed group to split the model's weights across.
     ///
     /// ## See Also
@@ -126,7 +128,8 @@ public struct ResolvedModelConfiguration: Sendable {
         inkling2ExpertPlan: Inkling2ExpertPlan? = nil,
         excludedComponents: Set<ModelComponent> = [],
         tensorParallelGroup: MLXDistributed.Group? = nil,
-        inkling2RecurrentKVCacheMode: Inkling2RecurrentKVCacheMode? = nil
+        inkling2RecurrentKVCacheMode: Inkling2RecurrentKVCacheMode? = nil,
+        embeddingStorage: EmbeddingStoragePolicy = .automatic
     ) {
         self.modelDirectory = modelDirectory
         self.tokenizerDirectory = tokenizerDirectory
@@ -144,6 +147,7 @@ public struct ResolvedModelConfiguration: Sendable {
         self.qwen4ExpertPlan = qwen4ExpertPlan
         self.inkling2ExpertPlan = inkling2ExpertPlan
         self.excludedComponents = excludedComponents
+        self.embeddingStorage = embeddingStorage
         self.tensorParallelGroup = tensorParallelGroup
         self.inkling2RecurrentKVCacheMode = inkling2RecurrentKVCacheMode
     }

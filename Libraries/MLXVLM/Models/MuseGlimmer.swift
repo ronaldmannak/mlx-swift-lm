@@ -371,7 +371,7 @@ private class MuseGlimmerTextMLP: Module, UnaryLayer {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         // Compiled `silu(gate) * up` — identical arithmetic, one kernel.
-        downProj(compiledSiluProduct(gateProj(x), upProj(x)))
+        downProj(swiGLU(gateProj(x), upProj(x)))
     }
 }
 
@@ -594,6 +594,7 @@ private class MuseGlimmerLanguageModel: Module, KVCacheDimensionProvider {
 
     let config: MuseGlimmerTextConfiguration
     var kvHeads: [Int]
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(_ config: MuseGlimmerTextConfiguration) {
         self.config = config
@@ -610,7 +611,7 @@ private class MuseGlimmerLanguageModel: Module, KVCacheDimensionProvider {
             try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: config.slidingWindow,
-                usesSlidingWindow: layerType == "sliding_attention")
+                usesSlidingWindow: layerType == "sliding_attention", start: .deferred)
         }
     }
 
@@ -1140,6 +1141,7 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
     public var toolCallFormat: ToolCallFormat? { .atem }
     public var reasoningConfig: ReasoningConfig? { OnyxReasoningProtocol.glimmer }
 
@@ -1670,10 +1672,27 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
         promptTokens = expanded
 
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-        let mask = ones(like: promptArray).asType(.int8)
         return LMInput(
-            text: .init(tokens: promptArray, mask: mask),
+            text: .init(tokens: promptArray),
             image: .init(pixels: pixels, frames: frames)
         )
+    }
+}
+
+extension MuseGlimmer: PreparedInputSplitting {
+
+    /// Keep the images whose placeholders fall in the suffix. The vision tower attends
+    /// within one image at a time, in windows and in its full-attention layers, so
+    /// dropping cached images leaves the rest unchanged. Positions come from the cache
+    /// offset, so the suffix continues where the cache ends.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        QwenVL.splitPreparedInput(
+            input,
+            droppingFirst: prefixTokenCount,
+            imageTokenId: config.imageTokenId,
+            videoTokenId: config.videoTokenId,
+            mergeSize: config.visionConfiguration.mergeSize)
     }
 }

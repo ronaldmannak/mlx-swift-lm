@@ -109,12 +109,15 @@ public enum VLMTypeRegistry {
         "llava_qwen2": create(FastVLMConfiguration.self, FastVLM.init),
         "pixtral": create(PixtralConfiguration.self, PixtralVLM.init),
         "mistral3": create(Mistral3VLMConfiguration.self, Mistral3VLM.init),
+        "lfm3_vl": create(LFM3VLConfiguration.self, LFM3VL.init),
         "lfm2_vl": create(LFM2VLConfiguration.self, LFM2VL.init),
         "lfm2-vl": create(LFM2VLConfiguration.self, LFM2VL.init),
         "glm_ocr": create(GlmOcrConfiguration.self, GlmOcr.init),
         "muse_glimmer": create(MuseGlimmerConfiguration.self, MuseGlimmer.init),
         "inkling2": create(Inkling2Configuration.self, Inkling2VLM.init),
         "inkling2_loop": create(Inkling2Configuration.self, Inkling2VLM.init),
+        "granite_docling": create(GraniteDoclingConfiguration.self, GraniteDocling.init),
+        "qwen4_exp": create(Qwen4MoEConfiguration.self, Qwen4MoE.init),
     ])
 }
 
@@ -158,6 +161,7 @@ public enum VLMProcessorTypeRegistry {
             PixtralProcessorConfiguration.self, PixtralProcessor.init),
         "Mistral3Processor": create(
             Mistral3VLMProcessorConfiguration.self, Mistral3VLMProcessor.init),
+        "Lfm3VlProcessor": create(LFM3VLProcessorConfiguration.self, LFM3VLProcessor.init),
         "Lfm2VlProcessor": create(
             LFM2VLProcessorConfiguration.self, LFM2VLProcessor.init),
         "Glm46VProcessor": create(
@@ -166,6 +170,8 @@ public enum VLMProcessorTypeRegistry {
             MuseGlimmerProcessorConfiguration.self, MuseGlimmerProcessor.init),
         "Inkling2Processor": create(
             Inkling2ProcessorConfiguration.self, Inkling2Processor.init),
+        "GraniteDoclingProcessor": create(
+            GraniteDoclingProcessorConfiguration.self, GraniteDoclingProcessor.init),
     ])
 }
 
@@ -332,6 +338,16 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         reasoningConfig: OnyxReasoningProtocol.glimmer
     )
 
+    static public let graniteDoclingV2_500M = ModelConfiguration(
+        id: "ibm-granite/granite-docling-v2-500m-mlx",
+        defaultPrompt: "<doclang>"
+    )
+
+    static public let graniteDoclingV2_2B_8bit = ModelConfiguration(
+        id: "ibm-granite/granite-docling-v2-2b-mlx",
+        defaultPrompt: "<doclang>"
+    )
+
     static public func all() -> [ModelConfiguration] {
         [
             paligemma3bMix448_8bit,
@@ -357,6 +373,8 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             qwen3_8_27B_8bit,
             bonsai2_27B_ternary_2bit,
             museGlimmer30B4bit,
+            graniteDoclingV2_500M,
+            graniteDoclingV2_2B_8bit,
         ]
     }
 
@@ -590,7 +608,8 @@ public final class VLMModelFactory: GenericModelFactory {
             reasoningConfig: mutableConfiguration.reasoningConfig,
             messageGenerator: mutableConfiguration.messageGenerator,
             generationConfig: mutableConfiguration.generationConfig,
-            inkling2RecurrentKVCacheMode: mutableConfiguration.inkling2RecurrentKVCacheMode)
+            inkling2RecurrentKVCacheMode: mutableConfiguration.inkling2RecurrentKVCacheMode,
+            embeddingStorage: configuration.embeddingStorage)
         modelConfig.tensorParallelGroup = configuration.tensorParallelGroup
 
         return .init(
@@ -621,6 +640,18 @@ func resolveProcessorConfiguration(
         ?? configuration.processorType
     guard let processorType else {
         throw missingProcessorTypeError(filename: configuration.filename)
+    }
+    // LFM2-VL image settings can span both files.
+    if processorType == "Lfm2VlProcessor",
+        let data = try LFM2VLImageSettings.resolvedConfiguration(directory: modelDirectory)
+    {
+        return VLMProcessorConfiguration(data: data, processorType: processorType)
+    }
+    // Granite Docling declares its fine connector path in config.json.
+    if processorType == "GraniteDoclingProcessor" {
+        let data = try GraniteDoclingProcessorConfiguration.resolvedConfiguration(
+            configuration.data, modelConfiguration: context.configurationData)
+        return VLMProcessorConfiguration(data: data, processorType: processorType)
     }
     return VLMProcessorConfiguration(data: configuration.data, processorType: processorType)
 }
@@ -699,5 +730,12 @@ private func readProcessorConfig(from url: URL) throws -> LoadedVLMProcessorConf
 public class TrampolineModelFactory: NSObject, ModelFactoryTrampoline {
     public static func modelFactory() -> (any MLXLMCommon.ModelFactory)? {
         VLMModelFactory.shared
+    }
+
+    public static func drafters() -> [any MTPDrafterArchitecture.Type] {
+        [
+            Gemma4AssistantDraftModel.self, Inkling2DSparkDraftModel.self,
+            Qwen35VLMNextNDraftModel.self,
+        ]
     }
 }

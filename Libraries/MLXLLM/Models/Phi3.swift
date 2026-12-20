@@ -113,7 +113,7 @@ class Phi3MLP: Module, UnaryLayer {
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
         let gu = split(gate_up(x), parts: 2, axis: -1)
-        return down(silu(gu[0]) * gu[1])
+        return down(swiGLU(gu[0], gu[1]))
     }
 }
 
@@ -180,10 +180,12 @@ public class Phi3ModelInner: Module {
     }
 }
 
-public class Phi3Model: Module, LLMModel, KVCacheDimensionProvider {
+public class Phi3Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEmbeddingsProviding {
+    public var inputOnlyEmbeddings: [Embedding] { lmHead == nil ? [] : [model.embedTokens] }
 
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: Phi3ModelInner
     private let args: Phi3Configuration
@@ -211,6 +213,14 @@ public class Phi3Model: Module, LLMModel, KVCacheDimensionProvider {
             fatalError(
                 "Model configuration error: Neither tied embeddings nor lm_head is available")
         }
+    }
+
+    public func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        .init(
+            logits: nextTokenVocabularyProjection(
+                model(input.tokens, cache: cache), head: lmHead, embedding: model.embedTokens))
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
