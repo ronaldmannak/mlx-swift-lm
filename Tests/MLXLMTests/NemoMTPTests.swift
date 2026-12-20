@@ -281,3 +281,27 @@ extension NemoMTPTests {
         #expect(NemoChonkPredictor.q4DraftPeakBytes(for: q4) == nil)
     }
 }
+
+extension NemoMTPTests {
+    @Test(arguments: [1, 3, 4, 10])
+    func balancedPrefill(step: Int) throws {
+        let target = try NemoChonkTests.makeModel()
+        target.train(false)
+        let cfg = target.configuration
+        let head = NemoPredictionHead(cfg, dsa: cfg.dsa, shortcut: true, quantization: nil)
+        head.train(false)
+        let prompt = [3, 17, 5, 9, 22, 41, 8, 30, 12, 7]
+        var params = GenerateParameters(maxTokens: 24, temperature: 0)
+        params.prefill = .init(stepSize: step)
+        var ordinary = try TokenIterator(
+            input: LMInput(tokens: MLXArray(prompt.map(Int32.init))), model: target,
+            parameters: params)
+        let adaptive = try NemoChonkMTPGreedyIterator(
+            predictor: NemoChonkPredictor(target: target, head: head), prompts: [prompt],
+            policy: .adaptive, sharedVerification: true, promptChunkSize: step)
+        for _ in 0 ..< 24 {
+            let expected = try #require(ordinary.next())
+            #expect(adaptive.next() == [expected])
+        }
+    }
+}

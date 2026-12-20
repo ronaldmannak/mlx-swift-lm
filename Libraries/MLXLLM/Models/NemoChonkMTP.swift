@@ -334,9 +334,11 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
 
     /// Pass a per-request preference for both shared Q8 kernels. Leaving it
     /// unset preserves the individual benchmark environment switches.
+    /// For one resident prompt, pass the ordinary balanced prefill step size
+    /// to reproduce its cache and first-token projection. Nil keeps a single pass.
     public init(
         predictor: NemoChonkPredictor, prompts: [[Int]], policy: NemoChonkDraftPolicy,
-        sharedVerification: Bool? = nil
+        sharedVerification: Bool? = nil, promptChunkSize: Int? = nil
     ) throws {
         let target = predictor.target
         switch policy {
@@ -378,8 +380,24 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         cache = try target.newCache(parameters: nil)
         history = predictor.head.layer.newCache()
         let ids = MLXArray(prompts.flatMap { $0 }).reshaped(rows, -1)
-        let h = target.predictionHidden(ids, cache: cache)
-        let input = quantizedVocabularyProjectionInput(h, projection: target.lmHead)
+        // Preserve the target's prefill boundaries. In particular, projecting
+        // the final single row as part of a long prompt can change its argmax.
+        var prefix = [MLXArray]()
+        var offset = 0
+        if solo, let promptChunkSize {
+            let prompt = LMInput(tokens: ids[0]).text
+            for range in target.prefillChunks(
+                for: prompt, prefill: .init(stepSize: promptChunkSize))
+            {
+                try Task.checkCancellation()
+                let chunk = target.predictionHidden(ids[0..., range], cache: cache)
+                prefix.append(chunk)
+                asyncEval(chunk, cache)
+                offset = range.upperBound
+            }
+        }
+        let last = target.predictionHidden(offset == 0 ? ids : ids[0..., offset...], cache: cache)
+        let input = quantizedVocabularyProjectionInput(last, projection: target.lmHead)
         let firstToken = argMax(target.lmHead(input)[0..., -1, 0...], axis: -1).asType(.int32)
             .reshaped(rows, 1)
         pending = [firstToken.asArray(Int.self)]
@@ -387,6 +405,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         let shifted =
             first.count == 1
             ? firstToken : concatenated([ids[0..., 1...].asType(.int32), firstToken], axis: 1)
+        let h = prefix.isEmpty ? last : concatenated(prefix + [last], axis: 1)
         seed = predictor.advance(shifted, previous: h, history: history)[0..., (-1)..., 0...]
     }
 
