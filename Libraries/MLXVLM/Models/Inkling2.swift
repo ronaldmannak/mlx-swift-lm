@@ -365,6 +365,10 @@ extension Inkling2VLM: LoRAModel {
     public var loraLayers: [Module] { model.languageModel.layers }
 }
 
+extension Inkling2VLM: MTPChunkedPromptPrefillModel {
+    public var supportsChunkedPromptPrefill: Bool { inkling2TextModel.orderedPromptPrefill }
+}
+
 extension Inkling2VLM: Inkling2LanguageModel {
     package var inkling2TextModel: Inkling2TextModel { model.languageModel }
     package var inkling2Head: Linear { lmHead }

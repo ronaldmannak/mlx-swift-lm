@@ -683,6 +683,30 @@ final class Inkling2RingCache: BaseKVCache, AuxiliaryKVCache {
     /// The furthest offset written. A trim reaches at most `reserve` back from it.
     private var furthest = 0
 
+    /// A multi-token prefill leaves the ordinary rotating cache in temporal order.
+    /// Once full, its next singleton overwrites slot zero. Remember that phase across
+    /// subsequent writes and rollbacks, independently of this larger ring's cursor.
+    private var decodeOrigin = 0
+
+    /// Map each full window to the physical slots ordinary one-token attention reads.
+    /// The newest prefix of that layout comes before the older suffix. Even a cyclic
+    /// permutation changes the floating-point reduction, despite identical visible keys.
+    func decodeSlots(count: Int) -> MLXArray {
+        precondition(count > 0 && offset - count + 1 >= window)
+        var indices = [Int32]()
+        indices.reserveCapacity(count * window)
+        for end in (offset - count + 1) ... offset {
+            let split = (end - decodeOrigin) % window
+            for run in runs(from: end - split, count: split)
+                + runs(from: end - window, count: window - split)
+            {
+                indices.append(
+                    contentsOf: Int32(run.slots.lowerBound) ..< Int32(run.slots.upperBound))
+            }
+        }
+        return MLXArray(indices, [count, window])
+    }
+
     init(window: Int, reserve: Int) {
         precondition(window > 0 && reserve > 0)
         self.window = window
@@ -727,6 +751,9 @@ final class Inkling2RingCache: BaseKVCache, AuxiliaryKVCache {
             values![.ellipsis, slots, 0...] = newValues[.ellipsis, rows, 0...]
         }
         offset += count
+        if presented != nil {
+            decodeOrigin = offset >= window ? offset % window : 0
+        }
         furthest = Swift.max(furthest, offset)
         if let presented {
             return presented
@@ -793,6 +820,7 @@ final class Inkling2RingCache: BaseKVCache, AuxiliaryKVCache {
         copy.values = values.map { $0[.ellipsis] }
         copy.offset = offset
         copy.furthest = furthest
+        copy.decodeOrigin = decodeOrigin
         return copy
     }
 
@@ -806,7 +834,10 @@ final class Inkling2RingCache: BaseKVCache, AuxiliaryKVCache {
     }
 
     override var metaState: [String] {
-        get { ["\(offset)", "\(furthest)", "\(window)", "\(reserve)"] }
+        get {
+            let fields = ["\(offset)", "\(furthest)", "\(window)", "\(reserve)"]
+            return decodeOrigin == 0 ? fields : fields + [String(decodeOrigin)]
+        }
         set {
             assertionFailure(
                 "Inkling2RingCache.metaState cannot be set directly; restore through prompt-cache loading."
@@ -816,11 +847,14 @@ final class Inkling2RingCache: BaseKVCache, AuxiliaryKVCache {
 
     override class func restore(state: [MLXArray], metaState: [String]) throws -> any KVCache {
         let numbers = metaState.compactMap { Int($0) }
-        guard metaState.count == 4, numbers.count == 4 else {
+        guard (4 ... 5).contains(metaState.count), numbers.count == metaState.count else {
             throw KVCacheError(message: "Corrupt prompt cache: invalid Inkling2RingCache metadata.")
         }
         let (offset, furthest, window, reserve) = (numbers[0], numbers[1], numbers[2], numbers[3])
+        // Legacy caches did not record the phase of their last prefill.
+        let origin = numbers.count == 5 ? numbers[4] : 0
         guard window > 0, reserve > 0, offset >= 0, furthest >= offset,
+            origin >= 0, origin < window,
             furthest - offset <= reserve,
             state.isEmpty
                 ? offset == 0
@@ -833,6 +867,7 @@ final class Inkling2RingCache: BaseKVCache, AuxiliaryKVCache {
         cache.state = state
         cache.offset = offset
         cache.furthest = furthest
+        cache.decodeOrigin = origin
         return cache
     }
 }
@@ -1189,13 +1224,16 @@ final class Inkling2Attention: Module {
     // The time dimension is one, so SDPA uses the decode reduction and one sink per query.
     func verifyAttention(
         queries: MLXArray, keys: MLXArray, values: MLXArray, positionBias: MLXArray,
-        sinks: MLXArray, queryPositions: MLXArray, storedKeyPositions: MLXArray, keyOrder: KeyOrder
+        sinks: MLXArray, queryPositions: MLXArray, storedKeyPositions: MLXArray, keyOrder: KeyOrder,
+        ring: Inkling2RingCache? = nil
     ) -> MLXArray {
         let length = queries.dim(2)
         // Longer sequences can select a different two-pass partition when heads
         // are grouped. Use each query's original decode shape at that boundary.
-        if keys.dim(2) >= 1024 {
-            let rows = (0 ..< length).map { i -> MLXArray in
+        let full = ring.map { min(length, max(0, $0.offset - $0.window + 1)) } ?? 0
+        if keys.dim(2) >= 1024 || full > 0 {
+            let prefix = length - full
+            var rows = (0 ..< prefix).map { i -> MLXArray in
                 let r = i ..< (i + 1)
                 let n = keyOrder == .temporal ? keys.dim(2) - length + i + 1 : keys.dim(2)
                 return decodeAttention(
@@ -1205,7 +1243,23 @@ final class Inkling2Attention: Module {
                     sinks: sinks[0..., r, 0...], queryPositions: queryPositions[0..., r],
                     storedKeyPositions: storedKeyPositions[0..., ..<n])
             }
-            return concatenated(rows, axis: 1)
+            // A block can straddle the first wrap. Only its full windows have the
+            // same width, so batch those rows through the ordinary decode kernel.
+            if let ring, full > 0 {
+                let slots = ring.decodeSlots(count: full)
+                func windows(_ x: MLXArray) -> MLXArray {
+                    x.take(slots, axis: 2).squeezed(axis: 0).transposed(1, 0, 2, 3)
+                }
+                let batch = decodeAttention(
+                    queries: queries[0..., 0..., prefix...].transposed(2, 1, 0, 3),
+                    keys: windows(keys), values: windows(values),
+                    positionBias: positionBias[0..., prefix...].transposed(1, 0, 2, 3),
+                    sinks: sinks[0..., prefix...].transposed(1, 0, 2),
+                    queryPositions: queryPositions[0..., prefix...].transposed(1, 0),
+                    storedKeyPositions: storedKeyPositions.take(slots, axis: 1).squeezed(axis: 0))
+                rows.append(batch.transposed(1, 0, 2, 3))
+            }
+            return rows.count == 1 ? rows[0] : concatenated(rows, axis: 1)
         }
         let mask = inkling2DecodeMaskKernel(
             positionBias: positionBias, queryPositions: queryPositions,
@@ -1619,6 +1673,11 @@ package final class Inkling2DecoderLayer: Module {
         return [out, newBlocks!, attentionState, mlpState]
     }
 
+    fileprivate var supportsOrderedAttention: Bool {
+        mlp.shardingGroup == nil && mlp.pages == nil && mlp.routeObserver == nil
+            && attention.headDim == 128
+    }
+
     /// Runs on the GPU through the compiled traces: one token per row, or with a rewind
     /// window up to 16, a speculative round's verify. Nil where the general path must run:
     /// prompts, padding, training, a sharded layer, or no convolution states yet.
@@ -1649,11 +1708,17 @@ package final class Inkling2DecoderLayer: Module {
         let stored = Inkling2Attention.storePositions(input[7], in: cache.positions)
             .reshaped(B, -1)
         let attended: MLXArray
-        if decodeOrder {
+        // Also align a singleton at the end of chunked prefill or after a rejection.
+        let ring = cache.keyValues as? Inkling2RingCache
+        let alignSingle =
+            L == 1 && inkling2DecodeOrder && B == 1 && x.dtype == .bfloat16
+            && supportsOrderedAttention && (ring.map { $0.offset > $0.window } ?? false)
+        if decodeOrder || alignSingle {
             attended = attention.verifyAttention(
                 queries: input[1], keys: keys, values: values, positionBias: input[4],
                 sinks: input[5], queryPositions: positions, storedKeyPositions: stored,
-                keyOrder: Inkling2Attention.keyOrder(cache.keyValues, writing: L))
+                keyOrder: Inkling2Attention.keyOrder(cache.keyValues, writing: L),
+                ring: ring.flatMap { $0.writesInPlace(L) ? $0 : nil })
         } else {
             attended = attention.attention(
                 queries: input[1], keys: keys, values: values, positionBias: input[4],
@@ -1760,6 +1825,12 @@ public final class Inkling2TextModel: Module {
         hiddenStates(embeddings: embeddings, cache: cache, capturing: []).hidden
     }
 
+    /// The prefill implementation joins all prompt taps, including earlier chunks.
+    package var orderedPromptPrefill: Bool {
+        inkling2DecodeOrder && !training && inkling2UsesKernels()
+            && layers.allSatisfy { $0.supportsOrderedAttention }
+    }
+
     /// Only single-stream, unpadded verification on a resident target uses this path.
     func supportsDecodeOrder(_ x: MLXArray, cache: [KVCache]?) -> Bool {
         guard !training, inkling2UsesKernels(), x.dtype == .bfloat16, x.dim(0) == 1,
@@ -1770,9 +1841,7 @@ public final class Inkling2TextModel: Module {
         else { return false }
         return layers.allSatisfy { layer in
             let a = layer.attention
-            return layer.mlp.shardingGroup == nil && layer.mlp.pages == nil
-                && layer.mlp.routeObserver == nil && a.headDim == 128
-                && a.heads / a.kvHeads * x.dim(1) <= 32
+            return layer.supportsOrderedAttention && a.heads / a.kvHeads * x.dim(1) <= 32
         }
     }
 

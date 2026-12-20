@@ -441,6 +441,39 @@ struct Inkling2DSparkTests {
         #expect(flat(restored.state[0]) == [107, 208, 209, 210, 211, 312, 0])
     }
 
+    @Test(
+        "Each speculative row sees the slots of one ordinary rotating update",
+        arguments: [7, 8, 9, 19])
+    func ringDecodeOrder(prompt: Int) throws {
+        let window = 8
+        var ring = Inkling2RingCache(window: window, reserve: 3)
+        let ordinary = RotatingKVCache(maxSize: window)
+        func rows(_ range: Range<Int>) -> MLXArray {
+            MLXArray(range.map(Float.init)).reshaped(1, 1, -1, 1)
+        }
+        let input = rows(0 ..< prompt)
+        _ = ring.update(keys: input, values: input)
+        _ = ordinary.update(keys: input, values: input)
+        // Rejected rows have different values than the replacements, even at the same offset.
+        for (round, accepted) in [3, 1, 4, 2, 4, 1].enumerated() {
+            let start = round * 10 + 100
+            let block = rows(start ..< start + 4)
+            let (keys, _) = ring.update(keys: block, values: block)
+            let slots = ring.decodeSlots(count: 4)
+            for i in 0 ..< accepted {
+                let one = block[0..., 0..., i ..< i + 1]
+                let (expected, _) = ordinary.update(keys: one, values: one)
+                let actual = keys.take(slots[i], axis: 2)
+                #expect(actual.asArray(Float.self) == expected.asArray(Float.self))
+            }
+            #expect(ring.trim(4 - accepted) == 4 - accepted)
+            ring = try #require(
+                Inkling2RingCache.restore(
+                    state: ring.state, metaState: ring.metaState) as? Inkling2RingCache)
+            ring = try #require(ring.copy() as? Inkling2RingCache)
+        }
+    }
+
     @Test("Rewindable convolution states save, restore and copy as themselves")
     func rewindableCacheRoundTrip() throws {
         try onCPU {

@@ -124,6 +124,10 @@ extension Inkling2Model: TensorParallelImageModel {
 // all hidden-state rows requested by a DSpark drafter.
 extension Inkling2Model: ResumablePrefillModel, BatchDecodableModel {}
 
+extension Inkling2Model: MTPChunkedPromptPrefillModel {
+    public var supportsChunkedPromptPrefill: Bool { inkling2TextModel.orderedPromptPrefill }
+}
+
 extension Inkling2Model: Inkling2LanguageModel {
     package var inkling2TextModel: Inkling2TextModel { model.languageModel }
     package var inkling2Head: Linear { lmHead }

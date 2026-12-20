@@ -333,6 +333,60 @@ struct Inkling2KernelTests {
         }
     }
 
+    @Test(
+        "Rewindable verification matches one-token attention across a sliding window",
+        arguments: [(1022, 4), (1024, 3), (2047, 1), (2081, 4)])
+    func rotatingVerification(prompt: Int, width: Int) throws {
+        MLXRandom.seed(714)
+        let window = 1024
+        let args = try textConfiguration(Hq: 6, Hkv: 2, D: 128, R: 16, window: window)
+        let attention = Inkling2Attention(args, sliding: true)
+        attention.train(false)
+        func values(_ shape: [Int]) -> MLXArray {
+            MLXRandom.normal(shape).asType(.bfloat16)
+        }
+        let count = prompt + width
+        let q = values([1, 6, width, 128])
+        let k = values([1, 2, count, 128])
+        let v = values([1, 2, count, 128])
+        let bias = values([1, width, 6, 16])
+        let sinks = values([1, width, 6])
+        let positions = MLXArray((1 ... count).map(Float.init)).reshaped(1, 1, count, 1)
+        let query = positions.reshaped(1, count)[0..., prompt...] - 1
+        let ring = Inkling2RingCache(window: window, reserve: 3)
+        let indices = Inkling2RingCache(window: window, reserve: 3)
+        let ordinary = RotatingKVCache(maxSize: window)
+        let ordinaryIndices = RotatingKVCache(maxSize: window)
+        for cache: KVCache in [ring, ordinary] {
+            _ = cache.update(keys: k[0..., 0..., ..<prompt], values: v[0..., 0..., ..<prompt])
+        }
+        for cache: KVCache in [indices, ordinaryIndices] {
+            let prior = positions[0..., 0..., ..<prompt]
+            _ = cache.update(keys: prior, values: prior)
+        }
+        let (keys, storedValues) = ring.update(
+            keys: k[0..., 0..., prompt...], values: v[0..., 0..., prompt...])
+        let current = positions[0..., 0..., prompt...]
+        let (stored, _) = indices.update(keys: current, values: current)
+        let verified = attention.verifyAttention(
+            queries: q, keys: keys, values: storedValues, positionBias: bias, sinks: sinks,
+            queryPositions: query, storedKeyPositions: stored.reshaped(1, -1),
+            keyOrder: ring.returnedRing(writing: width) ? .ring : .temporal, ring: ring)
+        for i in 0 ..< width {
+            let row = i ..< (i + 1)
+            let step = (prompt + i) ..< (prompt + i + 1)
+            let (key, value) = ordinary.update(
+                keys: k[0..., 0..., step], values: v[0..., 0..., step])
+            let position = positions[0..., 0..., step]
+            let (history, _) = ordinaryIndices.update(keys: position, values: position)
+            let single = attention.attention(
+                queries: q[0..., 0..., row], keys: key, values: value,
+                positionBias: bias[0..., row], sinks: sinks[0..., row],
+                queryPositions: query[0..., row], storedKeyPositions: history.reshaped(1, -1))
+            #expect(sameBits(verified[0..., row], single))
+        }
+    }
+
     /// Three rows with keys at random positions, some empty (0), as batched caches hold
     /// them. 2048 keys take MLX's two-pass attention.
     @Test(

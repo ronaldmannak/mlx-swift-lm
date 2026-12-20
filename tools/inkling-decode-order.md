@@ -4,6 +4,39 @@ With `MLX_INKLING2_DECODE_ORDER=1`, the resident oQ4e target reproduced every or
 
 The [earlier comparison](speculative-comparison.md) bypassed the normal inference setup. The standalone tool now calls `train(false)` on the loaded models as the runtime does. On the 512-token code prompt in inference mode, ordinary and stock DSpark both produced a comma at output 13. They first split at 37. On the story they split at 22. Both results repeated with the ordered expert optimization from #195. Extraction matched with all four paths.
 
+## Follow-up on default prefill and sliding windows
+
+The original measurements below forced unchunked prefill. For the follow-up, leave the
+ordinary iterator unchanged and compare the two paths **under each prefill policy**.
+A 960-token prompt can produce a different ordinary continuation when split. Before
+this change, the ordered DSpark run with default settings used a single forward and
+diverged at output 111 on the M5 Max. Matching the chunk schedule alone still left
+differences after the sliding window filled.
+
+With the existing opt-in, the target now concatenates the hidden taps from the caller's
+chunks. Once the 1,024-key window fills, each verification row uses the physical key,
+value and position order of the ordinary rotating cache. The rewindable cache has extra
+slots for rejected proposals. Masking those slots alone leaves a different reduction
+order. Reconstructing the windows costs bandwidth, so time long prompts separately.
+
+Use the fixture generator below with `[512, 960, 4096]` for code. Run in inference mode
+on a resident Inkling 2 Mini oQ4e checkpoint. Each row starting with `BENCH` ends with
+the token IDs. Compare each draft run against depth zero from the same invocation.
+For timings, discard the first run of each mode and alternate the remaining pairs.
+
+```sh
+unset MATCH_PREFILL UNCHUNKED_PREFILL MLX_INKLING2_ORDERED_VERIFY_EXPERTS
+export MLX_INKLING2_DECODE_ORDER=1
+for input in code512 story512 extract512 code960 code4096
+do
+  "$P/compare" "$INKLING" "$input.json" 128 0 3 0 3 3 0 1 2
+done
+for input in code960 code4096
+do
+  UNCHUNKED_PREFILL=1 "$P/compare" "$INKLING" "$input.json" 128 0 3 1 2
+done
+```
+
 ## What changed
 
 In the first layers, attention and projections in a multi-token forward pass can accumulate in a different order. This also affects routing and the state carried into later positions. Reordering expert work alone did not fix the differences.
