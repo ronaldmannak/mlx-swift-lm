@@ -17,6 +17,39 @@ import Foundation
 import MLX
 import MLXNN
 
+/// Opt in before creating the model. Fixed for the lifetime of the compiled traces.
+private let inkling2DecodeOrder =
+    ProcessInfo.processInfo.environment["MLX_INKLING2_DECODE_ORDER"] == "1"
+
+/// Preserve the one-token matrix reduction. Affine projections can broadcast their
+/// weights over time without dispatching a separate matrix multiply per position.
+func inkling2Project(_ layer: Linear, _ x: MLXArray, decodeOrder: Bool) -> MLXArray {
+    guard decodeOrder else { return layer(x) }
+    if type(of: layer) == QuantizedLinear.self, let q = layer as? QuantizedLinear,
+        q.mode == .affine, q.bias == nil, q.globalScale == nil
+    {
+        let result = quantizedMM(
+            x.swappedAxes(0, 1), expandedDimensions(q.weight, axis: 0),
+            scales: expandedDimensions(q.scales, axis: 0),
+            biases: q.biases.map { expandedDimensions($0, axis: 0) },
+            groupSize: q.groupSize, bits: q.bits, mode: q.mode)
+        return result.swappedAxes(0, 1)
+    }
+    if type(of: layer) == Linear.self, layer.bias == nil {
+        return inkling2MatrixVector(layer.weight, x)
+    }
+    return concatenated(
+        (0 ..< x.dim(1)).map { i in
+            layer(x[0..., i ..< (i + 1), 0...].contiguous())
+        }, axis: 1)
+}
+
+// With the shared matrix on the left, MLX cannot collapse the time batch into
+// matrix rows. Each vector gets the same reduction as a single decode token.
+private func inkling2MatrixVector(_ weight: MLXArray, _ x: MLXArray) -> MLXArray {
+    matmul(weight[.newAxis], x.transposed(1, 2, 0)).transposed(2, 0, 1)
+}
+
 private let routerScoreEpsilon: Float = 1e-20
 
 /// `rms_norm` without a weight on `x` in float32, as `mx.fast.rms_norm(x, None, eps)`,
@@ -193,11 +226,13 @@ final class Inkling2DynamicConvolution: Module {
     /// does.
     func callAsFunction(
         _ x: MLXArray, dynamicInput: MLXArray, state: MLXArray?, mask: MLXArray?,
-        lengths: MLXArray?, keepWindow: Bool = false
+        lengths: MLXArray?, keepWindow: Bool = false, decodeOrder: Bool = false
     ) -> (MLXArray, MLXArray) {
         let (B, L, C) = (x.dim(0), x.dim(1), x.dim(2))
         let K = kernelSize
-        let dynamicWeights = weightProjection(dynamicInput).asType(.float32)
+        let dynamicWeights = inkling2Project(
+            weightProjection, dynamicInput, decodeOrder: decodeOrder
+        ).asType(.float32)
             .reshaped(B, L, heads, 1, K)
         let staticWeights = staticWeight.asType(.float32).T.reshaped(heads, -1, K)
         let weights = staticWeights + dynamicWeights
@@ -269,7 +304,7 @@ final class Inkling2MessageGate: Module {
 
     /// Mixes row `gate` of `messages` `[B, L, 4, D]` into `x`; both are float32.
     fileprivate func callAsFunction(
-        _ x: MLXArray, messages: Inkling2Messages, gate: Int
+        _ x: MLXArray, messages: Inkling2Messages, gate: Int, decodeOrder: Bool
     ) -> MLXArray {
         let message = messages.raw[.ellipsis, gate, 0...]
         var states = concatenated(
@@ -277,9 +312,10 @@ final class Inkling2MessageGate: Module {
             axis: -1)
         let dtype =
             (downProjection as? QuantizedLinear)?.scales.dtype ?? downProjection.weight.dtype
-        states = downProjection(states.asType(dtype)).asType(.float32)
-        let forget = tanh(forgetGate(states))
-        let gain = tanh(messageGate(states))
+        states = inkling2Project(downProjection, states.asType(dtype), decodeOrder: decodeOrder)
+            .asType(.float32)
+        let forget = tanh(inkling2Project(forgetGate, states, decodeOrder: decodeOrder))
+        let gain = tanh(inkling2Project(messageGate, states, decodeOrder: decodeOrder))
         return (1 - forget) * x + gain * message
     }
 }
@@ -443,9 +479,11 @@ final class Inkling2Router: Module {
     }
 
     func callAsFunction(
-        _ x: MLXArray, forceReference: Bool = false
+        _ x: MLXArray, forceReference: Bool = false, decodeOrder: Bool = false
     ) -> (indices: MLXArray, weights: MLXArray) {
-        let logits = matmul(x.asType(.float32), weight.asType(.float32).T)
+        let inputs = x.asType(.float32)
+        let w = weight.asType(.float32)
+        let logits = decodeOrder ? inkling2MatrixVector(w, inputs) : matmul(inputs, w.T)
         if !forceReference, !training, usesGPU(), supportsFusedRouterTopK(logits, k: topK) {
             if let routed = inkling2SIMDRouterKernel(
                 logits: logits, bias: correctionBias.asType(.float32), k: topK,
@@ -872,7 +910,7 @@ final class Inkling2Attention: Module {
 
     private func convolve(
         _ convolution: Module, _ x: MLXArray, input: MLXArray, state: MLXArray?, mask: MLXArray?,
-        lengths: MLXArray?, keepWindow: Bool
+        lengths: MLXArray?, keepWindow: Bool, decodeOrder: Bool
     ) -> (MLXArray, MLXArray) {
         if let convolution = convolution as? Inkling2ShortConvolution {
             return convolution(
@@ -880,7 +918,7 @@ final class Inkling2Attention: Module {
         }
         return (convolution as! Inkling2DynamicConvolution)(
             x, dynamicInput: input, state: state, mask: mask, lengths: lengths,
-            keepWindow: keepWindow)
+            keepWindow: keepWindow, decodeOrder: decodeOrder)
     }
 
     /// Everything before the cache write, from the normed inputs of the query, key and value
@@ -889,7 +927,7 @@ final class Inkling2Attention: Module {
     /// states, or with `keepWindows` their windows.
     func project(
         query: MLXArray, key: MLXArray, value: MLXArray, states: (MLXArray?, MLXArray?),
-        mask: MLXArray?, lengths: MLXArray?, keepWindows: Bool = false
+        mask: MLXArray?, lengths: MLXArray?, keepWindows: Bool = false, decodeOrder: Bool = false
     ) -> (
         queries: MLXArray, relative: MLXArray, keys: MLXArray, values: MLXArray,
         gate: MLXArray, sinks: MLXArray, keyState: MLXArray, valueState: MLXArray
@@ -902,14 +940,18 @@ final class Inkling2Attention: Module {
         }
         let (B, L) = (query.dim(0), query.dim(1))
         let (keys, keyState) = convolve(
-            keyConvolution, kProjection(key), input: key, state: states.0, mask: mask,
-            lengths: lengths, keepWindow: keepWindows)
+            keyConvolution, inkling2Project(kProjection, key, decodeOrder: decodeOrder), input: key,
+            state: states.0, mask: mask,
+            lengths: lengths, keepWindow: keepWindows, decodeOrder: decodeOrder)
         let (values, valueState) = convolve(
-            valueConvolution, vProjection(value), input: value, state: states.1, mask: mask,
-            lengths: lengths, keepWindow: keepWindows)
+            valueConvolution, inkling2Project(vProjection, value, decodeOrder: decodeOrder),
+            input: value, state: states.1, mask: mask,
+            lengths: lengths, keepWindow: keepWindows, decodeOrder: decodeOrder)
 
-        let queries = queryClip(qProjection(query).reshaped(B, L, heads, -1))
-        let relative = relativeClip(rProjection(query).reshaped(B, L, heads, -1))
+        let queries = queryClip(
+            inkling2Project(qProjection, query, decodeOrder: decodeOrder).reshaped(B, L, heads, -1))
+        let relative = relativeClip(
+            inkling2Project(rProjection, query, decodeOrder: decodeOrder).reshaped(B, L, heads, -1))
         let clippedKeys = inkling2L2Clip(
             keys.reshaped(B, L, kvHeads, -1), scale: nil, threshold: qkClipThreshold,
             useKernel: !training)
@@ -918,7 +960,9 @@ final class Inkling2Attention: Module {
             headValues, eps: eps, dtype: headValues.dtype)
         return (
             queries, relative, clippedKeys.transposed(0, 2, 1, 3),
-            normedValues.transposed(0, 2, 1, 3), gateProjection(query), sinkProjection(query),
+            normedValues.transposed(0, 2, 1, 3),
+            inkling2Project(gateProjection, query, decodeOrder: decodeOrder),
+            inkling2Project(sinkProjection, query, decodeOrder: decodeOrder),
             keyState, valueState
         )
     }
@@ -939,10 +983,10 @@ final class Inkling2Attention: Module {
     }
 
     /// The gated output projection of the attention output `[B, L, H, D]`.
-    func output(_ attention: MLXArray, gate: MLXArray) -> MLXArray {
+    func output(_ attention: MLXArray, gate: MLXArray, decodeOrder: Bool = false) -> MLXArray {
         let (B, L) = (attention.dim(0), attention.dim(1))
         let gated = attention.reshaped(B, L, -1).asType(.float32) * sigmoid(gate.asType(.float32))
-        return oProjection(gated.asType(gate.dtype))
+        return inkling2Project(oProjection, gated.asType(gate.dtype), decodeOrder: decodeOrder)
     }
 
     /// `query`, `key` and `value` are the normed inputs of the three projections. Returns
@@ -1141,6 +1185,39 @@ final class Inkling2Attention: Module {
         return output.reshaped(B, heads, L, -1).transposed(0, 2, 1, 3)
     }
 
+    // Verify each position as an additional group of query heads over the same keys.
+    // The time dimension is one, so SDPA uses the decode reduction and one sink per query.
+    func verifyAttention(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, positionBias: MLXArray,
+        sinks: MLXArray, queryPositions: MLXArray, storedKeyPositions: MLXArray, keyOrder: KeyOrder
+    ) -> MLXArray {
+        let length = queries.dim(2)
+        // Longer sequences can select a different two-pass partition when heads
+        // are grouped. Use each query's original decode shape at that boundary.
+        if keys.dim(2) >= 1024 {
+            let rows = (0 ..< length).map { i -> MLXArray in
+                let r = i ..< (i + 1)
+                let n = keyOrder == .temporal ? keys.dim(2) - length + i + 1 : keys.dim(2)
+                return decodeAttention(
+                    queries: queries[0..., 0..., r, 0...], keys: keys[0..., 0..., ..<n, 0...],
+                    values: values[0..., 0..., ..<n, 0...],
+                    positionBias: positionBias[0..., r, 0..., 0...],
+                    sinks: sinks[0..., r, 0...], queryPositions: queryPositions[0..., r],
+                    storedKeyPositions: storedKeyPositions[0..., ..<n])
+            }
+            return concatenated(rows, axis: 1)
+        }
+        let mask = inkling2DecodeMaskKernel(
+            positionBias: positionBias, queryPositions: queryPositions,
+            storedKeyPositions: storedKeyPositions, window: window)
+        let output = MLXFast.scaledDotProductAttention(
+            queries: queries.reshaped(1, heads * length, 1, -1),
+            keys: keys, values: values, scale: scale,
+            mask: mask.asType(queries.dtype).reshaped(1, heads * length, 1, -1),
+            sinks: sinks.transposed(0, 2, 1).reshaped(-1).asType(queries.dtype))
+        return output.reshaped(1, heads, length, -1).transposed(0, 2, 1, 3)
+    }
+
     /// One query per row: the fused attention takes the bias as an additive mask. It takes
     /// one sink per head, so each row's heads become heads of a single row.
     private func decodeAttention(
@@ -1271,7 +1348,7 @@ package final class Inkling2DecoderLayer: Module {
 
     /// The normed inputs of the query, key and value projections.
     private func attentionInputs(
-        _ x: MLXArray, depth: MLXArray?, messages: Inkling2Messages?
+        _ x: MLXArray, depth: MLXArray?, messages: Inkling2Messages?, decodeOrder: Bool = false
     ) -> (MLXArray, MLXArray, MLXArray) {
         let dtype = x.dtype
         var inputs: (MLXArray, MLXArray, MLXArray)
@@ -1291,9 +1368,9 @@ package final class Inkling2DecoderLayer: Module {
         }
         if let messages {
             inputs = (
-                queryMessageGate!(inputs.0, messages: messages, gate: 0),
-                keyMessageGate!(inputs.1, messages: messages, gate: 1),
-                valueMessageGate!(inputs.2, messages: messages, gate: 2)
+                queryMessageGate!(inputs.0, messages: messages, gate: 0, decodeOrder: decodeOrder),
+                keyMessageGate!(inputs.1, messages: messages, gate: 1, decodeOrder: decodeOrder),
+                valueMessageGate!(inputs.2, messages: messages, gate: 2, decodeOrder: decodeOrder)
             )
         }
         if let inputNorm {
@@ -1313,10 +1390,13 @@ package final class Inkling2DecoderLayer: Module {
     /// Returns the layer output and the blocks completed so far.
     func callAsFunction(
         _ x: MLXArray, blocks: MLXArray?, cache: Inkling2VisitCache?, mask: MLXArray?,
-        messages: MLXArray?
+        messages: MLXArray?, decodeOrder: Bool = false
     ) -> (MLXArray, MLXArray?) {
         let messages = messages.map { ($0, inkling2UnitRMS($0)) }
-        if let step = decode(x, blocks: blocks, cache: cache, mask: mask, messages: messages) {
+        if let step = decode(
+            x, blocks: blocks, cache: cache, mask: mask, messages: messages,
+            decodeOrder: decodeOrder)
+        {
             return step
         }
         let lengths = cache?.lengths
@@ -1342,7 +1422,8 @@ package final class Inkling2DecoderLayer: Module {
     private func feedForward(
         _ x: MLXArray, normedInput: MLXArray, attention h: MLXArray, blocks: MLXArray?,
         messages: Inkling2Messages?, states: (MLXArray?, MLXArray?), mask: MLXArray?,
-        lengths: MLXArray?, keepWindows: Bool = false, orderedVerify: Bool = false
+        lengths: MLXArray?, keepWindows: Bool = false, orderedVerify: Bool = false,
+        decodeOrder: Bool = false
     ) -> (MLXArray, MLXArray?, MLXArray, MLXArray) {
         let dtype = x.dtype
         var blocks = blocks
@@ -1383,13 +1464,14 @@ package final class Inkling2DecoderLayer: Module {
                     .ellipsis, 0, 0...]
         }
         if let messages {
-            m = mlpMessageGate!(m, messages: messages, gate: 3)
+            m = mlpMessageGate!(m, messages: messages, gate: 3, decodeOrder: decodeOrder)
         }
         let expertInput = normalized ?? inkling2Normed(postAttentionNorm, m, dtype: dtype)
         if !training, mask == nil, lengths == nil,
             let fused = mlp.fusedExpertDecode(
                 expertInput, residual: residual, state: states.1,
-                convolutionWeight: postMLPConvolution.conv1d.weight, keepWindow: keepWindows)
+                convolutionWeight: postMLPConvolution.conv1d.weight, keepWindow: keepWindows,
+                decodeOrder: decodeOrder)
         {
             return (fused.0, blocks, attentionState, fused.1)
         }
@@ -1445,6 +1527,18 @@ package final class Inkling2DecoderLayer: Module {
         layer.decodeOutput(arguments, keepWindows: true)
     }
 
+    // Keep the two arithmetic orders out of one compiled trace cache.
+    private let alignedInput = CompiledTrace<Inkling2DecoderLayer>(
+        state: { $0.decodeInputState() },
+        body: { layer, arguments in
+            layer.decodeInput(arguments, keepWindows: true, decodeOrder: true)
+        })
+    private let alignedOutput = CompiledTrace<Inkling2DecoderLayer>(
+        state: { $0.decodeOutputState() },
+        body: { layer, arguments in
+            layer.decodeOutput(arguments, keepWindows: true, decodeOrder: true)
+        })
+
     /// The blocks and messages after `count` leading arguments.
     private func extras(
         _ arguments: [MLXArray], after count: Int
@@ -1459,7 +1553,9 @@ package final class Inkling2DecoderLayer: Module {
 
     /// Returns `[normed input, queries, keys, values, position bias, sinks, gate, stored
     /// positions, key state, value state]`, the states being windows with `keepWindows`.
-    private func decodeInput(_ arguments: [MLXArray], keepWindows: Bool) -> [MLXArray] {
+    private func decodeInput(_ arguments: [MLXArray], keepWindows: Bool, decodeOrder: Bool = false)
+        -> [MLXArray]
+    {
         let (x, positions) = (arguments[0], arguments[3])
         let (blocks, messages) = extras(arguments, after: 4)
         let normedInput: MLXArray
@@ -1492,11 +1588,12 @@ package final class Inkling2DecoderLayer: Module {
         } else {
             normedInput = inkling2UnitRMS(x)
             let depth = attentionInput?(blocks: blocks, partial: normedInput)
-            (q, k, v) = attentionInputs(x, depth: depth, messages: messages)
+            (q, k, v) = attentionInputs(
+                x, depth: depth, messages: messages, decodeOrder: decodeOrder)
         }
         let projected = attention.project(
             query: q, key: k, value: v, states: (arguments[1], arguments[2]), mask: nil,
-            lengths: nil, keepWindows: keepWindows)
+            lengths: nil, keepWindows: keepWindows, decodeOrder: decodeOrder)
         let (queries, relative) = attention.lengthScaled(
             queries: projected.queries, relative: projected.relative, positions: positions)
         return [
@@ -1509,13 +1606,16 @@ package final class Inkling2DecoderLayer: Module {
 
     /// Returns `[output, blocks, post-attention state, post-MLP state]`, the states being
     /// windows with `keepWindows`.
-    private func decodeOutput(_ arguments: [MLXArray], keepWindows: Bool) -> [MLXArray] {
+    private func decodeOutput(_ arguments: [MLXArray], keepWindows: Bool, decodeOrder: Bool = false)
+        -> [MLXArray]
+    {
         let (blocks, messages) = extras(arguments, after: 6)
         let (out, newBlocks, attentionState, mlpState) = feedForward(
             arguments[0], normedInput: arguments[1],
-            attention: attention.output(arguments[2], gate: arguments[3]), blocks: blocks,
+            attention: attention.output(arguments[2], gate: arguments[3], decodeOrder: decodeOrder),
+            blocks: blocks,
             messages: messages, states: (arguments[4], arguments[5]), mask: nil, lengths: nil,
-            keepWindows: keepWindows, orderedVerify: keepWindows)
+            keepWindows: keepWindows, orderedVerify: keepWindows, decodeOrder: decodeOrder)
         return [out, newBlocks!, attentionState, mlpState]
     }
 
@@ -1524,7 +1624,7 @@ package final class Inkling2DecoderLayer: Module {
     /// prompts, padding, training, a sharded layer, or no convolution states yet.
     private func decode(
         _ x: MLXArray, blocks: MLXArray?, cache: Inkling2VisitCache?, mask: MLXArray?,
-        messages: Inkling2Messages?
+        messages: Inkling2Messages?, decodeOrder: Bool
     ) -> (MLXArray, MLXArray?)? {
         let (B, L) = (x.dim(0), x.dim(1))
         guard let cache, L == 1 || (cache.rewinds && L <= 16), mask == nil,
@@ -1535,9 +1635,11 @@ package final class Inkling2DecoderLayer: Module {
         guard states.count == 4 else { return nil }
         let extras = [blocks, messages?.raw, messages?.normed].compactMap { $0 }
         let (inputTrace, outputTrace) =
-            cache.rewinds
-            ? (compiledWindowInput, compiledWindowOutput)
-            : (compiledDecodeInput, compiledDecodeOutput)
+            decodeOrder
+            ? (alignedInput, alignedOutput)
+            : (cache.rewinds
+                ? (compiledWindowInput, compiledWindowOutput)
+                : (compiledDecodeInput, compiledDecodeOutput))
 
         // No row is padded, so the next positions are the query positions.
         let positions = Inkling2Attention.queryPositions(
@@ -1546,16 +1648,24 @@ package final class Inkling2DecoderLayer: Module {
         let (keys, values) = cache.keyValues.update(keys: input[2], values: input[3])
         let stored = Inkling2Attention.storePositions(input[7], in: cache.positions)
             .reshaped(B, -1)
-        let attended = attention.attention(
-            queries: input[1], keys: keys, values: values, positionBias: input[4],
-            sinks: input[5], queryPositions: positions, storedKeyPositions: stored,
-            keyOrder: Inkling2Attention.keyOrder(cache.keyValues, writing: L))
+        let attended: MLXArray
+        if decodeOrder {
+            attended = attention.verifyAttention(
+                queries: input[1], keys: keys, values: values, positionBias: input[4],
+                sinks: input[5], queryPositions: positions, storedKeyPositions: stored,
+                keyOrder: Inkling2Attention.keyOrder(cache.keyValues, writing: L))
+        } else {
+            attended = attention.attention(
+                queries: input[1], keys: keys, values: values, positionBias: input[4],
+                sinks: input[5], queryPositions: positions, storedKeyPositions: stored,
+                keyOrder: Inkling2Attention.keyOrder(cache.keyValues, writing: L))
+        }
         let arguments = [x, input[0], attended, input[6], states[2], states[3]] + extras
         // Host callbacks must see each visit, not just the first trace construction.
         let output =
             mlp.routeObserver == nil && mlp.pages == nil
             ? outputTrace(self, arguments)
-            : decodeOutput(arguments, keepWindows: cache.rewinds)
+            : decodeOutput(arguments, keepWindows: cache.rewinds, decodeOrder: decodeOrder)
 
         cache.commit([input[8], input[9], output[2], output[3]], length: L)
         return (output[0], output[1])
@@ -1650,12 +1760,28 @@ public final class Inkling2TextModel: Module {
         hiddenStates(embeddings: embeddings, cache: cache, capturing: []).hidden
     }
 
+    /// Only single-stream, unpadded verification on a resident target uses this path.
+    func supportsDecodeOrder(_ x: MLXArray, cache: [KVCache]?) -> Bool {
+        guard !training, inkling2UsesKernels(), x.dtype == .bfloat16, x.dim(0) == 1,
+            (2 ... 4).contains(x.dim(1)), let cache, cache.first?.offset ?? 0 > 0,
+            cache.count == attentionCacheCount + 4 * layerVisits.count,
+            let first = visitCaches(cache).first, first.rewinds, first.lengths == nil,
+            first.makeMask(N: x.dim(1)) == nil
+        else { return false }
+        return layers.allSatisfy { layer in
+            let a = layer.attention
+            return layer.mlp.shardingGroup == nil && layer.mlp.pages == nil
+                && layer.mlp.routeObserver == nil && a.headDim == 128
+                && a.heads / a.kvHeads * x.dim(1) <= 32
+        }
+    }
+
     /// Final normed hidden states `[B, L, hidden]`, and a tap for each of `visits`: the
     /// hidden state entering that layer visit, the partial block, or for `layerVisits.count`
     /// the final normed state. A DSpark drafter reads these taps.
     package func hiddenStates(
         embeddings: MLXArray, cache: [KVCache]?, outputRows: Range<Int>? = nil,
-        capturing visits: [Int]
+        capturing visits: [Int], decodeOrder: Bool = false
     ) -> (hidden: MLXArray, captured: [MLXArray]) {
         precondition(
             cache.map {
@@ -1682,7 +1808,8 @@ public final class Inkling2TextModel: Module {
         ) -> (MLXArray, MLXArray?) {
             var (h, blocks) = (h, blocks)
             // Decode reuses the same bank throughout a pass. Group its readouts once.
-            let passMessages = h.dim(1) == 1 ? bank.map { messageInput!.allMessages($0) } : nil
+            let passMessages =
+                h.dim(1) == 1 || decodeOrder ? bank.map { messageInput!.allMessages($0) } : nil
             for (i, index) in range.enumerated() {
                 if visits.contains(visit) {
                     taps[visit] = h
@@ -1701,7 +1828,8 @@ public final class Inkling2TextModel: Module {
                         convolutions: stored.convolutions)
                 }
                 (h, blocks) = layers[index](
-                    h, blocks: blocks, cache: visitCache, mask: mask, messages: messages)
+                    h, blocks: blocks, cache: visitCache, mask: mask, messages: messages,
+                    decodeOrder: decodeOrder)
                 visit += 1
                 if pipelines, visit.isMultiple(of: 4) {
                     asyncEval(h)
@@ -1820,10 +1948,12 @@ public final class Inkling2TextModel: Module {
 
 /// Vocabulary logits for final hidden states: a final softcap, then the unpadded vocabulary.
 package func inkling2Logits(
-    _ hidden: MLXArray, lmHead: Linear, configuration: Inkling2TextConfiguration
+    _ hidden: MLXArray, lmHead: Linear, configuration: Inkling2TextConfiguration,
+    decodeOrder: Bool = false
 ) -> MLXArray {
     let cap = configuration.finalLogitSoftcap
-    let logits = tanh(lmHead(hidden).asType(.float32) / cap) * cap
+    let logits =
+        tanh(inkling2Project(lmHead, hidden, decodeOrder: decodeOrder).asType(.float32) / cap) * cap
     return logits[.ellipsis, ..<configuration.unpaddedVocabularySize]
 }
 
@@ -1858,12 +1988,16 @@ extension Inkling2LanguageModel {
     ) -> LMOutput {
         let emits = state?[mtpEmitFlagKey] ?? false
         let visits = emits ? (state?[mtpTargetLayerIdsKey] ?? []) : []
+        let decodeOrder =
+            inkling2DecodeOrder && emits && outputRows == nil
+            && inkling2TextModel.supportsDecodeOrder(embeddings, cache: cache)
         let (hidden, taps) = inkling2TextModel.hiddenStates(
             embeddings: embeddings, cache: cache, outputRows: emits ? nil : outputRows,
-            capturing: visits)
+            capturing: visits, decodeOrder: decodeOrder)
         let readout = emits ? outputRows.map { hidden[0..., $0, 0...] } ?? hidden : hidden
         let logits = inkling2Logits(
-            readout, lmHead: inkling2Head, configuration: inkling2TextModel.configuration)
+            readout, lmHead: inkling2Head, configuration: inkling2TextModel.configuration,
+            decodeOrder: decodeOrder)
         guard emits else { return LMOutput(logits: logits) }
 
         var output = state ?? LMOutput.State()

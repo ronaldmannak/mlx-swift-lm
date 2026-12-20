@@ -1,5 +1,7 @@
 # Speculative decoding comparison, December 19, 2026
 
+**Correction.** This historical run loaded the modules directly without calling `train(false)`. It therefore bypassed inference kernels. The Inkling split at token 13 applies to that harness. See [the corrected inference replay](inkling-decode-order.md) for the comparison with Pico's runtime settings. The current tool sets inference mode explicitly.
+
 These Release runs on an M5 Max with 128 GB test loading and token behavior. Other workloads and swap were active. The timings in [the run log](speculative-comparison.csv) are diagnostic only. Do not use them for default selection or marketing. No private prompts or output text are included.
 
 - Qwen4-35B-A3B-oQ4e-mtp, snapshot 1818a053, used a 17-ID synthetic input and 64 outputs. Stock Qwen at dd9d655b used the same Swift fork 3d05745 and macOS deployment target, with zero or one proposal. Pico used zero, one or three proposals. All three configurations (stockQ, forkQ, backQ) agreed on all 64 IDs. The comparison caught a missing shared n-gram scale on Pico before this fix. Checkpoint layouts storing preconverted norms need a different head setting. Pico keeps its deeper private history and per-token target checks pending broader validation.

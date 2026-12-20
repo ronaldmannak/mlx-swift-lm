@@ -75,17 +75,19 @@ extension Inkling2SparseMoE {
     /// Padding and masks must be excluded by the caller. Other shapes retain the general path.
     func fusedExpertDecode(
         _ x: MLXArray, residual: MLXArray, state: MLXArray?, convolutionWeight: MLXArray,
-        keepWindow: Bool
+        keepWindow: Bool, decodeOrder: Bool = false
     ) -> (MLXArray, MLXArray)? {
         guard inkling2UsesKernels(), !training, !router.training, let experts, !experts.training,
             shardingGroup == nil,
-            x.ndim == 3, x.dim(1) == 1, x.dim(0) > 0,
+            x.ndim == 3, x.dim(0) > 0,
+            decodeOrder
+                ? (x.dim(0) == 1 && keepWindow && (2 ... 4).contains(x.dim(1))) : x.dim(1) == 1,
             [.bfloat16, .float16].contains(x.dtype), residual.shape == x.shape,
             residual.dtype == .float32, let state, state.dtype == .float32,
             state.shape == [x.dim(0), 3, x.dim(2)],
             convolutionWeight.shape == [x.dim(2), 4, 1],
             [.bfloat16, .float16, .float32].contains(convolutionWeight.dtype),
-            router.topK > 0, router.topK <= 32, x.dim(0) * router.topK < 64,
+            router.topK > 0, router.topK <= 32, x.dim(0) * x.dim(1) * router.topK < 64,
             x.dim(2) % 2 == 0,
             let gateUp = Inkling2FusedExpertTensors(
                 experts.gateUpProjection, inputDimensions: x.dim(2)),
@@ -95,8 +97,8 @@ extension Inkling2SparseMoE {
             down.weight.dim(0) == gateUp.weight.dim(0), down.weight.dim(1) == x.dim(2)
         else { return nil }
 
-        let (batch, dimensions) = (x.dim(0), x.dim(2))
-        let (indices, weights) = router(x)
+        let (batch, dimensions) = (x.dim(0) * x.dim(1), x.dim(2))
+        let (indices, weights) = router(x, decodeOrder: decodeOrder)
         routeObserver?(indices)
         let routes = indices.asType(.uint32).reshaped(batch, router.topK)
         let activations = inkling2FusedExpertGateUp(
@@ -106,7 +108,16 @@ extension Inkling2SparseMoE {
             activations, experts: down, indices: routes,
             weights: weights.asType(.float32).reshaped(batch, router.topK),
             residual: residual.reshaped(batch, dimensions), state: state,
-            convolutionWeight: convolutionWeight)
+            convolutionWeight: convolutionWeight, combineOnly: decodeOrder)
+        if decodeOrder {
+            // The projections are independent. The convolution needs the preceding
+            // positions in this block, so run it once over the combined expert rows.
+            let raw = hidden.reshaped(x.shape)
+            let (out, _) = inkling2ShortConvolutionKernel(
+                raw, state: state, weight: convolutionWeight)
+            let window = concatenated([state, raw.asType(.float32)], axis: 1)
+            return ((residual + out.asType(.float32)).asType(x.dtype), window)
+        }
         let outputState =
             keepWindow
             ? concatenated([state, nextState[0..., 2 ..< 3, 0...]], axis: 1) : nextState
@@ -133,7 +144,8 @@ func inkling2FusedExpertGateUp(
 /// Expert down projections and the unchanged convolution arithmetic, with float32 state.
 func inkling2FusedExpertDown(
     _ activations: MLXArray, experts: Inkling2FusedExpertTensors, indices: MLXArray,
-    weights: MLXArray, residual: MLXArray, state: MLXArray, convolutionWeight: MLXArray
+    weights: MLXArray, residual: MLXArray, state: MLXArray, convolutionWeight: MLXArray,
+    combineOnly: Bool = false
 ) -> (MLXArray, MLXArray) {
     let (rows, k, inner) = (activations.dim(0), activations.dim(1), activations.dim(2))
     let dimensions = experts.weight.dim(1)
@@ -143,10 +155,10 @@ func inkling2FusedExpertDown(
         ],
         template: experts.template(activations.dtype) + [
             ("W", convolutionWeight.dtype), ("K", inner), ("D", dimensions),
-            ("KE", k), ("ROWS", 2),
+            ("KE", k), ("ROWS", 2), ("COMBINE_ONLY", combineOnly),
         ],
         grid: (dimensions / 2 * k * 32, rows, 1), threadGroup: (k * 32, 1, 1),
-        outputShapes: [[rows, dimensions], [rows, 3, dimensions]],
+        outputShapes: [[rows, dimensions], combineOnly ? [1] : [rows, 3, dimensions]],
         outputDTypes: [activations.dtype, .float32])
     return (output[0], output[1])
 }
@@ -269,6 +281,10 @@ private let fusedExpertGateUpSource = """
     """
 
 private let fusedExpertEpilogueTail = """
+        if (COMBINE_ONLY) {
+            hidden[size_t(row) * D + d] = T(m);
+            return;
+        }
         const T mb = T(m);
         const size_t sb = size_t(row) * 3 * D + d;
         float a = 0.0f;
