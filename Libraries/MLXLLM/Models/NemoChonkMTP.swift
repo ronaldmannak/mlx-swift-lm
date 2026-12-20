@@ -131,19 +131,27 @@ final class NemoVerification {
 
     func commit(_ kept: Int, count: Int, cache: [KVCache]) {
         precondition(kept > 0 && kept <= count)
+        let rejected = count - kept
+        // Recurrence has already evaluated the whole block. Save only the
+        // selected prefix and let the common rewind validate all layers together.
+        func retain(_ recurrence: MambaCache, _ states: [MLXArray]) {
+            if rejected == 0 {
+                recurrence.state = states
+            } else {
+                recurrence.saveSpeculativeCheckpoint(
+                    states: states, advancedBy: 0, rewindCount: rejected)
+            }
+        }
         for (recurrence, snapshots) in fused {
-            recurrence.state = snapshots[kept - 1]
+            retain(recurrence, snapshots[kept - 1])
         }
         for (recurrence, history, states) in saved {
             let width = history.dim(1) - count
-            recurrence[0] = history[0..., kept ..< (kept + width), 0...]
-            recurrence[1] = states[kept - 1]
+            retain(recurrence, [history[0..., kept ..< (kept + width), 0...], states[kept - 1]])
         }
-        if kept < count {
-            for case let attention as CacheList in cache {
-                let removed = attention.trim(count - kept)
-                precondition(removed == count - kept)
-            }
+        if rejected > 0 {
+            let removed = rewindSpeculativePromptCache(cache, numTokens: rejected)
+            precondition(removed == rejected)
         }
     }
 }
@@ -223,6 +231,8 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     private let cache: [KVCache]
     private let history: CacheList
     private let rows: Int
+    // Benchmark only. A wide projection can reorder floating-point reductions.
+    private let bulkVerificationHead: Bool
     private var pending: [[Int]]
     private var bonus: MLXArray
     private var seed: MLXArray
@@ -270,6 +280,9 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         }
         self.predictor = predictor
         rows = prompts.count
+        bulkVerificationHead =
+            prompts.count == 1 && target.pages == nil && !target.isTensorParallel
+            && ProcessInfo.processInfo.environment["MLX_NEMO_BULK_VERIFY_HEAD"] == "1"
         cache = try target.newCache(parameters: nil)
         history = predictor.head.layer.newCache()
         let ids = MLXArray(prompts.flatMap { $0 }).reshaped(rows, -1)
@@ -329,8 +342,8 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         let verification = NemoVerification()
         let target = predictor.target
         let hidden = target.predictionHidden(block, cache: cache, verification: verification)
-        let choices = argMax(nemoProject(target.lmHead, hidden, verifying: true), axis: -1).asType(
-            .int32)
+        let logits = nemoProject(target.lmHead, hidden, verifying: !bulkVerificationHead)
+        let choices = argMax(logits, axis: -1).asType(.int32)
         let tokens = stacked([block, choices], axis: 0).asArray(Int32.self)
         let width = depth + 1
         let base = rows * width
