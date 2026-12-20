@@ -1127,11 +1127,15 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
     /// Records the verifier's log probabilities for tokens just queued in `pendingTokens`.
     private mutating func recordLogProbabilities(
-        of tokens: [MLXArray], model: [MLXArray], processed: [MLXArray]
+        of tokens: @autoclosure () -> [MLXArray], model: @autoclosure () -> [MLXArray],
+        processed: @autoclosure () -> [MLXArray]
     ) {
+        // Avoid building the accepted-prefix slices and uploading token IDs when
+        // the caller wants only tokens. Zero still requests chosen scores and entropy.
+        guard let logProbabilityTopK else { return }
+        let scores = logProbabilitySource == .model ? model() : processed()
         pendingLogProbabilities += DeferredTokenLogProbabilities.recording(
-            tokens, from: logProbabilitySource.logits(model: model, processed: processed),
-            topK: logProbabilityTopK)
+            tokens(), from: scores, topK: logProbabilityTopK)
     }
 
     /// Returns the next queued token and makes its log probabilities current.
