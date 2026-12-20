@@ -175,6 +175,9 @@ public struct BatchTokenIterator {
     /// Rows prefilled by joint Qwen4 forwards over this iterator's lifetime.
     public private(set) var qwen4GroupedPrefillRows = 0
 
+    /// Rows encoded by a shared vision tower forward over this iterator's lifetime.
+    public private(set) var groupedImageRows = 0
+
     private let cacheEvaluationPolicy: KVCacheEvaluationPolicy
     private let shouldClearCacheAfterBatchResize: (() -> Bool)?
 
@@ -1018,11 +1021,26 @@ public struct BatchTokenIterator {
         }
         var admitted: [Prefilled] = []
         var admittedState: LMOutput.State?
+        var encoded = [Int: MLXArray]()
+        if let vision = model as? any GroupedImageEncoder {
+            let media = queued.compactMap { item -> (Int, LMInput)? in
+                guard let input = item.input, input.image != nil else { return nil }
+                return (item.row.id, input)
+            }
+            // Fall back to independent preparation on errors so an invalid image
+            // cannot fail a neighbour or prevent text rows from making progress.
+            if media.count > 1, let features = try? vision.groupedImageFeatures(media.map { $0.1 })
+            {
+                for (index, value) in features { encoded[media[index].0] = value }
+                groupedImageRows += features.count
+            }
+        }
         for item in queued {
             do {
                 if qwen4GroupingModel != nil { try Task.checkCancellation() }
                 let (row, rowState) = try prefillRow(
                     item, joining: admitted, admittedState: admittedState,
+                    imageFeatures: encoded[item.row.id],
                     capturingPrompt: promptIDs.contains(item.row.id))
                 if rowState != nil { admittedState = rowState }
                 admitted.append(row)
@@ -1138,7 +1156,7 @@ public struct BatchTokenIterator {
     /// - Returns: the prefilled row, and the model state its prefill returned, if any
     private func prefillRow(
         _ item: Pending, joining admitted: [Prefilled], admittedState: LMOutput.State?,
-        capturingPrompt: Bool
+        imageFeatures: MLXArray?, capturingPrompt: Bool
     ) throws -> (Prefilled, LMOutput.State?) {
         if let prepared = item.prepared {
             return try joinPrepared(
@@ -1172,6 +1190,9 @@ public struct BatchTokenIterator {
                         cache: rowCache, start: item.row.promptPositionCount - total,
                         processed: processed, total: total, prefill: prefill) ?? continuation
             }
+        } else if let imageFeatures, let vision = model as? any GroupedImageEncoder {
+            prepared = try vision.prepare(
+                input, cache: rowCache, prefill: prefill, imageFeatures: imageFeatures)
         } else {
             prepared = try model.prepare(input, cache: rowCache, state: nil, prefill: prefill)
         }
@@ -1513,4 +1534,14 @@ package struct MediaPrefill {
 package protocol ResumableMediaPrefillModel: ResumablePrefillModel {
     /// Return nil for an ordinary text prompt.
     func mediaPrefill(_ input: LMInput, prefill: PrefillParameters) throws -> MediaPrefill?
+}
+
+/// The tower can share a forward. Text caches and placeholder validation stay per row.
+package protocol GroupedImageEncoder: LanguageModel {
+    /// Keys are input indices. Omitted rows use the ordinary prepare path.
+    func groupedImageFeatures(_ inputs: [LMInput]) throws -> [Int: MLXArray]
+    func prepare(
+        _ input: LMInput, cache: [KVCache], prefill: PrefillParameters,
+        imageFeatures: MLXArray
+    ) throws -> PrepareResult
 }

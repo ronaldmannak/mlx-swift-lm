@@ -1245,7 +1245,7 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
     /// chunks along axis 1, so a 2-D result would silently chunk along the hidden
     /// dimension instead of the sequence.
     private func inputEmbeddings(
-        inputIds: MLXArray, pixelValues: MLXArray?, grid: [THW]
+        inputIds: MLXArray, pixelValues: MLXArray?, grid: [THW], imageFeatures: MLXArray?
     ) throws -> MLXArray {
         let ids = inputIds.ndim == 1 ? inputIds.expandedDimensions(axis: 0) : inputIds
         let textModel = languageModel.model
@@ -1257,17 +1257,20 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         guard let pixelValues else { return embeddings }
 
         let image = try projectedImage(
-            ids: ids, pixels: pixelValues, grid: grid, dtype: embeddings.dtype)
+            ids: ids, pixels: pixelValues, grid: grid, dtype: embeddings.dtype,
+            encoded: imageFeatures)
         image.insert(into: embeddings)
         return embeddings
     }
 
-    private func projectedImage(ids: MLXArray, pixels: MLXArray, grid: [THW], dtype: DType) throws
+    private func projectedImage(
+        ids: MLXArray, pixels: MLXArray, grid: [THW], dtype: DType, encoded: MLXArray? = nil
+    ) throws
         -> TensorParallelImageInput
     {
         // Image features are already normalized by `perception_emb_norm`; they
         // deliberately do not go through `embed_norm`.
-        let imageFeatures = try encodeImage(pixels, grid: grid).asType(dtype)
+        let imageFeatures = try (encoded ?? encodeImage(pixels, grid: grid)).asType(dtype)
 
         let imageTokenId = config.imageTokenId
         let videoTokenId = config.videoTokenId
@@ -1292,6 +1295,13 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         _ input: LMInput, cache: [any KVCache], state: LMOutput.State?,
         prefill: PrefillParameters
     ) throws -> PrepareResult {
+        try prepare(input, cache: cache, state: state, prefill: prefill, imageFeatures: nil)
+    }
+
+    private func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?,
+        prefill: PrefillParameters, imageFeatures: MLXArray?
+    ) throws -> PrepareResult {
         let convertedCache = cache.compactMap { $0 as KVCache }
 
         var tokens = input.text.tokens
@@ -1300,7 +1310,7 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         let embeddings = try inputEmbeddings(
             inputIds: tokens,
             pixelValues: input.image?.pixels,
-            grid: input.image?.frames ?? []
+            grid: input.image?.frames ?? [], imageFeatures: imageFeatures
         )
 
         // Chunked prefill is not optional here: a full-resolution image can add
@@ -1737,5 +1747,54 @@ extension MuseGlimmer: PreparedInputSplitting {
             imageTokenId: config.imageTokenId,
             videoTokenId: config.videoTokenId,
             mergeSize: config.visionConfiguration.mergeSize)
+    }
+}
+
+extension MuseGlimmer: GroupedImageEncoder {
+    package func prepare(
+        _ input: LMInput, cache: [KVCache], prefill: PrefillParameters,
+        imageFeatures: MLXArray
+    ) throws -> PrepareResult {
+        try prepare(input, cache: cache, state: nil, prefill: prefill, imageFeatures: imageFeatures)
+    }
+
+    package func groupedImageFeatures(_ inputs: [LMInput]) throws -> [Int: MLXArray] {
+        let vision = config.visionConfiguration
+        let merge = vision.mergeSize
+        let columns = vision.patchTemporal * 3 * vision.patchSize * vision.patchSize
+        var pixels = [MLXArray]()
+        var grid = [THW]()
+        var slices = [Int: Range<Int>]()
+        // Cap the combined activation footprint. Other images are still
+        // admitted in the same step, using their own tower pass.
+        let limit = 4096
+        var count = 0
+        for (index, input) in inputs.enumerated() {
+            guard pixels.count < 8, merge > 0, input.video == nil, input.audio == nil,
+                let image = input.image, let frames = image.frames, !frames.isEmpty,
+                image.pixels.ndim == 2, image.pixels.dim(1) == columns,
+                image.pixels.dim(0) <= limit - count, frames.count <= limit,
+                frames.allSatisfy({
+                    $0.t == 1 && (1 ... limit).contains($0.h)
+                        && (1 ... limit).contains($0.w) && $0.h % merge == 0 && $0.w % merge == 0
+                }),
+                frames.reduce(0, { $0 + $1.h * $1.w }) == image.pixels.dim(0)
+            else { continue }
+            pixels.append(image.pixels)
+            grid.append(contentsOf: frames)
+            let start = count / (merge * merge)
+            count += image.pixels.dim(0)
+            slices[index] = start ..< count / (merge * merge)
+        }
+        guard pixels.count > 1 else { return [:] }
+        // The existing multi-image tower restarts RoPE and both full and
+        // window attention at each frame. Pixel shuffle preserves frame order.
+        let (tower, adapter, projection) = try self.vision()
+        let dtype = tower.patchEmbedder.patchEmbedding.weight.dtype
+        let features = tower(concatenated(pixels).asType(dtype), grid: grid)
+        eval(features)
+        // Preserve each row's projection shape. In particular a one-token
+        // image uses a matrix-vector kernel when encoded independently.
+        return slices.mapValues { perceptionEmbNorm(projection(adapter(features[$0]))) }
     }
 }
