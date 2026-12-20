@@ -96,7 +96,7 @@ final class NoemaRouter: Module {
     }
 }
 
-/// Text inference for the MLX conversion that embeds the 23 FP32 router tensors.
+/// LoopRes decoder for the MLX conversion that embeds the 23 FP32 router tensors.
 public final class SabiNoemaModel: Module, LLMModel, KVCacheDimensionProvider {
     @ModuleInfo(key: "language_model") var languageModel: Qwen35TextModel
     @ModuleInfo var router: NoemaRouter
@@ -107,7 +107,10 @@ public final class SabiNoemaModel: Module, LLMModel, KVCacheDimensionProvider {
     public let kvHeads: [Int]
     static let visits = Array(0 ..< 48) + Array(16 ..< 64)
 
+    private let mediaRoPE: Qwen4ExpMRoPE
+
     init(_ config: Qwen35TextConfiguration) {
+        mediaRoPE = Qwen4ExpMRoPE(dimensions: 64, base: config.ropeTheta, sections: [11, 11, 10])
         _languageModel.wrappedValue = Qwen35TextModel(config)
         _router.wrappedValue = NoemaRouter(width: config.hiddenSize, epsilon: config.rmsNormEps)
         kvHeads = Array(repeating: config.kvHeads, count: Self.visits.count)
@@ -132,9 +135,14 @@ public final class SabiNoemaModel: Module, LLMModel, KVCacheDimensionProvider {
         .init(logits: forward(input.tokens, cache: cache, lastOnly: true))
     }
 
-    private func forward(_ inputs: MLXArray, cache: [KVCache]?, lastOnly: Bool) -> MLXArray {
+    private func forward(
+        _ inputs: MLXArray, cache: [KVCache]?, lastOnly: Bool,
+        image: TensorParallelImageInput? = nil
+    ) -> MLXArray {
         let model = languageModel.model
         var x = model.embedTokens(inputs)
+        image?.insert(into: x)
+        let media = image?.positions.map { (mediaRoPE, $0[.newAxis]) }
         let mask: MLXFast.ScaledDotProductAttentionMaskMode = createAttentionMask(
             h: x, cache: cache?[3])
         let recurrent = createSSMMask(h: x, cache: cache?[0] as? MambaCache)
@@ -149,7 +157,7 @@ public final class SabiNoemaModel: Module, LLMModel, KVCacheDimensionProvider {
             let layer = model.layers[physical]
             x = layer(
                 x, attentionMask: layer.isLinear ? .none : mask,
-                ssmMask: layer.isLinear ? recurrent : nil, cache: cache?[visit])
+                ssmMask: layer.isLinear ? recurrent : nil, cache: cache?[visit], media: media)
         }
         let head = languageModel.lmHead!
         let hidden = model.norm(x)
@@ -187,7 +195,16 @@ public final class SabiNoemaModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 }
 
-extension SabiNoemaModel: BatchDecodableModel, ResumablePrefillModel, TensorParallelModel {
+extension SabiNoemaModel: BatchDecodableModel, ResumablePrefillModel, TensorParallelImageModel {
+    public var imageFeatureWidth: Int { router.width }
+    public var imagePositionWidth: Int { 3 }
+    public var imagePlaceholderID: Int { 248056 }
+    public func imageLogits(tokens: MLXArray, input: TensorParallelImageInput, cache: [KVCache])
+        -> MLXArray
+    {
+        forward(tokens, cache: cache.isEmpty ? nil : cache, lastOnly: true, image: input)
+    }
+
     /// Shard the physical blocks exactly once. Each rank sees the reduced hidden
     /// states at all nine routing sites, so the depth mixer stays replicated.
     public func shard(group: MLXDistributed.Group) throws {

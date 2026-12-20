@@ -300,13 +300,13 @@ private let siluGated = compile(shapeless: true) { (out: MLXArray, gate: MLXArra
 // MARK: - Rotary positions
 
 /// RoPE at (t, h, w) positions, the axes interleaved (MRoPE).
-private final class Qwen4ExpMRoPE {
+package final class Qwen4ExpMRoPE {
     let dimensions: Int
     // The position axis of each frequency.
     let axis: MLXArray
     let inverseFrequencies: MLXArray
 
-    init(dimensions: Int, base: Float, sections: [Int]) {
+    package init(dimensions: Int, base: Float, sections: [Int]) {
         self.dimensions = dimensions
         var axis = [Int32](repeating: 0, count: dimensions / 2)
         for a in 1 ... 2 {
@@ -320,7 +320,7 @@ private final class Qwen4ExpMRoPE {
     }
 
     /// `x` is `[B, H, S, D]`, `positions` `[B, S, 3]`.
-    func callAsFunction(_ x: MLXArray, positions: MLXArray) -> MLXArray {
+    package func callAsFunction(_ x: MLXArray, positions: MLXArray) -> MLXArray {
         let angles = take(positions, axis, axis: -1).asType(.float32) * inverseFrequencies
         let cosine = expandedDimensions(cos(angles), axis: 1).asType(x.dtype)
         let sine = expandedDimensions(sin(angles), axis: 1).asType(x.dtype)

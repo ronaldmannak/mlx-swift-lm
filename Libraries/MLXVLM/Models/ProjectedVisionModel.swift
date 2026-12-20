@@ -51,7 +51,10 @@ where
     }
 
     public func encodeImages(_ input: LMInput) throws -> TensorParallelImageInput {
-        _ = try imagePrompt(input)
+        let ids = input.text.tokens
+        guard input.audio == nil, input.video == nil, input.image != nil, input.text.masksNothing,
+            ids.size > 0, ids.ndim == 1 || (ids.ndim == 2 && ids.dim(0) == 1)
+        else { throw VLMError.processing("Expected one unpadded visual prompt") }
         return try encode(input)
     }
 
@@ -80,9 +83,16 @@ where
         let tokens = input.text.tokens.reshaped(-1)
         let chunks = prefill.chunkRanges(total: tokens.size, reserving: 1)
         return MediaPrefill(chunks: chunks) { [decoder] range, cache in
-            LMOutput(
+            let chunk = encoded.slice(range)
+            // The original grid already includes this prompt's preceding chunks.
+            // Only the portion of the cache predating this prompt is missing.
+            let prefix =
+                chunk.positions == nil
+                ? 0 : max(0, (cache.map { $0.offset }.max() ?? 0) - range.lowerBound)
+            return LMOutput(
                 logits: decoder.imageLogits(
-                    tokens: tokens[.newAxis, range], input: encoded.slice(range), cache: cache))
+                    tokens: tokens[.newAxis, range], input: chunk.afterPrefix(prefix), cache: cache)
+            )
         }
     }
 
@@ -104,5 +114,12 @@ where
         let output = media.forward(consumed ..< total, cache)
         prefill.progress?(total, total)
         return .logits(output)
+    }
+}
+
+extension TensorParallelImageInput {
+    func afterPrefix(_ prefix: Int) -> Self {
+        guard prefix > 0, let positions else { return self }
+        return .init(features: features, indices: indices, positions: positions + Int32(prefix))
     }
 }
