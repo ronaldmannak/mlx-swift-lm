@@ -36,6 +36,8 @@ import MLXLMCommon
             modelDirectory: dir, model: target, perLayerQuantization: base.perLayerQuantization,
             qwen4NGramPolicy: policy)
         #endif
+        // Loading weights directly skips the inference boundary in ModelContext.
+        target.train(false)
         let prompt = try decoder.decode(
             [Int].self, from: Data(contentsOf: URL(fileURLWithPath: args[2])))
         guard !prompt.isEmpty else { throw ModelFactoryError.invalidConfiguration("Empty prompt") }
@@ -51,6 +53,7 @@ import MLXLMCommon
         let draft = try Qwen4ExpMTPDraftModel(modelType: base.modelType, configuration: data)
         try await loadWeights(
             modelDirectory: dir, model: draft, perLayerQuantization: base.perLayerQuantization)
+        draft.train(false)
         #else
         var draft: (any MTPDrafterModel)?
         var head: Qwen4MTPHead?
@@ -71,18 +74,23 @@ import MLXLMCommon
             }
             try await loadWeights(
                 modelDirectory: dir, model: model, perLayerQuantization: base.perLayerQuantization)
+            model.train(false)
         }
         #endif
+        let env = ProcessInfo.processInfo.environment
+        let matchCache = env["MATCH_PREFILL"] == "1"
+        let unchunked = env["UNCHUNKED_PREFILL"] == "1"
         for k in args.dropFirst(4).map({ Int($0)! }) {
             var params = GenerateParameters(maxTokens: n, temperature: 0)
-            if ProcessInfo.processInfo.environment["MATCH_PREFILL"] == "1" {
+            if matchCache || unchunked {
                 params.prefill = .init(stepSize: prompt.count + 1, chunking: .unchunked)
-                #if !STOCK_QWEN
-                if draft != nil {
-                    params.kvCache = KVCacheConfiguration(rewind: try .init(maxTokens: 4))
-                }
-                #endif
             }
+            #if !STOCK_QWEN
+            if draft != nil && matchCache && k == 0 {
+                params.kvCache = KVCacheConfiguration(rewind: try .init(maxTokens: 4))
+            }
+            #endif
+            Stream.defaultStream(.gpu).synchronize()
             let start = Date()
             var first = start
             var ids = [Int]()
@@ -124,7 +132,8 @@ import MLXLMCommon
                     guard let draft else {
                         throw ModelFactoryError.invalidConfiguration("Missing draft model")
                     }
-                    params.kvCache = KVCacheConfiguration(rewind: try .init(maxTokens: k + 1))
+                    let rewind = unchunked ? max(4, k + 1) : k + 1
+                    params.kvCache = KVCacheConfiguration(rewind: try .init(maxTokens: rewind))
                     var it = try MTPSpeculativeTokenIterator(
                         input: input, mainModel: target, drafter: draft, parameters: params,
                         blockSize: k + 1
@@ -136,6 +145,7 @@ import MLXLMCommon
                 }
                 #endif
             }
+            Stream.defaultStream(.gpu).synchronize()
             let elapsed = Date().timeIntervalSince(first)
             print(
                 "BENCH", k, first.timeIntervalSince(start), Double(ids.count - 1) / elapsed,

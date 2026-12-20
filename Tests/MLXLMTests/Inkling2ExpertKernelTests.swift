@@ -73,6 +73,34 @@ struct Inkling2ExpertKernelTests {
         abs(a.asType(.float32) - b.asType(.float32)).max().item(Float.self)
     }
 
+    @Test(
+        "A verify block preserves each expert output and every rollback state",
+        arguments: [2, 3, 4])
+    func verifyDecodeOrder(width: Int) throws {
+        MLXRandom.seed(187)
+        let model = try model()
+        let input = MLXRandom.normal([1, width, 128]).asType(.bfloat16)
+        let residual = MLXRandom.normal([1, width, 128])
+        var state = MLXRandom.normal([1, 3, 128])
+        let weight = MLXRandom.normal([128, 4, 1]).asType(.bfloat16)
+        let result = try #require(
+            model.fusedExpertDecode(
+                input, residual: residual, state: state, convolutionWeight: weight,
+                keepWindow: true, decodeOrder: true))
+        #expect(result.1.shape == [1, width + 3, 128])
+        #expect(maxDifference(state, result.1[0..., ..<3]) == 0)
+        for i in 0 ..< width {
+            let row = i ..< (i + 1)
+            let solo = try #require(
+                model.fusedExpertDecode(
+                    input[0..., row], residual: residual[0..., row], state: state,
+                    convolutionWeight: weight, keepWindow: false))
+            #expect(maxDifference(solo.0, result.0[0..., row]) == 0)
+            #expect(maxDifference(solo.1, result.1[0..., (i + 1) ..< (i + 4)]) == 0)
+            state = solo.1
+        }
+    }
+
     private func parity(
         mode: QuantizationMode, bits: Int, groupSize: Int, dtype: DType,
         convolutionType: DType, batch: Int, keepWindow: Bool
