@@ -629,9 +629,34 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         try kvCachePlan.applyAndValidate(to: mainCacheStorage)
     }
 
+    var readyWidth: Int? {
+        // A grouped pass is only valid when every row will consume the same width.
+        // Timed adaptive choices and distributed collectives stay on the solo path.
+        guard pendingIndex == pendingTokens.count, !passthrough, blockSizer == nil,
+            (drafter as? any GroupedWindowDraft)?.canGroup(target: mainModel) == true,
+            drafterState != nil,
+            mainState?[mtpLastHiddenStatesKey] != nil, kvCachePlan == .disabled,
+            mainCacheStorage.processedTokenCount <= WindowedMTPBatch.contextLimit,
+            mainCache.allSatisfy({
+                type(of: $0) == KVCacheSimple.self || type(of: $0) == RotatingKVCache.self
+            })
+        else { return nil }
+        let width = Swift.min(blockSize, (maxTokens ?? Int.max) - tokenCount)
+        return width > 1 ? width : nil
+    }
+
+    mutating func enqueueVerified(_ row: VerifiedWindowRow) {
+        generationStreams.capture()
+        pendingTokens.removeAll(keepingCapacity: true)
+        pendingLogProbabilities.removeAll(keepingCapacity: true)
+        pendingIndex = 0
+        committedPendingTokenCount = 0
+        speculateRound(verified: row)
+    }
+
     /// Single round: draft `blockSize - 1` tokens, verify with main, accept
     /// the longest matching prefix, emit the bonus correction.
-    mutating func speculateRound() {
+    mutating func speculateRound(verified: VerifiedWindowRow? = nil) {
         guard !passthrough else { return }
         // A prior all-accepted round may keep one recurrent checkpoint until
         // its pending output is drained so early finalization can rewind it.
@@ -733,7 +758,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         let bonusToken = y.tokens
         let draftTokens: MLXArray
-        if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
+        if let verified {
+            draftTokens = verified.drafts
+        } else if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
             var currentDrafterState = drafterState
         {
             draftTokens = statefulDrafter.draftBlock(
@@ -784,8 +811,16 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let verifyStart = verifyInput.tokens.dim(0) - (numDraft + 1)
         verifyState[mtpCacheCheckpointIndexKey] = nativeHybridRewind ? 1 : nil
         let verifyCache = nativeHybridRewind ? mainCache : round!.caches
-        let mainResult = mainModel(
-            verifyInput[text: .newAxis], cache: verifyCache, state: verifyState)
+        let mainResult: LMOutput
+        if let verified {
+            for (cache, write) in zip(verifyCache, verified.writes) {
+                _ = cache.update(keys: write.0, values: write.1)
+            }
+            mainResult = verified.output
+        } else {
+            mainResult = mainModel(
+                verifyInput[text: .newAxis], cache: verifyCache, state: verifyState)
+        }
         let mainLogits = mainResult.logits
         mainState = mainResult.state
 

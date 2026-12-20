@@ -30,6 +30,16 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
     private var written = 0
     /// Whether writes have wrapped around the buffer.
     private var rotated = false
+    // A merged, prefilled row has no padding in the incoming query.
+    private var mergedPrefill = false
+
+    /// Only for a model constructing its own single-token sliding mask.
+    package func decodePadding(windowSize: Int) -> MLXArray? {
+        guard mergedPrefill, lengths == nil, !rotated, idx == written,
+            written < min(window, windowSize)
+        else { return nil }
+        return leftPadding
+    }
     /// Each row's end during a ragged prefill, from `prepare` until `finalize`.
     private var lengths: MLXArray?
 
@@ -213,6 +223,7 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
             values = newValue[1]
             batchOffset = newValue[2]
             leftPadding = newValue[3]
+            mergedPrefill = false
         }
     }
 
@@ -226,6 +237,7 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
             else {
                 fatalError("Invalid BatchRotatingKVCache metaState \(newValue)")
             }
+            mergedPrefill = false
             self.window = window
             self.written = written
             self.idx = idx
@@ -279,6 +291,7 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
     public override func prepare(lengths: [Int]?) {
         guard let lengths, let longest = lengths.max(), lengths.contains(where: { $0 < longest })
         else { return }
+        mergedPrefill = false
         self.lengths = MLXArray(lengths.map { Int32($0) }) + batchOffset
     }
 
@@ -380,6 +393,7 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
             other.window == window && other.step == step
                 && other.capacityOrigin == capacityOrigin,
             "BatchRotatingKVCache.extend requires matching maxSize, step and capacityOrigin")
+        mergedPrefill = mergedPrefill && other.mergedPrefill
         guard keys != nil, other.keys != nil else {
             if keys == nil, other.keys == nil {
                 leftPadding = concatenated([leftPadding, other.leftPadding])
@@ -479,6 +493,7 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
             idx = keys.dim(2)
             written = keys.dim(2)
             batchOffset = MLXArray([Int32(cache.offset)])
+            mergedPrefill = true
         }
     }
 
@@ -536,6 +551,7 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
         copy.idx = idx
         copy.written = written
         copy.rotated = rotated
+        copy.mergedPrefill = mergedPrefill
         copy.lengths = lengths?[0...]
         copy.step = step
         copy.capacityOrigin = capacityOrigin

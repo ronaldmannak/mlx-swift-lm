@@ -153,6 +153,31 @@ private final class DraftAttention: Module {
             scale: scale, mask: .none)
         return output(y.transposed(0, 2, 1, 3).reshaped(b, n, -1))
     }
+
+    func grouped(_ x: MLXArray, positions: MLXArray, caches: [KVCache]) -> MLXArray {
+        let b = x.dim(0)
+        let n = x.dim(1)
+        let q = queryNorm(query(x).reshaped(b, n, heads, dim)).transposed(0, 2, 1, 3)
+        let k = keyNorm(key(x).reshaped(b, n, kvHeads, dim)).transposed(0, 2, 1, 3)
+        let v = value(x).reshaped(b, n, kvHeads, dim).transposed(0, 2, 1, 3)
+        let contexts = caches.map { $0.state }
+        let longest = contexts.map { $0[0].dim(2) }.max()!
+        let pads = contexts.map { longest - $0[0].dim(2) }
+        func joined(_ slot: Int, _ proposal: MLXArray) -> MLXArray {
+            let pieces = zip(contexts, pads).map { state, pad in
+                let t = state[slot]
+                guard pad > 0 else { return t }
+                return concatenated(
+                    [MLXArray.zeros([1, kvHeads, pad, dim], dtype: t.dtype), t], axis: 2)
+            }
+            return concatenated([concatenated(pieces), proposal], axis: 2)
+        }
+        // Draft positions are bidirectional. Only the padded history is invisible.
+        let y = MLXFast.scaledDotProductAttention(
+            queries: rope(q, offset: positions), keys: joined(0, rope(k, offset: positions)),
+            values: joined(1, v), scale: scale, leftPadding: MLXArray(pads.map(Int32.init)))
+        return output(y.transposed(0, 2, 1, 3).reshaped(b, n, -1))
+    }
 }
 
 private final class DraftMLP: Module, UnaryLayer {
@@ -228,7 +253,7 @@ private final class CandidateSelector: Module {
     }
 }
 
-public final class MuseGlimmerDFlashDraftModel: Module, WindowedMTPDrafterModel {
+public final class MuseGlimmerDFlashDraftModel: Module, GroupedWindowDraft {
     public let config: MuseGlimmerDFlashConfiguration
     @ModuleInfo var fc: Linear
     @ModuleInfo(key: "hidden_norm") var hiddenNorm: RMSNorm
@@ -353,6 +378,35 @@ public final class MuseGlimmerDFlashDraftModel: Module, WindowedMTPDrafterModel 
         let hidden = norm(x)[0..., 1..., 0...]
         // The target iterator applies the user's sampler when verifying the greedy path.
         return selector(hidden, logits: muse.draftLogits(hidden), anchor: anchor)
+    }
+
+    package func canGroup(target: any LanguageModel) -> Bool {
+        guard let muse = target as? MuseGlimmer else { return false }
+        return muse.kvHeads.allSatisfy { $0 == muse.config.textConfiguration.kvHeads }
+    }
+
+    package func draftRows(
+        target: any LanguageModel, anchors: MLXArray, states: [MTPDrafterState], blockSize: Int
+    ) -> MLXArray {
+        guard let muse = target as? MuseGlimmer else {
+            preconditionFailure("Expected Muse-Glimmer")
+        }
+        let masks = MLXArray.full(
+            [states.count, blockSize - 1],
+            values: MLXArray(config.dflashConfig.maskTokenId).asType(anchors.dtype))
+        let positions = MLXArray(states.map { Int32($0.nextPosition) })
+        var x = muse.draftEmbedding(concatenated([anchors, masks], axis: 1))
+        for (i, layer) in layers.enumerated() {
+            let caches = states.map { $0.cache[i] }
+            let h =
+                x
+                + layer.attentionConv(layer.inputNorm(x)) {
+                    layer.attention.grouped($0, positions: positions, caches: caches)
+                }
+            x = h + layer.mlpConv(layer.postNorm(h)) { layer.mlp($0) }
+        }
+        let hidden = norm(x)[0..., 1..., 0...]
+        return selector(hidden, logits: muse.draftLogits(hidden), anchor: anchors)
     }
 }
 

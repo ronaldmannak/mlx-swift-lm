@@ -355,6 +355,20 @@ private class MuseCenteredRMSNorm: Module, UnaryLayer {
 
 // MARK: - Text tower
 
+/// Give each decode row a one-row matrix dimension without duplicating weights.
+final class MuseRowLinear: QuantizedLinear {
+    override func callAsFunction(_ x: MLXArray) -> MLXArray {
+        guard x.ndim == 3, x.dim(0) > 1, x.dim(1) == 1 else {
+            return super.callAsFunction(x)
+        }
+        let result = quantizedMM(
+            x, weight.expandedDimensions(axis: 0),
+            scales: scales.expandedDimensions(axis: 0), biases: biases?.expandedDimensions(axis: 0),
+            groupSize: groupSize, bits: bits, mode: mode)
+        return bias.map { result + $0 } ?? result
+    }
+}
+
 private class MuseGlimmerTextMLP: Module, UnaryLayer {
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
@@ -400,8 +414,10 @@ private class MuseGlimmerTextAttention: Module {
     /// False on full-attention layers, whose `layer_rope_theta` is 0 (NoPE).
     let useRope: Bool
     let isSliding: Bool
+    let slidingWindow: Int
 
     init(_ config: MuseGlimmerTextConfiguration, layerIndex: Int) {
+        slidingWindow = config.slidingWindow
         self.heads = config.attentionHeads
         self.kvHeads = config.kvHeads
         self.headDimensions = config.headDimensions
@@ -462,14 +478,19 @@ private class MuseGlimmerTextAttention: Module {
             keys = applyRotaryPosition(rope, to: keys, offset: offset)
         }
 
-        var output = attentionWithCacheUpdate(
-            queries: queries,
-            keys: keys,
-            values: values,
-            cache: cache,
-            scale: scale,
-            mask: mask
-        )
+        var output: MLXArray
+        if isSliding, length == 1, let batch = cache as? BatchRotatingKVCache,
+            let padding = batch.decodePadding(windowSize: slidingWindow)
+        {
+            // Start the reduction at each row's first real key, as in solo decode.
+            let (k, v) = batch.update(keys: keys, values: values)
+            output = MLXFast.scaledDotProductAttention(
+                queries: queries, keys: k, values: v, scale: scale, leftPadding: padding)
+        } else {
+            output = attentionWithCacheUpdate(
+                queries: queries, keys: keys, values: values, cache: cache, scale: scale, mask: mask
+            )
+        }
         output = output.transposed(0, 2, 1, 3).reshaped(batch, length, -1)
 
         // Gate is computed from the layer input, not the attention output.
@@ -1171,6 +1192,28 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         self._perceptionEmbNorm.wrappedValue = MuseRMSNormNoScale(
             eps: config.textConfiguration.rmsNormEps)
         super.init()
+    }
+
+    /// Prefer single-row arithmetic for concurrent 4-bit text decode. Call once after loading
+    /// a local model, before sharing it. This can reduce throughput. Attention, prefill and
+    /// speculative blocks are unchanged, so this is not a guarantee of deterministic output.
+    @discardableResult
+    public func enableRowStableDecode() -> Int {
+        var replacements = [(String, Module)]()
+        for (path, module) in languageModel.leafModules().flattened() {
+            guard let linear = module as? QuantizedLinear, type(of: linear) == QuantizedLinear.self,
+                linear.mode == .affine, linear.bits == 4, linear.globalScale == nil
+            else { continue }
+            let replacement = MuseRowLinear(
+                weight: linear.weight, bias: linear.bias, scales: linear.scales,
+                biases: linear.biases, groupSize: linear.groupSize, bits: linear.bits)
+            replacement.train(linear.training)
+            replacements.append((path, replacement))
+        }
+        if !replacements.isEmpty {
+            languageModel.update(modules: ModuleChildren.unflattened(replacements))
+        }
+        return replacements.count
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
