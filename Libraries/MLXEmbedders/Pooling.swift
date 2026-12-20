@@ -34,9 +34,27 @@ public struct PoolingConfiguration: Codable {
         case poolingModeLastToken = "pooling_mode_lasttoken"
     }
 
+    private enum CompactKeys: String, CodingKey {
+        case dimension = "embedding_dimension"
+        case mode = "pooling_mode"
+    }
+
     public init(from decoder: any Decoder) throws {
+        let compact = try decoder.container(keyedBy: CompactKeys.self)
+        if let mode = try compact.decodeIfPresent(String.self, forKey: .mode) {
+            guard ["lasttoken", "mean", "max", "cls"].contains(mode) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .mode, in: compact, debugDescription: "Unsupported pooling mode")
+            }
+            dimension = try compact.decode(Int.self, forKey: .dimension)
+            poolingModeLastToken = mode == "lasttoken"
+            poolingModeMeanTokens = mode == "mean"
+            poolingModeMaxTokens = mode == "max"
+            poolingModeClsToken = mode == "cls"
+            return
+        }
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        // `word_embedding_dimension` is always present in the sentence-transformers spec.
+        // Legacy Sentence Transformers format.
         dimension = try container.decode(Int.self, forKey: .dimension)
         // The `pooling_mode_*` flags are optional: some sentence-transformers configs (e.g.
         // all-MiniLM-L6-v2) omit keys such as `pooling_mode_lasttoken`. An absent key means
@@ -62,8 +80,10 @@ public struct PoolingConfiguration: Codable {
 /// - Parameter model: The loaded embedding model.
 /// - Returns: An initialized `Pooling` module.
 func loadPooling(modelDirectory: URL, model: EmbeddingModel) -> Pooling {
-    // EmbeddingGemma 2 performs masked pooling and projection inside the model.
-    if model is EmbeddingGemma2 { return Pooling(strategy: .none) }
+    // These encoders project internally and expose no token states to pool again.
+    if model is EmbeddingGemma2 || model is WeMMEncoder || model is ClipstralTextEncoder {
+        return Pooling(strategy: .none)
+    }
     let configurationURL = modelDirectory.appending(components: "1_Pooling", "config.json")
     if let poolingConfig = try? JSONDecoder.json5().decode(
         PoolingConfiguration.self, from: Data(contentsOf: configurationURL))
@@ -163,7 +183,7 @@ open class Pooling: Module {
                 sum(
                     inputs.hiddenStates! * _mask.expandedDimensions(axes: [-1]),
                     axis: 1)
-                / sum(_mask, axis: -1, keepDims: true)
+                / MLX.maximum(sum(_mask, axis: -1, keepDims: true), 1)
         case .max:
             pooled = MLX.max(
                 inputs.hiddenStates! * _mask.expandedDimensions(axes: [-1]), axis: 1)
@@ -171,14 +191,15 @@ open class Pooling: Module {
             pooled = inputs.hiddenStates![0..., 0, 0...]
         case .last:
             let hiddenStates = inputs.hiddenStates!
-            let tokenCounts = sum(_mask.asType(.int32), axis: -1)
-            let tokenIndices = MLX.maximum(
-                tokenCounts - MLXArray(Int32(1)),
-                MLXArray(Int32(0))
-            )
+            let positions = MLXArray(1 ... hiddenStates.dim(1))
+            // Keep a batch axis when a single sequence has a 1-D mask.
+            let ends = MLX.max((_mask .!= 0) * positions, axis: -1).reshaped(-1)
+            let tokenIndices = MLX.maximum(ends - 1, 0)
             let indices = tokenIndices.expandedDimensions(axes: [1, 2])
             let gathered = MLX.takeAlong(hiddenStates, indices, axis: 1)
-            pooled = MLX.squeezed(gathered, axis: 1)
+            pooled =
+                MLX.squeezed(gathered, axis: 1)
+                * (ends .> 0).expandedDimensions(axis: 1)
         case .cls:
             pooled =
                 inputs.pooledOutput

@@ -10,6 +10,26 @@ import Testing
 
 @Suite(.serialized)
 struct BatchRotatingKVCacheTests {
+    @Test("Only contiguous merged decode rows may replace a sliding mask with padding counts")
+    func contiguousDecodePadding() throws {
+        func row(_ count: Int) -> RotatingKVCache {
+            let cache = RotatingKVCache(maxSize: 8, keep: 0)
+            let data = MLXArray.ones([1, 2, count, 64])
+            _ = cache.update(keys: data, values: data)
+            return cache
+        }
+        let batch = try RotatingKVCache.merge([row(4), row(7)])
+        #expect(batch.decodePadding(windowSize: 8)?.asArray(Int.self) == [3, 0])
+        #expect(batch.decodePadding(windowSize: 7) == nil)
+        let ragged = try #require(batch.copy() as? BatchRotatingKVCache)
+        ragged.prepare(lengths: [1, 2])
+        #expect(ragged.decodePadding(windowSize: 8) == nil)
+        let one = MLXArray.ones([2, 2, 1, 64])
+        for _ in 0 ..< 2 {
+            _ = batch.update(keys: one, values: one)
+            #expect(batch.decodePadding(windowSize: 8) == nil)
+        }
+    }
 
     @Test("Rotating merge dispatches through the BatchableKVCache type")
     func protocolSurface() throws {

@@ -117,6 +117,9 @@ struct TextToolCallRecoveryScanner: Sendable {
     private let allowedToolNames: Set<String>
     private let allowedToolNamesByLength: [String]
     private let signals: [Signal]
+    /// Markers that open a tool-call attempt (the selected format's own and,
+    /// when recovery is enabled, the explicit alternate dialects).
+    private let callOpeningMarkers: [String]
     private let potentialSignalPrefixes: Set<String>
     private let maximumPotentialSignalPrefixLength: Int
     private let potentialPrefixEndCharacters: Set<Character>
@@ -135,6 +138,15 @@ struct TextToolCallRecoveryScanner: Sendable {
 
     private var buffer = ""
     private var context: Context = .response
+    /// Whether the current reasoning span has carried only whitespace so far.
+    private var reasoningSpanIsBlank = false
+    /// A reasoning span opened directly on a tool-call marker and hasn't closed.
+    /// Qwen3 sometimes opens `<think>` and goes straight to `<tool_call>`, never
+    /// closing the span. The span is held: a close later in the stream makes it
+    /// ordinary reasoning (inert, as any call inside a closed span is); reaching
+    /// EOS still open means there was no reasoning, only the call, and the
+    /// buffered text is released as response text to the native parser.
+    private var blankReasoningCallPending = false
     private var previousSourceCharacter: Character?
     private var pendingCandidate: PendingCandidate?
 
@@ -205,6 +217,12 @@ struct TextToolCallRecoveryScanner: Sendable {
         signals.append(Signal(text: "~", kind: .codeTilde))
 
         self.signals = signals
+        self.callOpeningMarkers = signals.compactMap { signal in
+            switch signal.kind {
+            case .nativeFrame, .nativeUntilEOS, .nativeInlineJSON, .explicit: signal.text
+            default: nil
+            }
+        }
 
         // Prefix lookup replaces an O(tool count) suffix search on every text
         // fragment. Declared names are consulted only after `[ARGS]` is present.
@@ -225,6 +243,11 @@ struct TextToolCallRecoveryScanner: Sendable {
         self.potentialSignalPrefixes = prefixes
         self.maximumPotentialSignalPrefixLength = prefixes.map(\.count).max() ?? 0
         self.potentialPrefixEndCharacters = Set(prefixes.compactMap(\.last))
+    }
+
+    var collectingNativeFrame: Bool {
+        if case .nativeFrame = context { return true }
+        return false
     }
 
     var canEndForSteering: Bool {
@@ -284,6 +307,34 @@ struct TextToolCallRecoveryScanner: Sendable {
         scanLoop: while !buffer.isEmpty {
             switch context {
             case .reasoning(let close):
+                if reasoningSpanIsBlank {
+                    // See `blankReasoningCallPending`. Any other first content
+                    // keeps the span protected exactly as before.
+                    let content = buffer.drop { $0.isWhitespace }
+                    if content.isEmpty {
+                        appendProtectedText(buffer, to: &output)
+                        buffer.removeAll(keepingCapacity: true)
+                        break scanLoop
+                    }
+                    if callOpeningMarkers.contains(where: { content.hasPrefix($0) }) {
+                        appendProtectedText(String(buffer[..<content.startIndex]), to: &output)
+                        buffer = String(content)
+                        reasoningSpanIsBlank = false
+                        blankReasoningCallPending = true
+                    } else if callOpeningMarkers.contains(where: { $0.hasPrefix(content) }) {
+                        break scanLoop  // could still become a marker: wait for more
+                    } else {
+                        reasoningSpanIsBlank = false
+                    }
+                }
+                if blankReasoningCallPending {
+                    if buffer.range(of: close) == nil, buffer.utf8.count <= maximumBufferedByteCount
+                    {
+                        break scanLoop  // hold until the span closes or the stream ends
+                    }
+                    // Closed (or past the byte budget): ordinary reasoning after all.
+                    blankReasoningCallPending = false
+                }
                 if let range = buffer.range(of: close) {
                     appendProtectedText(String(buffer[..<range.upperBound]), to: &output)
                     buffer = String(buffer[range.upperBound...])
@@ -368,9 +419,7 @@ struct TextToolCallRecoveryScanner: Sendable {
                 let frameEnd: String.Index? =
                     !markerMayHaveArrived
                     ? nil
-                    : endMarker == ToolCallFrameScanner.endTag
-                        ? ToolCallFrameScanner.frameEnd(in: buffer)
-                        : buffer.range(of: endMarker).map(\.upperBound)
+                    : primaryFormat.nativeFrameEnd(in: buffer, endTag: endMarker)
                 if let frameEnd {
                     let raw = String(buffer[..<frameEnd])
                     buffer = String(buffer[frameEnd...])
@@ -445,6 +494,7 @@ struct TextToolCallRecoveryScanner: Sendable {
                     appendProtectedText(match.signal.text, to: &output)
                     buffer.removeFirst(match.signal.text.count)
                     context = .reasoning(close: close)
+                    reasoningSpanIsBlank = true
 
                 case .nativeFrame(let endMarker):
                     // Keep the whole frame buffered; it is emitted verbatim
@@ -628,12 +678,18 @@ struct TextToolCallRecoveryScanner: Sendable {
     /// response text. Native frames alone remain the native parser's own
     /// end-of-stream responsibility.
     mutating func finish() -> [Output] {
+        if blankReasoningCallPending, case .reasoning = context {
+            blankReasoningCallPending = false
+            context = .response
+        }
         var output = process("")
         guard !buffer.isEmpty else {
             // `ToolCallProcessor` supports reuse after EOS. A native opening
             // marker delivered immediately before EOS must not leave recovery
             // shielding every subsequent generation.
             context = .response
+            reasoningSpanIsBlank = false
+            blankReasoningCallPending = false
             previousSourceCharacter = nil
             return output
         }
@@ -641,6 +697,8 @@ struct TextToolCallRecoveryScanner: Sendable {
         defer {
             buffer.removeAll(keepingCapacity: true)
             context = .response
+            reasoningSpanIsBlank = false
+            blankReasoningCallPending = false
             previousSourceCharacter = nil
             pendingCandidate = nil
         }
@@ -692,13 +750,15 @@ struct TextToolCallRecoveryScanner: Sendable {
 
     /// Retry a complete payload rejected by the selected native parser.
     mutating func recoverCompletePayload(_ raw: String) -> ToolCall? {
-        recoverCompletePayload(raw, atEOS: false)
+        guard primaryFormat != .dsmlV41 else { return nil }
+        return recoverCompletePayload(raw, atEOS: false)
     }
 
     /// Retry each EOS-delimited native segment independently. This primarily
     /// heals Mistral's observed `[TOOL_CALLS]name{json}` variant.
     mutating func recoverEOSPayloads(_ raw: String) -> [ToolCall] {
-        guard policy != .disabled else { return [] }
+        // A broken DSML block can carry arbitrary alternate syntax inside raw strings.
+        guard primaryFormat != .dsmlV41, policy != .disabled else { return [] }
         if let firstMarker = raw.range(of: "[TOOL_CALLS]") {
             // Only text that actually followed a `[TOOL_CALLS]` marker may be
             // re-framed as a Mistral call. Re-prefixing the prose before the

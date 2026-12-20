@@ -51,6 +51,9 @@ public func mergeCaches(_ caches: [any KVCache]) throws -> any BatchableKVCache 
     guard let first = caches.first else {
         throw KVCacheError(message: "merge needs a cache")
     }
+    if caches.contains(where: { $0 is Qwen4SplitKV }) {
+        return try Qwen4SplitBatch.merge(caches)
+    }
     guard caches.allSatisfy({ type(of: $0) == type(of: first) }) else {
         throw KVCacheError(message: "Rows of a batch must share one cache type")
     }
@@ -60,6 +63,7 @@ public func mergeCaches(_ caches: [any KVCache]) throws -> any BatchableKVCache 
     case is KVCacheSimple: batch = BatchKVCache.self
     case is RotatingKVCache: batch = BatchRotatingKVCache.self
     case is QuantizedKVCache: batch = BatchQuantizedKVCache.self
+    case is Qwen4ExpIndexerKeyCache: batch = Qwen4ExpBatchIndexerKeyCache.self
     default: throw KVCacheError(message: "\(type(of: first)) has no batched form")
     }
     return try batch.merge(caches)
@@ -316,6 +320,12 @@ extension CacheList: BatchableKVCache {
             preconditionFailure(
                 "A CacheList can only be extended with a CacheList of the same layout")
         }
+        // A shared row may arrive after an ordinary Qwen4 batch has started.
+        if children.count == 2, children[1] is Qwen4ExpBatchIndexerKeyCache,
+            let dense = children[0] as? BatchKVCache, other[0] is Qwen4SplitBatch
+        {
+            mapChildren { ($0 as? BatchKVCache) === dense ? Qwen4SplitBatch(promoting: dense) : $0 }
+        }
         for (child, added) in zip(batchedChildren, other.children) {
             child.extend(other: added)
         }
@@ -332,7 +342,13 @@ extension CacheList: BatchableKVCache {
                 throw KVCacheError(
                     message: "\(type(of: child)) in a CacheList is not a batched cache")
             }
-            try child.validateExtension(other: added)
+            if children.count == 2, children[1] is Qwen4ExpBatchIndexerKeyCache,
+                child is BatchKVCache, let split = added as? Qwen4SplitBatch
+            {
+                try split.validateExtension(other: child)
+            } else {
+                try child.validateExtension(other: added)
+            }
         }
     }
 

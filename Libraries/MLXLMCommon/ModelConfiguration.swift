@@ -140,6 +140,15 @@ public struct ModelConfiguration: Sendable {
     /// that case before reaching for it.
     public var weightFileSelection: WeightFileSelection = .automatic
 
+    /// Storage for frozen Qwen4 n-gram embeddings. Use `.resident` for training or export.
+    public var qwen4NGramPolicy: Qwen4NGramPolicy = .automatic
+
+    /// Opt into text-only Qwen 4 expert streaming. This plan also selects file-backed n-grams.
+    public var qwen4ExpertPlan: Qwen4ExpertPlan?
+
+    /// File-backed Inkling 2 Mini oQ3e experts for local text inference.
+    public var inkling2ExpertPlan: Inkling2ExpertPlan?
+
     /// Components to never load, such as ``ModelComponent/vision`` for text-only use.
     ///
     /// Their weights are never read, and inputs that need them fail. You do not need this to
@@ -151,10 +160,12 @@ public struct ModelConfiguration: Sendable {
 
     /// The distributed group to split the model's weights across, for tensor parallelism.
     ///
-    /// When set, the text model factory shards the model before reading its weights, so this
-    /// process only holds its share; see ``TensorParallelModel``. Factories and models that
-    /// cannot shard refuse a group. `nil`, the default, loads the whole model.
+    /// The factory shards the language model before materializing weights. For image prompts,
+    /// load a ``TensorParallelImageEncoder`` on the host and matching text shards on members.
+    /// Unsupported models refuse a group. The default, `nil`, loads the whole model.
     public var tensorParallelGroup: MLXDistributed.Group? = nil
+    /// Storage for supported frozen, lookup-only embedding tables.
+    public var embeddingStorage: EmbeddingStoragePolicy = .automatic
 
     /// Overrides the ``MessageGenerator`` the model would otherwise supply.
     ///
@@ -168,6 +179,10 @@ public struct ModelConfiguration: Sendable {
     /// Sampling defaults supplied by the checkpoint's `generation_config.json`.
     public var generationConfig: GenerationConfigFile? = nil
 
+    /// Overrides Inkling 2's recurrent attention-history storage in memory when loading.
+    /// `nil` preserves the checkpoint setting. `lastLoop` is experimental and requires repeated layers.
+    public var inkling2RecurrentKVCacheMode: Inkling2RecurrentKVCacheMode? = nil
+
     public init(
         id: String, revision: String = "main", modelSubdirectory: String? = nil,
         tokenizerSource: TokenizerSource? = nil,
@@ -178,7 +193,9 @@ public struct ModelConfiguration: Sendable {
         toolCallFormat: ToolCallFormat? = nil,
         reasoningConfig: ReasoningConfig? = nil,
         messageGenerator: (any MessageGenerator)? = nil,
-        generationConfig: GenerationConfigFile? = nil
+        generationConfig: GenerationConfigFile? = nil,
+        inkling2RecurrentKVCacheMode: Inkling2RecurrentKVCacheMode? = nil,
+        embeddingStorage: EmbeddingStoragePolicy = .automatic
     ) {
         self.id = .id(id, revision: revision)
         self.modelSubdirectory = modelSubdirectory
@@ -191,6 +208,8 @@ public struct ModelConfiguration: Sendable {
         self.reasoningConfig = reasoningConfig
         self.messageGenerator = messageGenerator
         self.generationConfig = generationConfig
+        self.inkling2RecurrentKVCacheMode = inkling2RecurrentKVCacheMode
+        self.embeddingStorage = embeddingStorage
     }
 
     public init(
@@ -203,7 +222,9 @@ public struct ModelConfiguration: Sendable {
         toolCallFormat: ToolCallFormat? = nil,
         reasoningConfig: ReasoningConfig? = nil,
         messageGenerator: (any MessageGenerator)? = nil,
-        generationConfig: GenerationConfigFile? = nil
+        generationConfig: GenerationConfigFile? = nil,
+        inkling2RecurrentKVCacheMode: Inkling2RecurrentKVCacheMode? = nil,
+        embeddingStorage: EmbeddingStoragePolicy = .automatic
     ) {
         self.id = .directory(directory)
         self.modelSubdirectory = modelSubdirectory
@@ -216,6 +237,8 @@ public struct ModelConfiguration: Sendable {
         self.reasoningConfig = reasoningConfig
         self.messageGenerator = messageGenerator
         self.generationConfig = generationConfig
+        self.inkling2RecurrentKVCacheMode = inkling2RecurrentKVCacheMode
+        self.embeddingStorage = embeddingStorage
     }
 
     /// Maps this configuration's behavioral properties into a
@@ -239,8 +262,13 @@ public struct ModelConfiguration: Sendable {
             messageGenerator: messageGenerator,
             generationConfig: generationConfig,
             weightFileSelection: weightFileSelection,
+            qwen4NGramPolicy: qwen4NGramPolicy,
+            qwen4ExpertPlan: qwen4ExpertPlan,
+            inkling2ExpertPlan: inkling2ExpertPlan,
             excludedComponents: excludedComponents,
-            tensorParallelGroup: tensorParallelGroup)
+            tensorParallelGroup: tensorParallelGroup,
+            inkling2RecurrentKVCacheMode: inkling2RecurrentKVCacheMode,
+            embeddingStorage: embeddingStorage)
     }
 
     /// Validated, canonical repository-relative model directory.
@@ -294,9 +322,13 @@ extension ModelConfiguration: Equatable {
             && lhs.toolCallFormat == rhs.toolCallFormat
             && lhs.reasoningConfig == rhs.reasoningConfig
             && lhs.weightFileSelection == rhs.weightFileSelection
+            && lhs.qwen4NGramPolicy == rhs.qwen4NGramPolicy
+            && lhs.qwen4ExpertPlan == rhs.qwen4ExpertPlan
+            && lhs.inkling2ExpertPlan == rhs.inkling2ExpertPlan
             && lhs.excludedComponents == rhs.excludedComponents
             && lhs.generationConfig == rhs.generationConfig
             && lhs.tensorParallelGroup === rhs.tensorParallelGroup
+            && lhs.embeddingStorage == rhs.embeddingStorage
             && sameMessageGenerator(lhs.messageGenerator, rhs.messageGenerator)
     }
 

@@ -186,6 +186,11 @@ cached only when used; text needs no processor files. Keep checkpoint files read
 until each component's first use. `supportedModalities` describes the checkpoint's
 allowed modalities, including components that have not loaded yet.
 
+Call `await embeddings.evict([.vision, .audio])` to release cached encoders while
+keeping the text model and supported modalities. `EmbedderModelContainer` exposes
+the same operation. Their next use reloads the encoders, so checkpoint files must
+remain readable and unchanged. Eviction does not clear the MLX allocator cache.
+
 Use `excludedComponents: [.vision, .audio]` to permanently exclude media, or use the
 existing `loadVision: false` / `loadAudio: false` options. Unsupported input fails
 before media decoding. Processor and component loading errors surface on first use.
@@ -221,3 +226,74 @@ if await embedding.supportedModalities.contains(.image) {
 
 Register custom architectures with
 `MultimodalEmbeddingTypeRegistry.shared.registerModelType(_:creator:)`.
+
+## Retrieval encoders
+
+Use right padding, a mask made from the original token lengths, and the model's own
+tokenizer with special tokens. Keep the real EOS valid even when padding with EOS.
+Normalize the pooled output and disable additional layer normalization. Store a
+separate index for each model, dimension and prompting recipe.
+
+- SPECTER3-small uses a bare Gemma3 backbone. Keep the bundled compact
+  `1_Pooling/config.json` for last-token pooling. Use an instruction on asymmetric queries.
+- [Harrier OSS v1 0.6B](https://huggingface.co/microsoft/harrier-oss-v1-0.6b)
+  uses Qwen3 and last-token pooling. Keep the tokenizer's final `<|endoftext|>`
+  and use plain passages. For retrieval, prepend the checkpoint's `web_search_query`
+  prompt to queries.
+- Nemotron-3-Embed-1B uses bidirectional Ministral3 and masked mean pooling.
+  Prefix queries with `query: ` and documents with `passage: `.
+- [Nemotron 3.5 Embed 1B](https://huggingface.co/nvidia/Nemotron-3.5-Embed-1B-BF16)
+  uses the same prefixes and pooling. Use `Nemotron35Input.escape(_:)` on user text
+  before prefixing it. Keep the original tokenizer without extra BOS or EOS.
+  Text loading skips the vision tower and projector.
+- Clipstral loads only the text tower of Mistral Multimodal Embed. Its first EOS
+  selects a projected 1024-dimensional vector. Preserve BOS and EOS.
+- WeMM-Embedding-Omni-0.9B loads the dense text tower from the original snapshot.
+  Format one user turn, with no assistant response. The tokenizer appends
+  `<embedding>`. Preserve this marker through truncation.
+
+References include [MLX-VLM](https://github.com/Neywa-Labs/mlx-vlm/tree/502f350f3aa86d38e1bf34f2d6cc4884e432f04f/mlx_vlm/models)
+and [Tencent WeMM](https://huggingface.co/tencent/WeMM-Embedding-Omni-0.9B).
+
+### Nemotron 3.5 image documents
+
+Load the text container with `EmbedderModelFactory`. To embed single images with
+optional text, also import `MLXVLM` and load the vision weights once from the same
+local BF16 snapshot. The vision model belongs to the caller and should stay on
+one isolation domain. Each document produces one normalized 2048-element vector.
+Use text queries against these vectors.
+
+```swift
+let vision = try await Nemotron35Vision.load(from: directory)
+let features = try vision.features(for: .url(imageURL))
+eval(features)
+let vector = try await container.perform(nonSendable: features) { context, features in
+    try context.nemotron35Document(imageFeatures: features, text: caption).asArray(Float.self)
+}
+```
+
+### Tencent Youtu-Embedding
+
+The factory uses mean pooling for `utu` and last-token pooling for `qwen3` when
+the checkpoint has no pooling configuration. With a Youtu container, encode the
+instruction and text together so the text can attend to the instruction. Exclude
+the encoded instruction from the mean. For documents, set `prefix` to `""` and
+still encode it with special tokens to exclude BOS.
+
+```swift
+let vector = try await container.perform { context in
+    let prefix = "Instruction: Given a search query, retrieve passages that answer the question \nQuery:"
+    let text = "北京位于哪里？"
+    let excluded = context.tokenizer.encode(text: prefix, addSpecialTokens: true).count
+    let ids = context.tokenizer.encode(text: prefix + text, addSpecialTokens: true)
+    let input = MLXArray(ids)[.newAxis]
+    let output = context.model(input, positionIds: nil, tokenTypeIds: nil, attentionMask: nil)
+    let content = (MLXArray(0 ..< ids.count) .>= excluded)[.newAxis]
+    let vector = context.pooling(output, mask: content, normalize: true)
+    try MLX.checkedEval(vector)
+    return vector.asArray(Float.self)
+}
+```
+
+For right-padded batches, pass the padding mask to the model and combine it
+with the content mask for pooling. Ensure each row has at least one content token.

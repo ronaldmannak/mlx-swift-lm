@@ -96,6 +96,8 @@ public enum VLMTypeRegistry {
         "qwen3_5_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
         "qwen3_8": create(Qwen35Configuration.self, Qwen35.init),
         "qwen3_8_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
+        "deepseek_v41": create(DeepseekV41VLMConfiguration.self, DeepseekV41VLM.init),
+        "qwen4_moe": create(Qwen4MoEConfiguration.self, Qwen4MoE.init),
         "prism_hadamard_qwen35": createPrismHadamardQwen35Model,
         "idefics3": create(Idefics3Configuration.self, Idefics3.init),
         "gemma3": create(Gemma3Configuration.self, Gemma3.init),
@@ -107,12 +109,15 @@ public enum VLMTypeRegistry {
         "llava_qwen2": create(FastVLMConfiguration.self, FastVLM.init),
         "pixtral": create(PixtralConfiguration.self, PixtralVLM.init),
         "mistral3": create(Mistral3VLMConfiguration.self, Mistral3VLM.init),
+        "lfm3_vl": create(LFM3VLConfiguration.self, LFM3VL.init),
         "lfm2_vl": create(LFM2VLConfiguration.self, LFM2VL.init),
         "lfm2-vl": create(LFM2VLConfiguration.self, LFM2VL.init),
         "glm_ocr": create(GlmOcrConfiguration.self, GlmOcr.init),
         "muse_glimmer": create(MuseGlimmerConfiguration.self, MuseGlimmer.init),
         "inkling2": create(Inkling2Configuration.self, Inkling2VLM.init),
         "inkling2_loop": create(Inkling2Configuration.self, Inkling2VLM.init),
+        "granite_docling": create(GraniteDoclingConfiguration.self, GraniteDocling.init),
+        "qwen4_exp": create(Qwen4MoEConfiguration.self, Qwen4MoE.init),
     ])
 }
 
@@ -136,6 +141,8 @@ public enum VLMProcessorTypeRegistry {
             Qwen3VLProcessorConfiguration.self, Qwen3VLProcessor.init),
         "Qwen3_8_VLProcessor": create(
             Qwen3VLProcessorConfiguration.self, Qwen3VLProcessor.init),
+        "DeepseekV41Processor": create(
+            DeepseekV41VisionConfiguration.self, DeepseekV41ImageProcessor.init),
         "Idefics3Processor": create(
             Idefics3ProcessorConfiguration.self, Idefics3Processor.init),
         "Gemma3Processor": create(
@@ -154,6 +161,7 @@ public enum VLMProcessorTypeRegistry {
             PixtralProcessorConfiguration.self, PixtralProcessor.init),
         "Mistral3Processor": create(
             Mistral3VLMProcessorConfiguration.self, Mistral3VLMProcessor.init),
+        "Lfm3VlProcessor": create(LFM3VLProcessorConfiguration.self, LFM3VLProcessor.init),
         "Lfm2VlProcessor": create(
             LFM2VLProcessorConfiguration.self, LFM2VLProcessor.init),
         "Glm46VProcessor": create(
@@ -162,6 +170,8 @@ public enum VLMProcessorTypeRegistry {
             MuseGlimmerProcessorConfiguration.self, MuseGlimmerProcessor.init),
         "Inkling2Processor": create(
             Inkling2ProcessorConfiguration.self, Inkling2Processor.init),
+        "GraniteDoclingProcessor": create(
+            GraniteDoclingProcessorConfiguration.self, GraniteDoclingProcessor.init),
     ])
 }
 
@@ -296,6 +306,12 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         extraEOSTokens: ["<|im_end|>"]
     )
 
+    static public let qwen4_35B_A3B_4bit = ModelConfiguration(
+        id: "mlx-community/Qwen4-35B-A3B-4bit",
+        defaultPrompt: "Describe the image in English",
+        extraEOSTokens: ["<|im_end|>"]
+    )
+
     static public let qwen3_8_27B_4bit = ModelConfiguration(
         id: "mlx-community/Qwen3.8-27B-4bit",
         defaultPrompt: "Describe the image in English",
@@ -322,6 +338,16 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         reasoningConfig: OnyxReasoningProtocol.glimmer
     )
 
+    static public let graniteDoclingV2_500M = ModelConfiguration(
+        id: "ibm-granite/granite-docling-v2-500m-mlx",
+        defaultPrompt: "<doclang>"
+    )
+
+    static public let graniteDoclingV2_2B_8bit = ModelConfiguration(
+        id: "ibm-granite/granite-docling-v2-2b-mlx",
+        defaultPrompt: "<doclang>"
+    )
+
     static public func all() -> [ModelConfiguration] {
         [
             paligemma3bMix448_8bit,
@@ -342,10 +368,13 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             fastvlm,
             qwen3_5_27B_4bit,
             qwen3_5_35B_A3B_4bit,
+            qwen4_35B_A3B_4bit,
             qwen3_8_27B_4bit,
             qwen3_8_27B_8bit,
             bonsai2_27B_ternary_2bit,
             museGlimmer30B4bit,
+            graniteDoclingV2_500M,
+            graniteDoclingV2_2B_8bit,
         ]
     }
 
@@ -413,7 +442,10 @@ public final class VLMModelFactory: GenericModelFactory {
         configuration: ResolvedModelConfiguration,
         tokenizerLoader: any TokenizerLoader
     ) async throws -> sending ModelContext {
-        try configuration.refuseTensorParallelism()
+        guard configuration.qwen4ExpertPlan == nil, configuration.inkling2ExpertPlan == nil else {
+            throw ModelFactoryError.invalidConfiguration(
+                "Expert streaming requires the text factory")
+        }
         let modelDirectory = configuration.modelDirectory
 
         // Load config.json once and decode for both base config and model-specific config
@@ -435,8 +467,15 @@ public final class VLMModelFactory: GenericModelFactory {
 
         let model: LanguageModel
         do {
+            let modelConfigData = try configuration.applyingInkling2CacheMode(
+                to: configData, modelType: baseConfig.modelType)
             model = try await typeRegistry.createModel(
-                configuration: configData, modelType: baseConfig.modelType)
+                configuration: modelConfigData, modelType: baseConfig.modelType)
+        } catch ModelFactoryError.unsupportedModelType
+            where configuration.tensorParallelGroup != nil
+        {
+            throw ModelFactoryError.invalidConfiguration(
+                "\(baseConfig.modelType) has no distributed vision backend")
         } catch let error as DecodingError {
             throw ModelFactoryError.configurationDecodingError(
                 configurationURL.lastPathComponent, configuration.name, error)
@@ -502,11 +541,16 @@ public final class VLMModelFactory: GenericModelFactory {
             context: processorLoadingContext,
             registry: processorLoadingRegistry)
 
-        try await loadWeights(
-            modelDirectory: modelDirectory, model: model,
-            perLayerQuantization: baseConfig.perLayerQuantization,
-            weightFileSelection: configuration.weightFileSelection,
-            excludedComponents: configuration.excludedComponents)
+        if configuration.tensorParallelGroup != nil {
+            guard type(of: model) is any TensorParallelImageEncoder.Type,
+                !configuration.excludedComponents.contains(.vision)
+            else {
+                throw ModelFactoryError.invalidConfiguration(
+                    "\(baseConfig.modelType) requires a shardable model with an image encoder")
+            }
+        }
+        try await loadModelWeights(
+            model: model, configuration: configuration, baseConfig: baseConfig)
 
         let tokenizer = try await tokenizerTask
         try model.validate(tokenizer: tokenizer)
@@ -528,12 +572,24 @@ public final class VLMModelFactory: GenericModelFactory {
         let baseProcessor = try await processorRegistry.createModel(
             configuration: processorConfiguration.data,
             processorType: processorConfiguration.processorType, tokenizer: tokenizer)
-        let processor: any UserInputProcessor
+        let mediaProcessor: any UserInputProcessor
         if let messageGenerator = mutableConfiguration.messageGenerator {
-            processor = MessageGeneratorUserInputProcessor(
+            mediaProcessor = MessageGeneratorUserInputProcessor(
                 processor: baseProcessor, messageGenerator: messageGenerator, tokenizer: tokenizer)
         } else {
-            processor = baseProcessor
+            mediaProcessor = baseProcessor
+        }
+
+        let processor: any UserInputProcessor
+        // DeepSeek uses its native chat renderer even for text-only distributed turns.
+        if configuration.tensorParallelGroup != nil, !(model is DeepseekV41VLM) {
+            processor = LLMUserInputProcessor(
+                tokenizer: tokenizer,
+                messageGenerator: mutableConfiguration.messageGenerator
+                    ?? DefaultMessageGenerator(),
+                mediaProcessor: mediaProcessor)
+        } else {
+            processor = mediaProcessor
         }
 
         // Build a ModelConfiguration for the ModelContext
@@ -541,7 +597,7 @@ public final class VLMModelFactory: GenericModelFactory {
             configuration.tokenizerDirectory == modelDirectory
             ? nil
             : .directory(configuration.tokenizerDirectory)
-        let modelConfig = ModelConfiguration(
+        var modelConfig = ModelConfiguration(
             directory: modelDirectory,
             tokenizerSource: tokenizerSource,
             defaultPrompt: configuration.defaultPrompt,
@@ -551,7 +607,10 @@ public final class VLMModelFactory: GenericModelFactory {
             toolCallFormat: mutableConfiguration.toolCallFormat,
             reasoningConfig: mutableConfiguration.reasoningConfig,
             messageGenerator: mutableConfiguration.messageGenerator,
-            generationConfig: mutableConfiguration.generationConfig)
+            generationConfig: mutableConfiguration.generationConfig,
+            inkling2RecurrentKVCacheMode: mutableConfiguration.inkling2RecurrentKVCacheMode,
+            embeddingStorage: configuration.embeddingStorage)
+        modelConfig.tensorParallelGroup = configuration.tensorParallelGroup
 
         return .init(
             configuration: modelConfig, model: model, processor: processor,
@@ -581,6 +640,18 @@ func resolveProcessorConfiguration(
         ?? configuration.processorType
     guard let processorType else {
         throw missingProcessorTypeError(filename: configuration.filename)
+    }
+    // LFM2-VL image settings can span both files.
+    if processorType == "Lfm2VlProcessor",
+        let data = try LFM2VLImageSettings.resolvedConfiguration(directory: modelDirectory)
+    {
+        return VLMProcessorConfiguration(data: data, processorType: processorType)
+    }
+    // Granite Docling declares its fine connector path in config.json.
+    if processorType == "GraniteDoclingProcessor" {
+        let data = try GraniteDoclingProcessorConfiguration.resolvedConfiguration(
+            configuration.data, modelConfiguration: context.configurationData)
+        return VLMProcessorConfiguration(data: data, processorType: processorType)
     }
     return VLMProcessorConfiguration(data: configuration.data, processorType: processorType)
 }
@@ -659,5 +730,12 @@ private func readProcessorConfig(from url: URL) throws -> LoadedVLMProcessorConf
 public class TrampolineModelFactory: NSObject, ModelFactoryTrampoline {
     public static func modelFactory() -> (any MLXLMCommon.ModelFactory)? {
         VLMModelFactory.shared
+    }
+
+    public static func drafters() -> [any MTPDrafterArchitecture.Type] {
+        [
+            Gemma4AssistantDraftModel.self, Inkling2DSparkDraftModel.self,
+            Qwen35VLMNextNDraftModel.self,
+        ]
     }
 }

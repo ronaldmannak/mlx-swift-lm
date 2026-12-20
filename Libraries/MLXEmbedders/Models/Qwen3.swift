@@ -284,7 +284,7 @@ private class Qwen3ModelInner: Module {
             // Causal ∧ key-not-padding, broadcast to [Batch, 1, L, L]. The
             // causal array spans the retained keys; cached keys are real
             // tokens, so padding applies to the current inputs only.
-            var keep = MLXArray.ones([inputs.dim(0), causal.dim(-1)], dtype: .bool)
+            let keep = MLXArray.ones([inputs.dim(0), causal.dim(-1)], dtype: .bool)
             keep[0..., (causal.dim(-1) - inputs.dim(1))...] = attentionMask.asType(.bool)
             mask = .array(causal & keep[0..., .newAxis, .newAxis, 0...])
         }
@@ -321,12 +321,15 @@ public class Qwen3Model: Module, EmbeddingModel {
     /// The immutable configuration used to build the model.
     let configuration: Qwen3Configuration
 
-    /// Qwen3 embedding models use the final non-padding token as the sentence representation.
-    public let poolingStrategy: Pooling.Strategy? = .last
+    /// Qwen3 pools the final real token. Youtu pools the content tokens by mean.
+    public let poolingStrategy: Pooling.Strategy?
 
-    /// Initializes the Qwen3 Model.
-    /// - Parameter args: The configuration parameters for the model architecture.
-    public init(_ args: Qwen3Configuration) {
+    public convenience init(_ args: Qwen3Configuration) {
+        self.init(args, pooling: .last)
+    }
+
+    init(_ args: Qwen3Configuration, pooling: Pooling.Strategy) {
+        self.poolingStrategy = pooling
         self.configuration = args
         self.vocabularySize = args.vocabularySize
         // In Qwen, the number of KV heads is consistent across all layers.
@@ -365,27 +368,24 @@ public class Qwen3Model: Module, EmbeddingModel {
     /// This is vital when loading weights from formats like Hugging Face `safetensors`.
     /// - Parameter weights: A dictionary of original weight keys and values.
     /// - Returns: A sanitized dictionary with keys correctly prefixed with `model.`.
-    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        var sanitizedWeights = [String: MLXArray]()
-
-        for (key, value) in weights {
-            // 1. Remove parameters that are handled dynamically by the code
-            // 'inv_freq' is recalculated for RoPE; 'lm_head' belongs to the CausalLM wrapper
-            if key.contains("self_attn.rotary_emb.inv_freq") || key.contains("lm_head") {
-                continue
-            }
-
-            // 2. Ensure all backbone keys are prefixed with "model."
-            // to match the @ModuleInfo(key: "model") property.
-            var newKey = key
-            if !newKey.hasPrefix("model.") {
-                newKey = "model." + newKey
-            }
-
-            sanitizedWeights[newKey] = value
+    private static func backboneName(_ name: String) -> String? {
+        // RoPE frequencies are calculated at runtime and the LM head isn't part of the encoder.
+        if name.contains("self_attn.rotary_emb.inv_freq") || name.contains("lm_head") {
+            return nil
         }
+        return name.hasPrefix("model.") ? name : "model." + name
+    }
 
-        return sanitizedWeights
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        try checkpoint.mapNames(Self.backboneName)
+    }
+
+    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        var result = [String: MLXArray]()
+        for (key, value) in weights {
+            if let name = Self.backboneName(key) { result[name] = value }
+        }
+        return result
     }
 }
 

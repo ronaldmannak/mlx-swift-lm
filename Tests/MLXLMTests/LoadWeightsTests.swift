@@ -29,6 +29,7 @@ private final class PreparedSidecarDeclaringModel: TwoLayerModel,
 {
     var additionalWeightFiles: [String] { ["projector.safetensors"] }
     let kvHeads: [Int] = []
+    var kvCacheStart: KVCacheStart { .deferred }
     private(set) var preparationCount = 0
     private(set) var projectorValuesAtPreparation: [Float] = []
 
@@ -54,6 +55,7 @@ private final class FailingInferenceStateModel: Module, LanguageModel,
     enum ExpectedFailure: Error { case preparation }
 
     let kvHeads: [Int] = []
+    var kvCacheStart: KVCacheStart { .deferred }
 
     func prepare() throws {
         throw ExpectedFailure.preparation
@@ -89,6 +91,7 @@ private final class ReplacingModel: Module, LanguageModel, KVCacheDimensionProvi
     static let size = 2048
     @ModuleInfo(key: "layer") var layer = Linear(size, size, bias: false)
     let kvHeads: [Int] = []
+    var kvCacheStart: KVCacheStart { .deferred }
 
     func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         weights.filter { $0.key != "unused" }
@@ -358,6 +361,46 @@ final class LoadWeightsTests: XCTestCase {
             names, ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"])
     }
 
+    func testSymlinkedDirectoryLoadsUnindexedWeights() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let checkpoint = directory.appendingPathComponent("snapshot", isDirectory: true)
+        try FileManager.default.createDirectory(at: checkpoint, withIntermediateDirectories: true)
+        try save(
+            arrays: [
+                "layer.weight": MLXArray.zeros([2, 2]),
+                "projector.weight": MLXArray(converting: [1.0, 2.0, 3.0, 4.0]).reshaped(2, 2),
+            ], url: directory.appendingPathComponent("blob.safetensors"))
+        try FileManager.default.createSymbolicLink(
+            at: checkpoint.appendingPathComponent("model.safetensors"),
+            withDestinationURL: directory.appendingPathComponent("blob.safetensors"))
+        let link = directory.appendingPathComponent("link", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: checkpoint)
+
+        XCTAssertEqual(
+            try safetensorWeightURLs(in: link, additionalFiles: ["model.safetensors"]).count, 1)
+        for selection in [WeightFileSelection.automatic, .allFilesPresent] {
+            let model = TwoLayerModel()
+            try loadWeights(modelDirectory: link, model: model, weightFileSelection: selection)
+            XCTAssertEqual(model.projector.weight.asArray(Float.self), [1, 2, 3, 4])
+        }
+        try writeIndex(["layer.weight": "model.safetensors"], in: checkpoint)
+        let indexedModel = TwoLayerModel()
+        try loadWeights(modelDirectory: link, model: indexedModel)
+        XCTAssertEqual(indexedModel.projector.weight.asArray(Float.self), [1, 2, 3, 4])
+    }
+
+    func testMissingWeightDirectoryReportsListingError() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let missing = directory.appendingPathComponent("missing", isDirectory: true)
+
+        XCTAssertThrowsError(try safetensorWeightURLs(in: missing)) { error in
+            XCTAssertEqual((error as NSError).domain, NSCocoaErrorDomain)
+            XCTAssertEqual((error as NSError).code, NSFileReadNoSuchFileError)
+        }
+    }
+
     func testFallsBackToWeightNamesThenToEverythingPresent() throws {
         let weightPrefixed = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: weightPrefixed) }
@@ -450,6 +493,20 @@ final class LoadWeightsTests: XCTestCase {
             ["head.safetensors", "model.safetensors"])
     }
 
+    func testNoneSelectsNoFilesNotEvenAdditionalOnes() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        try writeEmptyFile("model.safetensors", in: directory)
+        try writeEmptyFile("projector.safetensors", in: directory)
+        try writeIndex(["model.norm.weight": "model.safetensors"], in: directory)
+
+        XCTAssertEqual(
+            try safetensorWeightURLs(
+                in: directory, selection: .none, additionalFiles: ["projector.safetensors"]),
+            [])
+    }
+
     // MARK: - loadWeights end to end
 
     func testLoadWeightsReadsSidecarWeightsDeclaredByTheModel() throws {
@@ -502,6 +559,19 @@ final class LoadWeightsTests: XCTestCase {
             modelDirectory: directory, model: model, weightFileSelection: .allFilesPresent)
 
         XCTAssertEqual(model.projector.weight.asArray(Float.self), [1, 2, 3, 4])
+    }
+
+    func testLoadWeightsWithNoneReadsNothingAndPreparesNothing() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        // Reading this file would throw, so a load that succeeds read no weights.
+        try writeEmptyFile("model.safetensors", in: directory)
+
+        let model = PreparedSidecarDeclaringModel()
+        try loadWeights(modelDirectory: directory, model: model, weightFileSelection: .none)
+
+        XCTAssertEqual(model.preparationCount, 0)
     }
 
     func testAsyncLoadWeightsMatchesTheSynchronousOverload() async throws {

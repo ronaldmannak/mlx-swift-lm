@@ -7,7 +7,7 @@ import PackageDescription
 let package = Package(
     name: "mlx-swift-lm",
     platforms: [
-        .macOS(.v14),
+        .macOS(.v15),
         .iOS(.v17),
         .tvOS(.v17),
         .visionOS(.v1),
@@ -31,6 +31,9 @@ let package = Package(
         .library(
             name: "MLXImageGeneration",
             targets: ["MLXImageGeneration"]),
+        .library(
+            name: "MLXDecisions",
+            targets: ["MLXDecisions"]),
         .library(
             name: "MLXHuggingFace",
             targets: ["MLXHuggingFace"]),
@@ -64,6 +67,10 @@ let package = Package(
             description:
                 "Enables the MLXLanguageModel adapter for Apple's FoundationModels framework. Disabling removes the MLXLanguageModel / MLXLanguageModel.Executor types."
         ),
+        .trait(
+            name: "JACCL",
+            description: "Enables the JACCL distributed backend for MLX."
+        ),
         .default(enabledTraits: ["FoundationModelsIntegration"]),
     ],
     dependencies: [
@@ -96,6 +103,7 @@ let package = Package(
         .target(
             name: "MLXVLM",
             dependencies: [
+                "MLXLLM",
                 "MLXLMCommon",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
@@ -104,7 +112,8 @@ let package = Package(
             path: "Libraries/MLXVLM",
             exclude: [
                 "README.md"
-            ]
+            ],
+            resources: [.copy("NOTICE_MLXVLM.md")]
         ),
         .target(
             name: "MLXLMCommon",
@@ -121,6 +130,7 @@ let package = Package(
         .target(
             name: "MLXEmbedders",
             dependencies: [
+                "MLXLLM",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .target(name: "MLXLMCommon"),
@@ -153,6 +163,15 @@ let package = Package(
             ]
         ),
         .target(
+            name: "MLXDecisions",
+            dependencies: [
+                "MLXLMCommon", "MLXVLM",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+            ],
+            path: "Libraries/MLXDecisions"
+        ),
+        .target(
             name: "BenchmarkHelpers",
             dependencies: [
                 "MLXLMCommon",
@@ -171,6 +190,7 @@ let package = Package(
                 "MLXVLM",
                 "MLXEmbedders",
                 "MLXRerankers",
+                "MLXDecisions",
                 .product(name: "MLX", package: "mlx-swift"),
             ],
             path: "Libraries/IntegrationTestHelpers",
@@ -188,11 +208,50 @@ let package = Package(
             path: "Libraries/MLXScriptedLM",
             exclude: ["README.md"]
         ),
+        .executableTarget(
+            name: "Inkling2ExpertBench",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXLLM",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Benchmarks/Inkling2ExpertBench",
+            exclude: ["README.md", "prompts.py", "replay.py", "test_replay.py"]
+        ),
+        .executableTarget(
+            name: "Qwen4ExpertBench",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXLLM",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Benchmarks/Qwen4ExpertBench"
+        ),
+        .executableTarget(
+            name: "Qwen4PrefixBench",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXLLM",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Benchmarks/Qwen4PrefixBench"
+        ),
+        .executableTarget(
+            name: "NanoExpertBench",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXLLM",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Benchmarks/NanoExpertBench"
+        ),
         // PicoMLX fork only: one rank of the two-rank tensor-parallel decode check that
         // Tests/ShardedDecodeParity/run.sh launches.
         .executableTarget(
             name: "ShardedDecodeParity",
             dependencies: [
+                "BenchmarkHelpers",
+                "MLXVLM",
                 "MLXLMCommon",
                 "MLXLLM",
                 .product(name: "MLX", package: "mlx-swift"),
@@ -214,6 +273,7 @@ let package = Package(
                 "MLXRerankers",
                 "MLXImageGeneration",
                 "MLXScriptedLM",
+                "MLXDecisions",
             ],
             path: "Tests/MLXLMTests",
             exclude: [
@@ -302,7 +362,7 @@ let package = Package(
         // Grammar-constrained ("guided") generation engine built on the
         // vendored xgrammar C++ via CXGrammar. Standalone: depends only on
         // CXGrammar + MLXLMCommon + MLX, with no FoundationModels coupling and
-        // no @available floor beyond the package's macOS 14 / iOS 17 minimum.
+        // no @available floor beyond the package's macOS 15 / iOS 17 minimum.
         .target(
             name: "MLXGuidedGeneration",
             dependencies: [

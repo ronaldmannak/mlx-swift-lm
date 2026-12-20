@@ -4,6 +4,21 @@ import Testing
 
 @Suite(.serialized)
 struct WeightedExpertShapeRegressionTests {
+    @Test("CPU routing can switch from multiple experts to a weighted single expert")
+    func singleExpertAfterMultipleExperts() {
+        Device.withDefaultDevice(.cpu) {
+            // A distinct rank keeps this CPU trace independent of GPU tests.
+            let prefix = Array(repeating: 1, count: 7) + [3]
+            for k in [2, 1, 4, 1] {
+                let values = MLXArray.ones(prefix + [k, 8])
+                let weights = MLXArray.ones(prefix + [k]) * Float(0.25)
+                let actual = weightedExpertSum(values, weights)
+                #expect(actual.shape == prefix + [8])
+                #expect(actual.asArray(Float.self) == Array(repeating: Float(k) / 4, count: 24))
+            }
+        }
+    }
+
     @Test("Expert reduction remains correct when the routed expert count changes")
     func changingExpertCount() {
         Device.withDefaultDevice(.gpu) {

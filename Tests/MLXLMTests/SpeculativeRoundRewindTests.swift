@@ -18,6 +18,7 @@ private final class RingTransitionModel: Module, LanguageModel, KVCacheDimension
     let vocabularySize: Int
     let windowSize: Int
     var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(vocabularySize: Int, windowSize: Int) {
         self.vocabularySize = vocabularySize
@@ -56,6 +57,7 @@ private final class CachelessTransitionModel: Module, LanguageModel, KVCacheDime
     let multiplier: Int
     let increment: Int
     var kvHeads: [Int] { [] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(vocabularySize: Int, multiplier: Int = 31, increment: Int = 7) {
         self.vocabularySize = vocabularySize
@@ -146,6 +148,7 @@ private final class WrapCachedTransitionModel: Module, LanguageModel, KVCacheDim
     let multiplier: Int
     let increment: Int
     var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(vocabularySize: Int, wrapAt: Int, multiplier: Int = 31, increment: Int = 7) {
         self.vocabularySize = vocabularySize
@@ -182,6 +185,26 @@ private final class WrapCachedTransitionModel: Module, LanguageModel, KVCacheDim
 
 @Suite("Speculative round rewind", .serialized)
 struct SpeculativeRoundRewindTests {
+    @Test(arguments: [1, 2, 3, 4])
+    func recurrentPrefixMustMatchTheWholeRejectedTail(rejected: Int) {
+        let attention = KVCacheSimple()
+        let kv = MLXArray.ones([1, 1, 5, 4])
+        _ = attention.update(keys: kv, values: kv)
+        let recurrent = MambaCache()
+        let prefix = MLXArray([Int32(5 - rejected)])
+        recurrent.saveSpeculativeCheckpoint(
+            states: [prefix, prefix], advancedBy: 0, rewindCount: rejected)
+        let cache: [KVCache] = [attention, recurrent]
+        #expect(rewindSpeculativePromptCache(cache, numTokens: rejected == 1 ? 2 : 1) == 0)
+        #expect(attention.offset == 5)
+        #expect(recurrent.hasSpeculativeCheckpoint)
+        #expect(rewindSpeculativePromptCache(cache, numTokens: rejected) == rejected)
+        #expect(attention.offset == 5 - rejected)
+        #expect(recurrent[0]?.item(Int.self) == 5 - rejected)
+        #expect(!recurrent.hasSpeculativeCheckpoint)
+        #expect(rewindSpeculativePromptCache(cache, numTokens: 1) == 0)
+        #expect(attention.offset == 5 - rejected)
+    }
 
     private let vocabularySize = 100
     /// Opening span of the (t * 31 + 7) % 100 orbit.
@@ -276,6 +299,11 @@ struct SpeculativeRoundRewindTests {
         #expect(run.tokens == plain)
         let reason = try #require(run.iterator.passthroughReason)
         #expect(reason.contains("main KV cache"))
+        let telemetry = try #require(run.iterator.speculativeDecodingTelemetry)
+        #expect(telemetry.targetModelCallCount > telemetry.roundCount)
+        #expect(
+            telemetry.targetVerifiedTokenCount
+                == telemetry.draftTokenCount + telemetry.targetModelCallCount)
     }
 
     @Test func draftCacheThatCannotRewindFallsBackToPassthrough() async throws {

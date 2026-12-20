@@ -279,7 +279,7 @@ private class MLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(geluApproximate(gateProj(x)) * upProj(x))
+        downProj(geGLU(gateProj(x), upProj(x)))
     }
 }
 
@@ -365,9 +365,9 @@ private class GemmaModel: Module {
             fatalError("Either inputs or inputEmbedding must be provided")
         }
 
-        // Apply embedding scaling
-        let scale = MLXArray(sqrtf(Float(config.hiddenSize)), dtype: .bfloat16).asType(
-            inputs?.dtype ?? h.dtype)
+        // Apply embedding scaling in the embeddings' dtype: the token ids' integer dtype
+        // would truncate it.
+        let scale = MLXArray(sqrtf(Float(config.hiddenSize)), dtype: .bfloat16).asType(h.dtype)
         h = h * scale
 
         var layerCache = cache
@@ -400,6 +400,7 @@ private class LanguageModel: Module, KVCacheDimensionProvider {
 
     let config: Gemma3TextConfiguration
     var kvHeads: [Int]
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(_ config: Gemma3TextConfiguration) {
         self.config = config
@@ -418,7 +419,7 @@ private class LanguageModel: Module, KVCacheDimensionProvider {
         return try (0 ..< config.hiddenLayers).map { i in
             let isGlobalLayer = (i % slidingWindowPattern == slidingWindowPattern - 1)
             if isGlobalLayer {
-                return try makeAttentionKVCache(parameters: parameters)
+                return try makeAttentionKVCache(parameters: parameters, start: .deferred)
             } else {
                 return try makeSlidingWindowKVCache(
                     parameters: parameters, window: slidingWindow)
@@ -924,8 +925,12 @@ public class Gemma3: Module, VLMModel, KVCacheDimensionProvider {
 
     public let config: Gemma3Configuration
 
+    /// The image placeholder after the processor expands `<start_of_image>`.
+    static let imageTokenId = 262144
+
     public var vocabularySize: Int { config.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     /// Create cache with proper types for each layer
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
@@ -986,7 +991,7 @@ public class Gemma3: Module, VLMModel, KVCacheDimensionProvider {
         var finalEmbedding = inputsEmbeds
 
         let padTokenId = config.padTokenId
-        let imageTokenId = 262144  // Image token used after expansion
+        let imageTokenId = Self.imageTokenId
 
         // Create masks for different token types
         let imageMask = MLX.equal(inputIds, MLXArray(imageTokenId))
@@ -1161,10 +1166,8 @@ public struct Gemma3Processor: UserInputProcessor {
             promptTokens = expandedTokens
         }
 
-        let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-        let mask = ones(like: promptArray).asType(.int8)
         return LMInput(
-            text: .init(tokens: promptArray, mask: mask),
+            text: .init(tokens: MLXArray(promptTokens).expandedDimensions(axis: 0)),
             image: processedImage
         )
     }
@@ -1233,5 +1236,19 @@ public struct Gemma3ProcessorConfiguration: Codable, Sendable {
 extension Gemma3: LoRAModel {
     public var loraLayers: [Module] {
         languageModel.model.layers
+    }
+}
+
+extension Gemma3: PreparedInputSplitting {
+
+    /// Keep the images whose placeholders fall in the suffix. Each image is one row of
+    /// the vision batch, encoded on its own, and the language model attends causally,
+    /// so dropping cached images leaves the rest unchanged.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        guard input.image?.pixels.ndim == 4 else { return nil }
+        return ImagePromptSplit.rows(
+            input, droppingFirst: prefixTokenCount, imageTokenId: Self.imageTokenId)
     }
 }

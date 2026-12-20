@@ -44,6 +44,7 @@ The following models have been tried:
 Currently supported model types are:
 
 - Cohere
+- [DeepSeek V4.1 Flash](../../docs/deepseek-v41-flash.md) (text, affine and 1214 oMLX weights)
 - Gemma
 - Gemma2
 - InternLM2
@@ -56,6 +57,8 @@ Currently supported model types are:
 - Qwen2
 - Qwen3
 - Qwen3-Next
+- Qwen3.8-Flash-Next
+- Qwen4 MoE (text)
 - Starcoder2
 - MiMo
 - MiMo_v2_flash

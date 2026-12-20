@@ -6,6 +6,8 @@ import MLX
 import MLXNN
 import Testing
 
+import class MLXLLM.LFM2DSparkDraftModel
+
 @testable import MLXLMCommon
 @testable import MLXVLM
 
@@ -782,6 +784,28 @@ struct MuseGlimmerPreprocessingTests {
 
 @Suite("MuseGlimmer forward shapes")
 struct MuseGlimmerForwardTests {
+    @Test("Stable projections preserve single-row math, bias and prompt processing")
+    func stableDecodeRows() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 42)) {
+            let layer = QuantizedLinear(512, 256, bias: true, groupSize: 64, bits: 4)
+            let stable = MuseRowLinear(
+                weight: layer.weight, bias: layer.bias, scales: layer.scales, biases: layer.biases,
+                groupSize: layer.groupSize, bits: layer.bits)
+            let x = MLXRandom.normal([16, 1, 512])
+            let expected = concatenated((0 ..< 16).map { layer(x[$0 ..< $0 + 1]) })
+            #expect(arrayEqual(stable(x), expected).item(Bool.self))
+            let prompt = x.reshaped(1, 16, 512)
+            #expect(arrayEqual(stable(prompt), layer(prompt)).item(Bool.self))
+            let model = try Self.model()
+            #expect(model.enableRowStableDecode() == 0)
+            quantize(model: model, groupSize: 32, bits: 4) { _, layer in
+                guard let linear = layer as? Linear else { return false }
+                return linear.shape.1 % 32 == 0
+            }
+            #expect(model.enableRowStableDecode() > 0)
+            #expect(model.enableRowStableDecode() == 0)
+        }
+    }
 
     /// A tiny randomly-initialized model: enough layers to cover one full
     /// sliding/full cycle plus a full final layer, small enough to run in a unit
@@ -822,6 +846,284 @@ struct MuseGlimmerForwardTests {
         let configuration = try JSONDecoder().decode(
             MuseGlimmerConfiguration.self, from: Data(tinyJSON.utf8))
         return MuseGlimmer(configuration)
+    }
+
+    private static let tinyDFlashJSON = """
+        {"architectures":["DFlash2DraftModel"],"model_type":"qwen3",
+         "hidden_size":32,"intermediate_size":64,"num_hidden_layers":2,
+         "num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,
+         "rope_parameters":{"rope_theta":500000,"rope_type":"default"},
+         "rms_norm_eps":0.00001,"vocab_size":64,"max_position_embeddings":131072,
+         "hidden_act":"silu","attention_bias":false,"is_causal":false,"num_target_layers":5,
+         "sliding_window":8,"layer_types":["sliding_attention","sliding_attention"],
+         "dflash_config":{"block_size":4,"mask_token_id":63,"target_layer_ids":[1,3],
+         "conv_kernel_size":2,"conv_group_size":4,"selector_rank":8,"selector_top_k":4}}
+        """
+
+    @Test(
+        "Muse and LFM2 share the qwen3 drafter type in either registration order",
+        arguments: [true, false])
+    func sharedDrafterType(museFirst: Bool) async throws {
+        let registry = ModelTypeRegistry<any MTPDrafterModel>()
+        if museFirst {
+            await MuseGlimmerDFlashRegistration.register(in: registry)
+            await registry.register(LFM2DSparkDraftModel.self)
+        } else {
+            await registry.register(LFM2DSparkDraftModel.self)
+            await MuseGlimmerDFlashRegistration.register(in: registry)
+        }
+
+        let unrelated = Data(#"{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3"}"#.utf8)
+        #expect(await !registry.contains("qwen3", configuration: unrelated))
+        let muse = try await registry.createModel(
+            configuration: Data(Self.tinyDFlashJSON.utf8), modelType: "qwen3")
+        #expect(muse is MuseGlimmerDFlashDraftModel)
+        let lfm = try await registry.createModel(
+            configuration: Data(tinyLFM2DSparkJSON.utf8), modelType: "qwen3")
+        #expect(lfm is LFM2DSparkDraftModel)
+    }
+
+    @Test("Interleaving two seeded rows keeps each standalone sampling stream")
+    func groupedSampling() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 125)) {
+            let target = try Self.model()
+            let draft = try MuseGlimmerDFlashDraftModel(
+                configuration: Data(Self.tinyDFlashJSON.utf8))
+            let batch = WindowedMTPBatch()
+            func make(seed: UInt64) throws -> MTPSpeculativeTokenIterator {
+                var parameters = GenerateParameters(maxTokens: 13, temperature: 0.8)
+                parameters.seed = seed
+                return try MTPSpeculativeTokenIterator(
+                    input: LMInput(tokens: MLXArray([Int32(1), 2, 3])),
+                    mainModel: target, drafter: draft, parameters: parameters, blockSize: 4)
+            }
+            var reference = try [make(seed: 3), make(seed: 5)]
+            var rows = try [batch.insert(make(seed: 3)), batch.insert(make(seed: 5))]
+            for step in 0 ..< 13 {
+                for index in step.isMultiple(of: 2) ? [0, 1] : [1, 0] {
+                    let actual = rows[index].next()
+                    let expected = reference[index].next()
+                    #expect(actual != nil)
+                    #expect(actual == expected)
+                }
+            }
+            #expect(batch.groupedRounds > 0)
+        }
+    }
+
+    @Test("Adaptive rows never consume an independently sized verification block")
+    func adaptiveGroupFallback() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 123)) {
+            let target = try Self.model()
+            let draft = try MuseGlimmerDFlashDraftModel(
+                configuration: Data(Self.tinyDFlashJSON.utf8))
+            let batch = WindowedMTPBatch()
+            func make(_ sizing: MTPBlockSizing) throws -> any TokenIteratorProtocol {
+                batch.insert(
+                    try MTPSpeculativeTokenIterator(
+                        input: LMInput(tokens: MLXArray([Int32(1), 2, 3])),
+                        mainModel: target, drafter: draft,
+                        parameters: .init(maxTokens: 12, temperature: 0), blockSize: 4,
+                        blockSizing: sizing))
+            }
+            var adaptive = try make(.adaptive)
+            var fixed = try make(.fixed)
+            for _ in 0 ..< 12 {
+                let a = adaptive.next()
+                let b = fixed.next()
+                #expect(a != nil)
+                #expect(a == b)
+            }
+            #expect(batch.groupedRounds == 0)
+        }
+    }
+
+    @Test("Grouped Muse proposals and verification preserve ragged rows and independent stops")
+    func groupedDFlash() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 123)) {
+            let target = try Self.model()
+            let draft = try MuseGlimmerDFlashDraftModel(
+                configuration: Data(Self.tinyDFlashJSON.utf8))
+            let batch = WindowedMTPBatch()
+            var rows = [any TokenIteratorProtocol]()
+            var expected = [[Int]]()
+            for index in 0 ..< 8 {
+                let tokens = MLXArray((0 ..< (3 + index)).map { Int32($0 + index) })
+                let params = GenerateParameters(maxTokens: index + 7, temperature: 0)
+                var reference = try TokenIterator(
+                    input: LMInput(tokens: tokens), model: target, parameters: params)
+                var ids = [Int]()
+                while let id = reference.next() { ids.append(id) }
+                expected.append(ids)
+                rows.append(
+                    batch.insert(
+                        try MTPSpeculativeTokenIterator(
+                            input: LMInput(tokens: tokens), mainModel: target, drafter: draft,
+                            parameters: params, blockSize: 4)))
+            }
+            for step in 0 ..< 15 {
+                for i in rows.indices {
+                    let actual = rows[i].next()
+                    let want = step < expected[i].count ? expected[i][step] : nil
+                    #expect(actual == want)
+                }
+            }
+            #expect(batch.peakVerificationRows == 8)
+            #expect(batch.groupedRounds >= 2)
+            #expect(
+                rows.allSatisfy { ($0 as? any MTPStatsCollecting)?.proposedDraftTokens ?? 0 > 0 })
+        }
+    }
+
+    @Test("Grouped DFlash forwards emitted reasoning and answer counts to the token stream")
+    func groupedDFlashReasoning() async throws {
+        // Count the first two emitted tokens, regardless of draft acceptance.
+        struct Counter: LogitProcessor, GenerationReasoningTokenCounting {
+            var emitted = 0
+            var generationReasoningTokenCount: Int? { min(2, emitted) }
+            mutating func prompt(_ prompt: MLXArray) {}
+            func process(logits: MLXArray) -> MLXArray { logits }
+            mutating func didSample(token: MLXArray) {}
+            mutating func didEmit(token: Int) { emitted += 1 }
+        }
+        let batch = WindowedMTPBatch()
+        let (tracked, other) = try withRandomState(MLXRandom.RandomState(seed: 123)) {
+            let model = try Self.model()
+            let draft = try MuseGlimmerDFlashDraftModel(
+                configuration: Data(Self.tinyDFlashJSON.utf8))
+            func row(_ components: GenerationComponents) throws -> any TokenIteratorProtocol {
+                batch.insert(
+                    try MTPSpeculativeTokenIterator(
+                        input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: model,
+                        drafter: draft, parameters: .init(maxTokens: 6, temperature: 0),
+                        blockSize: 4, components: components))
+            }
+            return (try row(.init(logitProcessorFactory: { Counter() })), try row(.init()))
+        }
+        #expect(tracked.reasoningTokenCount == 0)
+        var sibling = other
+        #expect(sibling.reasoningTokenCount == nil)
+        _ = sibling.next()
+        let (events, producer) = generateTokenTask(
+            promptTokenCount: 3, modelConfiguration: .init(id: "test/muse"),
+            tokenizer: MuseGlimmerStubTokenizer(), iterator: tracked)
+        var completion: GenerateCompletionInfo?
+        for await event in events {
+            if case .info(let info) = event { completion = info }
+        }
+        await producer.value
+        #expect(batch.peakVerificationRows == 2)
+        #expect(completion?.reasoningTokenCount == 2)
+        #expect(completion?.answerTokenCount == 4)
+        #expect(sibling.reasoningTokenCount == nil)
+        while sibling.next() != nil {}
+        sibling.synchronizeGeneration()
+    }
+
+    @Test(
+        "A sibling cannot commit a pending or discarded stop token",
+        arguments: [false, true])
+    func groupedStopDuringPeerVerification(discardFirst: Bool) throws {
+        try withRandomState(MLXRandom.RandomState(seed: 193)) {
+            let model = try Self.model()
+            let draft = try MuseGlimmerDFlashDraftModel(
+                configuration: Data(Self.tinyDFlashJSON.utf8))
+            let batch = WindowedMTPBatch()
+            let cache = try model.newCache(parameters: nil)
+            func stream(_ cache: [KVCache]? = nil) throws -> any TokenIteratorProtocol {
+                batch.insert(
+                    try MTPSpeculativeTokenIterator(
+                        input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: model,
+                        drafter: draft, mainCache: cache,
+                        parameters: .init(maxTokens: 10, temperature: 0), blockSize: 4))
+            }
+            var stopping = try #require(try stream(cache) as? any GenerationFinalizingTokenIterator)
+            var sibling = try stream()
+            #expect(stopping.next() == sibling.next())
+            let offsets = cache.map { $0.offset }
+
+            // The owner has dequeued the bonus and will treat it as EOS. A sibling can
+            // ask for more either before the owner discards EOS or just afterwards.
+            if discardFirst { stopping.discardGeneratedToken() }
+            #expect(sibling.next() != nil)
+            #expect(batch.groupedRounds == (discardFirst ? 0 : 1))
+            #expect(cache.map { $0.offset } == offsets)
+            if !discardFirst { stopping.discardGeneratedToken() }
+            stopping.finalizeGeneration()
+            #expect(cache.map { $0.offset } == offsets)
+            #expect((stopping as? any MTPStatsCollecting)?.proposedDraftTokens == 0)
+            while sibling.next() != nil {}
+            #expect(sibling.tokenCount == 10)
+        }
+    }
+
+    @Test("Finalizing a grouped row early leaves the sibling's generation intact")
+    func retireGroupedDFlash() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 193)) {
+            let model = try Self.model()
+            let draft = try MuseGlimmerDFlashDraftModel(
+                configuration: Data(Self.tinyDFlashJSON.utf8))
+            let batch = WindowedMTPBatch()
+            func stream() throws -> any TokenIteratorProtocol {
+                batch.insert(
+                    try MTPSpeculativeTokenIterator(
+                        input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: model,
+                        drafter: draft,
+                        parameters: .init(maxTokens: 10, temperature: 0), blockSize: 4))
+            }
+            var cancelled = try #require(try stream() as? any GenerationFinalizingTokenIterator)
+            var sibling = try stream()
+            for _ in 0 ..< 2 { #expect(cancelled.next() == sibling.next()) }
+            #expect(batch.peakVerificationRows == 2)
+            cancelled.finalizeGeneration()
+            let rounds = batch.groupedRounds
+            #expect(cancelled.next() == nil)
+            while sibling.next() != nil {}
+            #expect(sibling.tokenCount == 10)
+            #expect(batch.groupedRounds == rounds)
+        }
+    }
+
+    @Test("Muse DFlash-2 validates the architecture and taps and verifies across window rollover")
+    func dflash() throws {
+        let json = Self.tinyDFlashJSON
+        for invalid in [
+            json.replacingOccurrences(of: "[1,3]", with: "[1,5]"),
+            json.replacingOccurrences(of: "DFlash2DraftModel", with: "Qwen3ForCausalLM"),
+        ] {
+            #expect(throws: (any Error).self) {
+                _ = try MuseGlimmerDFlashDraftModel(configuration: Data(invalid.utf8))
+            }
+        }
+        let target = try Self.model()
+        let draft = try MuseGlimmerDFlashDraftModel(configuration: Data(json.utf8))
+        try draft.validateCompatibility(with: target)
+        let tokens = MLXArray(Int32(1) ... Int32(13))
+        let parameters = GenerateParameters(
+            maxTokens: 12, temperature: 0, prefill: .init(stepSize: 3))
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = true
+        state[mtpTargetLayerIdsKey] = draft.targetLayerIds
+        let prepared = try target.prepare(
+            LMInput(tokens: tokens), cache: target.newCache(parameters: nil),
+            state: state, prefill: parameters.prefill)
+        guard case .logits(let result) = prepared else {
+            Issue.record("Expected logits")
+            return
+        }
+        #expect(result.state?[mtpLastHiddenStatesKey]?.shape == [1, 7, 64])
+        var ordinary = try TokenIterator(
+            input: LMInput(tokens: tokens), model: target, parameters: parameters)
+        var verified = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: tokens), mainModel: target,
+            drafter: draft, parameters: parameters, blockSize: 4)
+        for _ in 0 ..< 12 {
+            let expected = ordinary.next()
+            let actual = verified.next()
+            #expect(actual == expected)
+        }
+        #expect(verified.proposedDraftTokens > 0)
+        #expect(verified.passthroughReason == nil)
     }
 
     /// Regression test: the text-only path once returned 2-D embeddings, so the
@@ -1149,6 +1451,17 @@ struct MuseGlimmerOnDemandVisionTests {
             arrayEqual(
                 try Self.logits(model, Self.imageInput()), try Self.logits(full, Self.imageInput())
             ).item(Bool.self))
+
+        let names = model.parameters().flattened().map(\.0)
+        let container = ModelContainer(context: context)
+        let evicted = await container.evict([.vision, .audio])
+        #expect(evicted == [.vision])
+        #expect(await container.evict([.vision]).isEmpty)
+        #expect(model.parameters().flattened().map(\.0) == names)
+        #expect(
+            arrayEqual(
+                try Self.logits(model, Self.imageInput()), try Self.logits(full, Self.imageInput())
+            ).item(Bool.self))
     }
 }
 
@@ -1327,6 +1640,8 @@ struct MuseGlimmerAgenticProtocolTests {
         let tokens = [
             tokenizer.id(" to=self"), tokenizer.message, tokenizer.id("private plan"),
             tokenizer.eom,
+            tokenizer.start, tokenizer.id("assistant to=commentary"), tokenizer.message,
+            tokenizer.id("Checking the forecast."), tokenizer.eom,
             tokenizer.start, tokenizer.id("assistant to=weather.get"), tokenizer.message,
             tokenizer.id(payload), tokenizer.eot,
         ]
@@ -1344,6 +1659,8 @@ struct MuseGlimmerAgenticProtocolTests {
 
         #expect(events.contains(.reasoning("private plan")))
         #expect(!events.contains(.response("private plan")))
+        #expect(events.contains(.response("Checking the forecast.")))
+        #expect(!events.contains { if case .protocolError = $0 { true } else { false } })
         let calls = events.compactMap { event -> ToolCall? in
             if case .toolCall(let call) = event { return call }
             return nil
@@ -1624,7 +1941,39 @@ struct MuseGlimmerAgenticProtocolTests {
             return true
         }
         #expect(!events.contains { if case .toolCall = $0 { true } else { false } })
-        #expect(events.contains { if case .protocolError = $0 { true } else { false } })
+        let rejection = try #require(
+            events.compactMap { if case .rejectedToolCall(let r) = $0 { r } else { nil } }.first)
+        #expect(rejection.reason == .undeclaredTool)
+        #expect(rejection.toolName == "shell.exec")
+        #expect(rejection.rawTextPreview == forged)
+    }
+
+    @Test("an Onyx call to an offered tool that does not parse is rejected, not dropped")
+    func unparsableOfferedToolCall() throws {
+        let tokenizer = OnyxTestTokenizer()
+        var decoder = try #require(
+            ToolCallFormat.atem.makeProtocolTokenStreamDecoder(
+                tokenizer: tokenizer, tools: Self.tools, stopStrings: []))
+        let payload = #"{"days": 3}"#
+        let tokens = [
+            tokenizer.id(" to=weather.get"), tokenizer.message, tokenizer.id(payload),
+            tokenizer.eom,
+        ]
+        var events: [TokenStreamEvent] = []
+        for token in tokens {
+            _ = decoder.push(token) {
+                events.append($0)
+                return true
+            }
+        }
+
+        #expect(!events.contains { if case .toolCall = $0 { true } else { false } })
+        let rejection = try #require(
+            events.compactMap { if case .rejectedToolCall(let r) = $0 { r } else { nil } }.first)
+        #expect(rejection.reason == .malformedSyntax)
+        #expect(rejection.format == .atem)
+        #expect(rejection.toolName == "weather.get")
+        #expect(rejection.rawTextPreview == payload)
     }
 
     @Test("format factory owns Onyx protocol selection")

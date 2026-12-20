@@ -300,7 +300,7 @@ class Gemma3MLP: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        return downProj(geluApproximate(gateProj(x)) * upProj(x))
+        return downProj(geGLU(gateProj(x), upProj(x)))
     }
 }
 
@@ -487,7 +487,8 @@ public class Gemma3TextModel: Module, LLMModel {
             if isGlobalLayer {
                 // Global (full-attention) layers honor maxKVSize. When unbounded,
                 // use a larger allocation step for long-context efficiency.
-                let cache = try makeAttentionKVCache(parameters: parameters)
+                let cache = try makeAttentionKVCache(
+                    parameters: parameters, start: .compressed(headDim: config.headDim))
                 if let simple = cache as? StandardKVCache {
                     simple.step = 1024
                 }

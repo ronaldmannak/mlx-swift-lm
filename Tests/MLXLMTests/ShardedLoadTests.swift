@@ -63,7 +63,7 @@ private final class WholeOnlyModel: Module, LanguageModel, KVCacheDimensionProvi
     }
 }
 
-private struct TestTokenizerLoader: TokenizerLoader {
+struct TestTokenizerLoader: TokenizerLoader {
     func load(from directory: URL) async throws -> any Tokenizer {
         PseudoWordTokenizer()
     }
@@ -237,7 +237,7 @@ final class ShardedLoadTests: XCTestCase {
         }
     }
 
-    func testVisionFactoryRefusesAGroup() async throws {
+    func testVisionFactoryRefusesAGroupForUnsupportedModels() async throws {
         let directory = try checkpoint(modelType: "shardable_test")
         defer { try? FileManager.default.removeItem(at: directory) }
         var configuration = ResolvedModelConfiguration(directory: directory)

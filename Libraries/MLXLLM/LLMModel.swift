@@ -27,12 +27,20 @@ extension LLMModel {
     ) throws
         -> PrepareResult
     {
+        try prepareInChunks(input, cache: cache, state: state, prefill: prefill)
+    }
+
+    /// The default ``prepare(_:cache:state:prefill:)``, for models that override it.
+    func prepareInChunks(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        let stepSize = prefill.resolvedStepSize()
         let y = input.text
         // A prompt that fits in one chunk is handed to the iterator whole,
         // keeping short prompts bitwise-identical to the pre-chunking path.
         // `.unchunked` (forEachChunk processes nothing) takes the same route
         // at any prompt length.
-        guard y.tokens.size > prefill.resolvedStepSize() else { return .tokens(y) }
+        guard y.tokens.size > stepSize else { return .tokens(y) }
 
         var processed = 0
         try withPreparedCache(cache, lengths: y.sequenceLengths) {
@@ -40,7 +48,17 @@ extension LLMModel {
             processed = try prefill.forEachChunk(
                 total: y.tokens.size, reserving: prefillReservation(prefill)
             ) { range in
-                state = feedPrefillChunk(y, range: range, cache: cache, state: state)
+                let input = y[.newAxis, range]
+                if let pipelined = self as? any PipelineParallelModel,
+                    pipelined.pipelineStage != nil
+                {
+                    state = pipelined.prefillStep(
+                        input, cache: cache.isEmpty ? nil : cache, state: state)
+                } else {
+                    let output = self(input, cache: cache.isEmpty ? nil : cache, state: state)
+                    state = output.state
+                }
+                asyncEval(cache)
             }
 
             // Single sync after the loop to flush any remaining async work.
@@ -99,6 +117,7 @@ extension LlamaModel: ResumablePrefillModel, BatchDecodableModel {}
 extension Qwen2Model: ResumablePrefillModel, BatchDecodableModel {}
 extension Qwen3Model: ResumablePrefillModel, BatchDecodableModel {}
 extension Qwen3MoEModel: ResumablePrefillModel, BatchDecodableModel {}
+extension Qwen4ExpModel: ResumablePrefillModel, BatchDecodableModel {}
 extension PhiModel: ResumablePrefillModel, BatchDecodableModel {}
 extension Phi3Model: ResumablePrefillModel, BatchDecodableModel {}
 extension GemmaModel: ResumablePrefillModel, BatchDecodableModel {}

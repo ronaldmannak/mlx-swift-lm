@@ -21,14 +21,20 @@ public enum KVCacheEvaluationPolicy: Sendable, Equatable {
     case attentionDependencies
 
     func evaluationState(for caches: [KVCache]) -> [MLXArray] {
-        guard self == .attentionDependencies else { return caches.flatMap { $0.state } }
         return caches.flatMap { cache in
-            if let rotating = cache as? BatchRotatingKVCache {
-                return [rotating.batchOffset, rotating.leftPadding]
-            }
             let cacheType = type(of: cache)
             if cacheType == CacheList.self, let list = cache as? CacheList {
                 return evaluationState(for: list.children)
+            }
+            // QSA serialization joins the logical history. Evaluate the actual buffers.
+            if cache is Qwen4ExpIndexerKeyCache || cache is Qwen4ExpBatchIndexerKeyCache
+                || cache is Qwen4SplitKV || cache is Qwen4SplitBatch
+            {
+                return cache.innerState()
+            }
+            guard self == .attentionDependencies else { return cache.state }
+            if let rotating = cache as? BatchRotatingKVCache {
+                return [rotating.batchOffset, rotating.leftPadding]
             }
             if cacheType == KVCacheSimple.self || cacheType == RotatingKVCache.self
                 || cacheType == QuantizedKVCache.self || cacheType == BatchKVCache.self

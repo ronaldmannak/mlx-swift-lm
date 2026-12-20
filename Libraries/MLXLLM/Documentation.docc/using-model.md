@@ -81,15 +81,35 @@ The returned `LoRAModelMetadata.defaultKeys` come from the registered model arch
 not from safetensors names. This accounts for models that rename or reshape checkpoint weights
 while loading.
 
+### DeepSeek V4.1 Flash DSpark speculative decoding
+
+For greedy text generation, pair a DeepSeek V4.1 Flash target with
+[the standalone DSpark drafter](https://huggingface.co/mlx-community/DeepSeek-V4.1-Flash-DSpark-drafter).
+Load the target as an LLM and prepare its prompt normally. Register the drafter before loading it.
+
+```swift
+await DeepseekV41DSparkRegistration.register()
+let draft = try await MTPDrafterModelFactory.shared.load(
+    from: draftDirectory, using: tokenizerLoader)
+let stream = try generate(
+    input: input,
+    parameters: GenerateParameters(maxTokens: 256, temperature: 0),
+    context: target,
+    mtpDrafter: draft.model,
+    blockSize: 6)
+```
+
+A verification block contains one target token and up to five proposals. Each
+draft stage keeps only the last 128 verified positions. The drafter uses
+the target's token embeddings and output projection.
+
 ### LFM2.5 DSpark speculative decoding
 
 Liquid AI's DSpark checkpoints are block drafters rather than standalone
-language models. Register the draft architecture, load the target and its
-matching draft checkpoint, then use the MTP generation overload:
+language models. Load the target and its matching draft checkpoint, then use
+the MTP generation overload:
 
 ```swift
-await LFM2DSparkRegistration.register()
-
 let target = try await LLMModelFactory.shared.load(
     from: targetDirectory,
     using: tokenizerLoader
@@ -112,9 +132,15 @@ let stream = try generate(
 The released 1.2B-Instruct, 2.6B, and 8B-A1B drafters are available from
 `MTPDrafterRegistry`. Each has a nine-token proposal block; the Swift
 iterator's `blockSize` includes the verifier bonus token, hence `10` above.
-DSpark currently requires greedy decoding (`temperature: 0`) so verification
-remains exact. Pair each draft with the target named in its model card; loading
+Verification is exact at any temperature: sampled drafts are kept with the
+probability-ratio rule, so the output follows the target's distribution. Pair each draft with the target named in its model card; loading
 or running incompatible architecture dimensions fails closed.
+
+The fastest block depends on the text and on the Mac: predictable text such as
+code or structured output keeps deep drafts, while free prose does not. Pass
+`blockSizing: .adaptive` to choose each round's block from the measured round
+times and acceptance, up to `blockSize`. The iterator then decodes without
+drafts when drafting does not pay.
 
 ### Batched DFlash for Qwen3.5
 

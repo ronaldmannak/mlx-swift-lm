@@ -34,6 +34,13 @@ public enum EmbedderTypeRegistry {
         "distilbert": create(BertConfiguration.self) { BertModel($0) },
 
         "nomic_bert": create(NomicBertConfiguration.self) { NomicBertModel($0, pooler: false) },
+        "mistral_contrastive": create(ClipstralConfig.self) { ClipstralTextEncoder($0) },
+        "mistral3": { try NemotronEncoder(data: $0, multimodal: true) },
+        "ministral3": { try NemotronEncoder(data: $0) },
+        "qwen3_5": { try WeMMEncoder(data: $0) },
+        // Youtu uses the same causal decoder and Q/K normalization as Qwen3.
+        // Callers exclude instruction tokens from the mean after attention.
+        "utu": create(Qwen3Configuration.self) { Qwen3Model($0, pooling: .mean) },
         "qwen3": create(Qwen3Configuration.self) { Qwen3Model($0) },
         "embedding_gemma2": create(EmbeddingGemma2Configuration.self) { EmbeddingGemma2($0) },
         "embedding_gemma2_text": create(EmbeddingGemma2Configuration.self) { EmbeddingGemma2($0) },
@@ -45,6 +52,8 @@ public enum EmbedderTypeRegistry {
         "gemma3": create(Gemma3Configuration.self) { EmbeddingGemma($0) },
         "gemma3_text": create(Gemma3Configuration.self) { EmbeddingGemma($0) },
         "gemma3n": create(Gemma3Configuration.self) { EmbeddingGemma($0) },
+
+        "modernbert": create(ModernBertConfiguration.self) { ModernBertModel($0) },
     ])
 
 }
@@ -91,6 +100,11 @@ public class EmbedderRegistry: AbstractModelRegistry, @unchecked Sendable {
     public static let qwen3_embedding = ModelConfiguration(
         id: "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ")
 
+    public static let harrier_oss_v1_06b = ModelConfiguration(
+        id: "microsoft/harrier-oss-v1-0.6b")
+    public static let nemotron_35_embed_1b = ModelConfiguration(
+        id: "nvidia/Nemotron-3.5-Embed-1B-BF16")
+
     /// EmbeddingGemma 2 with text, vision, and audio weights in bfloat16.
     public static let embeddinggemma2 = ModelConfiguration(
         id: "mlx-community/embeddinggemma-2-bf16")
@@ -132,6 +146,8 @@ public class EmbedderRegistry: AbstractModelRegistry, @unchecked Sendable {
             bge_reranker_v2_m3,
             mixedbread_large,
             qwen3_embedding,
+            harrier_oss_v1_06b,
+            nemotron_35_embed_1b,
             embeddinggemma2,
             lfm2_embedding_350m,
             lfm2_embedding_350m_4bit,
@@ -243,7 +259,8 @@ public final class EmbedderModelFactory: GenericModelFactory {
             modelDirectory: modelDirectory, model: model,
             perLayerQuantization: baseConfig.perLayerQuantization,
             weightFileSelection: configuration.weightFileSelection,
-            excludedComponents: configuration.excludedComponents)
+            excludedComponents: configuration.excludedComponents,
+            embeddingStorage: configuration.embeddingStorage)
 
         let tokenizer = try await tokenizerTask
         try model.validate(tokenizer: tokenizer)
@@ -260,7 +277,8 @@ public final class EmbedderModelFactory: GenericModelFactory {
             extraEOSTokens: configuration.extraEOSTokens,
             stopStrings: configuration.stopStrings,
             eosTokenIds: configuration.eosTokenIds,
-            toolCallFormat: configuration.toolCallFormat)
+            toolCallFormat: configuration.toolCallFormat,
+            embeddingStorage: configuration.embeddingStorage)
 
         let pooling = loadPooling(modelDirectory: modelDirectory, model: model)
 

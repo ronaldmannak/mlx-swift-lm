@@ -401,7 +401,7 @@ final class Qwen35GatedDeltaNet: Module {
             cache?[0] ?? zeroStates(batch: inputs.dim(0), dtype: inputs.dtype).conv
         let (out, newConvState, newRecState, checkpoint) = forward(
             inputs, convState: convState, recState: cache?[1], mask: mask,
-            checkpointAfter: checkpointAfter)
+            lengths: cache?.currentLengths, checkpointAfter: checkpointAfter)
         if let cache {
             cache[0] = newConvState
             cache[1] = newRecState
@@ -427,12 +427,14 @@ final class Qwen35GatedDeltaNet: Module {
     }
 
     /// The GDN body with state passed explicitly in and out so it can be
-    /// traced.
+    /// traced. `lengths` keeps each right-padded row's conv state at its last
+    /// real token.
     func forward(
         _ x: MLXArray,
         convState: MLXArray,
         recState: MLXArray?,
         mask: MLXArray?,
+        lengths: MLXArray? = nil,
         checkpointAfter: Int? = nil
     ) -> (
         output: MLXArray,
@@ -450,11 +452,12 @@ final class Qwen35GatedDeltaNet: Module {
         }
 
         let fusedDecode =
-            S == 1 && mask == nil && (qkv.dtype == .float16 || qkv.dtype == .bfloat16)
+            S == 1 && mask == nil && lengths == nil
+            && (qkv.dtype == .float16 || qkv.dtype == .bfloat16)
         let (convPre, newConvState) =
             fusedDecode
             ? decodeConv(convState: convState, qkv: qkv)
-            : generalConv(convState: convState, qkv: qkv)
+            : generalConv(convState: convState, qkv: qkv, lengths: lengths)
         let convOut = silu(convPre)
 
         let convSplit = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
@@ -594,13 +597,19 @@ final class Qwen35GatedDeltaNet: Module {
     /// The sliding-window conv via MLX's `Convolution` kernel — the reference
     /// `decodeConv` is pinned against.
     func generalConv(
-        convState: MLXArray, qkv: MLXArray
+        convState: MLXArray, qkv: MLXArray, lengths: MLXArray? = nil
     ) -> (conv: MLXArray, state: MLXArray) {
         let convInput = concatenated([convState, qkv], axis: 1)
-        return (
-            conv1d(convInput),
-            contiguous(convInput[0..., (-(convKernelSize - 1))..., 0...])
-        )
+        let nKeep = convKernelSize - 1
+        let state: MLXArray
+        if let lengths {
+            let ends = clip(lengths, min: 0, max: qkv.dim(1))
+            let positions = (ends[0..., .newAxis] + MLXArray(0 ..< nKeep))[.ellipsis, .newAxis]
+            state = takeAlong(convInput, positions, axis: 1)
+        } else {
+            state = contiguous(convInput[0..., (-nKeep)..., 0...])
+        }
+        return (conv1d(convInput), state)
     }
 }
 
@@ -654,13 +663,17 @@ final class Qwen35Attention: Module {
 
     func callAsFunction(
         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?,
-        positionOffset: Int? = nil
+        positionOffset: Int? = nil, media: (Qwen4ExpMRoPE, MLXArray)? = nil
     ) -> MLXArray {
         let (q, gate, k, values) = projectPreRope(x)
 
         let offset = positionOffset.map(RoPEOffset.scalar) ?? cache?.ropeOffset
-        let queries = applyRotaryPosition(rope, to: q, offset: offset)
-        let keys = applyRotaryPosition(rope, to: k, offset: offset)
+        let queries =
+            media.map { $0.0(q, positions: $0.1) }
+            ?? applyRotaryPosition(rope, to: q, offset: offset)
+        let keys =
+            media.map { $0.0(k, positions: $0.1) }
+            ?? applyRotaryPosition(rope, to: k, offset: offset)
 
         let output = attentionWithCacheUpdate(
             queries: queries,
@@ -801,16 +814,6 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
     }
 }
 
-/// Splits an expert's hidden width: the gate and up projections by output row, the down
-/// projection by input column. The down projection's bias applies to the summed result,
-/// so it stays whole.
-func expertSharding(_ path: String, _ weight: MLXArray) -> (axis: Int, segments: Segments)? {
-    if path.hasPrefix("down_proj.") {
-        return path.hasSuffix(".bias") ? nil : (-1, .count(1))
-    }
-    return path.hasSuffix(".bias") ? (-1, .count(1)) : (weight.ndim - 2, .count(1))
-}
-
 // MARK: - Decoder Layer
 
 final class Qwen35DecoderLayer: Module {
@@ -862,12 +865,13 @@ final class Qwen35DecoderLayer: Module {
         ssmMask: MLXArray?,
         cache: KVCache?,
         positionOffset: Int? = nil,
+        media: (Qwen4ExpMRoPE, MLXArray)? = nil,
         checkpointAfter: Int? = nil
     ) -> MLXArray {
         // Single-token unmasked decode runs the layer as one traced function
         // (two for full attention, split at the KV write), a sharded layer's
         // collectives included. Everything else takes the general body below.
-        if x.dim(1) == 1, ssmMask == nil {
+        if x.dim(1) == 1, ssmMask == nil, media == nil {
             if isLinear, let mambaCache = cache as? MambaCache {
                 return decodeLinearLayer(x, cache: mambaCache)
             }
@@ -884,7 +888,7 @@ final class Qwen35DecoderLayer: Module {
         } else {
             r = selfAttn!(
                 inputLayerNorm(x), mask: attentionMask, cache: cache,
-                positionOffset: positionOffset)
+                positionOffset: positionOffset, media: media)
         }
 
         let h = x + r
@@ -984,13 +988,28 @@ final class Qwen35DecoderLayer: Module {
         return (h + mlpForward(postAttentionLayerNorm(h)), newConvState, newRecState)
     }
 
+    /// `linearLayerBody` for an MTP verification step, also returning the
+    /// recurrent checkpoint after `checkpointAfter` (0 < it < T) columns. Same
+    /// ops as the general layer path, with state passed explicitly.
+    func linearLayerVerifyBody(
+        x: MLXArray, convState: MLXArray, recState: MLXArray, checkpointAfter: Int
+    ) -> (MLXArray, MLXArray, MLXArray, (conv: MLXArray, recurrent: MLXArray)) {
+        let (r, newConvState, newRecState, checkpoint) = linearAttn!.forward(
+            inputLayerNorm(x), convState: convState, recState: recState, mask: nil,
+            checkpointAfter: checkpointAfter)
+        let h = x + r
+        return (
+            h + mlpForward(postAttentionLayerNorm(h)), newConvState, newRecState, checkpoint!
+        )
+    }
+
     func attentionPreBody(x: MLXArray) -> (MLXArray, MLXArray, MLXArray, MLXArray) {
         selfAttn!.projectPreRope(inputLayerNorm(x))
     }
 
     /// `linearLayerBody` for a DFlash2 verify pass: the recurrent state comes
     /// back as a capture.
-    func linearLayerVerifyBody(x: MLXArray, convState: MLXArray, recState: MLXArray) -> (
+    func linearLayerDFlashBody(x: MLXArray, convState: MLXArray, recState: MLXArray) -> (
         out: MLXArray, convState: MLXArray, capture: GatedDeltaCapture
     ) {
         let (r, newConvState, capture) = linearAttn!.verifyForward(
@@ -1040,7 +1059,7 @@ public class Qwen35TextModelInner: Module {
     let ssmIdx: Int?
     let faIdx: Int?
 
-    init(_ args: Qwen35TextConfiguration) {
+    package init(_ args: Qwen35TextConfiguration) {
         precondition(args.vocabularySize > 0)
 
         _embedTokens.wrappedValue = Embedding(
@@ -1079,11 +1098,27 @@ public class Qwen35TextModelInner: Module {
             body: { model, index, arguments in
                 model.segmentBody(at: index, arguments)
             })
+        self.verifySegments = CompiledVerifySegmentCaches(
+            count: segments.count,
+            state: { model, index in
+                // The same state as the decode segment.
+                var modules = model.traceState(forLayers: segments[index].layerIndices)
+                if index == 0 {
+                    modules.append(model.embedTokens)
+                }
+                if index == segments.count - 1 {
+                    modules.append(model.norm)
+                }
+                return modules
+            },
+            body: { model, index, checkpointAfter, arguments in
+                model.verifySegmentBody(at: index, checkpointAfter: checkpointAfter, arguments)
+            })
 
         super.init()
     }
 
-    func callAsFunction(_ inputs: MLXArray, cache: [KVCache?]? = nil) -> MLXArray {
+    package func callAsFunction(_ inputs: MLXArray, cache: [KVCache?]? = nil) -> MLXArray {
         forward(inputs, cache: cache, applyFinalNorm: true)
     }
 
@@ -1110,6 +1145,11 @@ public class Qwen35TextModelInner: Module {
     ) -> MLXArray {
         if applyFinalNorm, inputs.dim(1) == 1, let caches = cache,
             let step = decodeStep(inputs, caches)
+        {
+            return step
+        }
+        if applyFinalNorm, let caches = cache,
+            let step = verifyStep(inputs, caches, checkpointAfter: checkpointAfter)
         {
             return step
         }
@@ -1285,21 +1325,154 @@ public class Qwen35TextModelInner: Module {
 
         return carry
     }
+
+    // MARK: - Short multi-token step (MTP verification)
+
+    /// Widest step `verifyStep` compiles. MTP verification runs
+    /// `1 + proposal depth` columns; anything wider keeps the general path
+    /// rather than paying a trace per shape.
+    static let maxCompiledVerifyWidth = 8
+
+    private let verifySegments: CompiledVerifySegmentCaches<Qwen35TextModelInner>
+
+    var compiledVerifySegmentCount: Int { verifySegments.compiledCount }
+
+    /// `segmentBody` for a `[B, T]` verification step. Each GDN layer emits
+    /// `[newConvState, newRecState, checkpointConv, checkpointRec]`, the
+    /// checkpoint being the state after the first `checkpointAfter` columns.
+    private func verifySegmentBody(
+        at index: Int, checkpointAfter: Int, _ args: [MLXArray]
+    ) -> [MLXArray] {
+        let segment = decodeSegments[index]
+        var hiddenStates = index == 0 ? embedTokens(args[0]) : args[0]
+
+        if let post = segment.attentionPostLayer {
+            hiddenStates = layers[post].attentionPostBody(
+                x: hiddenStates, attention: args[1], gate: args[2])
+        }
+
+        var states: [MLXArray] = []
+        for (i, layerIndex) in segment.linearLayers.enumerated() {
+            let slot = segment.stateInputOffset + 2 * i
+            let (out, newConvState, newRecState, checkpoint) = layers[layerIndex]
+                .linearLayerVerifyBody(
+                    x: hiddenStates, convState: args[slot], recState: args[slot + 1],
+                    checkpointAfter: checkpointAfter)
+            hiddenStates = out
+            states += [newConvState, newRecState, checkpoint.conv, checkpoint.recurrent]
+        }
+
+        if let pre = segment.attentionPreLayer {
+            let (queries, gate, keys, values) = layers[pre].attentionPreBody(x: hiddenStates)
+            return [hiddenStates] + states + [queries, gate, keys, values]
+        }
+
+        if index == decodeSegments.count - 1 {
+            hiddenStates = norm(hiddenStates)
+        }
+        return [hiddenStates] + states
+    }
+
+    /// A short multi-token step through compiled segments, or nil when the
+    /// general path must run it. This is the MTP verification shape:
+    /// `[lastCommitted, proposals...]` per row, no padded rows, every GDN
+    /// layer already holding state. It obeys the same cache constraints as
+    /// `decodeStep`: KV writes and SDPA run between segments, GDN state
+    /// crosses each segment explicitly, and the recurrent checkpoint the
+    /// general path would save is saved from the segment's outputs.
+    private func verifyStep(
+        _ inputs: MLXArray, _ cache: [KVCache?], checkpointAfter: Int?
+    ) -> MLXArray? {
+        guard inputs.ndim == 2, cache.count == layers.count else { return nil }
+        let width = inputs.dim(1)
+        // Only MTP verification asks for a recurrent checkpoint; other short
+        // steps (a prompt tail, a short follow-up turn) keep the general path.
+        guard width > 1, width <= Self.maxCompiledVerifyWidth,
+            let split = checkpointAfter, split > 0, split < width
+        else { return nil }
+        // The segments run the GDN layers unmasked. `makeMask` returns a mask
+        // whenever per-row lengths are set, so padded or length-tracked rows
+        // always come back here as non-nil and take the general path.
+        if let ssmIdx,
+            createSSMMask(h: inputs, cache: cache[ssmIdx] as? MambaCache) != nil
+        {
+            return nil
+        }
+
+        var mambaCaches = [MambaCache?](repeating: nil, count: layers.count)
+        for (i, layer) in layers.enumerated() {
+            if layer.isLinear {
+                guard let mambaCache = cache[i] as? MambaCache, mambaCache[0] != nil,
+                    mambaCache[1] != nil
+                else { return nil }
+                mambaCaches[i] = mambaCache
+            } else {
+                guard let kv = cache[i], usesPlainAttentionCacheRoute(kv) else { return nil }
+            }
+        }
+        // The general path builds this mask once from the full-attention
+        // cache and uses it for every attention layer; so does this one.
+        let faMask =
+            faIdx.map { createAttentionMask(h: inputs, cache: cache[$0]) } ?? .none
+
+        var carry = inputs
+        var pendingAttention: [MLXArray] = []
+
+        for (segmentIndex, segment) in decodeSegments.enumerated() {
+            var args: [MLXArray] = [carry] + pendingAttention
+            for layerIndex in segment.linearLayers {
+                let mambaCache = mambaCaches[layerIndex]!
+                args.append(mambaCache[0]!)
+                args.append(mambaCache[1]!)
+            }
+
+            let outputs = verifySegments(self, at: segmentIndex, checkpointAfter: split, args)
+
+            carry = outputs[0]
+            for (i, layerIndex) in segment.linearLayers.enumerated() {
+                let mambaCache = mambaCaches[layerIndex]!
+                let base = 1 + 4 * i
+                mambaCache[0] = outputs[base]
+                mambaCache[1] = outputs[base + 1]
+                mambaCache.saveSpeculativeCheckpoint(
+                    convState: outputs[base + 2],
+                    recurrentState: outputs[base + 3],
+                    advancedBy: split)
+                mambaCache.advance(width)
+            }
+
+            pendingAttention = []
+            if let pre = segment.attentionPreLayer {
+                // Four outputs per GDN layer here, not the decode schedule's
+                // two, so `attentionOutputOffset` does not apply.
+                let head = 1 + 4 * segment.linearLayers.count
+                let attention = layers[pre].attentionCacheStep(
+                    queries: outputs[head], keys: outputs[head + 2],
+                    values: outputs[head + 3], cache: cache[pre]!, mask: faMask)
+                pendingAttention = [attention, outputs[head + 1]]
+            }
+        }
+
+        return carry
+    }
+
     // MARK: - DFlash2 verify pass
 
-    struct VerifySegmentKey: Hashable {
+    private struct DFlashVerifySegmentKey: Hashable {
         var index: Int
         var length: Int
         var captureLayers: [Int]
     }
 
-    let verifyTraces = KeyedCompiledTraces<VerifySegmentKey, Qwen35TextModelInner>()
+    private let dflashVerifyTraces = KeyedCompiledTraces<
+        DFlashVerifySegmentKey, Qwen35TextModelInner
+    >()
 
     /// `segmentBody` for a verify pass. A GDN layer emits its new conv state and
     /// its capture's six arrays, and each layer in `captureLayers` emits its
     /// output. Out: `[x]`, the GDN arrays, the captured outputs, then the
     /// attention head. The final norm is left to the caller.
-    private func verifySegmentBody(
+    private func dflashVerifySegmentBody(
         at index: Int, captureLayers: [Int], _ args: [MLXArray]
     ) -> [MLXArray] {
         let segment = decodeSegments[index]
@@ -1315,7 +1488,7 @@ public class Qwen35TextModelInner: Module {
         var states: [MLXArray] = []
         for (i, layerIndex) in segment.linearLayers.enumerated() {
             let slot = segment.stateInputOffset + 2 * i
-            let (out, newConvState, capture) = layers[layerIndex].linearLayerVerifyBody(
+            let (out, newConvState, capture) = layers[layerIndex].linearLayerDFlashBody(
                 x: hiddenStates, convState: args[slot], recState: args[slot + 1])
             hiddenStates = out
             states.append(newConvState)
@@ -1335,7 +1508,7 @@ public class Qwen35TextModelInner: Module {
     /// One verify pass through the compiled segments. Attention rows land at the
     /// request's position without moving any offset, and recurrent state comes
     /// back as captures: nothing is committed.
-    func verifyStep(
+    func dflashVerifyStep(
         _ request: DFlash2VerifyRequest, cache: [KVCache]
     ) -> (hidden: MLXArray, captured: [MLXArray], recurrentCaptures: [GatedDeltaCapture]) {
         precondition(cache.count == layers.count, "one cache entry per layer")
@@ -1367,16 +1540,16 @@ public class Qwen35TextModelInner: Module {
                 args.append(request.position)
             }
 
-            let key = VerifySegmentKey(
+            let key = DFlashVerifySegmentKey(
                 index: segmentIndex, length: length, captureLayers: captureLayers)
-            let trace = verifyTraces.trace(key) {
+            let trace = dflashVerifyTraces.trace(key) {
                 CompiledTrace<Qwen35TextModelInner>(
                     state: { model in
                         model.traceState(forLayers: segment.layerIndices)
                             + (segmentIndex == 0 ? [model.embedTokens] : [])
                     },
                     body: { model, args in
-                        model.verifySegmentBody(
+                        model.dflashVerifySegmentBody(
                             at: segmentIndex, captureLayers: captureLayers, args)
                     })
             }
@@ -1421,9 +1594,18 @@ public class Qwen35TextModelInner: Module {
     }
 }
 
-public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
+public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider,
+    InputOnlyEmbeddingsProviding
+{
+    public var inputOnlyEmbeddings: [Embedding] { lmHead == nil ? [] : [model.embedTokens] }
+
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart {
+        .compressed(
+            headDim: configuration.headDim ?? configuration.hiddenSize
+                / configuration.attentionHeads)
+    }
 
     public let model: Qwen35TextModelInner
     /// The text model's geometry.
@@ -1470,10 +1652,12 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
         let emitDrafterState = state?[mtpEmitFlagKey] ?? false
         let hiddenStates: MLXArray
         if emitDrafterState {
-            let hidden = model.forward(
-                input.tokens, cache: cache, applyFinalNorm: false,
+            // The final norm inside `forward` is the same `norm` applied to
+            // the same hidden state; requesting it there lets a short
+            // verification step run through the compiled segments.
+            hiddenStates = model.forward(
+                input.tokens, cache: cache, applyFinalNorm: true,
                 checkpointAfter: state?[mtpCacheCheckpointIndexKey])
-            hiddenStates = model.norm(hidden)
         } else {
             hiddenStates = model(input.tokens, cache: cache)
         }
@@ -1514,7 +1698,7 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
             }
             // Full-attention layers honor maxKVSize; GDN / linear layers keep
             // a fixed recurrent state that cannot be token-windowed.
-            return try makeAttentionKVCache(parameters: parameters)
+            return try makeAttentionKVCache(parameters: parameters, start: kvCacheStart)
         }
     }
 
@@ -1539,6 +1723,11 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        Self.sanitizeBackbone(
+            filterLMHeadWeights(from: weights, tiedWordEmbeddings: configuration.tieWordEmbeddings))
+    }
+
+    package static func sanitizeBackbone(_ weights: [String: MLXArray]) -> [String: MLXArray] {
         let hasUnsanitizedConv1d = weights.contains { key, value in
             key.contains("conv1d.weight") && value.dim(-1) != 1
         }
@@ -1549,9 +1738,6 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
         let shouldShiftNormWeights = hasUnsanitizedConv1d
 
         var weights = Qwen35CheckpointPolicy.targetWeights(weights)
-
-        weights = filterLMHeadWeights(
-            from: weights, tiedWordEmbeddings: configuration.tieWordEmbeddings)
 
         let normKeys = [
             ".input_layernorm.weight",
@@ -1634,7 +1820,7 @@ extension Qwen35TextModel: DFlash2TargetModel {
     public func dflash2Verify(
         _ request: DFlash2VerifyRequest, cache: [KVCache]
     ) -> DFlash2VerifyResult {
-        let (hidden, captured, recurrentCaptures) = model.verifyStep(request, cache: cache)
+        let (hidden, captured, recurrentCaptures) = model.dflashVerifyStep(request, cache: cache)
         return DFlash2VerifyResult(
             logits: logits(model.norm(hidden)), hidden: captured,
             recurrentCaptures: recurrentCaptures)
@@ -1663,9 +1849,12 @@ extension Qwen35TextModel: SpeculativeCacheRewindModel {
 
 // MARK: - Top-level Model
 
-public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider {
+public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEmbeddingsProviding {
+    public var inputOnlyEmbeddings: [Embedding] { languageModel.inputOnlyEmbeddings }
+
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { languageModel.kvCacheStart }
 
     @ModuleInfo(key: "language_model") var languageModel: Qwen35TextModel
 
@@ -1809,4 +1998,10 @@ extension Qwen35Model {
 extension Qwen35TextModel {
     public var toolCallFormat: ToolCallFormat? { .qwen35 }
     public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.qwen35 }
+}
+
+extension Qwen35Model: CheckpointSidecarLoading {
+    package func loadCheckpointSidecars(directory: URL) throws {
+        try rejectSeparateLoopResAdapter(in: directory)
+    }
 }

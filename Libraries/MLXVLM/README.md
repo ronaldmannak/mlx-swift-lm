@@ -59,6 +59,8 @@ added there.
 
 This is set up to load models from Hugging Face, e.g. https://huggingface.co/mlx-community
 
+For [DeepSeek V4.1 Flash](../../docs/deepseek-v41-flash.md), load the complete MLX checkpoint with the VLM factory.
+
 The following models have been tried:
 
 - mlx-community/paligemma-3b-mix-448-8bit
@@ -72,6 +74,10 @@ The following models have been tried:
 - mlx-community/gemma-3-27b-it-qat-4bit
 - HuggingFaceTB/SmolVLM2-500M-Video-Instruct-mlx
 - mlx-community/Muse-Glimmer-30B-4bit
+- mlx-community/Inkling-2-Mini-4bit
+- ibm-granite/granite-docling-v2-500m-mlx
+- ibm-granite/granite-docling-v2-2b-mlx
+- mlx-community/Qwen4-35B-A3B-4bit
 
 Currently supported model types are:
 
@@ -83,7 +89,10 @@ Currently supported model types are:
 - gemma3
 - smolvlm
 - muse_glimmer
+- inkling2, inkling2_loop
 - diffusion_gemma
+- granite_docling
+- qwen4_exp, qwen4_moe
 
 ## DiffusionGemma
 
@@ -106,7 +115,103 @@ metadata and per-layer quantization settings. Conflicting aliases fail loading,
 and unknown tensors remain visible to strict parameter validation. Untied output
 projections require their own checkpoint weights.
 
+## Inkling 2
+
+Inkling 2 Mini (`inkling2_loop`) runs its middle 12 layers three times per token, and
+Inkling 2 Small (`inkling2`) runs each layer once. Both load through `VLMModelFactory`,
+from mlx-lm conversions or from Thinking Machines' own repositories, such as
+`thinkingmachines/Inkling-2-Mini`, whose experts stay in NVFP4 and MXFP8.
+The vision tower loads on the first image, so text-only use does not pay for it.
+
+The chat template sets the thinking effort, 0.9 by default. Pass another one in
+`additionalContext`, for example `["reasoning_effort": "low"]`: a name (`none`,
+`minimal`, `low`, `medium`, `high`, `xhigh`, `max`) or a number from 0 to 0.99.
+Thinking, answers and tool calls stream as reasoning, text and `ToolCall` events
+through the `.inkling` tool-call format. A thinking budget closes the thinking frame
+with `<|end_message|>`, and the model answers in its next frame.
+
+Thinking Machines ship a DSpark draft in `mtp.safetensors`. With that file beside the
+weights, load the drafter from the model's directory with
+`MTPDrafterModelFactory.visionLanguage`. It drafts up to 7 tokens
+per round, greedy or sampled. Every verify pass reads the experts of all its tokens, so
+measure on your machine: on an M6 Mac mini, 4-bit Mini decodes about 40 tokens per second
+without the draft and 35 with 2 drafts per round (`blockSize: 3`). The draft is faster only
+on repetitive text, such as counting.
+
+Images keep their native resolution, padded to 40-pixel blocks, and each block is
+one image token. Set `UserInput.Processing.maxPixels` to bound the image tokens.
+KV caches can be full precision or affine quantized (`kvBits`); TurboQuant and the
+variance-normalized caches are not supported. Rotating capacity can retain a tail,
+but not a pinned prefix.
+
+## Granite Docling
+
+Granite Docling V2 (`granite_docling`) loads through `VLMModelFactory` and converts page
+images to DocLang. Use the prompt `<doclang>` and keep special tokens when you decode,
+because the tags in the output are tokens. The processor splits each page into
+512-pixel tiles. `ChatSession` resizes images to fit 512 x 512 by default, so pass
+`processing: .init()` to keep the page's resolution.
+
+The 500M checkpoint has a fine connector path with four times as many image tokens for
+each tile, and a density router that predicts which pages need it. The processor writes
+the coarse layout unless `additionalContext` sets `GraniteDoclingProcessor.fineRouteKey`
+to `true`, or to a `[Bool]` with one value for each page. The route changes the prompt
+length, so to follow the router, prepare the input, call
+`GraniteDocling.predictFineRoutes(_:)`, and prepare the input again with the routes that
+it returns. The 2B checkpoint has no fine path. The multi-token prediction drafter of
+the checkpoints is not used.
+
+## Qwen4 MoE
+
+Qwen4-35B-A3B (`qwen4_moe`) loads through `VLMModelFactory` with image and video input,
+and through `LLMModelFactory` as text only. Both read the mlx-lm conversions, such as
+`mlx-community/Qwen4-35B-A3B-4bit` and its `-text` variants, and the transformers and
+mlx-vlm layouts. The vision tower is the Qwen3.5 one and loads on the first image.
+Qwen3.8-Flash-Next (`qwen4_exp`) has the same vision tower and loads the same way.
+
+The MTP head drafts one token a round for text turns. Load it with
+`MTPDrafterModelFactory.visionLanguage` (`.shared` for a text target) from a checkpoint
+with `mtp.*` tensors, such as the `mtp.safetensors` of `nace-ai/Qwen4-35B-A3B-MLX-4bit`,
+and pass it to `MTPSpeculativeTokenIterator` with a block size of 2. The head reads the
+target's hyper-connection streams, and the target rewinds a rejected draft from a recurrent
+checkpoint it keeps in the verify step. The head drafts over the 65,536 most common token
+ids and the special tokens; the target verifies over the whole vocabulary. A greedy reply can
+part from plain decoding at near ties, because the two-token verify step runs other kernels
+than single-token decoding. On an M5 Max, decoding code ran 13% faster and prose about the
+same.
+
+Image tokens take (t, h, w) positions. The QSA indexer caches keep them, so text after an
+image, a warm prompt cache and a saved prompt cache continue from the cache with no model
+state. The indexer needs every past key: bounded (rotating) KV caches are refused. Past
+2,048 tokens, attention reads only the keys the indexer selects: decoding gathers them, and
+prefill runs mlx-lm's fused sparse attention kernel. Decoding also runs each layer as
+compiled traces and fuses the projections that read one input, bit-identically.
+
+The chat template sets the reasoning effort, `high` by default. Pass
+`["reasoning_effort": "low"]` (`xhigh`, `high`, `low`, `off`) or
+`["enable_thinking": false]` in `additionalContext`. Thinking streams as reasoning and
+tool calls use the `.xmlFunction` format. The template names a loop variable `call`,
+which a Jinja parser must accept as a variable name.
+
 See [llm-tool](../../Tools/llm-tool)
+
+# LFM2-VL
+
+`LFM2VLProcessor` prepares images as transformers' `Lfm2VlProcessor` does; its documentation
+describes the resize, decoding and errors. Callers who used it before will also notice:
+
+- The processor settings are read as mlx-vlm reads them: `processor_config.json` overrides
+  `preprocessor_config.json`, and a missing `resample` is bicubic. The files' tiling settings
+  (`do_image_splitting`, `min_tiles`, `max_tiles`, `use_thumbnail`) are ignored, as mlx-vlm
+  ignores them, so tiling stays on although LiquidAI's MLX repos turn it off. A value of the
+  wrong type keeps its default. A `resample` other than 2 (bilinear) or 3 (bicubic) fails the
+  load.
+- Extra `<image>` in system, assistant and tool messages and in tool specs are read as text,
+  so a reply that contains `<image>` does not break the next turns. transformers raises on
+  those.
+- A prompt can hold several images of different sizes.
+- A `resize` of 0 × 0, an `image_mean` or `image_std` that is not 1 or 3 values long, and a
+  tokenizer without the image tokens throw `VLMError`.
 
 # Adding a Model
 
@@ -508,3 +613,12 @@ configuration by id:
 # Using a Model
 
 See [MLXLMCommon/README.md](../MLXLMCommon/README.md#using-a-model).
+
+## LFM3-VL component loading
+
+LFM3-VL loads its vision encoder and projector on first image or video use.
+Set `ModelConfiguration.excludedComponents = [.vision]` for text-only use.
+An image or video request then throws `OnDemandComponentError.unavailable(.vision)`.
+Use `componentLoading: .immediate` to load vision together with the language model,
+including when converting a checkpoint. The model memory report includes the
+vision component after it loads.

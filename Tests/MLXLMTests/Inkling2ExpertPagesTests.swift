@@ -1,0 +1,144 @@
+// Copyright © 2026 PicoMLX. All rights reserved.
+
+#if os(macOS)
+import Foundation
+import MLX
+import XCTest
+
+@testable import MLXLMCommon
+
+final class Inkling2ExpertPagesTests: XCTestCase {
+    private typealias Pages = Inkling2ExpertPages
+
+    private func fixture(_ layer: Int) throws -> ([Pages.Tensor], [MLXArray]) {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("safetensors")
+        addTeardownBlock { try FileManager.default.removeItem(at: url) }
+        let prefix = "model.layers.\(layer).mlp.experts."
+        var arrays = [MLXArray]()
+        var names = [String]()
+        for (projection, rows) in [("w13", 256), ("w2", 128)] {
+            let matrix = (MLXRandom.normal([16, rows, 128]) * 0.1).asType(.bfloat16)
+            let (w, s, b) = quantized(matrix, groupSize: 64, bits: 3)
+            arrays += [w, s, try XCTUnwrap(b)]
+            names += ["weight", "scales", "biases"].map { prefix + projection + "." + $0 }
+        }
+        try save(arrays: Dictionary(uniqueKeysWithValues: zip(names, arrays)), url: url)
+        let shard = try XCTUnwrap(
+            try Qwen4ExpertPages.Shard.open(url, matching: { $0.hasPrefix(prefix) }))
+        let tensors = try names.map { name in
+            Pages.Tensor(shard: shard, spec: try XCTUnwrap(shard.header[name]))
+        }
+        return (tensors, arrays)
+    }
+
+    func testLoopReuseAndEvictionPreserveLazyOutputs() throws {
+        try verifyReuse(.mapped)
+    }
+
+    func testPositionalReadsPreserveLazyOutputs() throws {
+        try verifyReuse(.positional)
+        try verifyReuse(.uncached)
+    }
+
+    private func verifyReuse(_ mode: Pages.ReadMode) throws {
+        let fixtures = try [fixture(0), fixture(1)]
+        if mode == .uncached {
+            for (tensors, _) in fixtures {
+                XCTAssertEqual(fcntl(tensors[0].shard.file.fileDescriptor, F_NOCACHE, 1), 0)
+            }
+        }
+        let layout = fixtures[0].0
+        let pool = Pages.Pool(
+            layout: layout, cacheBytes: 8 * layout.reduce(0) { $0 + $1.stride }, readMode: mode)
+        let ids = (0 ..< 8).map(Int32.init)
+        var pending = [(MLXArray, MLXArray)]()
+        for (index, routes) in [
+            (0, ids), (0, ids + ids), (0, ids), (1, ids), (0, ids),
+            (0, [8, 9, 0, 1, 9, 2, 10, 3] as [Int32]),
+        ] {
+            let (tensors, arrays) = fixtures[index]
+            let layer = Pages.Layer(
+                index: index, tensors: tensors, pool: pool, gateCap: 4, upCap: 25)
+            let x = MLXArray.ones([1, routes.count / 8, 128], dtype: .bfloat16)
+            let indices = MLXArray(routes).reshaped(1, -1, 8)
+            func project(_ i: Int, _ x: MLXArray, _ ids: MLXArray, _ sorted: Bool) -> MLXArray {
+                gatherQuantizedMM(
+                    x, arrays[i], scales: arrays[i + 1], biases: arrays[i + 2],
+                    rhsIndices: ids, transpose: true, groupSize: 64, bits: 3, sortedIndices: sorted)
+            }
+            let reference = Inkling2Experts.project(
+                x, indices: indices, quantized: true, gateCap: 4,
+                upCap: 25, gateUp: { project(0, $0, $1, $2) }, down: { project(3, $0, $1, $2) })
+            let output = layer(x, indices: indices)
+            if index == 1 { asyncEval(output) }
+            pending.append((output, reference))
+        }
+        for (actual, reference) in pending.reversed() {
+            XCTAssertEqual(actual.asData().data, reference.asData().data)
+        }
+        XCTAssertEqual(pool.statistics["decodeRequests"], 40)
+        XCTAssertEqual(pool.statistics["decodeMisses"], 27)
+        XCTAssertEqual(pool.statistics["groupedBytes"], 8 * layout.reduce(0) { $0 + $1.stride })
+    }
+
+    func testPrefillBudgetRespectsCeilingAndDecodeStorage() throws {
+        let gib = 1 << 30
+        XCTAssertEqual(
+            try Pages.prefillStep(ceiling: 16384, available: 9 * gib, decodeBytes: 4 * gib), 4096)
+        XCTAssertEqual(
+            try Pages.prefillStep(ceiling: 4096, available: 6 * gib, decodeBytes: 4 * gib), 2048)
+        XCTAssertEqual(
+            try Pages.prefillStep(ceiling: 512, available: 9 * gib, decodeBytes: 4 * gib), 512)
+        XCTAssertThrowsError(
+            try Pages.prefillStep(ceiling: 4096, available: 5 * gib, decodeBytes: 4 * gib))
+    }
+
+    func testPlanRejectsMissingExperts() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(
+            component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        try Data("{}".utf8).write(to: directory.appending(component: "config.json"))
+        try save(
+            arrays: ["unrelated": MLXArray([1])],
+            url: directory.appending(component: "model.safetensors"))
+        XCTAssertThrowsError(try Inkling2ExpertPlan.prepare(in: directory, cacheBytes: 4 << 30))
+    }
+
+    func testLocalPlanSurvivesResolutionAndRejectsChangedLoad() throws {
+        guard let path = ProcessInfo.processInfo.environment["PICO_INKLING_STREAM"] else {
+            throw XCTSkip("Set PICO_INKLING_STREAM to the local oQ3e directory")
+        }
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        let data = try Data(contentsOf: directory.appending(component: "config.json"))
+        let plan = try Inkling2ExpertPlan.prepare(in: directory, cacheBytes: 4 << 30)
+        XCTAssertEqual(plan.offloadedBytes, 24 * 445_906_944)
+        XCTAssertGreaterThanOrEqual(plan.bufferBytes, (4 << 30) + 445_906_944)
+        var config = ModelConfiguration(directory: directory)
+        let resident = config
+        config.inkling2ExpertPlan = plan
+        XCTAssertNotEqual(config, resident)
+        var resolved = config.resolved(modelDirectory: directory, tokenizerDirectory: directory)
+        XCTAssertEqual(resolved.inkling2ExpertPlan, plan)
+        XCTAssertEqual(try plan.open(resolved, data: data).layers.count, 24)
+        XCTAssertThrowsError(try plan.open(resolved, data: data + Data([32])))
+        resolved.weightFileSelection = .none
+        XCTAssertThrowsError(try plan.open(resolved, data: data))
+    }
+
+    func testRejectsWrongShapeAndQuantization() throws {
+        let (layout, _) = try fixture(0)
+        let name = "model.layers.0.mlp.experts"
+        for bits in [3, 4] {
+            var weights = [name + ".w13.weight": layout[0]]
+            let q = BaseConfiguration.PerLayerQuantization(
+                quantization: .init(groupSize: 64, bits: bits), perLayerQuantization: [:])
+            XCTAssertThrowsError(try Pages.take(&weights, name: name, quantization: q)) { error in
+                let reason = bits == 3 ? "invalid tensor" : "expected 3-bit"
+                XCTAssertTrue(error.localizedDescription.contains(reason))
+            }
+        }
+    }
+}
+#endif

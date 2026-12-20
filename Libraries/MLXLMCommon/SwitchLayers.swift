@@ -10,16 +10,36 @@ public let compiledSiluProduct: @Sendable (MLXArray, MLXArray) -> MLXArray = com
     MLXNN.silu(gate) * up
 }
 
-public let weightedExpertSum: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
+public let compiledGeluApproximateProduct: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
+    shapeless: true
+) { gate, up in
+    MLXNN.geluApproximate(gate) * up
+}
+
+public let weightedExpertSum: @Sendable (MLXArray, MLXArray) -> MLXArray = { outputs, weights in
+    // A shapeless CPU trace cannot reduce a singleton expert axis. Check
+    // before entering the trace so different models can share the function.
+    if outputs.dim(-2) == 1 && weights.dim(-1) == 1 {
+        return outputs.squeezed(axis: -2) * weights
+    }
+    return compiledWeightedExpertSum(outputs, weights)
+}
+
+private let compiledWeightedExpertSum: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
     shapeless: true
 ) { outputs, weights in
     (outputs * MLX.expandedDimensions(weights, axis: -1)).sum(axis: -2)
 }
 
 public func gatherSort(x: MLXArray, indices: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+    gatherSort(x: x, indices: indices, order: argSort(indices.flattened()))
+}
+
+private func gatherSort(x: MLXArray, indices: MLXArray, order: MLXArray)
+    -> (MLXArray, MLXArray, MLXArray)
+{
     let m = indices.dim(-1)
     let indices = indices.flattened()
-    let order = argSort(indices)
     let inverseOrder = argSort(order)
 
     return (
@@ -115,13 +135,22 @@ func shouldSortExpertRoutes(routeCount: Int, quantized: Bool) -> Bool {
 open class SwitchGLU: Module {
     @ModuleInfo(key: "gate_proj") var gateProj: SwitchLinear
     @ModuleInfo(key: "up_proj") var upProj: SwitchLinear
-    @ModuleInfo(key: "down_proj") var downProj: SwitchLinear
+    @ModuleInfo(key: "down_proj") package var downProj: SwitchLinear
 
     let inputDims: Int
     let hiddenDims: Int
     let numExperts: Int
     let activation: (MLXArray) -> MLXArray
-    let activationProduct: (@Sendable (MLXArray, MLXArray) -> MLXArray)?
+    private(set) var activationProduct: (@Sendable (MLXArray, MLXArray) -> MLXArray)?
+
+    /// Models with clamps on both projections need the pair before multiplication.
+    package convenience init(
+        inputDims: Int, hiddenDims: Int, numExperts: Int,
+        activationProduct: @escaping @Sendable (MLXArray, MLXArray) -> MLXArray
+    ) {
+        self.init(inputDims: inputDims, hiddenDims: hiddenDims, numExperts: numExperts)
+        self.activationProduct = activationProduct
+    }
 
     public init(
         inputDims: Int,
@@ -150,13 +179,14 @@ open class SwitchGLU: Module {
         hiddenDims: Int,
         numExperts: Int,
         activation: @escaping (MLXArray) -> MLXArray,
+        activationProduct: (@Sendable (MLXArray, MLXArray) -> MLXArray)? = nil,
         bias: Bool = false
     ) {
         self.inputDims = inputDims
         self.hiddenDims = hiddenDims
         self.numExperts = numExperts
         self.activation = activation
-        self.activationProduct = nil
+        self.activationProduct = activationProduct
 
         self._gateProj.wrappedValue = SwitchLinear(
             inputDims: inputDims, outputDims: hiddenDims, numExperts: numExperts, bias: bias)
@@ -182,20 +212,22 @@ open class SwitchGLU: Module {
     func transformHidden(_ x: MLXArray) -> MLXArray { x }
 
     private func projectExperts(
-        _ x: MLXArray, _ indices: MLXArray
+        _ x: MLXArray, _ indices: MLXArray,
+        beforeDown: ((MLXArray, MLXArray?) -> MLXArray)? = nil
     ) -> (output: MLXArray, inverseOrder: MLXArray?) {
         var x = MLX.expandedDimensions(x, axes: [-2, -3])
         x = transformInput(x)
 
-        let doSort = shouldSortExpertRoutes(
-            routeCount: indices.size,
-            quantized: upProj is QuantizedSwitchLinear)
+        let doSort = sortsRoutes(indices.size)
 
         var idx = indices
         var inverseOrder = MLXArray()
 
+        var order: MLXArray?
         if doSort {
-            (x, idx, inverseOrder) = gatherSort(x: x, indices: indices)
+            let permutation = argSort(indices.flattened())
+            (x, idx, inverseOrder) = gatherSort(x: x, indices: indices, order: permutation)
+            order = permutation
         }
 
         let xUp = upProj(x, idx, sortedIndices: doSort)
@@ -207,6 +239,7 @@ open class SwitchGLU: Module {
                 activation(xGate) * xUp
             }
         activated = transformHidden(activated)
+        if let beforeDown { activated = beforeDown(activated, order) }
         x = downProj(
             activated,
             idx,
@@ -233,7 +266,8 @@ open class SwitchGLU: Module {
         _ x: MLXArray, _ indices: MLXArray, weights: MLXArray
     ) -> Bool {
         let projections = [gateProj, upProj, downProj]
-        return inputDims.isMultiple(of: 64)
+        return Device.defaultDevice().deviceType == .gpu
+            && inputDims.isMultiple(of: 64)
             && x.ndim == 2
             && x.dim(1) == inputDims
             && x.dtype == .bfloat16
@@ -252,7 +286,16 @@ open class SwitchGLU: Module {
     }
 
     open func callAsFunction(_ x: MLXArray, _ indices: MLXArray) -> MLXArray {
-        var projected = projectExperts(x, indices)
+        callAsFunction(x, indices, beforeDown: nil)
+    }
+
+    /// Transform the hidden activation before the down projection. The permutation
+    /// lets a model apply per-route weights in the same order as the gathered rows.
+    package func callAsFunction(
+        _ x: MLXArray, _ indices: MLXArray,
+        beforeDown: ((MLXArray, MLXArray?) -> MLXArray)?
+    ) -> MLXArray {
+        var projected = projectExperts(x, indices, beforeDown: beforeDown)
 
         if let inverseOrder = projected.inverseOrder {
             projected.output = scatterUnsort(
@@ -260,6 +303,26 @@ open class SwitchGLU: Module {
         }
 
         return MLX.squeezed(projected.output, axis: -2)
+    }
+
+    /// The fewest routes this layer sorts by expert, or `nil` for the library's crossover.
+    package var minimumSortedRoutes: Int?
+
+    /// Whether this layer sorts `routeCount` routes by expert before projecting them.
+    package func sortsRoutes(_ routeCount: Int) -> Bool {
+        if let minimumSortedRoutes { return routeCount >= minimumSortedRoutes }
+        return shouldSortExpertRoutes(
+            routeCount: routeCount, quantized: upProj is QuantizedSwitchLinear)
+    }
+
+    /// The expert outputs in route-sorted order `[routes, 1, outputDims]` and the inverse order
+    /// that ``callAsFunction(_:_:)`` unsorts them with, or `nil` when it does not sort.
+    package func sortedExpertOutputs(_ x: MLXArray, _ indices: MLXArray) -> (
+        output: MLXArray, inverseOrder: MLXArray
+    )? {
+        let projected = projectExperts(x, indices)
+        guard let inverseOrder = projected.inverseOrder else { return nil }
+        return (projected.output, inverseOrder)
     }
 
     /// Project and combine selected experts, directly reducing sorted
@@ -336,13 +399,14 @@ open class FusedGateUpSwitchGLU: Module {
         hiddenDims: Int,
         numExperts: Int,
         activation: @escaping (MLXArray) -> MLXArray,
+        activationProduct: (@Sendable (MLXArray, MLXArray) -> MLXArray)? = nil,
         bias: Bool = false
     ) {
         self.inputDims = inputDims
         self.hiddenDims = hiddenDims
         self.numExperts = numExperts
         self.activation = activation
-        self.activationProduct = nil
+        self.activationProduct = activationProduct
 
         self._gateUpProj.wrappedValue = SwitchLinear(
             inputDims: inputDims, outputDims: 2 * hiddenDims, numExperts: numExperts, bias: bias)

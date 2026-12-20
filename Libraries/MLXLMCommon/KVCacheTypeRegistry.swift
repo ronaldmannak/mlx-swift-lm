@@ -5,8 +5,9 @@ import MLX
 
 /// Register a cache type so ``loadPromptCacheSnapshot(url:)`` can restore it.
 ///
-/// ``savePromptCache(url:cache:metadata:state:)`` registers the types it writes, so a file saved
-/// and loaded in one process works without this call. Call it before loading in a new process.
+/// ``savePromptCache(url:cache:metadata:state:tokens:)`` registers the types it writes, so a file
+/// saved and loaded in one process works without this call. Call it before loading in a new
+/// process.
 /// Registering the same type again has no effect.
 ///
 /// - Throws: if the type has no ``KVCache/serializedClassName``, or another type already uses it.
@@ -35,11 +36,13 @@ final class KVCacheTypeRegistry: @unchecked Sendable {
         try! register(QuantizedKVCache.self)
         try! register(VarianceNormalizedKVCache.self)
         try! register(ChunkedKVCache.self)
+        try! register(DirectAttentionKVCache.self)
         try! register(ArraysCache.self)
         try! register(MambaCache.self)
         try! register(RewindableConvolutionCache.self)
         try! register(Inkling2ConvolutionCache.self)
         try! register(Inkling2RingCache.self)
+        try! register(ConvolutionStatesCache.self)
         try! register(TurboQuantKVCache.self)
         try! register(CacheList.self)
     }
@@ -73,6 +76,10 @@ final class KVCacheTypeRegistry: @unchecked Sendable {
     ///
     /// - Throws: if the cache, or a `CacheList` child, has no name or uses another type's name.
     func serializedClassName(for cache: any KVCache) throws -> String {
+        // A split reader exports one dense history in the same format as its private tail.
+        if let row = cache as? Qwen4SplitKV {
+            return try serializedClassName(for: row.tail)
+        }
         let cacheType = Swift.type(of: cache)
         guard let name = cacheType.serializedClassName else {
             throw KVCacheError(

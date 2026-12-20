@@ -5,6 +5,60 @@ import Testing
 @testable import MLXEmbedders
 
 struct EmbeddingPoolingTests {
+    @Test("SPECTER3-small loads bare Gemma3TextModel weights")
+    func specter3Backbone() throws {
+        let json = """
+            {
+                "model_type": "gemma3_text", "vocab_size": 32, "hidden_size": 16,
+                "num_hidden_layers": 1, "intermediate_size": 32, "sliding_window_pattern": 1,
+                "num_attention_heads": 4, "num_key_value_heads": 1, "head_dim": 8
+            }
+            """
+        let config = try JSONDecoder().decode(Gemma3Configuration.self, from: Data(json.utf8))
+        let model = EmbeddingGemma(config)
+
+        // One layer from allenai/specter3-small with reduced tensor dimensions.
+        let shapes = [
+            "embed_tokens.weight": [32, 16],
+            "layers.0.input_layernorm.weight": [16],
+            "layers.0.mlp.down_proj.weight": [16, 32],
+            "layers.0.mlp.gate_proj.weight": [32, 16],
+            "layers.0.mlp.up_proj.weight": [32, 16],
+            "layers.0.post_attention_layernorm.weight": [16],
+            "layers.0.post_feedforward_layernorm.weight": [16],
+            "layers.0.pre_feedforward_layernorm.weight": [16],
+            "layers.0.self_attn.k_norm.weight": [8],
+            "layers.0.self_attn.k_proj.weight": [8, 16],
+            "layers.0.self_attn.o_proj.weight": [16, 32],
+            "layers.0.self_attn.q_norm.weight": [8],
+            "layers.0.self_attn.q_proj.weight": [32, 16],
+            "layers.0.self_attn.v_proj.weight": [8, 16],
+            "norm.weight": [16],
+        ]
+        let weights = shapes.mapValues { MLXArray.zeros($0, dtype: .bfloat16) }
+        let sanitized = model.sanitize(weights: weights)
+        #expect(Set(sanitized.keys) == Set(weights.keys.map { "model." + $0 }))
+        try model.update(parameters: .unflattened(sanitized), verify: .all)
+    }
+
+    @Test("Last-token pooling selects the final nonzero entry in a 1-D mask")
+    func lastTokenWithOneDimensionalMask() {
+        let states = MLXArray([Float(1), 2, 3, 4, 5, 6]).reshaped(1, 3, 2)
+        let output = EmbeddingModelOutput(hiddenStates: states, pooledOutput: nil)
+        let pooled = Pooling(strategy: .last)(output, mask: MLXArray([Float(1), 0.5, 0]))
+        #expect(pooled.shape == [1, 2])
+        #expect(pooled.asArray(Float.self) == [3, 4])
+    }
+
+    @Test func compactLastToken() throws {
+        let data = Data(#"{"embedding_dimension":1,"pooling_mode":"lasttoken"}"#.utf8)
+        let pooling = Pooling(
+            config: try JSONDecoder().decode(PoolingConfiguration.self, from: data))
+        let h = MLXArray([Float(1), 2, 3, 4, 5, 6]).reshaped(3, 2, 1)
+        let mask = MLXArray([0, 1, 1, 0, 0, 0]).reshaped(3, 2)
+        let v = pooling(EmbeddingModelOutput(hiddenStates: h, pooledOutput: nil), mask: mask)
+        #expect(v.asArray(Float.self) == [2, 3, 0])
+    }
 
     @Test("Last-token pooling uses the final non-padding token")
     func testLastPoolingRespectsMask() {

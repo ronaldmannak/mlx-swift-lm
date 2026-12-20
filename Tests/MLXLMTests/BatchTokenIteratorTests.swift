@@ -174,6 +174,111 @@ struct BatchTokenIteratorTests {
         }
     }
 
+    @Test(
+        "A decode step whose tokens fail to evaluate throws, and the iterator decodes new rows",
+        arguments: [DeviceType.cpu, .gpu])
+    func failedDecodeEvaluation(device: DeviceType) throws {
+        try Device.withDefaultDevice(Device(device)) {
+            let model = tinyLlama()
+            let sampler = FailingDrawSampler()
+            var iterator = BatchTokenIterator(model: model, sampler: sampler, maxTokens: 8)
+            let failing = iterator.insert(prompts: [[1, 2, 3], [4, 5]])
+            while !iterator.pendingIDs.isEmpty { _ = try iterator.next() }
+
+            sampler.failsNextDraw = true
+            let error = #expect(throws: MLXError.self) { _ = try iterator.next() }
+            if case .caught(let message) = error {
+                #expect(message.contains("[metal::malloc] Attempting to allocate"))
+            }
+            // The failed step's work is not left behind for the wait to evaluate again.
+            iterator.synchronizeGeneration()
+
+            // A failed decode step invalidates the batch. Once its rows are removed, a new
+            // row decodes as it does alone.
+            iterator.remove(failing)
+            let row = iterator.insert(prompts: [[6, 7]])
+            let alone = try generateAlone(
+                model, prompt: [6, 7], sampler: ArgMaxSampler(), maxTokens: 8)
+            #expect(try collect(&iterator, uids: row) == [alone])
+        }
+    }
+
+    @Test(
+        "A joining row whose first token fails to evaluate fails alone",
+        arguments: [DeviceType.cpu, .gpu])
+    func failedJoinEvaluation(device: DeviceType) throws {
+        try Device.withDefaultDevice(Device(device)) {
+            let model = tinyLlama()
+            let alone = try generateAlone(
+                model, prompt: [1, 2, 3], sampler: ArgMaxSampler(), maxTokens: 6)
+            var iterator = BatchTokenIterator(model: model, maxTokens: 6)
+            let running = iterator.insert(prompts: [[1, 2, 3]])
+            var events = try #require(try iterator.next())
+            let joining = iterator.insert(
+                prompts: [[4, 5]], samplers: [FailingDrawSampler(failsNextDraw: true)])
+            while let step = try iterator.next() { events += step }
+
+            let failure = try #require(failures(events).first)
+            #expect(failures(events).count == 1)
+            #expect(failure.id == joining[0])
+            #expect("\(failure.error)".contains("[metal::malloc] Attempting to allocate"))
+            // The running row decodes on as it does alone.
+            #expect(tokenIDs(events).allSatisfy { $0 == running[0] })
+            #expect(tokens(events) == alone)
+        }
+    }
+
+    @Test("A failed decode submission leaves the batch unusable until its rows are removed")
+    func failedDecodeInvalidatesBatch() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = tinyLlama()
+            let sampler = FailingDrawSampler()
+            var iterator = BatchTokenIterator(
+                model: model, sampler: sampler, maxTokens: 8, clearCacheAfterBatchResize: true)
+            let failing = iterator.insert(prompts: [[1, 2, 3], [4, 5]])
+            while !iterator.pendingIDs.isEmpty { _ = try iterator.next() }
+
+            sampler.failsNextDraw = true
+            #expect(throws: MLXError.self) { _ = try iterator.next() }
+            // The forward wrote the caches before the tokens failed: the batch is not decoded
+            // again, and its rows yield no snapshots, until every row is removed.
+            #expect(throws: MLXError.self) { _ = try iterator.next() }
+            #expect(iterator.remove([failing[0]], capturingFinalCachesFor: Set(failing)).isEmpty)
+            #expect(throws: MLXError.self) { _ = try iterator.next() }
+            #expect(iterator.remove([failing[1]], capturingFinalCachesFor: Set(failing)).isEmpty)
+
+            let row = iterator.insert(prompts: [[6, 7]])
+            let alone = try generateAlone(
+                model, prompt: [6, 7], sampler: ArgMaxSampler(), maxTokens: 8)
+            #expect(try collect(&iterator, uids: row) == [alone])
+        }
+    }
+
+    @Test(
+        "A queued row whose prefill fails to evaluate fails alone with the MLX error",
+        arguments: [false, true])
+    func failedRowPrefill(resumable: Bool) throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = resumable ? FailingResumableForwardModel() : FailingForwardModel()
+            var iterator = BatchTokenIterator(model: model, maxTokens: 6)
+            let running = iterator.insert(prompts: [[1]])
+            var events: [BatchEvent] = []
+            while !iterator.pendingIDs.isEmpty { events += try iterator.next() ?? [] }
+
+            model.failsOnToken = 2
+            let joining = iterator.insert(prompts: [[2]])
+            while let step = try iterator.next() { events += step }
+
+            let failed = try #require(failures(events).first)
+            #expect(failures(events).count == 1)
+            #expect(failed.id == joining[0])
+            #expect("\(failed.error)".contains("[metal::malloc] Attempting to allocate"))
+            // The running row decodes all its tokens.
+            #expect(tokenIDs(events).allSatisfy { $0 == running[0] })
+            #expect(tokens(events) == [Int](repeating: 0, count: 6))
+        }
+    }
+
     @Test("A first row whose supplied cache lacks the model's layers fails before its prefill")
     func firstRowLayerCount() throws {
         try Device.withDefaultDevice(.cpu) {
@@ -1576,6 +1681,56 @@ struct BatchTokenIteratorTests {
         }
     }
 
+    @Test("A prompt snapshot covers the prompt alone and the batch never writes to it")
+    func capturePromptCache() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = BatchTextOnlyModel(preparation: .tokens)
+            var iterator = BatchTokenIterator(model: model, maxTokens: 3)
+            let ids = iterator.insert(prompts: [[1, 2], [5, 6, 7]])
+            let first = try #require(
+                try iterator.next(capturingPromptCachesFor: [ids[0], Int.max], finalCachesFor: []))
+            let row = try #require(first.promptCaches.first)
+            #expect(first.promptCaches.map(\.id) == [ids[0]])
+            #expect(first.caches.isEmpty)
+            #expect(row.processedPositionCount == 2)
+            let cache = try #require(row.snapshot.cache.first as? KVCacheSimple)
+            _ = try collect(&iterator, uids: ids)
+            #expect(cache.offset == 2)
+            #expect(try #require(cache.state.first).asArray(Float.self) == [1, 2])
+        }
+    }
+
+    @Test(
+        "A prompt snapshot resumes like uninterrupted generation",
+        arguments: [1, PrefillParameters.defaultStepSize])
+    func promptSnapshotResumes(stepSize: Int) throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = tinyLlama()
+            let prompt = [1, 2, 3, 4, 5]
+            let expected = try generateAlone(
+                model, prompt: prompt, sampler: ArgMaxSampler(), maxTokens: 4)
+            var iterator = BatchTokenIterator(
+                model: model, maxTokens: 4, prefill: .init(stepSize: stepSize))
+            let id = iterator.insert(prompt: prompt)
+            var emitted: [Int] = []
+            var captured: [BatchRowCacheSnapshot] = []
+            while let step = try iterator.next(capturingPromptCachesFor: [id], finalCachesFor: []) {
+                emitted += tokens(step.events)
+                captured += step.promptCaches
+            }
+            #expect(emitted == expected)
+            let row = try #require(captured.first)
+            #expect(captured.map(\.id) == [id])
+            #expect(row.processedPositionCount == prompt.count)
+            #expect(row.snapshot.cache.allSatisfy { $0.offset == prompt.count })
+
+            // The prompt's cache, fed the first generated token, continues the same way.
+            var resumed = BatchTokenIterator(model: model, maxTokens: expected.count - 1)
+            let resumedID = resumed.insert(prompt: [expected[0]], cache: row.snapshot.cache)
+            #expect([expected[0]] + (try collect(&resumed, uids: [resumedID])[0]) == expected)
+        }
+    }
+
     @Test("A captured cache covers a fed stop token and excludes the sampled lookahead")
     func capturedCacheCoversStopToken() throws {
         try Device.withDefaultDevice(.cpu) {
@@ -2159,6 +2314,9 @@ private final class InPlaceChunkModel: Module, ResumablePrefillModel {
     func prefillChunk(_ prompt: LMInput.Text, range: Range<Int>, cache: [KVCache]) {
         if let keys = cache[0].innerState().first {
             eval(keys)
+            // Metal may still retain the marker's inputs after eval returns.
+            // Wait for completion so only a retained view can prevent reuse.
+            Stream.defaultStream.synchronize()
             keyBuffers.append(
                 keys.asData(access: .noCopy).data.withUnsafeBytes {
                     Int(bitPattern: $0.baseAddress)
@@ -2401,6 +2559,63 @@ private struct RecordingProcessor: LogitProcessor {
     mutating func finalizeGeneration() { log.entries.append("finalize \(name)") }
 }
 
+/// Draws the largest logit. When asked, its next draw also depends on an array larger than a
+/// Metal buffer can hold: building it allocates nothing, and evaluating the draw fails in MLX.
+private final class FailingDrawSampler: LogitSampler {
+    var failsNextDraw: Bool
+
+    init(failsNextDraw: Bool = false) {
+        self.failsNextDraw = failsNextDraw
+    }
+
+    func sample(logits: MLXArray) -> MLXArray {
+        let tokens = argMax(logits, axis: -1)
+        guard failsNextDraw else { return tokens }
+        failsNextDraw = false
+        let oversized = MLXArray.zeros([1 << 20, 1 << 20, 1 << 10], dtype: .uint8)
+        return tokens + oversized.sum().asType(tokens.dtype)
+    }
+}
+
+/// Uniform logits over three tokens, so every sample is token 0, and a one-layer cache. The
+/// logits of a forward whose input contains `failsOnToken` also depend on an array larger than
+/// a Metal buffer can hold, so evaluating them fails in MLX.
+private class FailingForwardModel: Module, LanguageModel {
+    var failsOnToken: Int32?
+
+    func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        .tokens(input.text)
+    }
+
+    func callAsFunction(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        let tokens = input.tokens
+        let keys = tokens.asType(.float32).reshaped([tokens.dim(0), 1, tokens.dim(1), 1])
+        _ = cache?.first?.update(keys: keys, values: keys)
+        let logits = zeros([tokens.dim(0), tokens.dim(1), 3])
+        guard let failsOnToken, tokens.asArray(Int32.self).contains(failsOnToken) else {
+            return LMOutput(logits: logits)
+        }
+        let oversized = MLXArray.zeros([1 << 20, 1 << 20, 1 << 10], dtype: .uint8)
+        return LMOutput(logits: logits + oversized.sum().asType(logits.dtype))
+    }
+
+    func newCache(parameters: GenerateParameters?) -> [KVCache] { [KVCacheSimple()] }
+}
+
+/// ``FailingForwardModel`` with resumable prefill and no chunks: the whole prompt goes through
+/// the forward that samples its first token.
+private final class FailingResumableForwardModel: FailingForwardModel, ResumablePrefillModel {
+    func prefillChunks(for prompt: LMInput.Text, prefill: PrefillParameters) -> [Range<Int>] {
+        []
+    }
+
+    func prefillChunk(_ prompt: LMInput.Text, range: Range<Int>, cache: [KVCache]) {}
+}
+
 private final class AdmissionCountingSampler: LogitSampler {
     private let sampler = CategoricalSampler(temperature: 20, seed: 43)
     private(set) var calls = 0
@@ -2605,6 +2820,55 @@ extension QwenVLBatchedPositionTests {
             }
             let actual = try batchGenerate(model: model, prompts: prompts, maxTokens: 6)
             #expect(actual == expected)
+        }
+    }
+}
+
+/// A `TokenIterator` whose step fails to evaluate reports the MLX error instead of ending the
+/// process.
+@Suite(.serialized)
+struct TokenIteratorFailureTests {
+
+    @Test("A decode step that fails to evaluate ends the iterator with the MLX error")
+    func failedDecode() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = FailingForwardModel()
+            var iterator = try TokenIterator(
+                input: LMInput(tokens: MLXArray([Int32(1)])), model: model,
+                processor: nil, sampler: ArgMaxSampler(), maxTokens: 6)
+            #expect(iterator.next() == 0)
+            #expect(iterator.next() == 0)
+
+            // Every decode step feeds token 0.
+            model.failsOnToken = 0
+            #expect(iterator.next() == nil)
+            #expect(
+                iterator.failure.map { "\($0)".contains("[metal::malloc] Attempting to allocate") }
+                    == true)
+            #expect(iterator.next() == nil)
+            iterator.synchronizeGeneration()
+
+            model.failsOnToken = nil
+            let fresh = try TokenIterator(
+                input: LMInput(tokens: MLXArray([Int32(1)])), model: model,
+                processor: nil, sampler: ArgMaxSampler(), maxTokens: 6)
+            #expect(Array(IteratorSequence(fresh)) == [Int](repeating: 0, count: 6))
+        }
+    }
+
+    @Test("A first token that fails to evaluate throws the MLX error from the initializer")
+    func failedFirstToken() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = FailingForwardModel()
+            model.failsOnToken = 1
+            let error = #expect(throws: MLXError.self) {
+                _ = try TokenIterator(
+                    input: LMInput(tokens: MLXArray([Int32(1)])), model: model,
+                    processor: nil, sampler: ArgMaxSampler(), maxTokens: 6)
+            }
+            if case .caught(let message) = error {
+                #expect(message.contains("[metal::malloc] Attempting to allocate"))
+            }
         }
     }
 }

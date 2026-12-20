@@ -355,6 +355,20 @@ private class MuseCenteredRMSNorm: Module, UnaryLayer {
 
 // MARK: - Text tower
 
+/// Give each decode row a one-row matrix dimension without duplicating weights.
+final class MuseRowLinear: QuantizedLinear {
+    override func callAsFunction(_ x: MLXArray) -> MLXArray {
+        guard x.ndim == 3, x.dim(0) > 1, x.dim(1) == 1 else {
+            return super.callAsFunction(x)
+        }
+        let result = quantizedMM(
+            x, weight.expandedDimensions(axis: 0),
+            scales: scales.expandedDimensions(axis: 0), biases: biases?.expandedDimensions(axis: 0),
+            groupSize: groupSize, bits: bits, mode: mode)
+        return bias.map { result + $0 } ?? result
+    }
+}
+
 private class MuseGlimmerTextMLP: Module, UnaryLayer {
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
@@ -371,7 +385,7 @@ private class MuseGlimmerTextMLP: Module, UnaryLayer {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         // Compiled `silu(gate) * up` — identical arithmetic, one kernel.
-        downProj(compiledSiluProduct(gateProj(x), upProj(x)))
+        downProj(swiGLU(gateProj(x), upProj(x)))
     }
 }
 
@@ -388,8 +402,8 @@ private class MuseGlimmerTextAttention: Module {
     @ModuleInfo(key: "qk_norm") var qkNorm: MuseRMSNormNoScale
     @ModuleInfo var rope: RoPELayer
 
-    let heads: Int
-    let kvHeads: Int
+    var heads: Int
+    var kvHeads: Int
     let headDimensions: Int
 
     /// The ordinary softmax scale. `qkScaleFactor` below is applied *on top* of
@@ -400,8 +414,10 @@ private class MuseGlimmerTextAttention: Module {
     /// False on full-attention layers, whose `layer_rope_theta` is 0 (NoPE).
     let useRope: Bool
     let isSliding: Bool
+    let slidingWindow: Int
 
     init(_ config: MuseGlimmerTextConfiguration, layerIndex: Int) {
+        slidingWindow = config.slidingWindow
         self.heads = config.attentionHeads
         self.kvHeads = config.kvHeads
         self.headDimensions = config.headDimensions
@@ -462,14 +478,19 @@ private class MuseGlimmerTextAttention: Module {
             keys = applyRotaryPosition(rope, to: keys, offset: offset)
         }
 
-        var output = attentionWithCacheUpdate(
-            queries: queries,
-            keys: keys,
-            values: values,
-            cache: cache,
-            scale: scale,
-            mask: mask
-        )
+        var output: MLXArray
+        if isSliding, length == 1, let batch = cache as? BatchRotatingKVCache,
+            let padding = batch.decodePadding(windowSize: slidingWindow)
+        {
+            // Start the reduction at each row's first real key, as in solo decode.
+            let (k, v) = batch.update(keys: keys, values: values)
+            output = MLXFast.scaledDotProductAttention(
+                queries: queries, keys: k, values: v, scale: scale, leftPadding: padding)
+        } else {
+            output = attentionWithCacheUpdate(
+                queries: queries, keys: keys, values: values, cache: cache, scale: scale, mask: mask
+            )
+        }
         output = output.transposed(0, 2, 1, 3).reshaped(batch, length, -1)
 
         // Gate is computed from the layer input, not the attention output.
@@ -555,8 +576,9 @@ private class MuseGlimmerTextModel: Module {
     func callAsFunction(
         _ inputs: MLXArray?,
         cache: [KVCache?]? = nil,
-        inputEmbedding: MLXArray? = nil
-    ) -> MLXArray {
+        inputEmbedding: MLXArray? = nil,
+        targetLayers: [Int] = []
+    ) -> (MLXArray, MLXArray?) {
         var h: MLXArray
         if let inputEmbedding {
             h = inputEmbedding
@@ -577,10 +599,13 @@ private class MuseGlimmerTextModel: Module {
                 windowSize: config.slidingWindow)
         }
 
+        // DFlash-2 reads post-block residuals, before the final normalization.
+        var taps = [MLXArray]()
         for (i, layer) in layers.enumerated() {
             h = layer(h, mask: layer.isSliding ? slidingMask : fullMask, cache: layerCache[i])
+            if targetLayers.contains(i) { taps.append(h) }
         }
-        return norm(h)
+        return (norm(h), taps.isEmpty ? nil : concatenated(taps, axis: -1))
     }
 }
 
@@ -590,6 +615,7 @@ private class MuseGlimmerLanguageModel: Module, KVCacheDimensionProvider {
 
     let config: MuseGlimmerTextConfiguration
     var kvHeads: [Int]
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(_ config: MuseGlimmerTextConfiguration) {
         self.config = config
@@ -606,24 +632,31 @@ private class MuseGlimmerLanguageModel: Module, KVCacheDimensionProvider {
             try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: config.slidingWindow,
-                usesSlidingWindow: layerType == "sliding_attention")
+                usesSlidingWindow: layerType == "sliding_attention", start: .deferred)
         }
     }
 
     func callAsFunction(
         _ inputs: MLXArray? = nil,
         cache: [KVCache]? = nil,
-        inputEmbedding: MLXArray? = nil
+        inputEmbedding: MLXArray? = nil,
+        targetLayers: [Int] = []
     ) -> LMOutput {
         let optionalCache = cache?.map { $0 as KVCache? }
-        let out = model(inputs, cache: optionalCache, inputEmbedding: inputEmbedding)
+        let (out, taps) = model(
+            inputs, cache: optionalCache, inputEmbedding: inputEmbedding,
+            targetLayers: targetLayers)
 
         var logits = lmHead(out) * config.outputMultiplier
         let cap = config.finalLogitSoftcapping
         if cap > 0 {
             logits = tanh(logits / cap) * cap
         }
-        return LMOutput(logits: logits)
+        guard let taps else { return LMOutput(logits: logits) }
+        var state = LMOutput.State()
+        state[mtpLastHiddenStatesKey] = taps
+        state[mtpSharedKVSourceIndicesKey] = [:]
+        return LMOutput(logits: logits, state: state)
     }
 }
 
@@ -1129,20 +1162,58 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
     public var toolCallFormat: ToolCallFormat? { .atem }
     public var reasoningConfig: ReasoningConfig? { OnyxReasoningProtocol.glimmer }
 
-    public init(_ config: MuseGlimmerConfiguration) {
+    private let languageOnly: Bool
+
+    public var excludedCheckpointNamespaces: [String] {
+        guard languageOnly else { return [] }
+        return ["vision_tower", "vision_adapter", "vision_projection"].flatMap {
+            [$0, "model." + $0]
+        }
+    }
+
+    public convenience init(_ config: MuseGlimmerConfiguration) {
+        self.init(config, languageOnly: false)
+    }
+
+    /// A cluster member consumes rows projected by the host and never needs the encoder.
+    public init(_ config: MuseGlimmerConfiguration, languageOnly: Bool) {
+        self.languageOnly = languageOnly
         self.config = config
         self._languageModel.wrappedValue = MuseGlimmerLanguageModel(config.textConfiguration)
-        let vision = MuseGlimmerVision(config)
-        self._visionTower.wrappedValue = vision.tower
-        self._visionAdapter.wrappedValue = vision.adapter
-        self._visionProjection.wrappedValue = vision.projection
+        let vision = languageOnly ? nil : MuseGlimmerVision(config)
+        self._visionTower.wrappedValue = vision?.tower
+        self._visionAdapter.wrappedValue = vision?.adapter
+        self._visionProjection.wrappedValue = vision?.projection
         self.onDemandVision = OnDemandComponent(.vision) { MuseGlimmerVision(config) }
         self._perceptionEmbNorm.wrappedValue = MuseRMSNormNoScale(
             eps: config.textConfiguration.rmsNormEps)
         super.init()
+    }
+
+    /// Prefer single-row arithmetic for concurrent 4-bit text decode. Call once after loading
+    /// a local model, before sharing it. This can reduce throughput. Attention, prefill and
+    /// speculative blocks are unchanged, so this is not a guarantee of deterministic output.
+    @discardableResult
+    public func enableRowStableDecode() -> Int {
+        var replacements = [(String, Module)]()
+        for (path, module) in languageModel.leafModules().flattened() {
+            guard let linear = module as? QuantizedLinear, type(of: linear) == QuantizedLinear.self,
+                linear.mode == .affine, linear.bits == 4, linear.globalScale == nil
+            else { continue }
+            let replacement = MuseRowLinear(
+                weight: linear.weight, bias: linear.bias, scales: linear.scales,
+                biases: linear.biases, groupSize: linear.groupSize, bits: linear.bits)
+            replacement.train(linear.training)
+            replacements.append((path, replacement))
+        }
+        if !replacements.isEmpty {
+            languageModel.update(modules: ModuleChildren.unflattened(replacements))
+        }
+        return replacements.count
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
@@ -1185,16 +1256,25 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
 
         guard let pixelValues else { return embeddings }
 
+        let image = try projectedImage(
+            ids: ids, pixels: pixelValues, grid: grid, dtype: embeddings.dtype)
+        image.insert(into: embeddings)
+        return embeddings
+    }
+
+    private func projectedImage(ids: MLXArray, pixels: MLXArray, grid: [THW], dtype: DType) throws
+        -> TensorParallelImageInput
+    {
         // Image features are already normalized by `perception_emb_norm`; they
         // deliberately do not go through `embed_norm`.
-        let imageFeatures = try encodeImage(pixelValues, grid: grid).asType(embeddings.dtype)
+        let imageFeatures = try encodeImage(pixels, grid: grid).asType(dtype)
 
         let imageTokenId = config.imageTokenId
         let videoTokenId = config.videoTokenId
-        var positions = [Int32]()
+        var positions = [Int]()
         for (index, id) in ids.asArray(Int.self).enumerated()
         where id == imageTokenId || id == videoTokenId {
-            positions.append(Int32(index))
+            positions.append(index)
         }
 
         // Mirrors the reference's guard. This is the earliest signal that the
@@ -1205,8 +1285,7 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
                     + "features=\(imageFeatures.dim(0))")
         }
 
-        embeddings[0..., MLXArray(positions), 0...] = imageFeatures.expandedDimensions(axis: 0)
-        return embeddings
+        return TensorParallelImageInput(features: imageFeatures, indices: positions, positions: nil)
     }
 
     public func prepare(
@@ -1232,16 +1311,43 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         // full mask from the per-layer caches, which a single `.causal` mode
         // could not express.
         let totalPositions = embeddings.dim(1)
+        let layers = draftLayers(state)
+        let start = max(0, totalPositions - config.textConfiguration.slidingWindow + 1)
+        var features = [MLXArray]()
+        func forward(_ range: Range<Int>) -> LMOutput {
+            let output = languageModel(
+                nil, cache: convertedCache, inputEmbedding: embeddings[0..., range, 0...],
+                targetLayers: range.upperBound > start ? layers : [])
+            if let taps = output.state?[mtpLastHiddenStatesKey] {
+                let suffix = taps[0..., max(0, start - range.lowerBound)..., 0...]
+                features.append(suffix)
+                asyncEval(suffix)
+            }
+            return output
+        }
         let processed = try prefill.forEachChunk(total: totalPositions) { range in
-            _ = languageModel(
-                nil, cache: convertedCache, inputEmbedding: embeddings[0..., range, 0...])
+            _ = forward(range)
             asyncEval(cache)
         }
         if processed > 0 { eval(cache) }
-        let result = languageModel(
-            nil, cache: convertedCache, inputEmbedding: embeddings[0..., processed..., 0...])
+        let result = forward(processed ..< totalPositions)
         prefill.progress?(totalPositions, totalPositions)
-        return .logits(result)
+        guard var emitted = result.state else { return .logits(result) }
+        emitted[mtpLastHiddenStatesKey] = concatenated(features, axis: 1)
+        return .logits(LMOutput(logits: result.logits, state: emitted))
+    }
+
+    private func draftLayers(_ state: LMOutput.State?) -> [Int] {
+        state?[mtpEmitFlagKey] == true ? state?[mtpTargetLayerIdsKey] ?? [] : []
+    }
+
+    func draftEmbedding(_ tokens: MLXArray) -> MLXArray { languageModel.model.embedTokens(tokens) }
+    func draftLogits(_ hidden: MLXArray) -> MLXArray { languageModel.lmHead(hidden) }
+
+    public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?)
+        -> LMOutput
+    {
+        languageModel(input.tokens, cache: cache, targetLayers: draftLayers(state))
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
@@ -1269,6 +1375,55 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
             result[key] = value
         }
         return result
+    }
+}
+
+extension MuseGlimmer: TensorParallelImageEncoder {
+    public func shard(group: MLXDistributed.Group) throws {
+        try validateShardable(self)
+        let text = config.textConfiguration
+        let size = try group.size
+        try requireDivisible(
+            [
+                "attention heads": text.attentionHeads, "KV heads": text.kvHeads,
+                "intermediate size": text.intermediateSize,
+            ], by: size)
+        for layer in languageModel.model.layers {
+            let attention = layer.selfAttention
+            // Each rank gates its own query heads before the summed output projection.
+            try attention.shardLinears(
+                allToSharded: ["q_proj", "k_proj", "v_proj", "gate_proj"],
+                shardedToAll: ["o_proj"], group: group)
+            attention.heads /= size
+            attention.kvHeads /= size
+            try layer.mlp.shardLinears(
+                allToSharded: ["gate_proj", "up_proj"],
+                shardedToAll: ["down_proj"], group: group)
+        }
+        languageModel.kvHeads = languageModel.kvHeads.map { $0 / size }
+    }
+
+    public var imageFeatureWidth: Int { config.textConfiguration.hiddenSize }
+    public var imagePositionWidth: Int { 0 }
+    public var imagePlaceholderID: Int { config.imageTokenId }
+
+    public func encodeImages(_ input: LMInput) throws -> TensorParallelImageInput {
+        guard let image = input.image, let grid = image.frames, input.video == nil,
+            input.audio == nil
+        else {
+            throw VLMError.processing("Expected a Muse image prompt with a patch grid")
+        }
+        let ids = input.text.tokens
+        let dtype = draftEmbedding(ids.reshaped(-1)[..<1]).dtype
+        return try projectedImage(ids: ids, pixels: image.pixels, grid: grid, dtype: dtype)
+    }
+
+    public func imageLogits(tokens: MLXArray, input: TensorParallelImageInput, cache: [KVCache])
+        -> MLXArray
+    {
+        let embeddings = languageModel.model.embedNorm(draftEmbedding(tokens))
+        input.insert(into: embeddings)
+        return languageModel(nil, cache: cache, inputEmbedding: embeddings).logits
     }
 }
 
@@ -1560,10 +1715,27 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
         promptTokens = expanded
 
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-        let mask = ones(like: promptArray).asType(.int8)
         return LMInput(
-            text: .init(tokens: promptArray, mask: mask),
+            text: .init(tokens: promptArray),
             image: .init(pixels: pixels, frames: frames)
         )
+    }
+}
+
+extension MuseGlimmer: PreparedInputSplitting {
+
+    /// Keep the images whose placeholders fall in the suffix. The vision tower attends
+    /// within one image at a time, in windows and in its full-attention layers, so
+    /// dropping cached images leaves the rest unchanged. Positions come from the cache
+    /// offset, so the suffix continues where the cache ends.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        QwenVL.splitPreparedInput(
+            input,
+            droppingFirst: prefixTokenCount,
+            imageTokenId: config.imageTokenId,
+            videoTokenId: config.videoTokenId,
+            mergeSize: config.visionConfiguration.mergeSize)
     }
 }

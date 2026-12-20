@@ -275,6 +275,64 @@ struct Inkling2KernelTests {
         #expect(sameBits(mask, expected))
     }
 
+    @Test(
+        "Verification projections match independent matrix-vector products", arguments: [2, 3, 4])
+    func verifyProjection(width: Int) {
+        MLXRandom.seed(140)
+        for layer: Linear in [
+            Linear(2304, 128, bias: false), Linear(64, 2304, bias: false),
+            Linear(128, 32, bias: true), QuantizedLinear(2304, 128, bias: false, bits: 8),
+        ] {
+            layer.train(false)
+            let x = MLXRandom.normal([1, width, layer.shape.1])
+            let result = inkling2Project(layer, x, decodeOrder: true)
+            let expected = concatenated(
+                (0 ..< width).map { i in layer(x[0..., i ..< (i + 1), 0...]) }, axis: 1)
+            #expect(sameBits(result, expected))
+            #expect(sameBits(inkling2Project(layer, x, decodeOrder: false), layer(x)))
+        }
+    }
+
+    @Test(
+        "Verification uses the decode reduction and each query's own sink",
+        arguments: [
+            (2, 40, false), (3, 513, false), (4, 516, false), (4, 1025, false),
+            (4, 1029, true), (4, 2048, false),
+        ])
+    func verifiedAttention(width: Int, keys count: Int, ring: Bool) throws {
+        MLXRandom.seed(143)
+        let args = try textConfiguration(Hq: 6, Hkv: 2, D: 128, R: 16, window: ring ? 1024 : 0)
+        let attention = Inkling2Attention(args, sliding: ring)
+        attention.train(false)
+        func values(_ shape: [Int]) -> MLXArray {
+            MLXRandom.normal(shape).asType(.bfloat16)
+        }
+        let q = values([1, 6, width, 128])
+        let k = values([1, 2, count, 128])
+        let v = values([1, 2, count, 128])
+        let bias = values([1, width, 6, 16])
+        let sinks = values([1, width, 6])
+        let last = ring ? 2 * count : count
+        let positions = MLXArray(((last - width) ..< last).map(Float.init)).reshaped(1, width)
+        var slots = ((last - count + 1) ... last).map(Float.init)
+        if ring { slots = Array(slots.suffix(9)) + Array(slots.dropLast(9)) }
+        let stored = MLXArray(slots).reshaped(1, count)
+        let verified = attention.verifyAttention(
+            queries: q, keys: k, values: v, positionBias: bias, sinks: sinks,
+            queryPositions: positions, storedKeyPositions: stored,
+            keyOrder: ring ? .ring : .temporal)
+        for i in 0 ..< width {
+            let row = i ..< (i + 1)
+            let n = ring ? count : count - width + i + 1
+            let single = attention.attention(
+                queries: q[0..., 0..., row], keys: k[0..., 0..., ..<n], values: v[0..., 0..., ..<n],
+                positionBias: bias[0..., row], sinks: sinks[0..., row],
+                queryPositions: positions[0..., row],
+                storedKeyPositions: stored[0..., ..<n], keyOrder: ring ? .ring : .temporal)
+            #expect(sameBits(verified[0..., row], single))
+        }
+    }
+
     /// Three rows with keys at random positions, some empty (0), as batched caches hold
     /// them. 2048 keys take MLX's two-pass attention.
     @Test(

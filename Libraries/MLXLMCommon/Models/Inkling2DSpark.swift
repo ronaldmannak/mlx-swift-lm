@@ -502,6 +502,9 @@ public final class Inkling2DSparkDraftModel: Module, StatefulMTPDrafterModel,
         guard let target = target as? any Inkling2LanguageModel else { return false }
         let ours = configuration.target.text
         let theirs = target.inkling2TextModel.configuration
+        if theirs.recurrentKVCacheMode == .lastLoop, let loop = theirs.loop, loop.passes > 1 {
+            return false
+        }
         return theirs.hiddenSize == ours.hiddenSize
             && theirs.vocabularySize == ours.vocabularySize
             && theirs.hiddenLayers == ours.hiddenLayers
@@ -587,5 +590,18 @@ public enum Inkling2DSparkRegistration {
                     return Inkling2DSparkDraftModel(configuration)
                 })
         }
+    }
+}
+
+extension Inkling2DSparkDraftModel: MTPDrafterArchitecture {
+    /// The draft loads from the target's own directory: its `config.json` holds the `mtp_config`.
+    public static let modelTypes = ["inkling2", "inkling2_loop"]
+    public static var registry: MTPDrafterTypeRegistry.Kind { .visionLanguage }
+
+    public convenience init(modelType: String, configuration: Data) throws {
+        let configuration = try JSONDecoder.json5().decode(
+            Inkling2DSparkConfiguration.self, from: configuration)
+        try configuration.validateModelConfiguration()
+        self.init(configuration)
     }
 }

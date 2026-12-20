@@ -565,7 +565,7 @@ public enum Qwen35Language {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            downProj(silu(gateProj(x)) * upProj(x))
+            downProj(swiGLU(gateProj(x), upProj(x)))
         }
     }
 
@@ -759,7 +759,7 @@ public enum Qwen35Language {
                 cache?[0] ?? zeroStates(batch: inputs.dim(0), dtype: inputs.dtype).conv
             let result = forward(
                 inputs, convState: convState, recState: cache?[1], mask: mask,
-                checkpointAfter: checkpointAfter)
+                lengths: cache?.currentLengths, checkpointAfter: checkpointAfter)
             if let cache {
                 if convKernelSize > 1 {
                     cache[0] = result.convState
@@ -786,11 +786,13 @@ public enum Qwen35Language {
         }
 
         /// The GDN body with cache state passed explicitly for compiled decode.
+        /// `lengths` keeps each right-padded row's conv state at its last real token.
         func forward(
             _ x: MLXArray,
             convState: MLXArray,
             recState: MLXArray?,
             mask: MLXArray?,
+            lengths: MLXArray? = nil,
             checkpointAfter: Int? = nil
         ) -> (
             output: MLXArray,
@@ -808,7 +810,13 @@ public enum Qwen35Language {
 
             let convInput = concatenated([convState, mixedQKV], axis: 1)
             let newConvState: MLXArray
-            if convKernelSize > 1 {
+            if convKernelSize > 1, let lengths {
+                let ends = clip(lengths, min: 0, max: S)
+                let positions =
+                    (ends[0..., .newAxis] + MLXArray(0 ..< (convKernelSize - 1)))[
+                        .ellipsis, .newAxis]
+                newConvState = takeAlong(convInput, positions, axis: 1)
+            } else if convKernelSize > 1 {
                 newConvState = contiguous(
                     convInput[0..., (-(convKernelSize - 1))..., 0...])
             } else {
@@ -1569,7 +1577,7 @@ public enum Qwen35Language {
                 if layer.isLinear {
                     return MambaCache()
                 }
-                return try makeAttentionKVCache(parameters: parameters)
+                return try makeAttentionKVCache(parameters: parameters, start: .deferred)
             }
         }
 
@@ -1625,7 +1633,11 @@ private final class Qwen35Vision: Module {
     }
 }
 
-public class Qwen35: Module, VLMModel {
+public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+    public var inputOnlyEmbeddings: [Embedding] {
+        languageModel.lmHead == nil ? [] : [languageModel.model.embedTokens]
+    }
+
     @ModuleInfo(key: "vision_tower") private var visionModel: Qwen3VLVision.VisionModel?
     @ModuleInfo(key: "language_model") var languageModel: Qwen35Language.LanguageModel
 
@@ -1751,7 +1763,8 @@ public class Qwen35: Module, VLMModel {
             let vision = try vision()
             let typedPixels = concatenated(pixelParts).asType(vision.patchEmbed.proj.weight.dtype)
             pixelValues = typedPixels
-            let inputIds = input.text.tokens
+            let tokens = input.text.tokens
+            let inputIds = tokens.ndim == 1 ? tokens[.newAxis, 0...] : tokens
             let textEmbeds = languageModel.model.embedTokens(inputIds)
             let (visionHidden, _) = vision(typedPixels, gridTHW: frames)
             let visionFeatures = visionHidden.asType(textEmbeds.dtype)
@@ -2063,6 +2076,22 @@ extension Qwen35: SpeculativeCacheRewindModel {
     public var maximumNativeTargetCacheRewind: Int { 1 }
 }
 
+extension Qwen35: PreparedInputSplitting {
+
+    /// The vision tower is the Qwen3-VL one, which keeps each image to itself, so the
+    /// split is the Qwen VL one over the placeholders the feature merge replaces.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        QwenVL.splitPreparedInput(
+            input,
+            droppingFirst: prefixTokenCount,
+            imageTokenId: config.imageTokenIndex,
+            videoTokenId: config.videoTokenIndex,
+            mergeSize: config.visionConfiguration.spatialMergeSize)
+    }
+}
+
 extension Array where Element == THW {
     fileprivate var nilIfEmpty: [THW]? { isEmpty ? nil : self }
 }
@@ -2104,5 +2133,11 @@ extension Qwen35: BatchedGenerationStateProviding {
 
     public func generationStateArrays(_ state: LMOutput.State) -> [MLXArray] {
         [state[ropeDeltasKey]].compactMap { $0 }
+    }
+}
+
+extension Qwen35: CheckpointSidecarLoading {
+    package func loadCheckpointSidecars(directory: URL) throws {
+        try rejectSeparateLoopResAdapter(in: directory)
     }
 }

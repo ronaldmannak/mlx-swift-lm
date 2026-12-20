@@ -80,11 +80,21 @@ public struct ResolvedModelConfiguration: Sendable {
     public var messageGenerator: (any MessageGenerator)?
     public var generationConfig: GenerationConfigFile?
 
+    /// An in-memory Inkling 2 cache-mode override, or `nil` to preserve the checkpoint setting.
+    public var inkling2RecurrentKVCacheMode: Inkling2RecurrentKVCacheMode?
+
     /// How to choose the safetensors files holding the model's weights.
     ///
     /// ## See Also
     /// - ``ModelConfiguration/weightFileSelection``
     public var weightFileSelection: WeightFileSelection
+
+    /// See ``ModelConfiguration/qwen4NGramPolicy``.
+    public var qwen4NGramPolicy: Qwen4NGramPolicy
+    public var qwen4ExpertPlan: Qwen4ExpertPlan?
+
+    /// File-backed Inkling 2 Mini oQ3e experts for local text inference.
+    public var inkling2ExpertPlan: Inkling2ExpertPlan?
 
     /// Components to load the model without.
     ///
@@ -92,6 +102,8 @@ public struct ResolvedModelConfiguration: Sendable {
     /// - ``ModelConfiguration/excludedComponents``
     public var excludedComponents: Set<ModelComponent>
 
+    /// Storage for supported frozen, lookup-only embedding tables.
+    public var embeddingStorage: EmbeddingStoragePolicy
     /// The distributed group to split the model's weights across.
     ///
     /// ## See Also
@@ -111,8 +123,13 @@ public struct ResolvedModelConfiguration: Sendable {
         messageGenerator: (any MessageGenerator)? = nil,
         generationConfig: GenerationConfigFile? = nil,
         weightFileSelection: WeightFileSelection = .automatic,
+        qwen4NGramPolicy: Qwen4NGramPolicy = .automatic,
+        qwen4ExpertPlan: Qwen4ExpertPlan? = nil,
+        inkling2ExpertPlan: Inkling2ExpertPlan? = nil,
         excludedComponents: Set<ModelComponent> = [],
-        tensorParallelGroup: MLXDistributed.Group? = nil
+        tensorParallelGroup: MLXDistributed.Group? = nil,
+        inkling2RecurrentKVCacheMode: Inkling2RecurrentKVCacheMode? = nil,
+        embeddingStorage: EmbeddingStoragePolicy = .automatic
     ) {
         self.modelDirectory = modelDirectory
         self.tokenizerDirectory = tokenizerDirectory
@@ -126,8 +143,13 @@ public struct ResolvedModelConfiguration: Sendable {
         self.messageGenerator = messageGenerator
         self.generationConfig = generationConfig
         self.weightFileSelection = weightFileSelection
+        self.qwen4NGramPolicy = qwen4NGramPolicy
+        self.qwen4ExpertPlan = qwen4ExpertPlan
+        self.inkling2ExpertPlan = inkling2ExpertPlan
         self.excludedComponents = excludedComponents
+        self.embeddingStorage = embeddingStorage
         self.tensorParallelGroup = tensorParallelGroup
+        self.inkling2RecurrentKVCacheMode = inkling2RecurrentKVCacheMode
     }
 
     /// Refuses a ``tensorParallelGroup``, for a factory whose models cannot be sharded,
@@ -142,7 +164,9 @@ public struct ResolvedModelConfiguration: Sendable {
 
 extension ResolvedModelConfiguration {
     /// Convenience for loading everything from a single local directory.
-    public init(directory: URL) {
+    public init(
+        directory: URL, inkling2RecurrentKVCacheMode: Inkling2RecurrentKVCacheMode? = nil
+    ) {
         self.init(
             modelDirectory: directory,
             tokenizerDirectory: directory,
@@ -155,6 +179,7 @@ extension ResolvedModelConfiguration {
             toolCallFormat: nil,
             reasoningConfig: nil,
             messageGenerator: nil,
-            generationConfig: nil)
+            generationConfig: nil,
+            inkling2RecurrentKVCacheMode: inkling2RecurrentKVCacheMode)
     }
 }

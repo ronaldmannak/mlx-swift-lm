@@ -46,6 +46,13 @@ public struct BatchRowCacheSnapshot {
     public let id: Int
     public let snapshot: PromptCacheSnapshot
 
+    /// The same immutable prefix backing the active row, if prompt sharing was enabled.
+    public fileprivate(set) var qwen4Prefix: Qwen4SharedPrefix?
+
+    /// Earlier checkpoint from a shared text row. Match only its tokenCount
+    /// leading tokens and check canResumeInBatch before using it on a later turn.
+    public fileprivate(set) var qwen4Continuation: Qwen4SharedPrefix?
+
     /// Positions fed to the model, including the inferred prefix of a supplied cache.
     /// The prefix uses the smallest attention-cache offset, or the smallest cache offset
     /// when there is no attention cache.
@@ -64,6 +71,9 @@ public struct BatchRowCacheSnapshot {
 /// prefill, then their caches are merged into the decoding batch. Every ``next()`` decodes
 /// one token for every row; a row leaves when it samples a stop token or reaches its limit,
 /// or when it is removed.
+///
+/// Opting into Qwen4 grouped prefill allows one bounded wave per step. Unadmitted
+/// rows remain queued while the active batch continues decoding.
 ///
 /// For a ``ResumablePrefillModel``, each ``next()`` instead decodes first and then feeds at
 /// most one prefill chunk of the first queued prompt (first in, first out), reporting it as
@@ -153,6 +163,18 @@ public struct BatchTokenIterator {
     private let stopTokens: Set<Int>
     private let maxTokens: Int
     private let prefill: PrefillParameters
+    /// Share a long Qwen4 text prompt with its requested snapshot as the row joins.
+    /// Has no effect when the caller does not request prompt capture for the row.
+    public var shareQwen4PromptCaches = true
+
+    /// Optional host memory check for Qwen4 grouped prefill. Given a candidate id and the
+    /// ids of its decoding and admitted peers, return whether their reservations fit.
+    /// A refused row waits while peers run and fails if it cannot fit by itself.
+    public var qwen4PrefillAdmission: ((_ id: Int, _ peers: [Int]) -> Bool)?
+
+    /// Rows prefilled by joint Qwen4 forwards over this iterator's lifetime.
+    public private(set) var qwen4GroupedPrefillRows = 0
+
     private let cacheEvaluationPolicy: KVCacheEvaluationPolicy
     private let shouldClearCacheAfterBatchResize: (() -> Bool)?
 
@@ -173,6 +195,9 @@ public struct BatchTokenIterator {
         var resume: Resume?
         /// The full model input, such as a prompt with images, when the row was queued with one.
         var input: LMInput? = nil
+        var memoryHeld = false
+        /// A grouped forward is ready, but this row hasn't joined or sampled yet.
+        var prepared: (cache: [KVCache], logits: MLXArray, prefix: Int)?
     }
 
     /// A queued row partway through a resumable prefill: its own cache and the chunks left.
@@ -180,11 +205,13 @@ public struct BatchTokenIterator {
         let cache: [KVCache]
         let prompt: LMInput.Text
         let chunks: [Range<Int>]
+        let media: MediaPrefill?
         var next = 0
         /// The last chunk's marker, waited on after the next chunk is submitted, so at most two
         /// chunks are in flight. Not the cache arrays themselves: a cache that writes in place
         /// rebinds those objects to the next chunk's result. See `chunkMarker`.
         var submitted: MLXArray?
+        var continuation: Qwen4SharedPrefix?
     }
 
     /// A queued row prefilled into its own cache, ready to join the batch.
@@ -196,6 +223,8 @@ public struct BatchTokenIterator {
         let logits: MLXArray
         /// The model state its prefill returned, if any.
         let state: LMOutput.State?
+        /// A copy of the row's cache at the end of its prompt, when it was asked for.
+        let promptSnapshot: BatchRowCacheSnapshot?
     }
 
     private var pending: [Pending] = []
@@ -213,7 +242,10 @@ public struct BatchTokenIterator {
     /// Covers submitted work even after its rows are removed.
     private var submittedWork: MLXArray?
     private var state: LMOutput.State?
-    private var invalidatedByModelState = false
+    /// Why the batch is unusable: a step failed after its forward wrote the caches and
+    /// `state`. ``next()`` throws it again and removal captures no snapshots until every row
+    /// is removed.
+    private var invalidation: (any Error)?
     /// `.failed` events from a ``next()`` call that then threw, returned by the next call.
     private var undelivered: [BatchEvent] = []
 
@@ -321,7 +353,8 @@ public struct BatchTokenIterator {
         cachePlan = KVCachePlan(configuration: configuration)
     }
 
-    /// The ids of every row decoding or queued, in insertion order.
+    /// The ids of the decoding rows followed by the queued rows. Memory holds
+    /// may let smaller requests start before an earlier queued row.
     public var ids: [Int] { rows.map(\.id) + pending.map(\.row.id) }
 
     /// The ids of the queued rows, in the order they are prefilled.
@@ -364,8 +397,8 @@ public struct BatchTokenIterator {
         return ids
     }
 
-    /// Queues full model inputs, such as prompts with images; each is prefilled whole on the
-    /// next ``next()``, through the model's `prepare`, into a fresh cache.
+    /// Queues full model inputs, such as prompts with images, into fresh caches.
+    /// Models with resumable media prefill advance one chunk per scheduled step.
     ///
     /// The rows of a ``BatchedGenerationStateProviding`` model decode together with the state
     /// their prefill leaves, such as Qwen VL's image positions. For other models a row whose
@@ -444,7 +477,7 @@ public struct BatchTokenIterator {
         }
         pending.removeAll { removed.contains($0.row.id) }
         for index in rows.indices where removed.contains(rows[index].id) {
-            if !invalidatedByModelState && captureIDs.contains(rows[index].id) {
+            if invalidation == nil && captureIDs.contains(rows[index].id) {
                 snapshots.append(captureRow(at: index))
             }
             rows[index].processor?.finalizeGeneration()
@@ -509,13 +542,20 @@ public struct BatchTokenIterator {
     ///   decoding or queued
     /// - Throws: ``StateError/invalidatedByModelState`` when the model returns state while
     ///   decoding several rows. An error from a batched forward invalidates the batch because
-    ///   its cache writes cannot be undone; remove all rows before resuming.
+    ///   its cache writes cannot be undone; remove all rows before resuming. This includes an
+    ///   `MLXError` from submitting the decoding rows' next tokens for evaluation. Until every
+    ///   row is removed, `next()` throws the same error again and removal captures no
+    ///   snapshots. A queued row whose prefill chunk, prefilled cache or first token fails to
+    ///   evaluate ends with a `.failed` event instead, and the decoding rows go on.
     ///   `CancellationError` when a prefill stops because the current task was cancelled:
     ///   admission stops before any sampling or decoding, and the queued rows that have not
     ///   failed stay queued. `.failed` events from a throwing call are returned by the next one.
     public mutating func next() throws -> [BatchEvent]? {
         var snapshots: [BatchRowCacheSnapshot] = []
-        return try next(capturingFinalCachesFor: [], into: &snapshots)
+        var promptSnapshots: [BatchRowCacheSnapshot] = []
+        return try next(
+            capturingPromptCachesFor: [], into: &promptSnapshots,
+            capturingFinalCachesFor: [], into: &snapshots)
     }
 
     /// Advances the batch and captures selected rows that finish in this step.
@@ -525,11 +565,37 @@ public struct BatchTokenIterator {
     public mutating func next(
         capturingFinalCachesFor ids: Set<Int>
     ) throws -> (events: [BatchEvent], caches: [BatchRowCacheSnapshot])? {
-        var snapshots: [BatchRowCacheSnapshot] = []
-        guard let events = try next(capturingFinalCachesFor: ids, into: &snapshots) else {
+        guard let step = try next(capturingPromptCachesFor: [], finalCachesFor: ids) else {
             return nil
         }
-        return (events, snapshots)
+        return (step.events, step.caches)
+    }
+
+    /// Advances the batch and captures selected rows' caches when their prompts end and when
+    /// they finish.
+    ///
+    /// A prompt snapshot covers the row's prompt and no generated token. It is taken after the
+    /// row's prefill, as the row joins the batch, and the batch never writes to it. A caller
+    /// can keep it for a later prompt that starts with this one but not with the tokens
+    /// generated after it. A row that fails to join yields none. Final snapshots are as for
+    /// ``next(capturingFinalCachesFor:)``. Both lists are in batch order. Like ``next()``, this
+    /// returns `nil` when the iterator is idle.
+    /// For Qwen4 continuations include the ID throughout prefill, so the
+    /// iterator can save a complete chunk before processing the final split.
+    public mutating func next(
+        capturingPromptCachesFor promptIDs: Set<Int>, finalCachesFor finalIDs: Set<Int>
+    ) throws -> (
+        events: [BatchEvent], promptCaches: [BatchRowCacheSnapshot],
+        caches: [BatchRowCacheSnapshot]
+    )? {
+        var snapshots: [BatchRowCacheSnapshot] = []
+        var promptSnapshots: [BatchRowCacheSnapshot] = []
+        guard
+            let events = try next(
+                capturingPromptCachesFor: promptIDs, into: &promptSnapshots,
+                capturingFinalCachesFor: finalIDs, into: &snapshots)
+        else { return nil }
+        return (events, promptSnapshots, snapshots)
     }
 
     /// Waits for the iterator's submitted prefill and decode work before handing off execution.
@@ -544,6 +610,8 @@ public struct BatchTokenIterator {
     }
 
     private mutating func next(
+        capturingPromptCachesFor promptIDs: Set<Int>,
+        into promptSnapshots: inout [BatchRowCacheSnapshot],
         capturingFinalCachesFor ids: Set<Int>, into snapshots: inout [BatchRowCacheSnapshot]
     ) throws -> [BatchEvent]? {
         // Let the step's temporary buffers go before trimming the allocator pool.
@@ -558,14 +626,18 @@ public struct BatchTokenIterator {
                 undeliveredEnded = []
                 return events
             }
-            guard !invalidatedByModelState else { throw StateError.invalidatedByModelState }
+            if let invalidation { throw invalidation }
             guard !rows.isEmpty || !pending.isEmpty else { return nil }
 
             if let resumableModel {
-                return try resumableStep(resumableModel, capturing: ids, into: &snapshots)
+                return try resumableStep(
+                    resumableModel, capturingPrompts: promptIDs, into: &promptSnapshots,
+                    capturing: ids, into: &snapshots)
             }
-            // Every queued row either fails here or joins the rows.
-            var events = pending.isEmpty ? [] : try admit()
+            // A bounded Qwen4 wave may leave later rows queued.
+            var events =
+                pending.isEmpty
+                ? [] : try admit(capturingPrompts: promptIDs, into: &promptSnapshots)
             if !rows.isEmpty {
                 do {
                     events += try decode(capturing: ids, into: &snapshots)
@@ -587,7 +659,8 @@ public struct BatchTokenIterator {
     /// row's first sample; the row then joins the rows, and its first token comes with the
     /// next step.
     private mutating func resumableStep(
-        _ model: any ResumablePrefillModel, capturing ids: Set<Int>,
+        _ model: any ResumablePrefillModel, capturingPrompts promptIDs: Set<Int>,
+        into promptSnapshots: inout [BatchRowCacheSnapshot], capturing ids: Set<Int>,
         into snapshots: inout [BatchRowCacheSnapshot]
     ) throws -> [BatchEvent] {
         var events: [BatchEvent] = []
@@ -609,7 +682,23 @@ public struct BatchTokenIterator {
         } else if !rows.isEmpty && decodeOnlyStepsRemaining > 0 {
             decodeOnlyStepsRemaining -= 1
         } else {
-            let progress = prefillStep(model)
+            var progress = [BatchEvent]()
+            if rows.count < Qwen4PrefillGroup.maxRows || qwen4GroupingModel == nil {
+                if let grouped = qwen4GroupingModel, pending[0].resume == nil,
+                    pending[0].prepared == nil, canGroupFirstRows(grouped)
+                {
+                    let wave = qwen4Wave(grouped, events: &progress)
+                    pending.insert(contentsOf: wave, at: 0)
+                }
+                // Keep ordinary admission timing. Changing the active batch size
+                // also changes which quantized and recurrent kernels run.
+                if Task.isCancelled {
+                    if events.isEmpty && progress.isEmpty { throw CancellationError() }
+                } else if !pending.isEmpty {
+                    progress += prefillStep(
+                        model, capturingPrompts: promptIDs, into: &promptSnapshots)
+                }
+            }
             events += progress
             if case .prefill = progress.first, !rows.isEmpty {
                 decodeOnlyStepsRemaining = max(1, prefill.decodeStepsPerChunk) - 1
@@ -624,32 +713,71 @@ public struct BatchTokenIterator {
 
     /// Feeds one chunk of the first queued row's prefill. Returns its `.prefill` progress, and
     /// on the final chunk the row joins the rows; or a `.failed` event when it cannot.
-    private mutating func prefillStep(_ model: any ResumablePrefillModel) -> [BatchEvent] {
+    private mutating func prefillStep(
+        _ model: any ResumablePrefillModel, capturingPrompts promptIDs: Set<Int>,
+        into promptSnapshots: inout [BatchRowCacheSnapshot]
+    ) -> [BatchEvent] {
         var item = pending[0]
         let id = item.row.id
         let total = item.prompt.count
         do {
+            if let prepared = item.prepared {
+                let (row, state) = try joinPrepared(
+                    item, prepared: prepared, joining: [],
+                    capturingPrompt: promptIDs.contains(id))
+                pending.removeFirst()
+                let joined = join([row], state: state)
+                if joined.isEmpty, let snapshot = row.promptSnapshot {
+                    promptSnapshots.append(snapshot)
+                }
+                return [.prefill(id: id, processed: total, total: total)] + joined
+            }
             var resume: Resume
             if let started = item.resume {
                 resume = started
             } else {
+                if let fits = qwen4PrefillAdmission, qwen4GroupingModel != nil,
+                    !fits(id, rows.map(\.id))
+                {
+                    if !rows.isEmpty { return [] }
+                    throw KVCacheError(
+                        message: "Qwen4 prefill exceeds the memory budget even without peers")
+                }
                 let rowCache = try rowCache(for: item, joining: [], admittedState: nil)
                 item.row.promptPositionCount = promptPositionCount(for: item, cache: rowCache)
                 let prompt = LMInput.Text(tokens: MLXArray(item.prompt.map { Int32($0) }))
+                let media = try (model as? any ResumableMediaPrefillModel)?.mediaPrefill(
+                    item.input ?? LMInput(text: prompt), prefill: prefill)
                 resume = Resume(
                     cache: rowCache, prompt: prompt,
-                    chunks: model.prefillChunks(for: prompt, prefill: prefill))
+                    chunks: media?.chunks
+                        ?? Qwen4SharedPrefix.remainingChunks(
+                            cache: rowCache, total: total, prefill: prefill)
+                        ?? model.prefillChunks(for: prompt, prefill: prefill),
+                    media: media)
+                item.input = nil
             }
             if resume.next < resume.chunks.count {
                 let range = resume.chunks[resume.next]
-                autoreleasepool {
-                    model.prefillChunk(resume.prompt, range: range, cache: resume.cache)
+                try autoreleasepool {
+                    if let media = resume.media {
+                        _ = media.forward(range, resume.cache)
+                    } else {
+                        model.prefillChunk(resume.prompt, range: range, cache: resume.cache)
+                    }
                     // Submit this chunk, even for a model that leaves its cache writes lazy,
                     // then wait for the previous one: the CPU builds the next chunk's graph
                     // while the GPU evaluates this one, with at most two chunks in flight.
-                    let marker = submit(resume.cache.flatMap { $0.innerState() })
+                    let marker = try submit(resume.cache.flatMap { $0.innerState() })
                     if let previous = resume.submitted { eval(previous) }
                     resume.submitted = marker
+                    if shareQwen4PromptCaches, item.cache != nil, promptIDs.contains(id) {
+                        resume.continuation =
+                            Qwen4SharedPrefix.continuation(
+                                cache: resume.cache, start: item.row.promptPositionCount - total,
+                                processed: range.upperBound, total: total, prefill: prefill)
+                            ?? resume.continuation
+                    }
                     // As PrefillParameters.forEachChunk does after each chunk.
                     Memory.clearCache()
                 }
@@ -660,15 +788,25 @@ public struct BatchTokenIterator {
                 return [.prefill(id: id, processed: range.upperBound, total: total)]
             }
             // The remainder the chunks leave, as the model's `prepare` leaves it.
-            let remainder = resume.prompt[(resume.chunks.last?.upperBound ?? 0)...]
-            let output = model.nextTokenLogits(
-                remainder[text: .newAxis], cache: resume.cache, state: nil)
+            let start = resume.chunks.last?.upperBound ?? 0
+            let output: LMOutput
+            if let media = resume.media {
+                output = media.forward(start ..< total, resume.cache)
+            } else {
+                let remainder = resume.prompt[start...]
+                output = model.nextTokenLogits(
+                    remainder[text: .newAxis], cache: resume.cache, state: nil)
+            }
             prefill.progress?(total, total)
             let (row, rowState) = try joinable(
-                item, cache: resume.cache, output: output, joining: [])
+                item, cache: resume.cache, output: output, joining: [],
+                capturingPrompt: promptIDs.contains(id), continuation: resume.continuation)
             pending.removeFirst()
-            return [.prefill(id: id, processed: total, total: total)]
-                + join([row], state: rowState)
+            let joined = join([row], state: rowState)
+            if joined.isEmpty, let snapshot = row.promptSnapshot {
+                promptSnapshots.append(snapshot)
+            }
+            return [.prefill(id: id, processed: total, total: total)] + joined
         } catch {
             pending.removeFirst()
             end(item.row)
@@ -676,8 +814,13 @@ public struct BatchTokenIterator {
         }
     }
 
+    /// Starts evaluating `outputs` and returns a marker that covers them and all work
+    /// submitted before.
+    ///
+    /// - Throws: `MLXError` when MLX cannot submit the evaluation, such as when an
+    ///   allocation fails. The submitted work then stays as it was.
     @discardableResult
-    private mutating func submit(_ outputs: [MLXArray]) -> MLXArray {
+    private mutating func submit(_ outputs: [MLXArray]) throws -> MLXArray {
         // Give the marker the current stream and its own tiny backing buffer. Include
         // the previous marker so this one still covers work submitted on other streams.
         let placeholder = MLXArray(Int32(0)).expandedDimensions(axis: 0)
@@ -686,7 +829,11 @@ public struct BatchTokenIterator {
         let marker =
             dependencies.isEmpty
             ? placeholder : depends(input: placeholder, dependencies: dependencies)
-        asyncEval(outputs + [marker])
+        // A graph that fails to evaluate stays unevaluated. Keeping a marker that depends on
+        // it would fail again in every later submission and in `synchronizeGeneration()`.
+        try withError {
+            asyncEval(outputs + [marker])
+        }
         submittedWork = marker
         return marker
     }
@@ -741,19 +888,142 @@ public struct BatchTokenIterator {
             processedPositionCount: row.promptPositionCount + row.generated)
     }
 
+    private var qwen4GroupingModel: (any Qwen4GroupedPrefillModel)? {
+        guard Qwen4ServingOptions.current.groupedPrefill, cachePlan == .disabled,
+            let grouped = model as? any Qwen4GroupedPrefillModel,
+            !grouped.qwen4Backbone.training
+        else { return nil }
+        return grouped
+    }
+
+    private func canGroupFirstRows(_ model: any Qwen4GroupedPrefillModel) -> Bool {
+        guard pending.count >= Qwen4PrefillGroup.minRows else { return false }
+        var group = Qwen4PrefillGroup()
+        return pending.prefix(Qwen4PrefillGroup.minRows).allSatisfy { item in
+            item.prepared == nil && item.resume == nil && item.input == nil
+                && item.prompt.count <= prefill.resolvedStepSize()
+                && group.append(prompt: item.prompt, cache: item.cache, model: model)
+        }
+    }
+
+    /// Limit cold waves to 16 and shared waves to 64. After a second memory
+    /// hold, drain peers before trying more rows so a large request cannot starve.
+    private mutating func qwen4Wave(
+        _ model: any Qwen4GroupedPrefillModel,
+        events: inout [BatchEvent]
+    ) -> [Pending] {
+        var group = Qwen4PrefillGroup()
+        let queue = pending
+        pending = []
+        var wave = [Pending]()
+        var peers = rows.map(\.id)
+        var grouping = true
+        let limit = min(prefill.resolvedStepSize(), Qwen4PrefillGroup.maxSuffix)
+        for (index, item) in queue.enumerated() {
+            if index >= Qwen4PrefillGroup.maxRows || peers.count >= Qwen4PrefillGroup.maxRows
+                || (!grouping && wave.count >= Qwen4PrefillGroup.maxColdRows)
+            {
+                pending.append(contentsOf: queue[index...])
+                break
+            }
+            if let fits = qwen4PrefillAdmission, !fits(item.row.id, peers) {
+                if peers.isEmpty {
+                    events.append(
+                        .failed(
+                            id: item.row.id,
+                            error: KVCacheError(
+                                message:
+                                    "Qwen4 prefill exceeds the memory budget even without peers")))
+                    end(item.row)
+                } else if item.memoryHeld {
+                    pending.append(contentsOf: queue[index...])
+                    break
+                } else {
+                    var held = item
+                    held.memoryHeld = true
+                    pending.append(held)
+                }
+                continue
+            }
+            if grouping {
+                grouping =
+                    item.prepared == nil && item.resume == nil && item.input == nil
+                    && item.prompt.count <= limit
+                    && group.append(prompt: item.prompt, cache: item.cache, model: model)
+                if !grouping, resumableModel != nil || group.count >= Qwen4PrefillGroup.minRows {
+                    pending.append(contentsOf: queue[index...])
+                    break
+                }
+            }
+            wave.append(item)
+            peers.append(item.row.id)
+        }
+        guard group.count >= Qwen4PrefillGroup.minRows, let key = group.key else { return wave }
+        do {
+            // Evaluate independent, unpadded suffixes as one graph. A flattened
+            // [batch, width] changes split-K tiling and masked GDN arithmetic.
+            var caches = [[KVCache]]()
+            var logits = [MLXArray]()
+            for item in wave {
+                try Task.checkCancellation()
+                let cache = try rowCache(for: item, joining: [], admittedState: nil)
+                let input = MLXArray(item.prompt.map(Int32.init)).reshaped(1, -1)
+                let output = self.model.nextTokenLogits(
+                    .init(tokens: input), cache: cache, state: nil)
+                guard output.state?.isEmpty != false else { return wave }
+                caches.append(cache)
+                logits.append(output.logits[0..., -1, 0...])
+            }
+            // Materialize only the last logit row per reader for later sampling.
+            let last = concatenated(logits, axis: 0)
+            try checkedEval(caches.flatMap { $0.flatMap { $0.innerState() } }, last)
+            try Task.checkCancellation()
+            for i in wave.indices {
+                wave[i].prepared = (caches[i], last[i ..< i + 1, .newAxis, 0...], key.prefix)
+            }
+            qwen4GroupedPrefillRows += wave.count
+        } catch {
+            // Private copies only. The normal per-row path can isolate a bad request.
+        }
+        return wave
+    }
+
+    private func joinPrepared(
+        _ item: Pending, prepared: (cache: [KVCache], logits: MLXArray, prefix: Int),
+        joining admitted: [Prefilled], capturingPrompt: Bool
+    ) throws -> (Prefilled, LMOutput.State?) {
+        var item = item
+        item.row.promptPositionCount = prepared.prefix + item.prompt.count
+        prefill.prefix?(prepared.prefix)
+        prefill.progress?(item.prompt.count, item.prompt.count)
+        return try joinable(
+            item, cache: prepared.cache, output: LMOutput(logits: prepared.logits),
+            joining: admitted, capturingPrompt: capturingPrompt)
+    }
+
     /// Prefills the queued prompts separately, in queue order, and joins the ones that can
     /// to the rows. Returns a `.failed` event for each one that cannot; the active rows and
     /// the other queued rows are unaffected by it.
-    private mutating func admit() throws -> [BatchEvent] {
-        let queued = pending
-        pending = []
+    private mutating func admit(
+        capturingPrompts promptIDs: Set<Int>, into promptSnapshots: inout [BatchRowCacheSnapshot]
+    ) throws -> [BatchEvent] {
+        let original = pending
+        let queued: [Pending]
         var events: [BatchEvent] = []
+        if let groupedModel = qwen4GroupingModel {
+            queued = qwen4Wave(groupedModel, events: &events)
+        } else {
+            queued = original
+            pending = []
+        }
         var admitted: [Prefilled] = []
         var admittedState: LMOutput.State?
         for item in queued {
             do {
+                if qwen4GroupingModel != nil { try Task.checkCancellation() }
                 let (row, rowState) = try prefillRow(
-                    item, joining: admitted, admittedState: admittedState)
+                    item, joining: admitted, admittedState: admittedState,
+                    capturingPrompt: promptIDs.contains(item.row.id))
                 if rowState != nil { admittedState = rowState }
                 admitted.append(row)
             } catch is CancellationError where Task.isCancelled {
@@ -761,7 +1031,7 @@ public struct BatchTokenIterator {
                 // that has not failed goes back to the queue; the failures are returned by the
                 // next call.
                 let failed = Set(events.map(\.id))
-                pending = queued.filter { !failed.contains($0.row.id) }
+                pending = original.filter { !failed.contains($0.row.id) }
                 undelivered = events
                 undeliveredEnded = ending
                 ending = []
@@ -772,11 +1042,16 @@ public struct BatchTokenIterator {
             }
         }
         guard !admitted.isEmpty else { return events }
-        return events + join(admitted, state: admittedState)
+        let joined = join(admitted, state: admittedState)
+        if joined.isEmpty {
+            promptSnapshots += admitted.compactMap(\.promptSnapshot)
+        }
+        return events + joined
     }
 
     /// Merges prefilled rows into the batch and samples their first tokens. Returns a
-    /// `.failed` event for each when they cannot merge, leaving the batch unchanged.
+    /// `.failed` event for each when they cannot merge or their first tokens cannot be
+    /// submitted, leaving the batch unchanged.
     private mutating func join(_ admitted: [Prefilled], state admittedState: LMOutput.State?)
         -> [BatchEvent]
     {
@@ -815,15 +1090,30 @@ public struct BatchTokenIterator {
             joinedState = rows.isEmpty ? admittedState : state
         }
 
+        return join(
+            admitted.map(\.row), cache: merged,
+            logits: concatenated(admitted.map(\.logits)), state: joinedState)
+    }
+
+    private mutating func join(
+        _ ready: [Row], cache merged: [any BatchableKVCache], logits: MLXArray,
+        state joinedState: LMOutput.State?
+    ) -> [BatchEvent] {
         // The new rows sample their first tokens alone: the decoding rows' next tokens are
         // sampled already.
         var batch = BatchTokenIterator(
             model: model, sampler: sampler, processor: processor, stopTokens: stopTokens,
             maxTokens: maxTokens, prefill: prefill, cacheEvaluationPolicy: cacheEvaluationPolicy)
-        batch.rows = admitted.map(\.row)
+        batch.rows = ready
         batch.cache = merged
         batch.submittedWork = submittedWork
-        let sampled = batch.sampleNext(concatenated(admitted.map(\.logits)))
+        let sampled: MLXArray
+        do {
+            sampled = try batch.sampleNext(logits)
+        } catch {
+            for row in ready { end(row) }
+            return ready.map { .failed(id: $0.id, error: error) }
+        }
         submittedWork = batch.submittedWork
 
         state = joinedState
@@ -847,8 +1137,13 @@ public struct BatchTokenIterator {
     ///
     /// - Returns: the prefilled row, and the model state its prefill returned, if any
     private func prefillRow(
-        _ item: Pending, joining admitted: [Prefilled], admittedState: LMOutput.State?
+        _ item: Pending, joining admitted: [Prefilled], admittedState: LMOutput.State?,
+        capturingPrompt: Bool
     ) throws -> (Prefilled, LMOutput.State?) {
+        if let prepared = item.prepared {
+            return try joinPrepared(
+                item, prepared: prepared, joining: admitted, capturingPrompt: capturingPrompt)
+        }
         let rowCache = try rowCache(for: item, joining: admitted, admittedState: admittedState)
 
         // The prompt goes into its own cache first, as TokenIterator feeds it: the model's
@@ -862,8 +1157,25 @@ public struct BatchTokenIterator {
         let input = item.input ?? LMInput(tokens: MLXArray(item.prompt.map { Int32($0) }))
         let output: LMOutput
         var item = item
-        item.row.promptPositionCount = promptPositionCount(for: item, cache: rowCache)
-        switch try model.prepare(input, cache: rowCache, state: nil, prefill: prefill) {
+        item.row.promptPositionCount = promptPositionCount(
+            for: item, cache: rowCache)
+        let prepared: PrepareResult
+        var continuation: Qwen4SharedPrefix?
+        if shareQwen4PromptCaches, capturingPrompt, item.cache != nil, item.input == nil,
+            let qwen = model as? any Qwen4ChunkedPrefill
+        {
+            let total = item.prompt.count
+            prepared = try qwen.prepare(input, cache: rowCache, state: nil, prefill: prefill) {
+                processed in
+                continuation =
+                    Qwen4SharedPrefix.continuation(
+                        cache: rowCache, start: item.row.promptPositionCount - total,
+                        processed: processed, total: total, prefill: prefill) ?? continuation
+            }
+        } else {
+            prepared = try model.prepare(input, cache: rowCache, state: nil, prefill: prefill)
+        }
+        switch prepared {
         case .tokens(let remainder):
             output = model.nextTokenLogits(remainder[text: .newAxis], cache: rowCache, state: nil)
             // A `.tokens` prefill reports its own chunks only; the remainder completes
@@ -873,10 +1185,14 @@ public struct BatchTokenIterator {
         case .logits(let prepared):
             output = prepared
         }
-        return try joinable(item, cache: rowCache, output: output, joining: admitted)
+        return try joinable(
+            item, cache: rowCache, output: output, joining: admitted,
+            capturingPrompt: capturingPrompt, continuation: continuation)
     }
 
-    private func promptPositionCount(for item: Pending, cache: [KVCache]) -> Int {
+    private func promptPositionCount(for item: Pending, cache: [KVCache])
+        -> Int
+    {
         // Raw batch admission permits independent layer offsets. Keep the
         // alignment check when the caller requests the existing prefix callback.
         let prefix =
@@ -935,7 +1251,8 @@ public struct BatchTokenIterator {
     ///
     /// - Returns: the row, and the model state its prefill returned, if any
     private func joinable(
-        _ item: Pending, cache rowCache: [KVCache], output: LMOutput, joining admitted: [Prefilled]
+        _ item: Pending, cache rowCache: [KVCache], output: LMOutput, joining admitted: [Prefilled],
+        capturingPrompt: Bool, continuation: Qwen4SharedPrefix? = nil
     ) throws -> (Prefilled, LMOutput.State?) {
         let rowState = output.state?.isEmpty == false ? output.state : nil
         if rowState != nil, stateModel == nil, !rows.isEmpty || !admitted.isEmpty {
@@ -947,12 +1264,43 @@ public struct BatchTokenIterator {
         // cache, so its layers' shapes are known now: a row they cannot satisfy fails.
         var rowCache = rowCache
         try cachePlan.applyAndValidate(to: &rowCache)
-        eval(rowCache)
-        eval(logits)
+        // Checked, so a prefill that fails to evaluate fails this row alone: its cache is its
+        // own until it joins.
+        try checkedEval(rowCache)
+        try checkedEval(logits)
         if let stateModel, let rowState {
-            eval(stateModel.generationStateArrays(rowState))
+            try checkedEval(stateModel.generationStateArrays(rowState))
         }
 
+        // Capture a reusable, ordinary checkpoint before splitting the active row.
+        var promptSnapshot =
+            capturingPrompt
+            ? BatchRowCacheSnapshot(
+                id: item.row.id,
+                snapshot: PromptCacheSnapshot(cache: rowCache.map { $0.copy() }, state: rowState),
+                processedPositionCount: item.row.promptPositionCount) : nil
+        var continuation = continuation
+        if continuation == nil, shareQwen4PromptCaches, capturingPrompt, rowState == nil,
+            item.cache != nil, item.input == nil, item.prompt.count <= prefill.resolvedStepSize()
+        {
+            let total = item.prompt.count
+            continuation = Qwen4SharedPrefix.continuation(
+                cache: rowCache, start: item.row.promptPositionCount - total,
+                processed: total, total: total, prefill: prefill)
+        }
+        if shareQwen4PromptCaches, capturingPrompt, rowState == nil, item.input == nil,
+            let continuation
+        {
+            try checkedEval(continuation.makeCache())
+            promptSnapshot?.qwen4Continuation = continuation
+        } else if shareQwen4PromptCaches, capturingPrompt, rowState == nil, item.input == nil,
+            item.row.promptPositionCount >= Qwen4SharedPrefix.recommendedTokenCount,
+            let prefix = Qwen4SharedPrefix(
+                cache: rowCache, tokenCount: item.row.promptPositionCount)
+        {
+            promptSnapshot?.qwen4Prefix = prefix
+            rowCache = prefix.makeCache()
+        }
         // Check every layer against the active rows and the rows admitted before it, so a
         // row that cannot join fails alone.
         let batches = try rowCache.map { try mergeCaches([$0]) }
@@ -966,7 +1314,8 @@ public struct BatchTokenIterator {
         }
         return (
             Prefilled(
-                row: item.row, cache: rowCache, batches: batches, logits: logits, state: rowState),
+                row: item.row, cache: rowCache, batches: batches, logits: logits, state: rowState,
+                promptSnapshot: promptSnapshot),
             rowState
         )
     }
@@ -977,16 +1326,24 @@ public struct BatchTokenIterator {
         let output = model.nextTokenLogits(
             .init(tokens: current[0..., .newAxis]), cache: cache, state: state)
         if output.state?.isEmpty == false, rows.count > 1, stateModel == nil {
-            invalidatedByModelState = true
+            invalidation = StateError.invalidatedByModelState
             throw StateError.invalidatedByModelState
         }
         state = output.state
-        nextTokens = sampleNext(output.logits[0..., -1, 0...])
+        do {
+            nextTokens = try sampleNext(output.logits[0..., -1, 0...])
+        } catch {
+            // The forward has written the caches and `state` already.
+            invalidation = error
+            throw error
+        }
         return current.asArray(Int32.self).map { Int($0) }
     }
 
     /// Every row's next token from its `[B, V]` logits, through the rows' processors.
-    private mutating func sampleNext(_ logits: MLXArray) -> MLXArray {
+    ///
+    /// - Throws: `MLXError` when the tokens cannot be submitted for evaluation.
+    private mutating func sampleNext(_ logits: MLXArray) throws -> MLXArray {
         // Preserve the raw graph even when a processor or sampler replaces its input.
         let rawLogits = cacheEvaluationPolicy == .attentionDependencies ? logits[.ellipsis] : nil
         var logits = logits
@@ -1010,7 +1367,7 @@ public struct BatchTokenIterator {
         if let state, let stateModel {
             evaluationState.append(contentsOf: stateModel.generationStateArrays(state))
         }
-        submit(evaluationState)
+        try submit(evaluationState)
         return sampled
     }
 
@@ -1043,7 +1400,7 @@ public struct BatchTokenIterator {
             cache = []
             nextTokens = nil
             state = nil
-            invalidatedByModelState = false
+            invalidation = nil
             return
         }
         let indices = MLXArray(keep.map { Int32($0) })
@@ -1065,7 +1422,7 @@ public struct BatchTokenIterator {
     private mutating func trimReplacedBatchCache() {
         guard batchCacheNeedsTrim else { return }
         batchCacheNeedsTrim = false
-        guard !invalidatedByModelState else { return }
+        guard invalidation == nil else { return }
         let state = cache.flatMap { $0.innerState() }
         guard !state.isEmpty, shouldClearCacheAfterBatchResize?() == true else { return }
         eval(state)
@@ -1140,4 +1497,20 @@ public func batchGenerate(
         }
     }
     return ids.map { results[$0] ?? [] }
+}
+
+/// A pending row owns its projected features until it joins the batch or is removed.
+package struct MediaPrefill {
+    let chunks: [Range<Int>]
+    package let forward: (Range<Int>, [KVCache]) -> LMOutput
+
+    package init(chunks: [Range<Int>], forward: @escaping (Range<Int>, [KVCache]) -> LMOutput) {
+        self.chunks = chunks
+        self.forward = forward
+    }
+}
+
+package protocol ResumableMediaPrefillModel: ResumablePrefillModel {
+    /// Return nil for an ordinary text prompt.
+    func mediaPrefill(_ input: LMInput, prefill: PrefillParameters) throws -> MediaPrefill?
 }

@@ -75,17 +75,19 @@ extension Inkling2SparseMoE {
     /// Padding and masks must be excluded by the caller. Other shapes retain the general path.
     func fusedExpertDecode(
         _ x: MLXArray, residual: MLXArray, state: MLXArray?, convolutionWeight: MLXArray,
-        keepWindow: Bool
+        keepWindow: Bool, decodeOrder: Bool = false
     ) -> (MLXArray, MLXArray)? {
-        guard inkling2UsesKernels(), !training, !router.training, !experts.training,
+        guard inkling2UsesKernels(), !training, !router.training, let experts, !experts.training,
             shardingGroup == nil,
-            x.ndim == 3, x.dim(1) == 1, x.dim(0) > 0,
+            x.ndim == 3, x.dim(0) > 0,
+            decodeOrder
+                ? (x.dim(0) == 1 && keepWindow && (2 ... 4).contains(x.dim(1))) : x.dim(1) == 1,
             [.bfloat16, .float16].contains(x.dtype), residual.shape == x.shape,
             residual.dtype == .float32, let state, state.dtype == .float32,
             state.shape == [x.dim(0), 3, x.dim(2)],
             convolutionWeight.shape == [x.dim(2), 4, 1],
             [.bfloat16, .float16, .float32].contains(convolutionWeight.dtype),
-            router.topK > 0, router.topK <= 32, x.dim(0) * router.topK < 64,
+            router.topK > 0, router.topK <= 32, x.dim(0) * x.dim(1) * router.topK < 64,
             x.dim(2) % 2 == 0,
             let gateUp = Inkling2FusedExpertTensors(
                 experts.gateUpProjection, inputDimensions: x.dim(2)),
@@ -95,8 +97,9 @@ extension Inkling2SparseMoE {
             down.weight.dim(0) == gateUp.weight.dim(0), down.weight.dim(1) == x.dim(2)
         else { return nil }
 
-        let (batch, dimensions) = (x.dim(0), x.dim(2))
-        let (indices, weights) = router(x)
+        let (batch, dimensions) = (x.dim(0) * x.dim(1), x.dim(2))
+        let (indices, weights) = router(x, decodeOrder: decodeOrder)
+        routeObserver?(indices)
         let routes = indices.asType(.uint32).reshaped(batch, router.topK)
         let activations = inkling2FusedExpertGateUp(
             x.reshaped(batch, dimensions), experts: gateUp, indices: routes,
@@ -105,7 +108,16 @@ extension Inkling2SparseMoE {
             activations, experts: down, indices: routes,
             weights: weights.asType(.float32).reshaped(batch, router.topK),
             residual: residual.reshaped(batch, dimensions), state: state,
-            convolutionWeight: convolutionWeight)
+            convolutionWeight: convolutionWeight, combineOnly: decodeOrder)
+        if decodeOrder {
+            // The projections are independent. The convolution needs the preceding
+            // positions in this block, so run it once over the combined expert rows.
+            let raw = hidden.reshaped(x.shape)
+            let (out, _) = inkling2ShortConvolutionKernel(
+                raw, state: state, weight: convolutionWeight)
+            let window = concatenated([state, raw.asType(.float32)], axis: 1)
+            return ((residual + out.asType(.float32)).asType(x.dtype), window)
+        }
         let outputState =
             keepWindow
             ? concatenated([state, nextState[0..., 2 ..< 3, 0...]], axis: 1) : nextState
@@ -132,7 +144,8 @@ func inkling2FusedExpertGateUp(
 /// Expert down projections and the unchanged convolution arithmetic, with float32 state.
 func inkling2FusedExpertDown(
     _ activations: MLXArray, experts: Inkling2FusedExpertTensors, indices: MLXArray,
-    weights: MLXArray, residual: MLXArray, state: MLXArray, convolutionWeight: MLXArray
+    weights: MLXArray, residual: MLXArray, state: MLXArray, convolutionWeight: MLXArray,
+    combineOnly: Bool = false
 ) -> (MLXArray, MLXArray) {
     let (rows, k, inner) = (activations.dim(0), activations.dim(1), activations.dim(2))
     let dimensions = experts.weight.dim(1)
@@ -142,10 +155,10 @@ func inkling2FusedExpertDown(
         ],
         template: experts.template(activations.dtype) + [
             ("W", convolutionWeight.dtype), ("K", inner), ("D", dimensions),
-            ("KE", k), ("ROWS", 2),
+            ("KE", k), ("ROWS", 2), ("COMBINE_ONLY", combineOnly),
         ],
         grid: (dimensions / 2 * k * 32, rows, 1), threadGroup: (k * 32, 1, 1),
-        outputShapes: [[rows, dimensions], [rows, 3, dimensions]],
+        outputShapes: [[rows, dimensions], combineOnly ? [1] : [rows, 3, dimensions]],
         outputDTypes: [activations.dtype, .float32])
     return (output[0], output[1])
 }
@@ -268,6 +281,10 @@ private let fusedExpertGateUpSource = """
     """
 
 private let fusedExpertEpilogueTail = """
+        if (COMBINE_ONLY) {
+            hidden[size_t(row) * D + d] = T(m);
+            return;
+        }
         const T mb = T(m);
         const size_t sb = size_t(row) * 3 * D + d;
         float a = 0.0f;
@@ -317,3 +334,127 @@ private let fusedExpertDownSource =
             m = k == 0 ? product : m + product;
         }
     """ + fusedExpertEpilogueTail
+
+let inkling2OrderedVerifyExpertsEnabled =
+    ProcessInfo.processInfo.environment["MLX_INKLING2_ORDERED_VERIFY_EXPERTS"] == "1"
+
+extension Inkling2FusedExpertTensors {
+    func supportsOrderedVerify(pairs: Int, inputDimensions: Int) -> Bool {
+        // Match MLX's per-pair gather, including its matrix-kernel and fast-vector cutoffs.
+        mode == .nvfp4 && weight.dim(0) > 0 && pairs / weight.dim(0) < 4
+            && weight.dim(1).isMultiple(of: 8) && !inputDimensions.isMultiple(of: 512)
+    }
+}
+
+func inkling2OrderedExpertProjection(
+    _ x: MLXArray, experts: Inkling2FusedExpertTensors, routes: MLXArray,
+    order: MLXArray, pairsPerInput: Int
+) -> MLXArray {
+    let inputWidth = x.dim(-1)
+    let outputWidth = experts.weight.dim(1)
+    let pairs = routes.size
+    let projected = inkling2OrderedExpertKernel(
+        [x, experts.weight, experts.scales, routes, order],
+        template: [
+            ("T", x.dtype), ("K", inputWidth), ("N", outputWidth),
+            ("PAIRS_PER_INPUT", pairsPerInput),
+        ],
+        grid: (32, 2 * pairs, outputWidth / 8),
+        threadGroup: (32, 2, 1),
+        outputShapes: [[pairs, outputWidth]], outputDTypes: [x.dtype]
+    )[0]
+    guard let globalScale = experts.globalScale else { return projected }
+    // Inkling2ScaledSwitchLinear rounds both the projection and this scale before multiplying.
+    let scale = (globalScale[routes] / Inkling2ScaledSwitchLinear.unitScale).asType(x.dtype)
+    return projected * scale.expandedDimensions(axis: -1)
+}
+
+// Dispatch neighboring pairs for the same expert together, as in oMLX #5572.
+// Keep each lane's arithmetic aligned with the pinned MLX fp_qmv_impl (four rows, eight values).
+private let inkling2OrderedExpertKernel = MLXFast.metalKernel(
+    name: "inkling2_ordered_verify_experts",
+    inputNames: ["x", "w", "scales", "routes", "order"],
+    outputNames: ["y"],
+    source: """
+        constexpr int valuesPerLane = 8;
+        constexpr int rowsPerSimdgroup = 4;
+        constexpr int packStep = valuesPerLane * 32;
+        const int lane = thread_index_in_simdgroup;
+        const uint pair = order[threadgroup_position_in_grid.y];
+        const uint row = threadgroup_position_in_grid.z * 8
+            + simdgroup_index_in_threadgroup * rowsPerSimdgroup;
+        const size_t expertRow = size_t(routes[pair]) * N + row;
+        const int bytesPerRow = K / 2;
+        const int scalesPerRow = K / 16;
+        const device uint8_t* packed = (const device uint8_t*)w + expertRow * bytesPerRow
+            + lane * (valuesPerLane / 2);
+        const device uint8_t* groupScales = scales + expertRow * scalesPerRow + lane / 2;
+        const device T* input = x + size_t(pair / PAIRS_PER_INPUT) * K + lane * valuesPerLane;
+        float values[valuesPerLane];
+        float sums[rowsPerSimdgroup] = {0};
+
+        int k = 0;
+        for (; k < K - packStep; k += packStep) {
+            #pragma unroll
+            for (int i = 0; i < valuesPerLane; ++i) {
+                values[i] = input[i];
+            }
+            for (int r = 0; r < rowsPerSimdgroup; ++r) {
+                const float scale = inkling2_nvfp4_scale(groupScales[r * scalesPerRow]);
+                sums[r] += inkling2_nvfp4_dot(packed + r * bytesPerRow, values, scale, valuesPerLane);
+            }
+            packed += packStep / 2;
+            groupScales += packStep / 16;
+            input += packStep;
+        }
+
+        const int remaining = clamp(K - k - lane * valuesPerLane, 0, valuesPerLane);
+        if (remaining > 0) {
+            for (int i = 0; i < remaining; ++i) {
+                values[i] = input[i];
+            }
+            for (int i = remaining; i < valuesPerLane; ++i) {
+                values[i] = 0;
+            }
+            for (int r = 0; r < rowsPerSimdgroup; ++r) {
+                const float scale = inkling2_nvfp4_scale(groupScales[r * scalesPerRow]);
+                sums[r] += inkling2_nvfp4_dot(packed + r * bytesPerRow, values, scale, remaining);
+            }
+        }
+        for (int r = 0; r < rowsPerSimdgroup; ++r) {
+            const float total = simd_sum(sums[r]);
+            if (lane == 0) {
+                y[size_t(pair) * N + row + r] = static_cast<T>(total);
+            }
+        }
+        """,
+    header: """
+        inline float inkling2_nvfp4(ushort code) {
+            half value = as_type<half>(ushort((code & 7) << 9));
+            value *= 16384.0;
+            return float(code & 8 ? -value : value);
+        }
+
+        inline float inkling2_nvfp4_scale(uint8_t bits) {
+            const ushort magnitude = bits & 127;
+            const ushort halfBits = (magnitude << 7) | (((magnitude + 1) >> 7) << 14)
+                | (ushort(bits & 128) << 8);
+            const half value = as_type<half>(halfBits);
+            return float(half(value * 256.0));
+        }
+
+        inline float inkling2_nvfp4_dot(
+            const device uint8_t* packed, const thread float* values, float scale, int count
+        ) {
+            const device ushort* words = (const device ushort*)packed;
+            float sum = 0;
+            for (int i = 0; i < count / 4; ++i) {
+                const ushort word = words[i];
+                sum += (values[4 * i] * inkling2_nvfp4(word)
+                    + values[4 * i + 1] * inkling2_nvfp4(word >> 4)
+                    + values[4 * i + 2] * inkling2_nvfp4(word >> 8)
+                    + values[4 * i + 3] * inkling2_nvfp4(word >> 12));
+            }
+            return scale * sum;
+        }
+        """)
