@@ -56,7 +56,9 @@ import MLXLMCommon
                     throw ModelFactoryError.invalidConfiguration("Expected a NemoChonk target")
                 }
                 let loadStart = Date()
-                head = try NemoChonkPredictor(target: target, directory: dir)
+                head = try NemoChonkPredictor(
+                    target: target, directory: dir,
+                    useQ4Draft: ProcessInfo.processInfo.environment["MLX_NEMO_Q4_DRAFT"] == "1")
                 print("head_loaded", Date().timeIntervalSince(loadStart), Memory.activeMemory)
             }
             for (index, prompts) in batches.enumerated() {

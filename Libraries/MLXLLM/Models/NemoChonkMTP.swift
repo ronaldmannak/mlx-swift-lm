@@ -12,7 +12,11 @@ public final class NemoChonkPredictor {
     let target: NemoChonkModel
     let head: NemoPredictionHead
 
-    public init(target: NemoChonkModel, directory: URL) throws {
+    let draftProjection: QuantizedLinear?
+
+    /// Optionally derive a private Q4 draft vocabulary from a single-rank Q8 target.
+    /// This costs extra memory once per predictor. Verification always uses the target.
+    public init(target: NemoChonkModel, directory: URL, useQ4Draft: Bool = false) throws {
         let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
         let args = try NemoChonkModel.parseConfig(data)
         let encoder = JSONEncoder()
@@ -34,11 +38,56 @@ public final class NemoChonkPredictor {
             head, from: directory,
             prefix: base.modelType == "mistral_large5" ? "language_model.mtp" : "mtp")
         head.train(false)
+        if useQ4Draft {
+            guard !target.isTensorParallel else {
+                throw ModelFactoryError.invalidConfiguration("Q4 drafting requires one rank")
+            }
+            draftProjection = try Self.makeDraftProjection(target.lmHead)
+        } else {
+            draftProjection = nil
+        }
+    }
+
+    static func makeDraftProjection(_ layer: Linear, chunkRows: Int = 32768) throws
+        -> QuantizedLinear
+    {
+        guard let q = layer as? QuantizedLinear, type(of: layer) == QuantizedLinear.self,
+            q.bits == 8, q.groupSize == 64, q.mode == .affine, q.bias == nil,
+            let biases = q.biases, q.weight.ndim == 2, q.weight.dim(0) > 0, chunkRows > 0
+        else {
+            throw ModelFactoryError.invalidConfiguration(
+                "Expected an affine Q8 group-64 vocabulary")
+        }
+        var weights = [MLXArray]()
+        var scales = [MLXArray]()
+        var offsets = [MLXArray]()
+        // Materialize one chunk at a time to bound the temporary BF16 allocation.
+        for start in stride(from: 0, to: q.weight.dim(0), by: chunkRows) {
+            let rows = start ..< min(start + chunkRows, q.weight.dim(0))
+            let values = dequantized(
+                q.weight[rows], scales: q.scales[rows], biases: biases[rows],
+                groupSize: 64, bits: 8, dtype: .bfloat16)
+            let (w, s, b) = quantized(values, groupSize: 64, bits: 4, mode: .affine)
+            guard let b else {
+                throw ModelFactoryError.invalidConfiguration("Missing Q4 affine offsets")
+            }
+            eval(w, s, b)
+            weights.append(w)
+            scales.append(s)
+            offsets.append(b)
+        }
+        let result = QuantizedLinear(
+            weight: concatenated(weights), scales: concatenated(scales),
+            biases: concatenated(offsets), groupSize: 64, bits: 4)
+        result.train(false)
+        eval(result)
+        return result
     }
 
     init(target: NemoChonkModel, head: NemoPredictionHead) {
         self.target = target
         self.head = head
+        draftProjection = nil
     }
 
     func advance(_ token: MLXArray, previous: MLXArray, history: CacheList) -> MLXArray {
@@ -302,7 +351,8 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         var hidden = seed
         var proposals = [bonus]
         for i in 0 ..< depth {
-            let token = argMax(predictor.target.lmHead(hidden), axis: -1).asType(.int32)
+            let projection: Linear = predictor.draftProjection ?? predictor.target.lmHead
+            let token = argMax(projection(hidden), axis: -1).asType(.int32)
             proposals.append(token)
             if i + 1 < depth {
                 hidden = predictor.advance(token, previous: hidden, history: history)
