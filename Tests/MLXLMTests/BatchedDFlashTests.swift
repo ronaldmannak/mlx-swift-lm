@@ -313,6 +313,29 @@ struct BatchedDFlashTests {
         }
     }
 
+    @Test("A processor that opts out of draft replay cannot disturb a live batch")
+    func rejectUnsafeProcessor() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let target = try target()
+            let draft = ScriptedBatchDraft(mixedAcceptance: false)
+            let parameters = GenerateParameters(maxTokens: 7, temperature: 0)
+            let unsafe = GenerationComponents(logitProcessorFactory: { DFlashNoReplayProcessor() })
+            #expect(throws: BatchedDFlashError.unsupportedProcessor) {
+                _ = try BatchedDFlashTokenIterator(
+                    inputs: inputs(), mainModel: target, drafter: draft, parameters: parameters,
+                    components: unsafe)
+            }
+            let iterator = try BatchedDFlashTokenIterator(
+                inputs: [inputs()[0]], mainModel: target, drafter: draft, parameters: parameters)
+            #expect(throws: BatchedDFlashError.unsupportedProcessor) {
+                _ = try iterator.insert(inputs: [inputs()[1]], components: unsafe)
+            }
+            #expect(iterator.ids == [0])
+            let output = drain(iterator)
+            #expect(output[0].count == 7)
+        }
+    }
+
     @Test("Removing a pending arrival drops its tokens and finalizes its processor once")
     func cancelPendingArrival() throws {
         try Device.withDefaultDevice(.cpu) {
@@ -537,6 +560,7 @@ private final class DFlashProcessorCounts: @unchecked Sendable {
 }
 
 private struct DFlashCountingProcessor: LogitProcessor {
+    var supportsDraftReplay: Bool { true }
     let counts: DFlashProcessorCounts
     init(_ counts: DFlashProcessorCounts) { self.counts = counts }
     mutating func prompt(_: MLXArray) {}

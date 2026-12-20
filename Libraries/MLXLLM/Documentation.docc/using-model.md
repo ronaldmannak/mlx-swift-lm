@@ -176,8 +176,10 @@ Insertion prefills the new input synchronously. Request IDs stay stable when
 another row leaves. Each request has its own random state and token limit.
 One step may return several tokens per request.
 
-Both DFlash iterators reject `GenerateParameters.logProbabilities` before
-prefill. Use ordinary decoding when a request needs token log probabilities.
+Both DFlash iterators reject token log probabilities and processors that do
+not opt into `supportsDraftReplay` before prefill. A processor copy may see
+rejected tokens, so keep hook side effects isolated. Use ordinary decoding
+for processors that must see only committed tokens.
 
 To cache a conversation, call `snapshot(id:retainedTokens:)` with the exact
 tokens retained by the caller, including the prompt. A stop partway through a

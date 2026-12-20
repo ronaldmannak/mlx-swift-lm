@@ -1295,11 +1295,41 @@ private final class ProcessorLog: @unchecked Sendable {
 
 private struct RecordingProcessor: LogitProcessor {
     let log: ProcessorLog
+    var supportsDraftReplay: Bool { true }
     mutating func prompt(_ prompt: MLXArray) {}
     func process(logits: MLXArray) -> MLXArray { logits }
     mutating func didSample(token: MLXArray) {}
     mutating func didEmit(token: Int) { log.emitted.append(token) }
     mutating func finalizeGeneration() { log.finalized += 1 }
+}
+
+@Suite
+struct DFlashReplayTests {
+    @Test(arguments: [Float(0), Float(0.7)])
+    func rejectsProcessorBeforePrefill(temperature: Float) {
+        Device.withDefaultDevice(.cpu) {
+            let target = MockTarget()
+            let drafter = MockDrafter()
+            let cache = target.newCache(parameters: nil)
+            #expect(throws: DFlash2SpeculationError.unsupportedProcessor) {
+                _ = try DFlash2SpeculativeTokenIterator(
+                    input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: target,
+                    drafter: drafter, mainCache: cache,
+                    parameters: .init(maxTokens: 4, temperature: temperature),
+                    components: .init(logitProcessorFactory: { DFlashNoReplayProcessor() }))
+            }
+            #expect(target.prefillCalls == 0)
+            #expect(target.verifyCalls == 0)
+            #expect(drafter.proposeCalls == 0)
+            #expect(cache.allSatisfy { $0.offset == 0 })
+        }
+    }
+}
+
+struct DFlashNoReplayProcessor: LogitProcessor {
+    mutating func prompt(_ prompt: MLXArray) { Issue.record("Unexpected prefill") }
+    func process(logits: MLXArray) -> MLXArray { logits }
+    mutating func didSample(token: MLXArray) { Issue.record("Unexpected sample") }
 }
 
 @Test

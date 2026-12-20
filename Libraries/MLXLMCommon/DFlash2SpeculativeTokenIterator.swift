@@ -13,6 +13,8 @@ public enum DFlash2SpeculationError: Error, Equatable {
     case unsupportedCache
     /// Per-token log-probability reporting is unsupported.
     case unsupportedLogProbabilities
+    /// The processor cannot safely observe draft tokens that may be rejected.
+    case unsupportedProcessor
     /// The drafter was distilled for a target of another shape.
     case geometryMismatch(drafter: DFlash2Geometry, target: DFlash2Geometry)
     /// DFlash2 speculation covers text-only prompts.
@@ -145,12 +147,16 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             throw DFlash2SpeculationError.unsupportedCache
         }
         try components.validate(parameters: parameters)
+        let processor = components.logitProcessor(parameters: parameters, model: mainModel)
+        guard processor?.supportsDraftReplay ?? true else {
+            throw DFlash2SpeculationError.unsupportedProcessor
+        }
 
         self.target = target
         self.drafter = drafter
         self.cache = cache
         self.drafterState = drafter.makeState()
-        self.processor = components.logitProcessor(parameters: parameters, model: mainModel)
+        self.processor = processor
         self.draftSuppressor = makeSuppressTokensProcessor(model: mainModel)
         self.sampler = parameters.sampler()
         self.temperature = parameters.temperature

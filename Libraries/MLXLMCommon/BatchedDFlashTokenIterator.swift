@@ -8,7 +8,7 @@ import MLXNN
 public enum BatchedDFlashError: Error, Equatable {
     case emptyBatch, emptyPrompt, unsupportedTarget, unsupportedCache, geometryMismatch
     case unsupportedBlockSize, unsupportedDrafter, incompatiblePrefix, invalidParameters
-    case unsupportedLogProbabilities
+    case unsupportedLogProbabilities, unsupportedProcessor
 }
 
 public struct BatchedDFlashTokenChunk {
@@ -183,7 +183,8 @@ public struct BatchedDFlashPrefixState {
 /// Keep this non-Sendable iterator and its models on one serial executor.
 /// Admission uses a full synchronous text prefill, without chunked prefill scheduling.
 /// Only uncompressed, unbounded target caches and v1 drafters are supported.
-/// Custom processors must isolate speculative state and hook side effects in `copy()`.
+/// Processors must opt into draft replay and isolate speculative state and hook
+/// side effects in `copy()`. Validate every row before starting any prefill.
 public final class BatchedDFlashTokenIterator {
     public let target: any DFlash2TargetModel
     public let drafter: any BatchedDFlashDrafterModel
@@ -291,8 +292,12 @@ public final class BatchedDFlashTokenIterator {
             parameters.seed.map { MLXRandom.RandomState(seed: $0 &+ UInt64(row)) }
                 ?? MLXRandom.RandomState()
         }
-        processors = inputs.indices.map { row in
-            components.logitProcessor(parameters: perRowParameters[row], model: mainModel)?.copy()
+        processors = try perRowParameters.map { parameters in
+            let processor = components.logitProcessor(parameters: parameters, model: mainModel)
+            guard processor?.supportsDraftReplay ?? true else {
+                throw BatchedDFlashError.unsupportedProcessor
+            }
+            return processor?.copy()
         }
         acceptedCountByRow = Array(repeating: 0, count: inputs.count)
         proposedCountByRow = acceptedCountByRow
