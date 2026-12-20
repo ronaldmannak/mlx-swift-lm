@@ -47,11 +47,12 @@ package final class WindowedMTPBatch: @unchecked Sendable {
     }
 
     private func step(_ first: Row) -> Int? {
-        guard !first.ended else { return nil }
-        if let width = first.base.readyWidth {
+        guard !first.ended, !first.stopping else { return nil }
+        if first.staged == nil, let width = first.base.readyWidth {
             var rows = [first]
             for entry in entries where rows.count < Self.width {
-                guard let row = entry.row, row !== first, !row.ended,
+                guard let row = entry.row, row !== first, !row.ended, !row.stopping,
+                    row.staged == nil,
                     row.base.mainModel === first.base.mainModel,
                     row.base.drafter === first.base.drafter,
                     abs(
@@ -69,9 +70,15 @@ package final class WindowedMTPBatch: @unchecked Sendable {
                 peak = max(peak, rows.count)
                 grouped += 1
                 for (row, result) in zip(rows, results) {
-                    row.base.enqueueVerified(result)
+                    row.staged = result
                 }
             }
+        }
+        // A peer may still be deciding whether its last bonus was EOS. Only its
+        // own next() authorizes committing that anchor and advancing its sampler.
+        if let verified = first.staged {
+            first.staged = nil
+            first.base.enqueueVerified(verified)
         }
         return first.base.next()
     }
@@ -79,6 +86,8 @@ package final class WindowedMTPBatch: @unchecked Sendable {
     private final class Row: GenerationFinalizingTokenIterator, MTPStatsCollecting {
         let group: WindowedMTPBatch
         var base: MTPSpeculativeTokenIterator
+        var staged: VerifiedWindowRow?
+        var stopping = false
         var ended = false
         let maxTokens: Int?
         let promptPrefillTime: TimeInterval
@@ -110,12 +119,19 @@ package final class WindowedMTPBatch: @unchecked Sendable {
         func recordEmittedToken(_ token: Int) {
             group.lock.withLock { base.recordEmittedToken(token) }
         }
-        func discardGeneratedToken() { group.lock.withLock { base.discardGeneratedToken() } }
+        func discardGeneratedToken() {
+            group.lock.withLock {
+                stopping = true
+                staged = nil
+                base.discardGeneratedToken()
+            }
+        }
         func synchronizeGeneration() { group.lock.withLock { base.synchronizeGeneration() } }
         func finalizeGeneration() {
             group.lock.withLock {
                 guard !ended else { return }
                 ended = true
+                staged = nil
                 base.finalizeGeneration()
             }
         }

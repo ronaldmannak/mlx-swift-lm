@@ -1020,6 +1020,43 @@ struct MuseGlimmerForwardTests {
         sibling.synchronizeGeneration()
     }
 
+    @Test(
+        "A sibling cannot commit a pending or discarded stop token",
+        arguments: [false, true])
+    func groupedStopDuringPeerVerification(discardFirst: Bool) throws {
+        try withRandomState(MLXRandom.RandomState(seed: 193)) {
+            let model = try Self.model()
+            let draft = try MuseGlimmerDFlashDraftModel(
+                configuration: Data(Self.tinyDFlashJSON.utf8))
+            let batch = WindowedMTPBatch()
+            let cache = try model.newCache(parameters: nil)
+            func stream(_ cache: [KVCache]? = nil) throws -> any TokenIteratorProtocol {
+                batch.insert(
+                    try MTPSpeculativeTokenIterator(
+                        input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: model,
+                        drafter: draft, mainCache: cache,
+                        parameters: .init(maxTokens: 10, temperature: 0), blockSize: 4))
+            }
+            var stopping = try #require(try stream(cache) as? any GenerationFinalizingTokenIterator)
+            var sibling = try stream()
+            #expect(stopping.next() == sibling.next())
+            let offsets = cache.map { $0.offset }
+
+            // The owner has dequeued the bonus and will treat it as EOS. A sibling can
+            // ask for more either before the owner discards EOS or just afterwards.
+            if discardFirst { stopping.discardGeneratedToken() }
+            #expect(sibling.next() != nil)
+            #expect(batch.groupedRounds == (discardFirst ? 0 : 1))
+            #expect(cache.map { $0.offset } == offsets)
+            if !discardFirst { stopping.discardGeneratedToken() }
+            stopping.finalizeGeneration()
+            #expect(cache.map { $0.offset } == offsets)
+            #expect((stopping as? any MTPStatsCollecting)?.proposedDraftTokens == 0)
+            while sibling.next() != nil {}
+            #expect(sibling.tokenCount == 10)
+        }
+    }
+
     @Test("Finalizing a grouped row early leaves the sibling's generation intact")
     func retireGroupedDFlash() throws {
         try withRandomState(MLXRandom.RandomState(seed: 193)) {
