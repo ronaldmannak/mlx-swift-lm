@@ -1572,6 +1572,10 @@ func testDFlash2V1MatchesPythonReference() throws {
     // Three proposal rounds of a tiny v1 drafter (one sliding, one full
     // attention layer) recorded from z-lab's `dflash/model_mlx.py`; see
     // Resources/generate_dflash_v1_fixture.py.
+    // The fixture was generated with IEEE float32. Across the three rounds
+    // the Python reference differs by up to 0.0151 on TF32 for layer outputs
+    // and logits. Masks and proposed token IDs must still match exactly.
+    let tolerance = MatmulPrecision.splitTolerance
     let url = try #require(
         Bundle.module.url(forResource: "dflash-v1-reference", withExtension: "safetensors"))
     let (arrays, metadata) = try loadArraysAndMetadata(url: url)
@@ -1614,7 +1618,7 @@ func testDFlash2V1MatchesPythonReference() throws {
         for layer in 0 ..< 2 {
             #expect(
                 maxDifference(drafter.lastLayerOutputs[layer], try tensor("layer\(layer).output"))
-                    < 1e-3, "round \(round) layer \(layer)")
+                    < tolerance, "round \(round) layer \(layer)")
 
             // The reference keeps at most its window plus a block of rows and the
             // mask hides the rest; the Swift cache keeps every row and hides more.
@@ -1637,7 +1641,7 @@ func testDFlash2V1MatchesPythonReference() throws {
                 mask[0..., older...].asArray(Bool.self) == expected.asArray(Bool.self),
                 "round \(round) layer \(layer) mask")
         }
-        #expect(maxDifference(try #require(drafter.lastLogits), try tensor("logits")) < 1e-3)
+        #expect(maxDifference(try #require(drafter.lastLogits), try tensor("logits")) < tolerance)
         #expect(
             proposal.tokens.asArray(Int32.self) == (try tensor("proposal")).asArray(Int32.self),
             "round \(round) proposal")

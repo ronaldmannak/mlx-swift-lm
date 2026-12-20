@@ -19,6 +19,11 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
+
+# Record IEEE float32 outputs on every host, including Macs that default to
+# TF32. MLX reads the setting when it initializes the backend.
+os.environ["MLX_ENABLE_TF32"] = "0"
 
 import mlx.core as mx
 import numpy as np
@@ -181,6 +186,7 @@ def main():
     metadata = {
         "config": json.dumps(CONFIG),
         "reference_commit": REFERENCE_COMMIT,
+        "matmul_precision": "float32",
         "reference_sha256": reference_sha,
         "rounds": json.dumps(ROUNDS),
     }
