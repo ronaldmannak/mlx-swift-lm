@@ -194,3 +194,26 @@ struct NemoMTPTests {
         }
     }
 }
+
+extension NemoMTPTests {
+    @Test func chunkedDraftProjection() throws {
+        let values = MLXRandom.normal([19, 128], key: MLXRandom.key(7)).asType(.bfloat16)
+        let target = QuantizedLinear(weight: values, bias: nil, groupSize: 64, bits: 8)
+        let inputs = MLXArray.ones([2, 1, 128], dtype: .bfloat16)
+        let before = target(inputs)
+        eval(before)
+        let draft = try NemoChonkPredictor.makeDraftProjection(target, chunkRows: 8)
+        let whole = try NemoChonkPredictor.makeDraftProjection(target)
+        #expect(draft.bits == 4)
+        #expect(target.bits == 8)
+        #expect(arrayEqual(before, target(inputs)).item(Bool.self))
+        #expect(arrayEqual(draft(inputs), whole(inputs)).item(Bool.self))
+        #expect(arrayEqual(draft.weight, whole.weight).item(Bool.self))
+        #expect(throws: ModelFactoryError.self) {
+            try NemoChonkPredictor.makeDraftProjection(draft)
+        }
+        #expect(throws: ModelFactoryError.self) {
+            try NemoChonkPredictor.makeDraftProjection(Linear(128, 19))
+        }
+    }
+}
