@@ -8,7 +8,7 @@ import Testing
 
 import class MLXLLM.LFM2DSparkDraftModel
 
-@testable import MLXLMCommon
+@_spi(Pico) @testable import MLXLMCommon
 @testable import MLXVLM
 
 // Reference values in this file were produced by running
@@ -1095,8 +1095,10 @@ struct MuseGlimmerForwardTests {
                 _ = try MuseGlimmerDFlashDraftModel(configuration: Data(invalid.utf8))
             }
         }
-        let target = try Self.model()
-        let draft = try MuseGlimmerDFlashDraftModel(configuration: Data(json.utf8))
+        // Fix the random fixture so an unrelated test cannot change near-tied greedy logits.
+        let (target, draft) = try withRandomState(MLXRandom.RandomState(seed: 123)) {
+            (try Self.model(), try MuseGlimmerDFlashDraftModel(configuration: Data(json.utf8)))
+        }
         try draft.validateCompatibility(with: target)
         let tokens = MLXArray(Int32(1) ... Int32(13))
         let parameters = GenerateParameters(
@@ -1144,6 +1146,59 @@ struct MuseGlimmerForwardTests {
         }
         #expect(output.logits.dim(0) == 1)
         #expect(output.logits.dim(-1) == 64)
+    }
+
+    @Test func groupedImagesKeepTheirOwnFeaturesAndFailures() throws {
+        let model = try withRandomState(MLXRandom.RandomState(seed: 42)) { try Self.model() }
+        func image(_ width: Int, _ value: Float, markers: Int) -> LMInput {
+            let ids = MLXArray([Int32(1)] + Array(repeating: Int32(7), count: markers) + [2])
+            return LMInput(
+                text: .init(tokens: ids),
+                image: .init(
+                    pixels: MLXArray.ones([width * 2, 2 * 3 * 14 * 14]) * value,
+                    frames: [THW(1, 2, width)]))
+        }
+        let first = image(2, 0.5, markers: 1)
+        let second = image(4, -1, markers: 2)
+        let bad = image(2, 1, markers: 0)
+        let group = try model.groupedImageFeatures([first, second])
+        for (i, input) in [first, second].enumerated() {
+            let single = try model.encodeImages(input).features
+            let together = try #require(group[i])
+            #expect(together.shape == single.shape)
+            let delta = abs(together - single).max().item(Float.self)
+            #expect(delta < 0.0001)
+        }
+        let changed = try model.groupedImageFeatures([bad, second])
+        let before = try #require(group[1])
+        let after = try #require(changed[1])
+        #expect(arrayEqual(before, after).item(Bool.self))
+        #expect(try model.groupedImageFeatures([first]).isEmpty)
+
+        // A cached image must not reappear when the uncached suffix joins a group.
+        let prefix = try #require(first.image)
+        let suffix = try #require(second.image)
+        let turn = LMInput(
+            text: .init(tokens: MLXArray([Int32(1), 7, 2, 1, 7, 7, 2]).reshaped(1, -1)),
+            image: .init(
+                pixels: concatenated([prefix.pixels, suffix.pixels], axis: 0),
+                frames: [THW(1, 2, 2), THW(1, 2, 4)]))
+        let remainder = try #require(model.splitPreparedInput(turn, droppingFirst: 3))
+        let resumed = try model.groupedImageFeatures([first, remainder])
+        let projected = try #require(resumed[1])
+        #expect(arrayEqual(before, projected).item(Bool.self))
+        #expect(model.splitPreparedInput(turn, droppingFirst: 5) == nil)
+
+        var batch = BatchTokenIterator(model: model, maxTokens: 2)
+        let ids = batch.insert(inputs: [first, bad, second])
+        let events = try #require(try batch.next())
+        #expect(batch.groupedImageRows == 3)
+        let failures = events.compactMap { event -> Int? in
+            if case .failed(let id, _) = event { return id }
+            return nil
+        }
+        #expect(failures == [ids[1]])
+        #expect(batch.ids == [ids[0], ids[2]])
     }
 
     @Test("image prefill splices features and produces logits")

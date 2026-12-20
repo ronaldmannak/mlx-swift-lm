@@ -13,7 +13,7 @@ package protocol GroupedWindowDraft: WindowedMTPDrafterModel {
 
 /// A group of independently admitted streams. Each caller owns its own sampling,
 /// termination, rewind and telemetry. A ready stream can verify ready peers with it.
-package final class WindowedMTPBatch: @unchecked Sendable {
+@_spi(Pico) public final class WindowedMTPBatch: @unchecked Sendable {
     private let lock = NSLock()
     private final class Entry {
         weak var row: Row?
@@ -22,20 +22,20 @@ package final class WindowedMTPBatch: @unchecked Sendable {
     private var entries = [Entry]()
     private var peak = 0
     private var grouped = 0
-    package var peakVerificationRows: Int { lock.withLock { peak } }
-    package var groupedRounds: Int { lock.withLock { grouped } }
+    public var peakVerificationRows: Int { lock.withLock { peak } }
+    public var groupedRounds: Int { lock.withLock { grouped } }
 
     /// The maximum number of rows per forward, independent of the number of waiting streams.
-    package static let width = 8
+    public static let width = 8
     /// Bound transient copies of full-attention histories. Longer histories continue solo.
-    package static let contextLimit = 2048
+    public static let contextLimit = 2048
     /// A padded row can need at most this much additional KV storage per layer.
-    package static let maximumPadding = 256
+    public static let maximumPadding = 256
 
-    package init() {}
+    public init() {}
 
     /// Transfer an iterator to the group. Callers must not retain a second working copy.
-    package func insert(_ iterator: consuming MTPSpeculativeTokenIterator)
+    public func insert(_ iterator: consuming MTPSpeculativeTokenIterator)
         -> any TokenIteratorProtocol
     {
         let row = Row(group: self, iterator: iterator)
