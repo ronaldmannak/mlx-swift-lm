@@ -217,3 +217,21 @@ extension NemoMTPTests {
         }
     }
 }
+
+extension NemoMTPTests {
+    @Test(arguments: [2, 3, 4, 5])
+    func sharedQ8Head(rows: Int) throws {
+        guard Device.defaultDevice().deviceType == .gpu else { return }
+        let w = MLXRandom.normal([1024, 3072], key: MLXRandom.key(71)).asType(.bfloat16)
+        let layer = QuantizedLinear(weight: w, bias: nil, groupSize: 64, bits: 8)
+        let x = MLXRandom.normal([1, rows, 3072], key: MLXRandom.key(11)).asType(.bfloat16)
+        let expected = concatenated(
+            (0 ..< rows).map { layer(x[0..., $0 ..< ($0 + 1)].contiguous()) }, axis: 1)
+        let shared = try #require(nemoSharedVerificationHead(layer, x))
+        #expect(arrayEqual(expected, shared).item(Bool.self))
+        #expect(nemoSharedVerificationHead(layer, x.asType(.float32)) == nil)
+        #expect(nemoSharedVerificationHead(layer, x[0..., ..<1]) == nil)
+        #expect(nemoSharedVerificationHead(layer, concatenated([x, x], axis: 0)) == nil)
+        #expect(nemoSharedVerificationHead(QuantizedLinear(3072, 8, bias: false), x) == nil)
+    }
+}

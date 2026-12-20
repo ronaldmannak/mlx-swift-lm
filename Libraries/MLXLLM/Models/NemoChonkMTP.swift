@@ -282,6 +282,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     private let rows: Int
     // Benchmark only. A wide projection can reorder floating-point reductions.
     private let bulkVerificationHead: Bool
+    private let sharedVerificationHead: Bool
     private var pending: [[Int]]
     private var bonus: MLXArray
     private var seed: MLXArray
@@ -332,6 +333,10 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         bulkVerificationHead =
             prompts.count == 1 && target.pages == nil && !target.isTensorParallel
             && ProcessInfo.processInfo.environment["MLX_NEMO_BULK_VERIFY_HEAD"] == "1"
+        sharedVerificationHead =
+            prompts.count == 1 && target.pages == nil && !target.isTensorParallel
+            && !bulkVerificationHead
+            && ProcessInfo.processInfo.environment["MLX_NEMO_SHARED_VERIFY_HEAD"] == "1"
         cache = try target.newCache(parameters: nil)
         history = predictor.head.layer.newCache()
         let ids = MLXArray(prompts.flatMap { $0 }).reshaped(rows, -1)
@@ -392,7 +397,9 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         let verification = NemoVerification()
         let target = predictor.target
         let hidden = target.predictionHidden(block, cache: cache, verification: verification)
-        let logits = nemoProject(target.lmHead, hidden, verifying: !bulkVerificationHead)
+        let shared =
+            sharedVerificationHead ? nemoSharedVerificationHead(target.lmHead, hidden) : nil
+        let logits = shared ?? nemoProject(target.lmHead, hidden, verifying: !bulkVerificationHead)
         let choices = argMax(logits, axis: -1).asType(.int32)
         let tokens = stacked([block, choices], axis: 0).asArray(Int32.self)
         let width = depth + 1
