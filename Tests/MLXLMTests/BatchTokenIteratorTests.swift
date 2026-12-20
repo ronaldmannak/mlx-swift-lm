@@ -1897,6 +1897,25 @@ struct BatchTokenIteratorTests {
         #expect(actual.map { $0[0] } == expected.map { $0[0] })
     }
 
+    @Test("Processors see the raw logits on every batched step")
+    func processorsReceiveRawLogits() throws {
+        struct PreferSecondToken: LogitProcessor {
+            mutating func prompt(_ prompt: MLXArray) {}
+            mutating func didSample(token: MLXArray) {}
+            func process(logits: MLXArray) -> MLXArray {
+                // The fixture emits zeros. Log-softmax would make every entry negative.
+                #expect(logits.max().item(Float.self) == 0)
+                return logits + MLXArray([Float(0), 1, 0])
+            }
+        }
+        try Device.withDefaultDevice(.cpu) {
+            let tokens = try batchGenerate(
+                model: BatchUniformLogitModel(dtype: .float32), prompts: [[0], [1, 2]],
+                maxTokens: 3, processor: PreferSecondToken())
+            #expect(tokens == [[1, 1, 1], [1, 1, 1]])
+        }
+    }
+
     @Test("A sampler from outside the library gets each row's raw logits")
     func customSamplerGetsRawLogits() throws {
         // The first token with a positive logit: all log-probabilities are negative, so a
