@@ -689,6 +689,29 @@ final class Inkling2RingCache: BaseKVCache, AuxiliaryKVCache {
     /// subsequent writes and rollbacks, independently of this larger ring's cursor.
     private var decodeOrigin = 0
 
+    /// The oldest query in the block fixes the initial rotation. Each later query
+    /// replaces just one column. Keep the arithmetic inside MLX's decode attention.
+    func decodeWindows(keys: MLXArray, values: MLXArray, positions: MLXArray, count: Int)
+        -> (keys: MLXArray, values: MLXArray, positions: MLXArray)
+    {
+        let end = offset - count + 1
+        precondition(count > 0 && end >= window)
+        if window == 1024, count <= 4, keys.dim(0) == 1, keys.dim(3) == 128,
+            values.dim(3) == 128, keys.dtype == .bfloat16, values.dtype == .bfloat16,
+            inkling2UsesKernels()
+        {
+            let split = (end - decodeOrigin) % window
+            return inkling2DecodeWindowsKernel(
+                keys: keys, values: values, positions: positions, rows: count,
+                start: (end - split) % capacity, split: split, capacity: capacity)
+        }
+        let slots = decodeSlots(count: count)
+        func windows(_ x: MLXArray) -> MLXArray {
+            x.take(slots, axis: 2).squeezed(axis: 0).transposed(1, 0, 2, 3)
+        }
+        return (windows(keys), windows(values), positions.take(slots, axis: 1).squeezed(axis: 0))
+    }
+
     /// Map each full window to the physical slots ordinary one-token attention reads.
     /// The newest prefix of that layout comes before the older suffix. Even a cyclic
     /// permutation changes the floating-point reduction, despite identical visible keys.
@@ -1272,17 +1295,15 @@ final class Inkling2Attention: Module {
             // A block can straddle the first wrap. Only its full windows have the
             // same width, so batch those rows through the ordinary decode kernel.
             if let ring, full > 0 {
-                let slots = ring.decodeSlots(count: full)
-                func windows(_ x: MLXArray) -> MLXArray {
-                    x.take(slots, axis: 2).squeezed(axis: 0).transposed(1, 0, 2, 3)
-                }
+                let windows = ring.decodeWindows(
+                    keys: keys, values: values, positions: storedKeyPositions, count: full)
                 let batch = decodeAttention(
                     queries: queries[0..., 0..., prefix...].transposed(2, 1, 0, 3),
-                    keys: windows(keys), values: windows(values),
+                    keys: windows.keys, values: windows.values,
                     positionBias: positionBias[0..., prefix...].transposed(1, 0, 2, 3),
                     sinks: sinks[0..., prefix...].transposed(1, 0, 2),
                     queryPositions: queryPositions[0..., prefix...].transposed(1, 0),
-                    storedKeyPositions: storedKeyPositions.take(slots, axis: 1).squeezed(axis: 0))
+                    storedKeyPositions: windows.positions)
                 rows.append(batch.transposed(1, 0, 2, 3))
             }
             return rows.count == 1 ? rows[0] : concatenated(rows, axis: 1)

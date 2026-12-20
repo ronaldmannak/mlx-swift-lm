@@ -429,11 +429,44 @@ private let l2ClipSource = """
         }
     """
 
+// One SIMD group per KV head and column, four channels per lane. At the first
+// query the newest keys occupy [0, split), followed by the old window's suffix.
+// At each later query the next overwritten column advances by a whole window in
+// the larger rewind ring. All other columns can reuse the same registers.
+private let decodeWindowsSource = """
+    const int channel = thread_position_in_grid.x * 4;
+    const int col = thread_position_in_grid.y;
+    const int head = thread_position_in_grid.z;
+    const int start = layout[0], split = layout[1], capacity = layout[2];
+    int slot = (start + capacity + col - (col < split ? 0 : 1024)) % capacity;
+    bfloat4 key, value;
+    for (int row = 0; row < ROWS; ++row) {
+        if (row == 0 || col == ((split + row - 1) & 1023)) {
+            if (row != 0) slot = (slot + 1024) % capacity;
+            const auto k = keys + head * keys_strides[1] + slot * keys_strides[2];
+            const auto v = values + head * values_strides[1] + slot * values_strides[2];
+            for (int d = 0; d < 4; ++d) {
+                key[d] = k[(channel + d) * keys_strides[3]];
+                value[d] = v[(channel + d) * values_strides[3]];
+            }
+        }
+        const int dest = ((row * HEADS + head) * 1024 + col) * 128 + channel;
+        for (int d = 0; d < 4; ++d) {
+            packed_k[dest + d] = key[d];
+            packed_v[dest + d] = value[d];
+        }
+        if (head == 0 && channel == 0) {
+            packed_pos[row * 1024 + col] = positions[slot * positions_strides[1]];
+        }
+    }
+    """
+
 private final class Inkling2Kernels: Sendable {
     static let shared = Inkling2Kernels()
     let depthAttention: MLXFast.MLXFastKernel
     let relativeAttention: MLXFast.MLXFastKernel
     let shortConvolution: MLXFast.MLXFastKernel
+    let decodeWindows: MLXFast.MLXFastKernel
     let decodeMask: MLXFast.MLXFastKernel
     let router: MLXFast.MLXFastKernel
     let expertCombine: MLXFast.MLXFastKernel
@@ -456,6 +489,12 @@ private final class Inkling2Kernels: Sendable {
             inputNames: ["x", "state", "weight", "scale"],
             outputNames: ["out", "new_state"],
             source: shortConvolutionSource)
+        decodeWindows = MLXFast.metalKernel(
+            name: "inkling2_decode_windows",
+            inputNames: ["keys", "values", "positions", "layout"],
+            outputNames: ["packed_k", "packed_v", "packed_pos"],
+            source: decodeWindowsSource,
+            ensureRowContiguous: false)
         decodeMask = MLXFast.metalKernel(
             name: "inkling2_decode_mask",
             inputNames: ["bias", "positions", "stored", "sinks"],
@@ -553,6 +592,24 @@ func inkling2ShortConvolutionKernel(
         outputShapes: [x.shape, [B, K - 1, C]],
         outputDTypes: [x.dtype, .float32])
     return (out[0], out[1])
+}
+
+/// Gather the exact 1,024-column decode layout for up to four queries in one dispatch.
+/// The last (sink) slot is outside the ring's capacity and never read.
+func inkling2DecodeWindowsKernel(
+    keys: MLXArray, values: MLXArray, positions: MLXArray, rows: Int,
+    start: Int, split: Int, capacity: Int
+) -> (keys: MLXArray, values: MLXArray, positions: MLXArray) {
+    let heads = keys.dim(1)
+    let shape = [rows, heads, 1024, 128]
+    let layout = MLXArray([Int32(start), Int32(split), Int32(capacity)])
+    let out = Inkling2Kernels.shared.decodeWindows(
+        [keys, values, positions, layout],
+        template: [("HEADS", heads), ("ROWS", rows)],
+        grid: (32, 1024, heads), threadGroup: (32, 4, 1),
+        outputShapes: [shape, shape, [rows, 1024]],
+        outputDTypes: [keys.dtype, values.dtype, positions.dtype])
+    return (out[0], out[1], out[2])
 }
 
 /// The additive mask of `L` queries per row: the relative-position bias of each visible key

@@ -387,6 +387,41 @@ struct Inkling2KernelTests {
         }
     }
 
+    @Test("Packed decode windows agree with a gather after a wrap and a rejected suffix")
+    func decodeWindows() {
+        MLXRandom.seed(219)
+        let ring = Inkling2RingCache(window: 1024, reserve: 3)
+        let positions = Inkling2RingCache(window: 1024, reserve: 3)
+        func append(_ count: Int) -> (MLXArray, MLXArray, MLXArray) {
+            let shape = [1, 8, count, 128]
+            let (k, v) = ring.update(
+                keys: MLXRandom.normal(shape).asType(.bfloat16),
+                values: MLXRandom.normal(shape).asType(.bfloat16))
+            let offset = positions.offset
+            let p = MLXArray(((offset + 1) ... (offset + count)).map(Float.init))
+                .reshaped(1, 1, count, 1)
+            return (k, v, positions.update(keys: p, values: p).0.reshaped(1, -1))
+        }
+        // Start two rows short, so the first full windows use a slice of the
+        // backing arrays. A second long write resets the rotation at a new offset.
+        _ = append(1022)
+        for (count, reject) in [(4, 1), (3, 2), (2, 0), (1, 0), (1027, 0), (4, 3), (4, 0)] {
+            let (keys, values, stored) = append(count)
+            if count > 4 { continue }
+            let rows = min(count, ring.offset - ring.window + 1)
+            let actual = ring.decodeWindows(
+                keys: keys, values: values, positions: stored, count: rows)
+            let slots = ring.decodeSlots(count: rows)
+            for r in 0 ..< rows {
+                #expect(sameBits(actual.keys[r], keys.take(slots[r], axis: 2)[0]))
+                #expect(sameBits(actual.values[r], values.take(slots[r], axis: 2)[0]))
+                #expect(sameBits(actual.positions[r], stored.take(slots[r], axis: 1)[0]))
+            }
+            #expect(ring.trim(reject) == reject)
+            #expect(positions.trim(reject) == reject)
+        }
+    }
+
     /// Three rows with keys at random positions, some empty (0), as batched caches hold
     /// them. 2048 keys take MLX's two-pass attention.
     @Test(
