@@ -176,6 +176,7 @@ final class NemoExpertPages {
         let limit: Float
         let budget: Int
         let layerCount: Int
+        let file: NemoExpertFile?
         let lock = NSLock()
         private var bank: Bank?
         private var slots = Slots(0)
@@ -187,8 +188,9 @@ final class NemoExpertPages {
 
         init(
             tensors: [Tensor], budget: Int, layerCount: Int, prefetch: Bool, limit: Float,
-            pressure: Pressure
+            pressure: Pressure, pack: Bool = false
         ) {
+            file = pack ? NemoExpertFile(tensors) : nil
             self.layerCount = layerCount
             self.pressure = pressure
             self.tensors = tensors
@@ -202,6 +204,37 @@ final class NemoExpertPages {
 
         var staged: (prefill: Int, decode: Int) {
             lock.withLock { (prefillBytes, misses * bytes) }
+        }
+
+        // Bound temporary packed records even if prefill touches every expert.
+        private static func copyRows(
+            _ count: Int, packed: Bool, body: @Sendable (Int) -> Void
+        ) {
+            let workers = packed ? min(count, 8) : count
+            DispatchQueue.concurrentPerform(iterations: workers) { start in
+                for i in stride(from: start, to: count, by: workers) { body(i) }
+            }
+        }
+
+        private static func copy(
+            _ id: Int, to row: Int, storage: Bank, parts: [Tensor], file: NemoExpertFile?
+        ) {
+            var dst = storage.address
+            if let file {
+                let buffers = parts.map { t in
+                    defer { dst += t.stride * storage.capacity }
+                    return UnsafeMutableRawBufferPointer(
+                        start: dst + row * t.stride, count: t.stride)
+                }
+                if file.restore(id, into: buffers) { return }
+                dst = storage.address
+            }
+            for t in parts {
+                t.mapping.copy(
+                    to: dst + row * t.stride, offset: t.offset + id * t.stride,
+                    bytes: t.stride)
+                dst += t.stride * storage.capacity
+            }
         }
 
         func project(_ latent: MLXArray, indices: MLXArray, verifying: Bool = false) -> MLXArray {
@@ -231,14 +264,9 @@ final class NemoExpertPages {
                     indices.shape)
                 let storage = Bank(unique.count, bytes: bytes)
                 let parts = tensors
-                DispatchQueue.concurrentPerform(iterations: unique.count) { row in
-                    var dst = storage.address
-                    for t in parts {
-                        t.mapping.copy(
-                            to: dst + row * t.stride, offset: t.offset + unique[row] * t.stride,
-                            bytes: t.stride)
-                        dst += t.stride * storage.capacity
-                    }
+                let file = self.file
+                Self.copyRows(unique.count, packed: file != nil) { row in
+                    Self.copy(unique[row], to: row, storage: storage, parts: parts, file: file)
                 }
                 let output = run(latent, storage.views(parts), routes)
                 eval(output)
@@ -289,15 +317,10 @@ final class NemoExpertPages {
                     let parts = tensors
                     requests += count
                     misses += copies.count
-                    DispatchQueue.concurrentPerform(iterations: copies.count) { index in
+                    let file = self.file
+                    Self.copyRows(copies.count, packed: file != nil) { index in
                         let (id, row) = copies[index]
-                        var dst = storage.address
-                        for t in parts {
-                            t.mapping.copy(
-                                to: dst + row * t.stride, offset: t.offset + id * t.stride,
-                                bytes: t.stride)
-                            dst += t.stride * storage.capacity
-                        }
+                        Self.copy(id, to: row, storage: storage, parts: parts, file: file)
                     }
                     let routes = MLXArray(selection.rows.map(Int32.init)).asType(indices.dtype)
                         .reshaped(input.dim(0), input.dim(1), indices.dim(-1))
@@ -355,7 +378,8 @@ final class NemoExpertPages {
 
     init(
         directory: URL, args: NemoChonkConfiguration, budget: Int, prefetch: Bool,
-        quantization: BaseConfiguration.PerLayerQuantization?, wrapped: Bool
+        quantization: BaseConfiguration.PerLayerQuantization?, wrapped: Bool,
+        packLayers: Set<Int> = []
     ) throws {
         root = wrapped ? "language_model.model.layers" : "model.layers"
         guard args.moe.numExperts == 512, args.moe.numExpertsPerTok == 10, budget >= 0
@@ -395,7 +419,8 @@ final class NemoExpertPages {
             layers[i] = Layer(
                 tensors: tensors, budget: budget / layout.layerCount, layerCount: layout.layerCount,
                 prefetch: prefetch,
-                limit: args.squaredReluTanhClampScale, pressure: pressure)
+                limit: args.squaredReluTanhClampScale, pressure: pressure,
+                pack: layout.width == 7168 && packLayers.contains(i))
         }
         self.layers = layers
     }

@@ -6,8 +6,8 @@ import Testing
 @testable import MLXLLM
 
 struct NemoExpertPagesTests {
-    @Test(arguments: [1, 2])
-    func verificationLargerThanBank(rows: Int) throws {
+    @Test(arguments: [1, 2], [false, true])
+    func verificationLargerThanBank(rows: Int, packing: Bool) throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString + ".safetensors")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -15,8 +15,18 @@ struct NemoExpertPagesTests {
         var keys = [String]()
         for i in 0 ..< 2 {
             let matrix = MLXRandom.normal([12, 256, 256], key: MLXRandom.key(UInt64(i))) / 32
+            // Retain one dense expert to exercise mixed file and shard reads.
+            let sparse =
+                i == 1 && packing
+                ? concatenated(
+                    [
+                        concatenated(
+                            [matrix[..<11, 0..., ..<128], MLXArray.zeros([11, 256, 128])], axis: 2),
+                        matrix[11...],
+                    ], axis: 0)
+                : matrix
             let (w, scales, _) = quantized(
-                matrix.asType(.bfloat16), groupSize: 32, bits: 4, mode: .mxfp4)
+                sparse.asType(.bfloat16), groupSize: 32, bits: 4, mode: .mxfp4)
             arrays["w\(i)"] = w
             arrays["s\(i)"] = scales
             keys += ["w\(i)", "s\(i)"]
@@ -28,12 +38,12 @@ struct NemoExpertPagesTests {
             return try NemoExpertPages.Tensor(file, key, array.shape, array.dtype)
         }
         let bytes = tensors.reduce(0) { $0 + $1.stride }
-        func makeLayer(_ slots: Int) -> NemoExpertPages.Layer {
+        func makeLayer(_ slots: Int, pack: Bool = false) -> NemoExpertPages.Layer {
             NemoExpertPages.Layer(
                 tensors: tensors, budget: slots * bytes, layerCount: 1, prefetch: true, limit: 16,
-                pressure: NemoExpertPages.Pressure())
+                pressure: NemoExpertPages.Pressure(), pack: pack)
         }
-        let layer = makeLayer(8)
+        let layer = makeLayer(8, pack: packing)
         // Groups of two positions touch 0...7 then 4...11. The last position
         // reuses four slots and must survive the preceding bank overwrite.
         let k = 4 / rows
@@ -54,6 +64,19 @@ struct NemoExpertPagesTests {
         let last = layer.project(x[0..., 4..., 0...], indices: routes[0..., 4..., 0...])
         #expect(arrayEqual(last, expected[0..., 4..., 0...]).item(Bool.self))
         #expect(layer.stats.1 == 12)
+        if packing {
+            let file = try #require(layer.file)
+            #expect(file.stats.records == 11)
+            #expect(file.stats.restored == 11)
+            #expect(file.stats.bytes < file.denseBytes)
+            #expect(file.stats.readBytes == file.payloadBytes)
+            let prefill = layer.project(x, indices: routes)
+            #expect(arrayEqual(prefill, expected).item(Bool.self))
+            #expect(file.stats.restored == 22)
+            #expect(layer.stats.1 == 12)
+        } else {
+            #expect(layer.file == nil)
+        }
     }
 
     @Test func protectEntireBatch() {
