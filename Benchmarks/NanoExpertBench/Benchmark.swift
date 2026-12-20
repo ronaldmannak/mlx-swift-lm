@@ -29,6 +29,8 @@ import MLXLMCommon
             try await loadWeights(
                 modelDirectory: dir, model: model, perLayerQuantization: base.perLayerQuantization)
         }
+        // Direct checkpoint loading bypasses ModelContext and its inference mode.
+        model.train(false)
         print("loaded", Date().timeIntervalSince(start), Memory.activeMemory)
         let dataSet = try Data(contentsOf: URL(fileURLWithPath: args[2]))
         let batches: [[[Int]]]
