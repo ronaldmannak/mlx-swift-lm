@@ -300,7 +300,8 @@ extension NemoMTPTests {
             predictor: NemoChonkPredictor(target: target, head: head), prompts: [prompt],
             policy: .adaptive, sharedVerification: true, promptChunkSize: step)
         for _ in 0 ..< 24 {
-            let expected = try #require(ordinary.next())
+            let token = ordinary.next()
+            let expected = try #require(token)
             #expect(adaptive.next() == [expected])
         }
     }
