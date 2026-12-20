@@ -46,6 +46,9 @@ struct NemoVisionTests {
         let directory = URL(fileURLWithPath: path)
         let config = try Data(contentsOf: directory.appendingPathComponent("config.json"))
         let width = try NemoChonkModel.parseConfig(config).hiddenSize
+        #expect(throws: VLMError.self) {
+            try NemoVision(directory: directory, width: width == 3072 ? 5632 : 3072)
+        }
         let tower = try NemoVision(directory: directory, width: width)
         let key = "vision_tower.patch_conv.weight"
         let conv = MLXArray.zeros([2048, 3, 14, 14])
