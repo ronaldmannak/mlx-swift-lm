@@ -2126,3 +2126,38 @@ func testDiscardingAGeneratedTokenDoesNotMoveTheTimeline() throws {
     #expect(timeline >= prompt.count + emitted - 1)
     #expect(iter.mainCacheStorage.nativeAttentionOffsetsAreAligned)
 }
+
+@Suite(.serialized)
+struct SpeculativeVerificationTests {
+    @Test(arguments: [2, 4, 8], [nil, 0, 3] as [Int?])
+    func oneTargetForwardPerBlock(blockSize: Int, topK: Int?) throws {
+        let script = mixedAcceptanceScript(drafted: 7)
+        let target = PositionScriptedMainModel(script: script, slidingWindow: 8)
+        let prompt: [Int32] = [1]
+        let expected = try runGreedy(
+            model: PositionScriptedMainModel(script: script, slidingWindow: 8),
+            prompt: prompt, maxTokens: 48)
+        var iterator = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray(prompt)), mainModel: target, drafter: MockDrafter(),
+            parameters: GenerateParameters(maxTokens: 48, temperature: 0, logProbabilities: topK),
+            blockSize: blockSize)
+        var actual: [Int] = []
+        while let token = iterator.next() {
+            actual.append(token)
+            let scores = iterator.lastLogProbabilities?.materialize()
+            if let topK {
+                #expect(scores?.chosen.token == token)
+                #expect(scores?.topLogProbabilities.count == topK)
+                #expect(scores?.entropy != nil)
+            } else {
+                #expect(scores == nil)
+            }
+        }
+        #expect(actual == expected)
+        #expect(iterator.passthroughReason == nil)
+        #expect(target.verifyChunkLengths.first == blockSize)
+        #expect(target.verifyChunkLengths.reduce(0) { $0 + $1 - 1 } == iterator.proposedCount)
+        #expect(iterator.acceptedCount > 0)
+        #expect(iterator.acceptedCount < iterator.proposedCount)
+    }
+}
