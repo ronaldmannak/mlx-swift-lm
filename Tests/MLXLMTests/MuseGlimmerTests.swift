@@ -1174,6 +1174,21 @@ struct MuseGlimmerForwardTests {
         let after = try #require(changed[1])
         #expect(arrayEqual(before, after).item(Bool.self))
         #expect(try model.groupedImageFeatures([first]).isEmpty)
+
+        // A cached image must not reappear when the uncached suffix joins a group.
+        let prefix = try #require(first.image)
+        let suffix = try #require(second.image)
+        let turn = LMInput(
+            text: .init(tokens: MLXArray([Int32(1), 7, 2, 1, 7, 7, 2]).reshaped(1, -1)),
+            image: .init(
+                pixels: concatenated([prefix.pixels, suffix.pixels], axis: 0),
+                frames: [THW(1, 2, 2), THW(1, 2, 4)]))
+        let remainder = try #require(model.splitPreparedInput(turn, droppingFirst: 3))
+        let resumed = try model.groupedImageFeatures([first, remainder])
+        let projected = try #require(resumed[1])
+        #expect(arrayEqual(before, projected).item(Bool.self))
+        #expect(model.splitPreparedInput(turn, droppingFirst: 5) == nil)
+
         var batch = BatchTokenIterator(model: model, maxTokens: 2)
         let ids = batch.insert(inputs: [first, bad, second])
         let events = try #require(try batch.next())
