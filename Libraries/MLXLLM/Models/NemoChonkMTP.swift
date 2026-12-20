@@ -48,7 +48,33 @@ public final class NemoChonkPredictor {
         }
     }
 
-    static func makeDraftProjection(_ layer: Linear, chunkRows: Int = 32768) throws
+    /// Extra bytes for the Q4 vocabulary during construction, including both
+    /// the chunks and their concatenation. The caller reserves MLX workspace separately.
+    public static func q4DraftPeakBytes(for target: NemoChonkModel) -> Int? {
+        guard target.pages == nil, !target.isTensorParallel else { return nil }
+        return q4DraftPeakBytes(for: target.lmHead)
+    }
+
+    private static let projectionChunkRows = 32768
+
+    static func q4DraftPeakBytes(for layer: Linear) -> Int? {
+        guard let q = layer as? QuantizedLinear, type(of: layer) == QuantizedLinear.self,
+            q.bits == 8, q.groupSize == 64, q.mode == .affine, q.bias == nil,
+            q.globalScale == nil, let biases = q.biases, q.weight.ndim == 2,
+            q.weight.dtype == .uint32, q.scales.dtype == .bfloat16, biases.dtype == .bfloat16
+        else { return nil }
+        let rows = q.weight.dim(0)
+        let width = q.weight.dim(1) * 4
+        guard rows > 0, width > 0, width.isMultiple(of: 64),
+            q.scales.shape == [rows, width / 64], biases.shape == q.scales.shape
+        else { return nil }
+        // Each group has 32 packed bytes and two BF16 parameters.
+        let packed = rows * (width / 64) * 36
+        let temporary = min(rows, projectionChunkRows) * width * 2
+        return packed + max(packed, temporary)
+    }
+
+    static func makeDraftProjection(_ layer: Linear, chunkRows: Int = projectionChunkRows) throws
         -> QuantizedLinear
     {
         guard let q = layer as? QuantizedLinear, type(of: layer) == QuantizedLinear.self,
@@ -288,8 +314,8 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     private let rows: Int
     // Benchmark only. A wide projection can reorder floating-point reductions.
     private let bulkVerificationHead: Bool
-    private let sharedVerificationHead: Bool
-    private let shareGDPWeights: Bool
+    let sharedVerificationHead: Bool
+    let shareGDPWeights: Bool
     private var pending: [[Int]]
     private var bonus: MLXArray
     private var seed: MLXArray
@@ -306,9 +332,12 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         try self.init(predictor: predictor, prompts: prompts, policy: .fixed(draftCount))
     }
 
-    public init(predictor: NemoChonkPredictor, prompts: [[Int]], policy: NemoChonkDraftPolicy)
-        throws
-    {
+    /// Pass a per-request preference for both shared Q8 kernels. Leaving it
+    /// unset preserves the individual benchmark environment switches.
+    public init(
+        predictor: NemoChonkPredictor, prompts: [[Int]], policy: NemoChonkDraftPolicy,
+        sharedVerification: Bool? = nil
+    ) throws {
         let target = predictor.target
         switch policy {
         case .fixed(let depth):
@@ -337,16 +366,15 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         }
         self.predictor = predictor
         rows = prompts.count
+        let solo = rows == 1 && target.pages == nil && !target.isTensorParallel
+        let environment = ProcessInfo.processInfo.environment
         bulkVerificationHead =
-            prompts.count == 1 && target.pages == nil && !target.isTensorParallel
-            && ProcessInfo.processInfo.environment["MLX_NEMO_BULK_VERIFY_HEAD"] == "1"
+            solo && sharedVerification == nil && environment["MLX_NEMO_BULK_VERIFY_HEAD"] == "1"
         sharedVerificationHead =
-            prompts.count == 1 && target.pages == nil && !target.isTensorParallel
-            && !bulkVerificationHead
-            && ProcessInfo.processInfo.environment["MLX_NEMO_SHARED_VERIFY_HEAD"] == "1"
+            solo && !bulkVerificationHead
+            && (sharedVerification ?? (environment["MLX_NEMO_SHARED_VERIFY_HEAD"] == "1"))
         shareGDPWeights =
-            prompts.count == 1 && target.pages == nil && !target.isTensorParallel
-            && ProcessInfo.processInfo.environment["MLX_NEMO_SHARED_VERIFY_GDP"] == "1"
+            solo && (sharedVerification ?? (environment["MLX_NEMO_SHARED_VERIFY_GDP"] == "1"))
         cache = try target.newCache(parameters: nil)
         history = predictor.head.layer.newCache()
         let ids = MLXArray(prompts.flatMap { $0 }).reshaped(rows, -1)
