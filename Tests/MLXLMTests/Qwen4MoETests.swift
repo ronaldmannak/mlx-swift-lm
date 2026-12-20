@@ -459,6 +459,10 @@ final class Qwen4MoETests: XCTestCase {
                 try XCTUnwrap(weights.removeValue(forKey: "\(prefix)\($0).weight"))
             }
             if sharded {
+                // The MLX oQ4e checkpoint stores one shared scale beside the shards.
+                if layer == 0 {
+                    weights["language_model.\(prefix)weight_scale"] = MLXArray([Float(0.375)])
+                }
                 let padded = concatenated(tables + [MLXArray.zeros([4, 32])])
                 tables = MLX.split(padded, parts: 8, axis: 0)
             }

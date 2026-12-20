@@ -2147,6 +2147,7 @@ public class MambaCache: ArraysCache {
     }
 
     private struct SpeculativeCheckpoint {
+        var rewindCount: Int
         var state: [MLXArray?]
         var offset: Int
         var leftPadding: MLXArray?
@@ -2176,12 +2177,20 @@ public class MambaCache: ArraysCache {
 
     /// Save every slot at the last unconditionally committed token inside a
     /// speculative verification pass.
-    package func saveSpeculativeCheckpoint(states: [MLXArray], advancedBy tokenCount: Int) {
+    package func saveSpeculativeCheckpoint(
+        states: [MLXArray], advancedBy tokenCount: Int, rewindCount: Int = 1
+    ) {
+        precondition(rewindCount > 0)
         speculativeCheckpoint = SpeculativeCheckpoint(
-            state: states,
+            rewindCount: rewindCount, state: states,
             offset: offset,
             leftPadding: leftPadding.map { $0 - tokenCount },
             lengths: lengths.map { $0 - tokenCount })
+    }
+
+    /// A snapshot represents exactly one prefix of this verification block.
+    package func canRestoreSpeculativeCheckpoint(rewinding count: Int) -> Bool {
+        speculativeCheckpoint?.rewindCount == count
     }
 
     package var hasSpeculativeCheckpoint: Bool {
@@ -3328,11 +3337,9 @@ package func rewindSpeculativePromptCache(
                 return entry.maxTrimCount >= numTokens
                     && canRewindConvolutionCache(entry, positions: numTokens)
             }
-            // A recurrent checkpoint records one atomic verify step. Models
-            // that support wider rollback use bounded trimmable recurrent
-            // caches (for example LFM's RewindableConvolutionCache).
-            return numTokens == 1
-                && (entry as? MambaCache)?.hasSpeculativeCheckpoint == true
+            // Validate every entry before trimming any attention history.
+            return (entry as? MambaCache)?.canRestoreSpeculativeCheckpoint(
+                rewinding: numTokens) == true
         })
     else { return 0 }
 

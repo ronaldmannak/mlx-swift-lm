@@ -2508,7 +2508,8 @@ extension Qwen4ExpModelInner {
 
         var checkpoint = try checkpoint.mapNames { Self.checkpointName($0, vision: vision) }
         var weights = filterLMHeadWeights(
-            from: checkpoint.weights, tiedWordEmbeddings: configuration.tieWordEmbeddings)
+            from: qwen4ExpDecodingFP8(checkpoint.weights),
+            tiedWordEmbeddings: configuration.tieWordEmbeddings)
 
         for key in weights.keys.sorted() {
             let value = weights[key]!
@@ -2743,7 +2744,7 @@ public final class Qwen4MTPHead: Module, BaseLanguageModel {
             }
             return key.hasPrefix("mtp.") ? key : nil
         }
-        var weights = checkpoint.weights
+        var weights = qwen4ExpDecodingFP8(checkpoint.weights)
         guard weights["mtp.fc_hidden.weight"] != nil,
             weights["mtp.fc_embedding.weight"] != nil
         else { throw ModelFactoryError.invalidConfiguration("Missing Qwen4 residual MTP head") }
@@ -2838,4 +2839,48 @@ private final class Qwen4MTPBlock: Module {
         return layers[0](
             input, mask: mask, convMask: nil, cache: cache, ids: ids, rotary: .mtp)
     }
+}
+
+/// `weights` with FP8 weights in bfloat16: the blocks scaled by `weight_scale_inv`, and the
+/// n-gram tables by their shared `weight_scale`, which also scales quantized tables.
+private func qwen4ExpDecodingFP8(_ weights: [String: MLXArray]) -> [String: MLXArray] {
+    var weights = weights
+    for key in weights.keys.sorted() where key.hasSuffix(".weight_scale_inv") {
+        let name = String(key.dropLast("_scale_inv".count))
+        let scaleInv = weights.removeValue(forKey: key)!
+        if let weight = weights[name] {
+            weights[name] = qwen4ExpDequantizedFP8(weight, scaleInv: scaleInv)
+        }
+    }
+    for key in weights.keys.sorted() where key.hasSuffix("ngram_embedding.weight_scale") {
+        let prefix = key.dropLast("weight_scale".count)
+        let scale = weights.removeValue(forKey: key)!
+        for name in weights.keys where name.hasPrefix(prefix) {
+            var value = weights[name]!
+            if value.dtype == .uint8, name.hasSuffix(".weight") {
+                value = fromFP8(value, dtype: scale.dtype)
+            }
+            if value.dtype.isFloatingPoint {
+                weights[name] = value * scale
+            }
+        }
+    }
+    return weights
+}
+
+/// An FP8 weight with one scale for each 128 x 128 block, in bfloat16.
+private func qwen4ExpDequantizedFP8(_ weight: MLXArray, scaleInv: MLXArray) -> MLXArray {
+    let block = 128
+    let (rows, columns) = (weight.dim(0), weight.dim(1))
+    let padded = padded(
+        fromFP8(weight, dtype: .bfloat16),
+        widths: [
+            .init((0, (block - rows % block) % block)),
+            .init((0, (block - columns % block) % block)),
+        ])
+    let (paddedRows, paddedColumns) = (padded.dim(0), padded.dim(1))
+    let scaled =
+        padded.reshaped(paddedRows / block, block, paddedColumns / block, block)
+        * scaleInv[0..., .newAxis, 0..., .newAxis]
+    return scaled.reshaped(paddedRows, paddedColumns)[..<rows, ..<columns].asType(.bfloat16)
 }

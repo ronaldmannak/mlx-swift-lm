@@ -21,6 +21,7 @@ final class Qwen4NGramStorage: Sendable {
     private let headDim: Int
     let quantization: BaseConfiguration.Quantization
     private let scaleType: DType
+    private let sharedScale: Data?
 
     private struct Tensor: Sendable {
         let bytes: Data
@@ -49,7 +50,7 @@ final class Qwen4NGramStorage: Sendable {
     private init(
         names: Set<String>, byteCount: Int, files: [Mapping], tables: [Table], sizes: [Int],
         starts: [Int], shardRows: Int?, headDim: Int, quantization: BaseConfiguration.Quantization,
-        scaleType: DType
+        scaleType: DType, sharedScale: Data?
     ) {
         self.names = names
         self.byteCount = byteCount
@@ -61,6 +62,7 @@ final class Qwen4NGramStorage: Sendable {
         self.headDim = headDim
         self.quantization = quantization
         self.scaleType = scaleType
+        self.sharedScale = sharedScale
     }
 
     private static func invalid(_ reason: String) -> ModelFactoryError {
@@ -137,6 +139,13 @@ final class Qwen4NGramStorage: Sendable {
             }
             logicalRows += size
         }
+        var sharedScale: Data?
+        if let scale = tensors.removeValue(forKey: "weight_scale") {
+            guard scale.dtype == scales.dtype, scale.range.count == type.size else {
+                throw Qwen4NGramStorage.invalid("incompatible shared n-gram scale")
+            }
+            sharedScale = scale.bytes.subdata(in: scale.range)
+        }
         let rows = weight.shape[0]
         guard tensors.count == count * 3, !sharded || (logicalRows - 1) / rows < count else {
             throw Qwen4NGramStorage.invalid("incorrect table coverage")
@@ -158,7 +167,7 @@ final class Qwen4NGramStorage: Sendable {
         return Qwen4NGramStorage(
             names: names, byteCount: byteCount, files: mappings, tables: tables, sizes: sizes,
             starts: starts, shardRows: sharded ? rows : nil, headDim: headDim, quantization: q,
-            scaleType: type)
+            scaleType: type, sharedScale: sharedScale)
     }
 
     func validateFiles() throws {
@@ -208,10 +217,17 @@ final class Qwen4NGramStorage: Sendable {
             rows.biases.append(part.biases)
         }
         let groups = headDim / quantization.groupSize
+        var scales = MLXArray(rows.scales, [ids.count, groups], dtype: scaleType)
+        var biases = MLXArray(rows.biases, [ids.count, groups], dtype: scaleType)
+        // Apply the same affine conversion as the resident loader, before dequantization.
+        if let sharedScale {
+            let scale = MLXArray(sharedScale, [1], dtype: scaleType)
+            scales = scales * scale
+            biases = biases * scale
+        }
         return dequantized(
             MLXArray(rows.weights, [ids.count, headDim * quantization.bits / 32], dtype: .uint32),
-            scales: MLXArray(rows.scales, [ids.count, groups], dtype: scaleType),
-            biases: MLXArray(rows.biases, [ids.count, groups], dtype: scaleType),
+            scales: scales, biases: biases,
             groupSize: quantization.groupSize, bits: quantization.bits, mode: quantization.mode
         ).reshaped(shape)
     }
@@ -264,8 +280,9 @@ final class Qwen4NGramStorage: Sendable {
                 else { throw Qwen4NGramStorage.invalid("invalid byte range for \(name)") }
                 let range = (start + offsets[0]) ..< (start + offsets[1])
                 if !range.isEmpty { ranges.append(range) }
-                guard key(name) != nil else { continue }
-                guard let shape = item["shape"] as? [Int], shape.count == 2,
+                guard let local = key(name) else { continue }
+                guard let shape = item["shape"] as? [Int],
+                    local == "weight_scale" ? (shape == [1] || shape.isEmpty) : shape.count == 2,
                     shape.allSatisfy({ $0 > 0 && $0 <= Int(Int32.max) }),
                     let dtype = item["dtype"] as? String, !range.isEmpty
                 else { throw Qwen4NGramStorage.invalid("invalid matrix \(name)") }

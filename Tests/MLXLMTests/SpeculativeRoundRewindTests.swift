@@ -185,6 +185,26 @@ private final class WrapCachedTransitionModel: Module, LanguageModel, KVCacheDim
 
 @Suite("Speculative round rewind", .serialized)
 struct SpeculativeRoundRewindTests {
+    @Test(arguments: [1, 2, 3, 4])
+    func recurrentPrefixMustMatchTheWholeRejectedTail(rejected: Int) {
+        let attention = KVCacheSimple()
+        let kv = MLXArray.ones([1, 1, 5, 4])
+        _ = attention.update(keys: kv, values: kv)
+        let recurrent = MambaCache()
+        let prefix = MLXArray([Int32(5 - rejected)])
+        recurrent.saveSpeculativeCheckpoint(
+            states: [prefix, prefix], advancedBy: 0, rewindCount: rejected)
+        let cache: [KVCache] = [attention, recurrent]
+        #expect(rewindSpeculativePromptCache(cache, numTokens: rejected == 1 ? 2 : 1) == 0)
+        #expect(attention.offset == 5)
+        #expect(recurrent.hasSpeculativeCheckpoint)
+        #expect(rewindSpeculativePromptCache(cache, numTokens: rejected) == rejected)
+        #expect(attention.offset == 5 - rejected)
+        #expect(recurrent[0]?.item(Int.self) == 5 - rejected)
+        #expect(!recurrent.hasSpeculativeCheckpoint)
+        #expect(rewindSpeculativePromptCache(cache, numTokens: 1) == 0)
+        #expect(attention.offset == 5 - rejected)
+    }
 
     private let vocabularySize = 100
     /// Opening span of the (t * 31 + 7) % 100 orbit.
