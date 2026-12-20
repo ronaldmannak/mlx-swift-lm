@@ -44,7 +44,7 @@ private let nemoSharedHead = MLXFast.metalKernel(
         }
         """)
 
-func nemoSharedVerificationHead(_ layer: Linear, _ hidden: MLXArray) -> MLXArray? {
+func nemoSharedVerificationProjection(_ layer: Linear, _ hidden: MLXArray) -> MLXArray? {
     guard Device.defaultDevice().deviceType == .gpu, hidden.ndim == 3, hidden.dim(0) == 1,
         (2 ... 5).contains(hidden.dim(1)), hidden.dtype == .bfloat16,
         type(of: layer) == QuantizedLinear.self, let q = layer as? QuantizedLinear,
