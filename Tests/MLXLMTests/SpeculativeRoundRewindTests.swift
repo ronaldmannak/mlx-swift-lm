@@ -18,6 +18,7 @@ private final class RingTransitionModel: Module, LanguageModel, KVCacheDimension
     let vocabularySize: Int
     let windowSize: Int
     var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(vocabularySize: Int, windowSize: Int) {
         self.vocabularySize = vocabularySize
@@ -56,6 +57,7 @@ private final class CachelessTransitionModel: Module, LanguageModel, KVCacheDime
     let multiplier: Int
     let increment: Int
     var kvHeads: [Int] { [] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(vocabularySize: Int, multiplier: Int = 31, increment: Int = 7) {
         self.vocabularySize = vocabularySize
@@ -146,6 +148,7 @@ private final class WrapCachedTransitionModel: Module, LanguageModel, KVCacheDim
     let multiplier: Int
     let increment: Int
     var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(vocabularySize: Int, wrapAt: Int, multiplier: Int = 31, increment: Int = 7) {
         self.vocabularySize = vocabularySize
@@ -276,6 +279,11 @@ struct SpeculativeRoundRewindTests {
         #expect(run.tokens == plain)
         let reason = try #require(run.iterator.passthroughReason)
         #expect(reason.contains("main KV cache"))
+        let telemetry = try #require(run.iterator.speculativeDecodingTelemetry)
+        #expect(telemetry.targetModelCallCount > telemetry.roundCount)
+        #expect(
+            telemetry.targetVerifiedTokenCount
+                == telemetry.draftTokenCount + telemetry.targetModelCallCount)
     }
 
     @Test func draftCacheThatCannotRewindFallsBackToPassthrough() async throws {

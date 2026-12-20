@@ -33,9 +33,10 @@ package func rejectSeparateLoopResAdapter(in directory: URL) throws {
 // loader's own reads.
 
 /// One tensor's byte range in a safetensors file, from the file's own header.
-struct SafetensorSpan {
+struct SafetensorSpan: Sendable {
     let name: String
     let byteCount: Int64
+    let byteOffset: Int64
 }
 
 /// The tensors of the safetensors file at `url`, ordered by their position in the file.
@@ -69,14 +70,19 @@ func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
             let offsets = entry["data_offsets"] as? [Any], offsets.count == 2,
             let begin = (offsets[0] as? NSNumber)?.int64Value,
             let end = (offsets[1] as? NSNumber)?.int64Value,
-            end >= begin
+            begin >= 0, end >= begin,
+            end <= Int64.max - Int64(headerLength) - 8
         else {
             throw Malformed()
         }
         spans.append((name, begin, end - begin))
     }
     spans.sort { $0.begin < $1.begin }
-    return spans.map { SafetensorSpan(name: $0.name, byteCount: $0.byteCount) }
+    return spans.map {
+        SafetensorSpan(
+            name: $0.name, byteCount: $0.byteCount,
+            byteOffset: Int64(headerLength) + 8 + $0.begin)
+    }
 }
 
 /// Contiguous index ranges of `byteCounts` whose byte totals are balanced around
@@ -178,17 +184,25 @@ func loadWeightArrays(urls: [URL]) throws -> (
 
 /// Tensors under `excludedNamespaces` are never read. A file that holds only excluded tensors
 /// still supplies its metadata.
-func loadModelCheckpoint(urls: [URL], excludedNamespaces: [String] = [], deferred: Set<String> = [])
-    throws
+func loadModelCheckpoint(
+    urls: [URL], excludedNamespaces: [String] = [],
+    deferred: Set<String> = [],
+    leavesUnread: @escaping @Sendable (MLXArray) -> Bool = { _ in false }
+) throws
     -> ModelCheckpoint
 {
     let exclusions = CheckpointNameMapping(excludedNamespaces.map { .excludePrefix($0) })
-    return try loadModelCheckpoint(urls: urls, deferred: deferred) { exclusions.mapName($0) != nil }
+    return try loadModelCheckpoint(urls: urls, deferred: deferred, leavesUnread: leavesUnread) {
+        exclusions.mapName($0) != nil
+    }
 }
 
-/// Only tensors whose names pass `isRead` are read.
+/// Only tensors whose names pass `isRead` are read. Tensors that pass `leavesUnread` are
+/// returned unevaluated, so they are read only if they are used.
 func loadModelCheckpoint(
-    urls: [URL], deferred: Set<String> = [], isRead: @escaping @Sendable (String) -> Bool
+    urls: [URL], deferred: Set<String> = [],
+    leavesUnread: @escaping @Sendable (MLXArray) -> Bool = { _ in false },
+    isRead: @escaping @Sendable (String) -> Bool
 ) throws
     -> ModelCheckpoint
 {
@@ -232,9 +246,11 @@ func loadModelCheckpoint(
 
     let state = ConcurrentLoadState(fileCount: urls.count)
     let progress = ModelLoadProgressScope.reporter
+    let cancellation = ModelLoadCancellation.current
     DispatchQueue.concurrentPerform(iterations: items.count) { index in
         let item = items[index]
         do {
+            try cancellation?.check()
             // A caller's withError does not reach this worker thread.
             try withLoaderThreadError {
                 // Explicitly the CPU stream: `Load` has no GPU implementation and the arrays
@@ -261,9 +277,9 @@ func loadModelCheckpoint(
                 }
 
                 // force this range's I/O here, on this stream, in file-offset order
-                let eager =
-                    deferred.isEmpty ? selected : selected.filter { !deferred.contains($0.key) }
-                if !eager.isEmpty { eval(Array(eager.values)) }
+                let read = selected.filter { !deferred.contains($0.key) && !leavesUnread($0.value) }
+                    .map(\.value)
+                if !read.isEmpty { eval(read) }
                 state.merge(file: item.file, weights: selected, metadata: metadata)
             }
         } catch {
@@ -273,7 +289,7 @@ func loadModelCheckpoint(
     return try state.result()
 }
 
-private struct SafetensorsIndex: Decodable {
+struct SafetensorsIndex: Decodable {
     let weightMap: [String: String]
 
     enum CodingKeys: String, CodingKey {
@@ -342,7 +358,7 @@ package func safetensorWeightURLs(
     selection: WeightFileSelection = .automatic,
     additionalFiles: [String] = []
 ) throws -> [URL] {
-    let present = topLevelSafetensorURLs(in: modelDirectory)
+    let present = try topLevelSafetensorURLs(in: modelDirectory)
 
     let selected: [URL]
     switch selection {
@@ -406,14 +422,21 @@ private func conventionalWeightURLs(in present: [URL]) -> [URL] {
     return present
 }
 
-private func topLevelSafetensorURLs(in modelDirectory: URL) -> [URL] {
-    let contents =
-        (try? FileManager.default.contentsOfDirectory(
-            at: modelDirectory, includingPropertiesForKeys: nil)) ?? []
+private func topLevelSafetensorURLs(in modelDirectory: URL) throws -> [URL] {
+    let contents = try contentsOfModelDirectory(modelDirectory)
     return
         contents
         .filter { $0.pathExtension == "safetensors" }
         .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        .map { modelDirectory.appendingPathComponent($0.lastPathComponent) }
+}
+
+func contentsOfModelDirectory(
+    _ directory: URL, includingPropertiesForKeys keys: [URLResourceKey]? = nil,
+    options: FileManager.DirectoryEnumerationOptions = []
+) throws -> [URL] {
+    try FileManager.default.contentsOfDirectory(
+        at: directory.resolvingSymlinksInPath(), includingPropertiesForKeys: keys, options: options)
 }
 
 /// Load model weights.
@@ -438,6 +461,11 @@ private func topLevelSafetensorURLs(in modelDirectory: URL) -> [URL] {
 ///
 /// The low-level loader keeps Qwen4 tables resident by default for checkpoint conversion.
 /// Inference factories pass the policy from ``ModelConfiguration/qwen4NGramPolicy``.
+/// Supported frozen tables declared by ``InputOnlyEmbeddingsProviding`` use file-backed
+/// storage when the checkpoint is larger than the recommended GPU working set. Select
+/// ``EmbeddingStoragePolicy/backed`` or ``EmbeddingStoragePolicy/resident`` to choose.
+///
+/// - Important: Do not rewrite or truncate mapped checkpoint files while the model is in use.
 public func loadWeights(
     modelDirectory: URL, model: BaseLanguageModel,
     quantization: BaseConfiguration.Quantization? = nil,
@@ -445,7 +473,8 @@ public func loadWeights(
     weightFileSelection: WeightFileSelection = .automatic,
     excludedComponents: Set<ModelComponent> = [],
     componentLoading: ComponentLoading = .onFirstUse,
-    qwen4NGramPolicy: Qwen4NGramPolicy = .resident
+    qwen4NGramPolicy: Qwen4NGramPolicy = .resident,
+    embeddingStorage: EmbeddingStoragePolicy = .automatic
 ) throws {
     // There is nothing to install, and realizing the initial parameters would allocate the
     // whole model.
@@ -459,26 +488,46 @@ public func loadWeights(
     let perLayerQuantization =
         perLayerQuantization
         ?? quantization.map { .init(quantization: $0, perLayerQuantization: [:]) }
+    try ModelLoadCancellation.current?.check()
     let excludedNamespaces =
         try prepareComponents(
             of: model, urls: weightURLs, excluded: excludedComponents,
             loading: componentLoading, perLayerQuantization: perLayerQuantization)
         + model.excludedCheckpointNamespaces
+    let embeddingStorage = embeddingStorage.resolved(
+        checkpointBytes: weightURLs.reduce(0) {
+            $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        },
+        workingSetBytes: GPU.maxRecommendedWorkingSetBytes())
+    var checkpointStorage = CheckpointTensorStorage(
+        model: model, policy: embeddingStorage, urls: weightURLs)
     // The checkpoint goes out of scope before materialization, so tensors that preparation
     // replaces are freed by then.
     do {
         let plan = try qwen4NGramPolicy.resolve(for: model, in: modelDirectory, files: weightURLs)
         var checkpoint = try loadModelCheckpoint(
-            urls: weightURLs, excludedNamespaces: excludedNamespaces, deferred: plan?.names ?? [])
+            urls: weightURLs, excludedNamespaces: excludedNamespaces,
+            deferred: plan?.names ?? [],
+            leavesUnread: checkpointStorage?.isCandidate ?? { @Sendable _ in false })
+        checkpointStorage?.record(checkpoint.weights)
         checkpoint.perLayerQuantization = perLayerQuantization
         checkpoint = try model.prepareCheckpoint(checkpoint)
         try plan?.install(in: model, checkpoint: &checkpoint)
+        try ModelLoadCancellation.current?.check()
+        if let checkpointStorage {
+            checkpoint = checkpointStorage.backTables(in: checkpoint, of: model)
+        }
         try applyCheckpoint(checkpoint, to: model)
     }
+    // Runs after the checkpoint is released, so old embedding buffers can be reclaimed.
+    let preparedEmbeddings = prepareEmbeddingStorage(
+        in: model, policy: embeddingStorage, checkpoint: checkpointStorage)
+    checkpointStorage = nil
 
     // Build derived inference-only state and realize the model while the loader
     // still has exclusive access. Forward passes must remain read-only.
     materializeModelForInference(model)
+    if preparedEmbeddings > 0 { Memory.clearCache() }
 }
 
 /// Read only the component's tensors, even when its shards also contain target weights.
@@ -517,6 +566,9 @@ func applyCheckpoint(_ checkpoint: ModelCheckpoint, to module: Module) throws {
 /// Swift concurrency's cooperative threads must never block, so this overload runs the load
 /// on a global queue and suspends the caller instead. Async callers resolve to this overload;
 /// the synchronous one remains for synchronous code such as model conversion.
+///
+/// Cancelling the task stops the load before its next read and throws `CancellationError`.
+/// A model whose load was cancelled may be partly prepared; discard it.
 public func loadWeights(
     modelDirectory: URL, model: BaseLanguageModel,
     quantization: BaseConfiguration.Quantization? = nil,
@@ -524,30 +576,57 @@ public func loadWeights(
     weightFileSelection: WeightFileSelection = .automatic,
     excludedComponents: Set<ModelComponent> = [],
     componentLoading: ComponentLoading = .onFirstUse,
-    qwen4NGramPolicy: Qwen4NGramPolicy = .resident
+    qwen4NGramPolicy: Qwen4NGramPolicy = .resident,
+    embeddingStorage: EmbeddingStoragePolicy = .automatic
 ) async throws {
     let model = SendableBox(model)
     let progress = ModelLoadProgressScope.reporter
-    try await withCheckedThrowingContinuation {
-        (continuation: CheckedContinuation<Void, any Error>) in
-        DispatchQueue.global(qos: .userInitiated).async {
-            // The caller's withError does not reach this thread.
-            continuation.resume(
-                with: Result {
-                    try ModelLoadProgressScope.$reporter.withValue(progress) {
-                        try withLoaderThreadError {
-                            try loadWeights(
-                                modelDirectory: modelDirectory, model: model.consume(),
-                                quantization: quantization,
-                                perLayerQuantization: perLayerQuantization,
-                                weightFileSelection: weightFileSelection,
-                                excludedComponents: excludedComponents,
-                                componentLoading: componentLoading,
-                                qwen4NGramPolicy: qwen4NGramPolicy)
+    let cancellation = ModelLoadCancellation()
+    try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, any Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                // The caller's withError, task locals and cancellation do not reach this thread.
+                continuation.resume(
+                    with: Result {
+                        try ModelLoadProgressScope.$reporter.withValue(progress) {
+                            try ModelLoadCancellation.$current.withValue(cancellation) {
+                                try withLoaderThreadError {
+                                    try loadWeights(
+                                        modelDirectory: modelDirectory, model: model.consume(),
+                                        quantization: quantization,
+                                        perLayerQuantization: perLayerQuantization,
+                                        weightFileSelection: weightFileSelection,
+                                        excludedComponents: excludedComponents,
+                                        componentLoading: componentLoading,
+                                        qwen4NGramPolicy: qwen4NGramPolicy,
+                                        embeddingStorage: embeddingStorage)
+                                }
+                            }
                         }
-                    }
-                })
+                    })
+            }
         }
+    } onCancel: {
+        cancellation.cancel()
+    }
+}
+
+/// Set when the task awaiting an async load is cancelled. The loader runs on other threads, so
+/// it checks this flag instead of the task.
+final class ModelLoadCancellation: @unchecked Sendable {
+    @TaskLocal static var current: ModelLoadCancellation?
+
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.withLock { cancelled = true }
+    }
+
+    /// Throws `CancellationError` once cancelled.
+    func check() throws {
+        if lock.withLock({ cancelled }) { throw CancellationError() }
     }
 }
 
@@ -572,7 +651,8 @@ package func loadModelWeights(
             perLayerQuantization: baseConfig.perLayerQuantization,
             weightFileSelection: configuration.weightFileSelection,
             excludedComponents: configuration.excludedComponents,
-            qwen4NGramPolicy: configuration.qwen4NGramPolicy)
+            qwen4NGramPolicy: configuration.qwen4NGramPolicy,
+            embeddingStorage: configuration.embeddingStorage)
     }
 }
 

@@ -29,26 +29,32 @@ print(try await session.respond(to: "What are two things to see in San Francisco
 print(try await session.respond(to: "How about a great place to eat?"))
 ```
 
-## Qwen4 n-gram storage
+## Embedding storage
 
-The text and vision factories default to ``Qwen4NGramPolicy/automatic``. They compare
-the checkpoint size and the space to assemble row shards with the remaining MLX
-working set. When that estimate exceeds the budget, the model reads selected rows
-from the original local safetensors through read-only mappings. The OS can cache
-those pages. Cold prompts can take longer.
+``EmbeddingStoragePolicy/backed`` keeps supported frozen input-only tables in
+file-backed storage so unused rows can be reclaimed. Models declare these tables with
+``InputOnlyEmbeddingsProviding``. Tensor values and precision are unchanged.
+Tied output tables, custom embeddings, and unsupported formats keep normal storage.
 
-This supports affine 4-bit and 8-bit tables in per-head or equal-row shards on
-Apple platforms. Other layouts use resident weights. Keep the files unchanged
-for the lifetime of the model. Set ``ModelConfiguration/qwen4NGramPolicy`` to
-`.resident` before training, saving, or converting a model, since mapped tables
-are absent from the model's parameters. Low-level weight loaders default to
-`.resident`.
+The CPU reads the rows, because a GPU read makes the whole table resident. Each forward
+pass then waits once for the CPU. On an M6 this adds about 0.17 ms to each decoded token.
+``EmbeddingStoragePolicy/automatic``, the default, file-backs the tables only when the
+checkpoint files are larger than `GPU.maxRecommendedWorkingSetBytes()`. Models that fit
+keep normal storage and do not pay this cost.
 
-An application with its own memory budget can call ``Qwen4NGramPlan/prepare(in:weightFileSelection:)``
-and use ``Qwen4NGramPlan/needsOffload(residentBytes:availableBytes:generationBytes:)``
-to account for other loads and expected KV cache usage. If it deducts the plan's
-`byteCount` from a reservation, it must pass `.fileBacked(plan)` to the factory.
-The load fails if the mapped files have changed before installation.
+Tables at file offsets that are a multiple of their element size map straight from the
+checkpoint. Other tables are copied once per load from the checkpoint into temporary files,
+which use extra disk space.
+Neither way loads the whole table into memory, whatever names the model gives the checkpoint
+tensors. A table that the model changes while it prepares the checkpoint is read into memory
+first, with a warning.
+Select ``EmbeddingStoragePolicy/resident`` to keep normal MLX storage.
+
+> Important: Do not rewrite or truncate checkpoint files while the model is in use.
+> Use ``EmbeddingStoragePolicy/resident`` if files must change in place.
+
+MLX allocation counters include the full mapped table. Wiring all MLX buffers can keep
+all its pages resident, even when the process footprint is lower.
 
 ## Downloaders and Tokenizers
 
@@ -255,62 +261,75 @@ You can use the <doc:#MLXHuggingFace-Macros> like this:
     ]),
 ```
 
+## Evicting idle state
 
-## Fixed-batch streaming
-
-`batchGenerateTokens` streams raw token events for a fixed set of tokenized prompts.
-`batchGenerateText` streams decoded text, reasoning and tool-call events, with an
-independent decoder for each prompt. Both reuse ``BatchTokenIterator``.
-Their task variants return the stream and its producer task:
+Evict a session's inference caches while keeping its conversation, instructions,
+tools, and generation settings:
 
 ```swift
-let context: ModelContext = ...
-let prompts: [[Int]] = ...
-
-let (stream, task) = try batchGenerateTextTask(
-    model: context.model,
-    prompts: prompts,
-    tokenizer: context.tokenizer,
-    modelConfiguration: context.configuration,
-    maxTokens: 128
-)
-
-for try await event in stream {
-    switch event {
-    case .output(let uid, let output):
-        if case .chunk(let text) = output {
-            print("request \(uid): \(text)")
-        }
-    case .info(let uid, let info):
-        print("request \(uid) finished: \(info.stopReason)")
-    case .failed(let uid, let error):
-        print("request \(uid) failed: \(error)")
-    }
-}
-await task.value
+try await session.evict()
 ```
 
-The UID is the prompt's zero-based index. A stop string or response-protocol
-boundary finishes only its matching row. Completion arrives in the outer
-`BatchGenerationEvent.info(uid:_:)` case; the output does not contain an
-embedded `Generation.info` or `TokenGeneration.info`. A row that cannot join
-the batch, for example because its supplied cache does not match the others,
-ends with `BatchGenerationEvent.failed(uid:_:)` instead, and the other rows
-carry on. An error from a batched model step ends the whole stream.
+Eviction waits for current generation to finish. The next response rebuilds
+context from the retained transcript, as a new session initialized with that
+history would. It does not preserve exact warm-cache continuation. A session
+initialized from a raw cache without a transcript throws
+``ChatSessionError/noHistoryAvailable`` and keeps its cache.
 
-``BatchCompletionInfo`` reports that row's prompt count, emitted token count,
-stop reason, time to its first model token and elapsed time. Time to first token
-includes the fixed batch's sequential prefills and first batched forward; it is
-not an isolated per-row prefill measurement. It is nil if cancellation occurs
-before the row's first token. The completion does not infer cache evictions,
-log probabilities or reasoning-token counts.
+Sessions owned by an actor can call `evict()`, `cacheStatus()`, and `synchronize()`
+without transferring the session out of that actor. After eviction, `cacheStatus()`
+reports `.planned`, with no realized cache progress. This does not mean the
+conversation is empty: applications must still budget for replaying its history.
+Keep active conversations and pending tool follow-ups warm when possible.
 
-Use `batchGenerateTokensTask` or `batchGenerateTextTask` when consumption may stop
-early. Cancel the returned task and await `task.value` before reusing the model or
-caches. A plain `break` does not reliably terminate an `AsyncThrowingStream`.
-Cancelling the producer cancels the whole fixed batch; model and cache errors
-are delivered through the throwing stream. Output is buffered without dropping
-events.
+To resume a conversation warm instead, move its cache out and attach it again when
+the conversation resumes. Between the two, the cache can live on disk, even across
+launches:
 
-These APIs consume a fixed set of prompts. Request queues, admission order,
-prefix reuse, prompt-cache ownership and memory budgets remain caller-owned.
+```swift
+if let promptCache = await session.detachCache() {
+    try savePromptCache(url: fileURL, snapshot: promptCache)
+}
+
+try await session.attachCache(try loadPromptCacheSnapshot(url: fileURL))
+```
+
+A new conversation shares only the instructions and the tools with the others.
+``ChatSession/preambleCache()`` copies the cache as it stood after them, so a new
+session, also in a later launch, prefills only its messages:
+
+```swift
+if let preamble = await session.preambleCache() {
+    try savePromptCache(url: preambleURL, snapshot: preamble)
+}
+
+let next = ChatSession(model, instructions: instructions, tools: tools)
+try await next.attachCache(try loadPromptCacheSnapshot(url: preambleURL))
+```
+
+Evict cached on-demand components through their model container:
+
+```swift
+let evicted = await model.evict([.vision, .audio])
+```
+
+The returned set identifies holders that dropped their cached modules. Existing
+users keep their evaluated modules, and subsequent use reloads the component.
+Pending loads continue; built-in and excluded components are unchanged.
+Checkpoint files must remain readable and unchanged for reloading.
+
+``ModelContext``, `MLXEmbedders.EmbedderModelContainer` and every
+`MLXVLM.MultimodalEmbedding` expose the same `evict(_:)` operation. Copies of a
+``ModelContext`` share their model, so eviction applies to all of them.
+Embedding eviction keeps the text model and supported modalities available.
+The shared implementation comes from ``ModelComponentsProviding/evict(_:)``.
+Models that declare on-demand components inherit it, including custom component
+kinds. Containers and higher-level APIs delegate to it under their own isolation.
+A text follow-up that reuses cached media leaves evicted encoders unloaded.
+Rebuilding a retained transcript with media reloads the encoders it needs.
+
+Neither operation clears the process-wide allocator cache. After releasing idle
+state, call `Memory.clearCache()` if the application wants MLX to return unused
+buffers. Other sessions, forks, retained media, and pending computations can
+still own memory. Evict selectively: rebuilding a long conversation or reloading
+an encoder trades memory for latency.

@@ -164,7 +164,7 @@ class Internlm2MLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        return w2(silu(w1(x)) * w3(x))
+        return w2(swiGLU(w1(x), w3(x)))
     }
 }
 
@@ -227,6 +227,7 @@ public class InternLM2ModelInner: Module {
 public class InternLM2Model: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: InternLM2ModelInner
 
@@ -332,19 +333,14 @@ public struct InternLM2Configuration: Codable, Sendable {
             let requiredKeys: Set<String> = ["factor", "type"]
             let keys = Set(ropeScaling.keys)
             if !requiredKeys.isSubset(of: keys) {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .ropeScaling, in: container,
-                    debugDescription: "rope_scaling must contain keys \(requiredKeys)"
-                )
+                throw ModelFactoryError.invalidConfiguration(
+                    "rope_scaling must contain keys \(requiredKeys)")
             }
             if let type = ropeScaling["type"],
                 type != .string("linear") && type != .string("dynamic")
             {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .ropeScaling, in: container,
-                    debugDescription:
-                        "rope_scaling 'type' currently only supports 'linear' or 'dynamic'"
-                )
+                throw ModelFactoryError.invalidConfiguration(
+                    "rope_scaling 'type' currently only supports 'linear' or 'dynamic'")
             }
         }
     }

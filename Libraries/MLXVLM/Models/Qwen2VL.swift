@@ -139,7 +139,7 @@ private enum Language {
 
         public func callAsFunction(
             _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?,
-            positionIds: MLXArray? = nil
+            positionIds: MLXArray? = nil, ropeOffset: RoPEOffset? = nil
         ) -> MLXArray {
             let (B, L) = (x.dim(0), x.dim(1))
 
@@ -156,14 +156,13 @@ private enum Language {
                 // MROPE path: compute 3D-aware cos/sin from position IDs
                 // #239: Qwen25VL.swift Attention.callAsFunction positionIds branch (:144)
                 let (cosValues, sinValues) = mropeCosSin(positionIds: positionIds, dtype: x.dtype)
-                // [batch, 1, seq, dim], broadcast over the heads of [batch, heads, seq, dim].
                 let cos = cosValues[0..., .newAxis, 0..., 0...]
                 let sin = sinValues[0..., .newAxis, 0..., 0...]
                 queries = (queries * cos) + (QwenVL.rotateHalf(queries) * sin)
                 keys = (keys * cos) + (QwenVL.rotateHalf(keys) * sin)
             } else {
-                // Simple sequential RoPE (no-image / text-only path)
-                let offset = cache?.ropeOffset
+                // Sequential RoPE: text, and decode steps (see `decodeRopeOffset`)
+                let offset = ropeOffset ?? cache?.ropeOffset
                 queries = applyRotaryPosition(rotaryEmbedding, to: queries, offset: offset)
                 keys = applyRotaryPosition(rotaryEmbedding, to: keys, offset: offset)
             }
@@ -196,7 +195,7 @@ private enum Language {
         }
 
         public func callAsFunction(_ x: MLXArray) -> MLXArray {
-            down(silu(gate(x)) * up(x))
+            down(swiGLU(gate(x), up(x)))
         }
     }
 
@@ -219,10 +218,12 @@ private enum Language {
 
         public func callAsFunction(
             _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?,
-            positionIds: MLXArray? = nil
+            positionIds: MLXArray? = nil, ropeOffset: RoPEOffset? = nil
         ) -> MLXArray {
             // #239: Qwen25VL.swift Qwen25VLDecoderLayer.callAsFunction (:208) — thread positionIds
-            var r = attention(inputLayerNorm(x), mask: mask, cache: cache, positionIds: positionIds)
+            var r = attention(
+                inputLayerNorm(x), mask: mask, cache: cache, positionIds: positionIds,
+                ropeOffset: ropeOffset)
             let h = x + r
             r = mlp(postAttentionLayerNorm(h))
             let out = h + r
@@ -252,7 +253,7 @@ private enum Language {
 
         public func callAsFunction(
             _ inputs: MLXArray?, cache: [KVCache]? = nil, inputEmbedding: MLXArray? = nil,
-            positionIds: MLXArray? = nil
+            positionIds: MLXArray? = nil, ropeOffset: RoPEOffset? = nil
         ) -> MLXArray {
             var h: MLXArray
             if let inputEmbedding {
@@ -267,7 +268,9 @@ private enum Language {
 
             // #239: Qwen25VL.swift Qwen25Model.callAsFunction (:240) — thread positionIds
             for (i, layer) in layers.enumerated() {
-                h = layer(h, mask: mask, cache: cache?[i], positionIds: positionIds)
+                h = layer(
+                    h, mask: mask, cache: cache?[i], positionIds: positionIds,
+                    ropeOffset: ropeOffset)
             }
 
             return norm(h)
@@ -279,6 +282,10 @@ private enum Language {
         @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
         var kvHeads: [Int]
+        var kvCacheStart: KVCacheStart { .deferred }
+        /// Decode uses the fused `RoPE` layer, which matches `mropeCosSin` only when it
+        /// rotates halves. Traditional RoPE stays on the position-id path.
+        private let fusedRopeDecode: Bool
 
         public init(_ args: Qwen2VLConfiguration.TextConfiguration) {
             self.model = Qwen2Model(args)
@@ -288,6 +295,7 @@ private enum Language {
             }
 
             self.kvHeads = (0 ..< args.hiddenLayers).map { _ in args.kvHeads }
+            self.fusedRopeDecode = !args.ropeTraditional
         }
 
         public func callAsFunction(
@@ -303,18 +311,25 @@ private enum Language {
                 state[positionIdsKey] = nil
             }
 
-            // Decode steps: reconstruct positions from ropeDeltas + each row's cache offset.
+            // Decode steps: reconstruct positions from ropeDeltas + cache offset.
+            var ropeOffset: RoPEOffset?
             if effectivePositionIds == nil, let ropeDeltas = state[ropeDeltasKey],
                 let cache, let input = inputs ?? inputEmbedding
             {
-                effectivePositionIds = QwenVL.decodePositionIds(
-                    cache: cache.last, ropeDeltas: ropeDeltas, batch: input.dim(0),
-                    length: input.dim(1))
+                if fusedRopeDecode {
+                    ropeOffset = QwenVL.decodeRopeOffset(
+                        cache: cache.last, ropeDeltas: ropeDeltas, batch: input.dim(0))
+                }
+                if ropeOffset == nil {
+                    effectivePositionIds = QwenVL.decodePositionIds(
+                        cache: cache.last, ropeDeltas: ropeDeltas, batch: input.dim(0),
+                        length: input.dim(1))
+                }
             }
 
             var out = model(
                 inputs, cache: cache, inputEmbedding: inputEmbedding,
-                positionIds: effectivePositionIds)
+                positionIds: effectivePositionIds, ropeOffset: ropeOffset)
             if let lmHead {
                 out = lmHead(out)
             } else {
@@ -358,6 +373,8 @@ private enum Language {
 
         var mropePositionDeltas: [Int] = []
         let mask = attentionMask ?? ones(like: inputIds)
+        var imageIndex = 0
+        var videoIndex = 0
 
         for batchIdx in 0 ..< batchSize {
             var batchInputIds = inputIds[batchIdx, 0...]
@@ -375,8 +392,6 @@ private enum Language {
             var st = 0
             var remainImages = imageNums
             var remainVideos = videoNums
-            var imageIndex = 0
-            var videoIndex = 0
 
             for _ in 0 ..< (imageNums + videoNums) {
                 let edImage: Int
@@ -392,6 +407,8 @@ private enum Language {
                 } else {
                     edVideo = inputTokens.count + 1
                 }
+
+                guard edImage < inputTokens.count || edVideo < inputTokens.count else { break }
 
                 let (t, h, w, ed): (Int, Int, Int, Int)
                 if edImage < edVideo {
@@ -475,7 +492,7 @@ private enum Language {
                     expandedMask, expandedPositions,
                     positionIds[0..., batchIdx ..< batchIdx + 1, 0...])
 
-                positionIds = newPositions
+                positionIds[0..., batchIdx ..< batchIdx + 1, 0...] = newPositions
 
                 let maxPosId = llmPositions.max().item(Int.self)
                 mropePositionDeltas.append(maxPosId + 1 - inputTokens.count)
@@ -908,9 +925,8 @@ public struct Qwen2VLProcessor: UserInputProcessor {
         }
 
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-        let mask = ones(like: promptArray).asType(.int8)
         return LMInput(
-            text: .init(tokens: promptArray, mask: mask),
+            text: .init(tokens: promptArray),
             image: processedImage,
             video: processedVideo)
     }
@@ -930,6 +946,7 @@ public class Qwen2VL: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.baseConfiguration.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public var loraLayers: [Module] {
         languageModel.model.layers
@@ -987,15 +1004,18 @@ public class Qwen2VL: Module, VLMModel, KVCacheDimensionProvider {
         -> PrepareResult
     {
         let inputIds = input.text.tokens
+        // Normalize before routing: a rank-1 prompt on a warm cache must still take
+        // the continuation path, which carries the rope delta in `state`.
+        let inputIds2D = inputIds.ndim == 1 ? inputIds[.newAxis, 0...] : inputIds
 
         let window = prefill.resolvedStepSize()
-        if inputIds.ndim == 2, inputIds.dim(0) == 1, inputIds.dim(-1) > 0,
-            faCacheOffset(cache) > 0 || inputIds.dim(-1) > window
+        if inputIds2D.dim(0) == 1, inputIds2D.dim(-1) > 0,
+            faCacheOffset(cache) > 0 || inputIds2D.dim(-1) > window
         {
-            return try prepareContinuation(input, cache: cache, state: state, prefill: prefill)
+            return try prepareContinuation(
+                input, inputIds: inputIds2D, cache: cache, state: state, prefill: prefill)
         }
 
-        let inputIds2D = inputIds.ndim == 1 ? inputIds[.newAxis, 0...] : inputIds
         let (pixels, frames) = gatherVisionInputs(input)
 
         var state = LMOutput.State()
@@ -1022,9 +1042,9 @@ public class Qwen2VL: Module, VLMModel, KVCacheDimensionProvider {
     }
 
     private func prepareContinuation(
-        _ input: LMInput, cache: [any KVCache], state: LMOutput.State?, prefill: PrefillParameters
+        _ input: LMInput, inputIds: MLXArray, cache: [any KVCache], state: LMOutput.State?,
+        prefill: PrefillParameters
     ) throws -> PrepareResult {
-        let inputIds = input.text.tokens
         let remainderLength = inputIds.dim(-1)
         precondition(remainderLength > 0, "prepareContinuation needs a non-empty remainder")
 
@@ -1109,6 +1129,19 @@ public class Qwen2VL: Module, VLMModel, KVCacheDimensionProvider {
         )
     }
 
+}
+
+extension Qwen2VL: ModelStateRewinding {
+
+    public func rewoundState(
+        _ state: LMOutput.State, keeping prefix: [Int], dropping dropped: [Int]
+    ) -> LMOutput.State? {
+        QwenVL.rewoundState(
+            state, keeping: prefix, dropping: dropped,
+            imageTokenId: config.baseConfiguration.imageTokenId,
+            videoTokenId: config.baseConfiguration.videoTokenId,
+            key: ropeDeltasKey)
+    }
 }
 
 // MARK: - Configuration
@@ -1309,7 +1342,25 @@ public struct Qwen2VLMessageGenerator: MessageGenerator {
             "role": message.role.rawValue,
             "content": contentParts(for: message, layout: .imagesThenVideosThenText),
         ]
+        addReasoning(to: &dictionary, for: message)
         addToolMetadata(to: &dictionary, for: message)
         return dictionary
+    }
+}
+
+extension Qwen2VL: PreparedInputSplitting {
+
+    /// Keep the images whose placeholders fall in the suffix. The vision attention stays
+    /// inside each image, so dropping cached images leaves the rest unchanged, and the
+    /// warm prefill places the suffix from the anchor the cached images left.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        QwenVL.splitPreparedInput(
+            input,
+            droppingFirst: prefixTokenCount,
+            imageTokenId: config.baseConfiguration.imageTokenId,
+            videoTokenId: config.baseConfiguration.videoTokenId,
+            mergeSize: config.visionConfiguration.spatialMergeSize)
     }
 }

@@ -10,6 +10,12 @@ public let compiledSiluProduct: @Sendable (MLXArray, MLXArray) -> MLXArray = com
     MLXNN.silu(gate) * up
 }
 
+public let compiledGeluApproximateProduct: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
+    shapeless: true
+) { gate, up in
+    MLXNN.geluApproximate(gate) * up
+}
+
 public let weightedExpertSum: @Sendable (MLXArray, MLXArray) -> MLXArray = { outputs, weights in
     // A shapeless CPU trace cannot reduce a singleton expert axis. Check
     // before entering the trace so different models can share the function.
@@ -173,13 +179,14 @@ open class SwitchGLU: Module {
         hiddenDims: Int,
         numExperts: Int,
         activation: @escaping (MLXArray) -> MLXArray,
+        activationProduct: (@Sendable (MLXArray, MLXArray) -> MLXArray)? = nil,
         bias: Bool = false
     ) {
         self.inputDims = inputDims
         self.hiddenDims = hiddenDims
         self.numExperts = numExperts
         self.activation = activation
-        self.activationProduct = nil
+        self.activationProduct = activationProduct
 
         self._gateProj.wrappedValue = SwitchLinear(
             inputDims: inputDims, outputDims: hiddenDims, numExperts: numExperts, bias: bias)
@@ -211,9 +218,7 @@ open class SwitchGLU: Module {
         var x = MLX.expandedDimensions(x, axes: [-2, -3])
         x = transformInput(x)
 
-        let doSort = shouldSortExpertRoutes(
-            routeCount: indices.size,
-            quantized: upProj is QuantizedSwitchLinear)
+        let doSort = sortsRoutes(indices.size)
 
         var idx = indices
         var inverseOrder = MLXArray()
@@ -261,7 +266,8 @@ open class SwitchGLU: Module {
         _ x: MLXArray, _ indices: MLXArray, weights: MLXArray
     ) -> Bool {
         let projections = [gateProj, upProj, downProj]
-        return inputDims.isMultiple(of: 64)
+        return Device.defaultDevice().deviceType == .gpu
+            && inputDims.isMultiple(of: 64)
             && x.ndim == 2
             && x.dim(1) == inputDims
             && x.dtype == .bfloat16
@@ -297,6 +303,16 @@ open class SwitchGLU: Module {
         }
 
         return MLX.squeezed(projected.output, axis: -2)
+    }
+
+    /// The fewest routes this layer sorts by expert, or `nil` for the library's crossover.
+    package var minimumSortedRoutes: Int?
+
+    /// Whether this layer sorts `routeCount` routes by expert before projecting them.
+    package func sortsRoutes(_ routeCount: Int) -> Bool {
+        if let minimumSortedRoutes { return routeCount >= minimumSortedRoutes }
+        return shouldSortExpertRoutes(
+            routeCount: routeCount, quantized: upProj is QuantizedSwitchLinear)
     }
 
     /// The expert outputs in route-sorted order `[routes, 1, outputDims]` and the inverse order
@@ -383,13 +399,14 @@ open class FusedGateUpSwitchGLU: Module {
         hiddenDims: Int,
         numExperts: Int,
         activation: @escaping (MLXArray) -> MLXArray,
+        activationProduct: (@Sendable (MLXArray, MLXArray) -> MLXArray)? = nil,
         bias: Bool = false
     ) {
         self.inputDims = inputDims
         self.hiddenDims = hiddenDims
         self.numExperts = numExperts
         self.activation = activation
-        self.activationProduct = nil
+        self.activationProduct = activationProduct
 
         self._gateUpProj.wrappedValue = SwitchLinear(
             inputDims: inputDims, outputDims: 2 * hiddenDims, numExperts: numExperts, bias: bias)

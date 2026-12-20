@@ -527,7 +527,32 @@ public struct Inkling2Processor: UserInputProcessor {
         let frames = processed.map { THW(1, $0.0.dim(1), $0.0.dim(2)) }
         let prompt = MLXArray(tokens).expandedDimensions(axis: 0)
         return LMInput(
-            text: .init(tokens: prompt, mask: ones(like: prompt).asType(.int8)),
+            text: .init(tokens: prompt),
             image: .init(pixels: pixels, frames: frames))
+    }
+}
+
+extension Inkling2VLM: InputOnlyEmbeddingsProviding {
+    public var inputOnlyEmbeddings: [Embedding] { [model.languageModel.embedTokens] }
+}
+
+extension Inkling2VLM: PreparedInputSplitting {
+    public func splitPreparedInput(_ input: LMInput, droppingFirst count: Int) -> LMInput? {
+        guard let vision = configuration.vision, input.audio == nil, input.video == nil,
+            vision.channels > 0, let image = input.image, image.pixels.ndim == 1,
+            image.positionIds == nil, image.pixels.size % vision.channels == 0
+        else { return nil }
+        // Each image occupies h * w * channels consecutive values. The splitter
+        // cuts at whole frame boundaries only, so the planar order stays intact.
+        let rows = image.pixels.reshaped(-1, vision.channels)
+        let view = LMInput(text: input.text, image: .init(pixels: rows, frames: image.frames))
+        guard
+            let suffix = QwenVL.splitPreparedInput(
+                view, droppingFirst: count, imageTokenId: configuration.imageTokenId,
+                videoTokenId: nil, mergeSize: vision.patchSize * vision.mergeSize)
+        else { return nil }
+        return LMInput(
+            text: suffix.text,
+            image: suffix.image.map { .init(pixels: $0.pixels.flattened(), frames: $0.frames) })
     }
 }

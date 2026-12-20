@@ -52,6 +52,8 @@ public enum EmbedderTypeRegistry {
         "gemma3": create(Gemma3Configuration.self) { EmbeddingGemma($0) },
         "gemma3_text": create(Gemma3Configuration.self) { EmbeddingGemma($0) },
         "gemma3n": create(Gemma3Configuration.self) { EmbeddingGemma($0) },
+
+        "modernbert": create(ModernBertConfiguration.self) { ModernBertModel($0) },
     ])
 
 }
@@ -257,7 +259,8 @@ public final class EmbedderModelFactory: GenericModelFactory {
             modelDirectory: modelDirectory, model: model,
             perLayerQuantization: baseConfig.perLayerQuantization,
             weightFileSelection: configuration.weightFileSelection,
-            excludedComponents: configuration.excludedComponents)
+            excludedComponents: configuration.excludedComponents,
+            embeddingStorage: configuration.embeddingStorage)
 
         let tokenizer = try await tokenizerTask
         try model.validate(tokenizer: tokenizer)
@@ -274,7 +277,8 @@ public final class EmbedderModelFactory: GenericModelFactory {
             extraEOSTokens: configuration.extraEOSTokens,
             stopStrings: configuration.stopStrings,
             eosTokenIds: configuration.eosTokenIds,
-            toolCallFormat: configuration.toolCallFormat)
+            toolCallFormat: configuration.toolCallFormat,
+            embeddingStorage: configuration.embeddingStorage)
 
         let pooling = loadPooling(modelDirectory: modelDirectory, model: model)
 

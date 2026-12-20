@@ -174,6 +174,7 @@ private enum Language {
         @ModuleInfo var model: GemmaModel
 
         var kvHeads: [Int]
+        var kvCacheStart: KVCacheStart { .deferred }
 
         public init(_ args: PaliGemmaConfiguration.TextConfiguration) {
             self.model = GemmaModel(args)
@@ -183,9 +184,12 @@ private enum Language {
 
         public func callAsFunction(
             _ inputs: MLXArray, cache: [KVCache]? = nil, inputEmbedding: MLXArray? = nil,
-            mask: MLXArray? = nil
+            mask: MLXArray? = nil, nextTokenOnly: Bool = false
         ) -> LMOutput {
             var out = model(inputs, cache: cache, inputEmbedding: inputEmbedding, mask: mask)
+            if nextTokenOnly {
+                out = quantizedVocabularyProjectionInput(out, projection: model.embedTokens)
+            }
             out = model.embedTokens.asLinear(out)
             return LMOutput(logits: out)
         }
@@ -528,6 +532,7 @@ public class PaliGemma: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public var loraLayers: [Module] {
         languageModel.model.layers
@@ -611,7 +616,8 @@ public class PaliGemma: Module, VLMModel, KVCacheDimensionProvider {
             inputIds: inputIds, pixelValues: image.pixels, mask: mask)
 
         let result = languageModel(
-            inputIds, cache: cache, inputEmbedding: inputEmbedding, mask: finalAttentionMask4d)
+            inputIds, cache: cache, inputEmbedding: inputEmbedding, mask: finalAttentionMask4d,
+            nextTokenOnly: true)
 
         let total = inputEmbedding.dim(1)
         prefill.progress?(total, total)

@@ -592,3 +592,16 @@ public enum Inkling2DSparkRegistration {
         }
     }
 }
+
+extension Inkling2DSparkDraftModel: MTPDrafterArchitecture {
+    /// The draft loads from the target's own directory: its `config.json` holds the `mtp_config`.
+    public static let modelTypes = ["inkling2", "inkling2_loop"]
+    public static var registry: MTPDrafterTypeRegistry.Kind { .visionLanguage }
+
+    public convenience init(modelType: String, configuration: Data) throws {
+        let configuration = try JSONDecoder.json5().decode(
+            Inkling2DSparkConfiguration.self, from: configuration)
+        try configuration.validateModelConfiguration()
+        self.init(configuration)
+    }
+}

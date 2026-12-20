@@ -446,7 +446,9 @@ private final class Qwen4ExpFusedProjection {
 /// and the Python model never quantizes these layers' caches. The pooled blocks are not
 /// saved: they are rebuilt from the raw keys. After an image, the cache also keeps the
 /// (t, h, w) position of every token, which the blocks rotate to and text continues from.
-final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
+final class Qwen4ExpIndexerKeyCache: BaseKVCache, GrowingAuxiliaryKVCache {
+    var estimatedGrowth: (bytesPerToken: Int, fixedBytes: Int) { (bytesPerToken, 0) }
+
     override class var serializedClassName: String? { "MLXLLM.Qwen4ExpIndexerKeyCache" }
 
     private static let registration: Void = {

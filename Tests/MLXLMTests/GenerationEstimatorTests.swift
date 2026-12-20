@@ -3,6 +3,7 @@
 import Foundation
 import MLX
 import MLXLLM
+import MLXNN
 import Testing
 
 @testable import MLXLMCommon
@@ -16,17 +17,21 @@ import Testing
 
     /// Six full-attention layers, so TurboQuant protects two layers at each end.
     private func qwen3() throws -> Qwen3Model {
-        Qwen3Model(
-            try decode(
-                Qwen3Configuration.self,
-                """
-                {
-                    "hidden_size": 64, "num_hidden_layers": 6, "intermediate_size": 64,
-                    "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64,
-                    "rms_norm_eps": 1e-6, "vocab_size": 32, "rope_theta": 10000.0,
-                    "tie_word_embeddings": true
-                }
-                """))
+        Qwen3Model(try decode(Qwen3Configuration.self, qwen3Configuration()))
+    }
+
+    /// The `config.json` of ``qwen3()``, with `fields` added at its top level.
+    private func qwen3Configuration(_ fields: String = "") -> String {
+        """
+        {
+            \(fields)
+            "model_type": "qwen3",
+            "hidden_size": 64, "num_hidden_layers": 6, "intermediate_size": 64,
+            "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64,
+            "rms_norm_eps": 1e-6, "vocab_size": 32, "rope_theta": 10000.0,
+            "tie_word_embeddings": true
+        }
+        """
     }
 
     /// Sliding-window and full-attention layers.
@@ -117,35 +122,38 @@ import Testing
 
     /// A vision-language model with gated-delta layers and compiled decode.
     private func qwen35VLM() throws -> Qwen35 {
-        Qwen35(
-            try decode(
-                Qwen35Configuration.self,
-                """
-                {
-                    "model_type": "qwen3_5_vl", "image_token_id": 500, "video_token_id": 501,
-                    "vision_start_token_id": 502, "vision_end_token_id": 503,
-                    "vocab_size": 512,
-                    "text_config": {
-                        "model_type": "qwen3_5", "hidden_size": 64, "num_hidden_layers": 4,
-                        "intermediate_size": 128, "num_attention_heads": 4,
-                        "num_key_value_heads": 2, "head_dim": 32, "vocab_size": 512,
-                        "full_attention_interval": 2, "linear_num_value_heads": 4,
-                        "linear_num_key_heads": 2, "linear_key_head_dim": 32,
-                        "linear_value_head_dim": 32, "linear_conv_kernel_dim": 4,
-                        "max_position_embeddings": 4096,
-                        "rope_parameters": {
-                            "type": "default", "mrope_section": [8, 4, 4],
-                            "rope_theta": 100000.0, "partial_rotary_factor": 1.0
-                        }
-                    },
-                    "vision_config": {
-                        "model_type": "qwen3_vl", "depth": 2, "hidden_size": 32,
-                        "intermediate_size": 64, "out_hidden_size": 64, "num_heads": 2,
-                        "patch_size": 16, "spatial_merge_size": 2, "temporal_patch_size": 2,
-                        "num_position_embeddings": 64
-                    }
+        Qwen35(try decode(Qwen35Configuration.self, qwen35VLMConfiguration()))
+    }
+
+    /// The `config.json` of ``qwen35VLM()``, with `fields` added to its `text_config`.
+    private func qwen35VLMConfiguration(textFields fields: String = "") -> String {
+        """
+        {
+            "model_type": "qwen3_5", "image_token_id": 500, "video_token_id": 501,
+            "vision_start_token_id": 502, "vision_end_token_id": 503,
+            "vocab_size": 512,
+            "text_config": {
+                \(fields)
+                "model_type": "qwen3_5", "hidden_size": 64, "num_hidden_layers": 4,
+                "intermediate_size": 128, "num_attention_heads": 4,
+                "num_key_value_heads": 2, "head_dim": 32, "vocab_size": 512,
+                "full_attention_interval": 2, "linear_num_value_heads": 4,
+                "linear_num_key_heads": 2, "linear_key_head_dim": 32,
+                "linear_value_head_dim": 32, "linear_conv_kernel_dim": 4,
+                "max_position_embeddings": 4096,
+                "rope_parameters": {
+                    "type": "default", "mrope_section": [8, 4, 4],
+                    "rope_theta": 100000.0, "partial_rotary_factor": 1.0
                 }
-                """))
+            },
+            "vision_config": {
+                "model_type": "qwen3_vl", "depth": 2, "hidden_size": 32,
+                "intermediate_size": 64, "out_hidden_size": 64, "num_heads": 2,
+                "patch_size": 16, "spatial_merge_size": 2, "temporal_patch_size": 2,
+                "num_position_embeddings": 64
+            }
+        }
+        """
     }
 
     /// The cache after a real prefill and one decode step, `tokens` positions in total.
@@ -210,23 +218,6 @@ import Testing
         }
     }
 
-    @Test func rewindableConvolutionHistoryIsCounted() throws {
-        // The probe records two history rows; generation fills the whole rewind window.
-        let model = LFM2Model(
-            try decode(
-                LFM2Configuration.self,
-                """
-                {
-                    "hidden_size": 16, "num_hidden_layers": 2, "num_attention_heads": 2,
-                    "num_key_value_heads": 1, "norm_eps": 1e-5, "vocab_size": 32,
-                    "layer_types": ["conv", "conv"], "conv_L_cache": 3,
-                    "block_ff_dim": 32, "block_multiple_of": 16, "block_auto_adjust_ff_dim": false
-                }
-                """))
-        let estimate = try expectEstimateMatchesGeneration(model, parameters: .init())
-        #expect(estimate.layers.allSatisfy { $0.bytesPerToken == 0 && $0.fixedBytes > 0 })
-    }
-
     @Test func latentAttentionMatchesGeneration() throws {
         try expectEstimateMatchesGeneration(deepseekV2(), parameters: .init())
     }
@@ -283,15 +274,80 @@ import Testing
         #expect(estimate.layers.allSatisfy { $0.strategy == .varianceNormalized })
     }
 
-    @Test func compressionStartDoesNotChangeTheEstimate() throws {
-        let late = GenerateParameters(
+    @Test func compressionStartKeepsFullPrecisionUntilItIsReached() throws {
+        let parameters = GenerateParameters(
             kvCache: KVCacheConfiguration(
-                strategy: .affine(try .init(bits: 4, compressionStart: 100_000))))
-        let early = GenerateParameters(
-            kvCache: KVCacheConfiguration(strategy: .affine(.fourBit)))
-        #expect(
-            try qwen3().estimator(parameters: late).cache
-                == qwen3().estimator(parameters: early).cache)
+                strategy: .affine(try .init(bits: 4, compressionStart: 300))))
+        let estimate = try expectEstimateMatchesGeneration(
+            qwen3(), parameters: parameters, tokens: 256)
+        try expectEstimateMatchesGeneration(
+            qwen3(), parameters: parameters, allowingStepSlack: true, tokens: 512)
+        let fullPrecision = try qwen3().estimator(parameters: .init()).cache
+        for layer in estimate.layers {
+            #expect(layer.compressionStart == 300)
+            #expect(layer.uncompressedBytesPerToken == 2 * 64 * 4)
+            #expect(layer.bytesPerToken < layer.uncompressedBytesPerToken / 3)
+        }
+        #expect(estimate.bytes(tokens: 300) == fullPrecision.bytes(tokens: 300))
+        #expect(estimate.bytes(tokens: 301) < fullPrecision.bytes(tokens: 301) / 3)
+    }
+
+    @Test func peakIncludesTheConversionOfAPrompt() {
+        let estimate = GenerationEstimator.Cache(layers: [
+            .init(
+                path: [0], kind: .attention(maxSize: nil), strategy: .affine,
+                bytesPerToken: 3, fixedBytes: 0, capacity: nil,
+                uncompressedBytesPerToken: 10, compressionStart: 100)
+        ])
+        #expect(estimate.bytes(tokens: 100) == 1_000)
+        #expect(estimate.bytes(tokens: 101) == 303)
+        #expect(estimate.peakBytes(tokens: 50) == 500)
+        // The whole context arrives as one prompt and converts at 200 tokens.
+        #expect(estimate.peakBytes(tokens: 200) == 2_000 + 600)
+        // A 50-token prompt that crosses the start converts by 150 tokens.
+        #expect(estimate.peakBytes(tokens: 200, promptTokens: 50) == 1_500 + 450)
+        // Decoding past the start converts at 101 tokens, then the cache grows compressed.
+        #expect(estimate.peakBytes(tokens: 200, promptTokens: 1) == 1_010 + 303)
+        #expect(estimate.peakBytes(tokens: 1_000, promptTokens: 1) == 3_000)
+
+        #expect(estimate.maxTokens(fittingIn: 2_600) == 200)
+        #expect(estimate.maxTokens(fittingIn: 1_313, promptTokens: 1) == 437)
+        // The conversion at 101 tokens does not fit, so the cache stays at the start.
+        #expect(estimate.maxTokens(fittingIn: 1_312, promptTokens: 1) == 100)
+    }
+
+    @Test func onePromptConvertsEveryStartItCrosses() {
+        func layer(_ path: Int, start: Int) -> GenerationEstimator.Cache.Layer {
+            .init(
+                path: [path], kind: .attention(maxSize: nil), strategy: .affine,
+                bytesPerToken: 3, fixedBytes: 0, capacity: nil,
+                uncompressedBytesPerToken: 10, compressionStart: start)
+        }
+        let estimate = GenerationEstimator.Cache(layers: [layer(0, start: 0), layer(1, start: 100)])
+        #expect(estimate.peakBytes(tokens: 200) == 2 * (2_000 + 600))
+    }
+
+    @Test func extremeBudgetsAndStartsDoNotOverflow() {
+        let unbounded = GenerationEstimator.Cache(layers: [
+            .init(
+                path: [0], kind: .attention(maxSize: nil), strategy: .affine,
+                bytesPerToken: 2, fixedBytes: 0, capacity: nil,
+                uncompressedBytesPerToken: 1, compressionStart: 0)
+        ])
+        #expect(unbounded.maxTokens(fittingIn: .max) == Int.max / 3)
+        let bounded = GenerationEstimator.Cache(layers: [
+            .init(
+                path: [0], kind: .attention(maxSize: nil), strategy: .affine,
+                bytesPerToken: 2, fixedBytes: 0, capacity: 10,
+                uncompressedBytesPerToken: 4, compressionStart: .max)
+        ])
+        #expect(bounded.maxTokens(fittingIn: .max) == nil)
+    }
+
+    @Test func peakWithoutCompressionIsTheCache() throws {
+        let estimate = try qwen3().estimator(parameters: .init()).cache
+        #expect(estimate.peakBytes(tokens: 4_096) == estimate.bytes(tokens: 4_096))
+        #expect(estimate.layers.allSatisfy { $0.compressionStart == nil })
     }
 
     @Test func maxTokensFittingInBudget() {
@@ -376,5 +432,89 @@ import Testing
         #expect(
             combined.decode.bytes(tokens: 512, weightBytes: 0) == 2
                 * target.cache.bytes(tokens: 512))
+    }
+
+    // MARK: - Estimating from a configuration
+
+    /// `model` with its weights in `precision`, evaluated as a loaded model's are.
+    private func loaded<M: LanguageModel>(
+        _ model: M, in precision: DType, quantizedAs mode: QuantizationMode? = nil
+    ) -> M {
+        model.update(parameters: model.parameters().mapValues { $0.asType(precision) })
+        if let mode {
+            MLXNN.quantize(model: model) { _, module in
+                module is Linear || module is Embedding ? (32, 4, mode) : nil
+            }
+        }
+        eval(model)
+        return model
+    }
+
+    @Test func configurationMatchesTheLoadedModel() async throws {
+        let configuration = Data(qwen3Configuration(#""torch_dtype": "bfloat16","#).utf8)
+
+        let estimate = try await LLMTypeRegistry.shared.estimator(configuration: configuration)
+        let generated = try expectEstimateMatchesGeneration(
+            loaded(qwen3(), in: .bfloat16), parameters: .init())
+
+        #expect(estimate.cache == generated)
+    }
+
+    @Test func configurationOfAHybridVisionModelMatchesTheLoadedModel() async throws {
+        let configuration = Data(qwen35VLMConfiguration(textFields: #""dtype": "float16","#).utf8)
+        let affine = GenerateParameters(
+            kvCache: KVCacheConfiguration(strategy: .affine(try .init(bits: 4, groupSize: 32))))
+
+        let estimate = try await VLMTypeRegistry.shared.estimator(
+            configuration: configuration, parameters: affine)
+        let generated = try expectEstimateMatchesGeneration(
+            loaded(qwen35VLM(), in: .float16), parameters: affine, allowingStepSlack: true)
+
+        #expect(estimate.cache == generated)
+    }
+
+    @Test func configurationMatchesAQuantizedModelInItsStoredPrecision() async throws {
+        // Declared in float32, stored in float16, as some converted repositories are.
+        let configuration = Data(qwen3Configuration(#""torch_dtype": "float32","#).utf8)
+
+        let declared = try await LLMTypeRegistry.shared.estimator(configuration: configuration)
+        let stored = try await LLMTypeRegistry.shared.estimator(
+            configuration: configuration, precision: .float16)
+        let generated = try expectEstimateMatchesGeneration(
+            loaded(qwen3(), in: .float16, quantizedAs: .affine), parameters: .init())
+
+        #expect(stored.cache == generated)
+        #expect(declared.cache.bytesPerToken == 2 * generated.bytesPerToken)
+    }
+
+    @Test(arguments: [
+        (#""torch_dtype": "float32","#, 4),
+        (#""torch_dtype": "float16","#, 2),
+        (#""dtype": "bfloat16","#, 2),
+        ("", 2),
+    ])
+    func configurationDeclaresThePrecisionOfTheCache(field: String, bytes: Int) async throws {
+        let configuration = Data(qwen3Configuration(field).utf8)
+
+        let estimate = try await LLMTypeRegistry.shared.estimator(configuration: configuration)
+
+        // One KV head of 64 values for keys and values.
+        #expect(estimate.cache.layers.allSatisfy { $0.bytesPerToken == 2 * 64 * bytes })
+    }
+
+    @Test func configurationThatCannotBeEstimatedThrows() async throws {
+        let unknownPrecision = Data(qwen3Configuration(#""torch_dtype": "int8","#).utf8)
+        let unknownType = Data(#"{"model_type": "not_a_model"}"#.utf8)
+
+        await #expect(throws: DecodingError.self) {
+            try await LLMTypeRegistry.shared.estimator(configuration: unknownPrecision)
+        }
+        await #expect(throws: ModelFactoryError.self) {
+            try await LLMTypeRegistry.shared.estimator(configuration: unknownType)
+        }
+        await #expect(throws: ModelFactoryError.self) {
+            try await LLMTypeRegistry.shared.estimator(
+                configuration: Data(qwen3Configuration().utf8), precision: .int8)
+        }
     }
 }

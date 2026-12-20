@@ -164,6 +164,8 @@ public struct ModelConfiguration: Sendable {
     /// load a ``TensorParallelImageEncoder`` on the host and matching text shards on members.
     /// Unsupported models refuse a group. The default, `nil`, loads the whole model.
     public var tensorParallelGroup: MLXDistributed.Group? = nil
+    /// Storage for supported frozen, lookup-only embedding tables.
+    public var embeddingStorage: EmbeddingStoragePolicy = .automatic
 
     /// Overrides the ``MessageGenerator`` the model would otherwise supply.
     ///
@@ -192,7 +194,8 @@ public struct ModelConfiguration: Sendable {
         reasoningConfig: ReasoningConfig? = nil,
         messageGenerator: (any MessageGenerator)? = nil,
         generationConfig: GenerationConfigFile? = nil,
-        inkling2RecurrentKVCacheMode: Inkling2RecurrentKVCacheMode? = nil
+        inkling2RecurrentKVCacheMode: Inkling2RecurrentKVCacheMode? = nil,
+        embeddingStorage: EmbeddingStoragePolicy = .automatic
     ) {
         self.id = .id(id, revision: revision)
         self.modelSubdirectory = modelSubdirectory
@@ -206,6 +209,7 @@ public struct ModelConfiguration: Sendable {
         self.messageGenerator = messageGenerator
         self.generationConfig = generationConfig
         self.inkling2RecurrentKVCacheMode = inkling2RecurrentKVCacheMode
+        self.embeddingStorage = embeddingStorage
     }
 
     public init(
@@ -219,7 +223,8 @@ public struct ModelConfiguration: Sendable {
         reasoningConfig: ReasoningConfig? = nil,
         messageGenerator: (any MessageGenerator)? = nil,
         generationConfig: GenerationConfigFile? = nil,
-        inkling2RecurrentKVCacheMode: Inkling2RecurrentKVCacheMode? = nil
+        inkling2RecurrentKVCacheMode: Inkling2RecurrentKVCacheMode? = nil,
+        embeddingStorage: EmbeddingStoragePolicy = .automatic
     ) {
         self.id = .directory(directory)
         self.modelSubdirectory = modelSubdirectory
@@ -233,6 +238,7 @@ public struct ModelConfiguration: Sendable {
         self.messageGenerator = messageGenerator
         self.generationConfig = generationConfig
         self.inkling2RecurrentKVCacheMode = inkling2RecurrentKVCacheMode
+        self.embeddingStorage = embeddingStorage
     }
 
     /// Maps this configuration's behavioral properties into a
@@ -261,7 +267,8 @@ public struct ModelConfiguration: Sendable {
             inkling2ExpertPlan: inkling2ExpertPlan,
             excludedComponents: excludedComponents,
             tensorParallelGroup: tensorParallelGroup,
-            inkling2RecurrentKVCacheMode: inkling2RecurrentKVCacheMode)
+            inkling2RecurrentKVCacheMode: inkling2RecurrentKVCacheMode,
+            embeddingStorage: embeddingStorage)
     }
 
     /// Validated, canonical repository-relative model directory.
@@ -321,6 +328,7 @@ extension ModelConfiguration: Equatable {
             && lhs.excludedComponents == rhs.excludedComponents
             && lhs.generationConfig == rhs.generationConfig
             && lhs.tensorParallelGroup === rhs.tensorParallelGroup
+            && lhs.embeddingStorage == rhs.embeddingStorage
             && sameMessageGenerator(lhs.messageGenerator, rhs.messageGenerator)
     }
 
