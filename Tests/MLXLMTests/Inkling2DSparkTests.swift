@@ -474,6 +474,30 @@ struct Inkling2DSparkTests {
         }
     }
 
+    @Test("A short prefill remainder resets rotation while a verify of the same width does not")
+    func shortPromptRemainder() {
+        let ring = Inkling2RingCache(window: 1024, reserve: 3)
+        let plain = RotatingKVCache(maxSize: 1024)
+        func rows(_ range: Range<Int>) -> MLXArray {
+            MLXArray(range.map(Float.init)).reshaped(1, 1, -1, 1)
+        }
+        for range in [0 ..< 512, 512 ..< 1024, 1024 ..< 1026] {
+            let x = rows(range)
+            let (a, _) = ring.update(keys: x, values: x, promptChunk: true)
+            let (b, _) = plain.update(keys: x, values: x)
+            #expect(a.asArray(Float.self) == b.asArray(Float.self))
+        }
+        let block = rows(1026 ..< 1028)
+        let (keys, _) = ring.update(keys: block, values: block)
+        let slots = ring.decodeSlots(count: 2)
+        for i in 0 ..< 2 {
+            let step = block[0..., 0..., i ..< i + 1]
+            let (expected, _) = plain.update(keys: step, values: step)
+            #expect(
+                keys.take(slots[i], axis: 2).asArray(Float.self) == expected.asArray(Float.self))
+        }
+    }
+
     @Test("Rewindable convolution states save, restore and copy as themselves")
     func rewindableCacheRoundTrip() throws {
         try onCPU {

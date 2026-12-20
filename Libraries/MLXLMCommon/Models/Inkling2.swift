@@ -571,6 +571,7 @@ struct Inkling2VisitCache {
     let keyValues: KVCache
     let positions: KVCache
     let convolutions: [ArraysCache]
+    var promptChunk = false
 
     /// Whether the convolutions keep their last call's inputs. Their calls then return
     /// windows.
@@ -725,9 +726,15 @@ final class Inkling2RingCache: BaseKVCache, AuxiliaryKVCache {
 
     override func innerState() -> [MLXArray] { [keys, values].compactMap { $0 } }
 
-    override func update(keys newKeys: MLXArray, values newValues: MLXArray) -> (
-        MLXArray, MLXArray
-    ) {
+    override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+        update(keys: keys, values: values, promptChunk: false)
+    }
+
+    /// A short multi-token prompt remainder has the same width as a verify block.
+    /// Only the former returns temporal order and resets the next decode slot.
+    func update(keys newKeys: MLXArray, values newValues: MLXArray, promptChunk: Bool)
+        -> (MLXArray, MLXArray)
+    {
         let count = newKeys.dim(2)
         if keys == nil {
             func zeros(_ x: MLXArray) -> MLXArray {
@@ -736,7 +743,7 @@ final class Inkling2RingCache: BaseKVCache, AuxiliaryKVCache {
             (keys, values) = (zeros(newKeys), zeros(newValues))
         }
         var presented: (MLXArray, MLXArray)?
-        if !writesInPlace(count) {
+        if (promptChunk && count > 1) || !writesInPlace(count) {
             let previous = Swift.min(offset, window - 1)
             presented = (
                 concatenated([recent(keys!, previous), newKeys], axis: 2),
@@ -1042,7 +1049,8 @@ final class Inkling2Attention: Module {
         let queryPositions: MLXArray
         var storedKeyPositions: MLXArray
         if let cache {
-            (keys, values) = cache.keyValues.update(keys: keys, values: values)
+            (keys, values) = Self.store(
+                keys, values, in: cache.keyValues, promptChunk: cache.promptChunk)
             queryPositions = Self.queryPositions(cache.keyValues, batch: B, length: L)
             // Padding stores zero, which marks no key, also once a cache rolls it ahead of
             // the row's tokens.
@@ -1051,7 +1059,9 @@ final class Inkling2Attention: Module {
                 stored = which(mask, stored, MLXArray(Float(0)))
             }
             stored = stored.reshaped(B, 1, L, 1)
-            storedKeyPositions = Self.storePositions(stored, in: cache.positions).reshaped(B, -1)
+            storedKeyPositions = Self.storePositions(
+                stored, in: cache.positions, promptChunk: cache.promptChunk
+            ).reshaped(B, -1)
         } else {
             queryPositions = broadcast(
                 MLXArray(Int32(0) ..< Int32(L)).asType(.float32)[.newAxis], to: [B, L])
@@ -1064,7 +1074,9 @@ final class Inkling2Attention: Module {
             queries: queries.transposed(0, 2, 1, 3), keys: keys, values: values,
             positionBias: relativeLogits(relative), sinks: projected.sinks,
             queryPositions: queryPositions, storedKeyPositions: storedKeyPositions,
-            keyOrder: cache.map { Self.keyOrder($0.keyValues, writing: L) } ?? .temporal,
+            keyOrder: cache.map {
+                Self.keyOrder($0.keyValues, writing: L, promptChunk: $0.promptChunk)
+            } ?? .temporal,
             // The prefill kernel has no gradient.
             forceReference: training)
         return (
@@ -1079,9 +1091,20 @@ final class Inkling2Attention: Module {
     /// keys. The result also depends on the values write: with
     /// ``KVCacheEvaluationPolicy/attentionDependencies`` nothing else evaluates it, and each
     /// unevaluated write keeps that step's positions alive until the cache is freed.
-    static func storePositions(_ positions: MLXArray, in cache: KVCache) -> MLXArray {
-        let (keys, values) = cache.update(keys: positions, values: positions)
+    static func storePositions(
+        _ positions: MLXArray, in cache: KVCache, promptChunk: Bool = false
+    ) -> MLXArray {
+        let (keys, values) = store(positions, positions, in: cache, promptChunk: promptChunk)
         return depends(input: keys, dependencies: [values])
+    }
+
+    private static func store(
+        _ keys: MLXArray, _ values: MLXArray, in cache: KVCache, promptChunk: Bool
+    ) -> (MLXArray, MLXArray) {
+        if promptChunk, let ring = cache as? Inkling2RingCache {
+            return ring.update(keys: keys, values: values, promptChunk: true)
+        }
+        return cache.update(keys: keys, values: values)
     }
 
     /// Each row's positions of the `length` tokens just written, `[B, L]` float32, or with
@@ -1112,9 +1135,12 @@ final class Inkling2Attention: Module {
     }
 
     /// The order of the keys the write of `count` positions to `cache` just made returned.
-    fileprivate static func keyOrder(_ cache: KVCache, writing count: Int) -> KeyOrder {
+    fileprivate static func keyOrder(
+        _ cache: KVCache, writing count: Int, promptChunk: Bool = false
+    ) -> KeyOrder {
         switch cache {
-        case let cache as Inkling2RingCache: cache.returnedRing(writing: count) ? .ring : .temporal
+        case let cache as Inkling2RingCache:
+            !promptChunk && cache.returnedRing(writing: count) ? .ring : .temporal
         case let cache as RotatingKVCache: cache.keepCount == 0 ? .temporal : .other
         // A speculative round's view of a ring: its window, then the staged keys.
         case let cache as RotatingStagedKVCache: cache.live.keepCount == 0 ? .temporal : .other
@@ -1686,7 +1712,7 @@ package final class Inkling2DecoderLayer: Module {
         messages: Inkling2Messages?, decodeOrder: Bool
     ) -> (MLXArray, MLXArray?)? {
         let (B, L) = (x.dim(0), x.dim(1))
-        guard let cache, L == 1 || (cache.rewinds && L <= 16), mask == nil,
+        guard let cache, L == 1 || (cache.rewinds && !cache.promptChunk && L <= 16), mask == nil,
             cache.lengths == nil, inkling2UsesKernels(), !training, mlp.shardingGroup == nil,
             (blocks != nil) == (index > 0)
         else { return nil }
@@ -1850,7 +1876,7 @@ public final class Inkling2TextModel: Module {
     /// the final normed state. A DSpark drafter reads these taps.
     package func hiddenStates(
         embeddings: MLXArray, cache: [KVCache]?, outputRows: Range<Int>? = nil,
-        capturing visits: [Int], decodeOrder: Bool = false
+        capturing visits: [Int], decodeOrder: Bool = false, promptChunk: Bool = false
     ) -> (hidden: MLXArray, captured: [MLXArray]) {
         precondition(
             cache.map {
@@ -1861,7 +1887,7 @@ public final class Inkling2TextModel: Module {
             visits.allSatisfy { (0 ... layerVisits.count).contains($0) },
             "Inkling 2 taps name layer visits 0 through \(layerVisits.count)")
         let dtype = embeddings.dtype
-        let caches = cache.map { visitCaches($0) }
+        let caches = cache.map { visitCaches($0, promptChunk: promptChunk) }
         let mask = caches?.first?.makeMask(N: embeddings.dim(1))
         var taps = [Int: MLXArray]()
         // A pass over a few positions, such as a speculative verify, costs mostly per-op
@@ -1940,7 +1966,8 @@ public final class Inkling2TextModel: Module {
         return (hidden, visits.map { taps[$0]! })
     }
 
-    private func visitCaches(_ cache: [KVCache]) -> [Inkling2VisitCache] {
+    private func visitCaches(_ cache: [KVCache], promptChunk: Bool = false) -> [Inkling2VisitCache]
+    {
         let convolutionCount = (cache.count - attentionCacheCount) / layerVisits.count
         let sharesHistory = attentionCacheCount < 2 * layerVisits.count
         return layerVisits.indices.map { visit in
@@ -1959,7 +1986,8 @@ public final class Inkling2TextModel: Module {
                 usesPlainAttentionCacheRoute(cache[i]),
                 "Inkling 2 attention reads full-precision keys and values only")
             return Inkling2VisitCache(
-                keyValues: cache[i], positions: cache[i + 1], convolutions: convolutions)
+                keyValues: cache[i], positions: cache[i + 1], convolutions: convolutions,
+                promptChunk: promptChunk)
         }
     }
 
@@ -2062,7 +2090,9 @@ extension Inkling2LanguageModel {
             && inkling2TextModel.supportsDecodeOrder(embeddings, cache: cache)
         let (hidden, taps) = inkling2TextModel.hiddenStates(
             embeddings: embeddings, cache: cache, outputRows: emits ? nil : outputRows,
-            capturing: visits, decodeOrder: decodeOrder)
+            capturing: visits, decodeOrder: decodeOrder,
+            promptChunk: outputRows != nil && embeddings.dim(1) > 1
+                && inkling2TextModel.orderedPromptPrefill)
         let readout = emits ? outputRows.map { hidden[0..., $0, 0...] } ?? hidden : hidden
         let logits = inkling2Logits(
             readout, lmHead: inkling2Head, configuration: inkling2TextModel.configuration,
