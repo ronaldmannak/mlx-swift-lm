@@ -219,19 +219,51 @@ extension NemoMTPTests {
 }
 
 extension NemoMTPTests {
-    @Test(arguments: [2, 3, 4, 5])
-    func sharedQ8Head(rows: Int) throws {
+    @Test(arguments: [2, 3, 4, 5], [1536, 3072])
+    func sharedQ8Projection(rows: Int, width: Int) throws {
         guard Device.defaultDevice().deviceType == .gpu else { return }
-        let w = MLXRandom.normal([1024, 3072], key: MLXRandom.key(71)).asType(.bfloat16)
+        let w = MLXRandom.normal([1024, width], key: MLXRandom.key(71)).asType(.bfloat16)
         let layer = QuantizedLinear(weight: w, bias: nil, groupSize: 64, bits: 8)
-        let x = MLXRandom.normal([1, rows, 3072], key: MLXRandom.key(11)).asType(.bfloat16)
+        let x = MLXRandom.normal([1, rows, width], key: MLXRandom.key(11)).asType(.bfloat16)
         let expected = concatenated(
             (0 ..< rows).map { layer(x[0..., $0 ..< ($0 + 1)].contiguous()) }, axis: 1)
-        let shared = try #require(nemoSharedVerificationHead(layer, x))
+        let shared = try #require(nemoSharedVerificationProjection(layer, x))
         #expect(arrayEqual(expected, shared).item(Bool.self))
-        #expect(nemoSharedVerificationHead(layer, x.asType(.float32)) == nil)
-        #expect(nemoSharedVerificationHead(layer, x[0..., ..<1]) == nil)
-        #expect(nemoSharedVerificationHead(layer, concatenated([x, x], axis: 0)) == nil)
-        #expect(nemoSharedVerificationHead(QuantizedLinear(3072, 8, bias: false), x) == nil)
+        #expect(nemoSharedVerificationProjection(layer, x.asType(.float32)) == nil)
+        #expect(nemoSharedVerificationProjection(layer, x[0..., ..<1]) == nil)
+        #expect(nemoSharedVerificationProjection(layer, concatenated([x, x], axis: 0)) == nil)
+        #expect(nemoSharedVerificationProjection(QuantizedLinear(width, 8, bias: false), x) == nil)
+    }
+}
+
+extension NemoMTPTests {
+    @Test func sharedGDPPartialCommit() throws {
+        guard Device.defaultDevice().deviceType == .gpu else { return }
+        let json = NemoChonkTests.configJSON
+            .replacingOccurrences(of: "\"hidden_size\": 128", with: "\"hidden_size\": 256")
+            .replacingOccurrences(of: "\"n_qk_heads\": 2", with: "\"n_qk_heads\": 8")
+            .replacingOccurrences(of: "\"n_v_heads\": 2", with: "\"n_v_heads\": 8")
+        let args = try JSONDecoder().decode(NemoChonkConfiguration.self, from: Data(json.utf8))
+        let layer = withRandomState(MLXRandom.RandomState(seed: 19)) { NemoGDP(args) }
+        layer.apply { $0.asType(.bfloat16) }
+        quantize(model: layer, groupSize: 64, bits: 8)
+        layer.train(false)
+        let x = MLXRandom.normal([1, 3, args.hiddenSize], key: MLXRandom.key(9)).asType(.bfloat16)
+        try #require(nemoSharedVerificationProjection(layer.qProj, x) != nil)
+        let ordered = MambaCache()
+        let shared = MambaCache()
+        let reference = NemoVerification()
+        let candidate = NemoVerification(shareGDPWeights: true)
+        let a = layer(x, cache: ordered, verification: reference)
+        let b = layer(x, cache: shared, verification: candidate)
+        #expect(arrayEqual(a, b).item(Bool.self))
+        reference.commit(2, count: 3, cache: [ordered])
+        candidate.commit(2, count: 3, cache: [shared])
+        #expect(ordered.state.count == 2 && shared.state.count == 2)
+        for (left, right) in zip(ordered.state, shared.state) {
+            #expect(arrayEqual(left, right).item(Bool.self))
+        }
+        let next = x[0..., 2 ..< 3]
+        #expect(arrayEqual(layer(next, cache: ordered), layer(next, cache: shared)).item(Bool.self))
     }
 }

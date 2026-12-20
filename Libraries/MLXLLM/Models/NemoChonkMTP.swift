@@ -168,6 +168,12 @@ final class NemoPredictionHead: Module, BaseLanguageModel {
 /// Verification appends every proposed position at once. Only the accepted
 /// prefix may survive in the convolution, recurrent and attention histories.
 final class NemoVerification {
+    let shareGDPWeights: Bool
+
+    init(shareGDPWeights: Bool = false) {
+        self.shareGDPWeights = shareGDPWeights
+    }
+
     private var fused = [(MambaCache, [[MLXArray]])]()
     func record(_ cache: MambaCache, snapshots: [[MLXArray]]) {
         fused.append((cache, snapshots))
@@ -283,6 +289,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     // Benchmark only. A wide projection can reorder floating-point reductions.
     private let bulkVerificationHead: Bool
     private let sharedVerificationHead: Bool
+    private let shareGDPWeights: Bool
     private var pending: [[Int]]
     private var bonus: MLXArray
     private var seed: MLXArray
@@ -337,6 +344,9 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             prompts.count == 1 && target.pages == nil && !target.isTensorParallel
             && !bulkVerificationHead
             && ProcessInfo.processInfo.environment["MLX_NEMO_SHARED_VERIFY_HEAD"] == "1"
+        shareGDPWeights =
+            prompts.count == 1 && target.pages == nil && !target.isTensorParallel
+            && ProcessInfo.processInfo.environment["MLX_NEMO_SHARED_VERIFY_GDP"] == "1"
         cache = try target.newCache(parameters: nil)
         history = predictor.head.layer.newCache()
         let ids = MLXArray(prompts.flatMap { $0 }).reshaped(rows, -1)
@@ -394,11 +404,11 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             deferredHidden.removeAll()
         }
         let block = propose(depth: depth)
-        let verification = NemoVerification()
+        let verification = NemoVerification(shareGDPWeights: shareGDPWeights)
         let target = predictor.target
         let hidden = target.predictionHidden(block, cache: cache, verification: verification)
         let shared =
-            sharedVerificationHead ? nemoSharedVerificationHead(target.lmHead, hidden) : nil
+            sharedVerificationHead ? nemoSharedVerificationProjection(target.lmHead, hidden) : nil
         let logits = shared ?? nemoProject(target.lmHead, hidden, verifying: !bulkVerificationHead)
         let choices = argMax(logits, axis: -1).asType(.int32)
         let tokens = stacked([block, choices], axis: 0).asArray(Int32.self)

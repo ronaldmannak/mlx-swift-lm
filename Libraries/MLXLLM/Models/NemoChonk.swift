@@ -304,7 +304,7 @@ final class NemoGDP: Module {
         }
     }
 
-    private func project(_ x: MLXArray, verifying: Bool) -> (
+    private func project(_ x: MLXArray, verification: NemoVerification?) -> (
         qkv: MLXArray, gate: MLXArray, decay: MLXArray, beta: MLXArray
     ) {
         // Larger matmuls can change the reduction order when the output width changes.
@@ -314,7 +314,14 @@ final class NemoGDP: Module {
             let parts = split(fused(x), indices: [channels, end, end + gdp.nQkHeads], axis: -1)
             return (parts[0], parts[1], parts[2], parts[3])
         }
-        func apply(_ layer: Linear) -> MLXArray { nemoProject(layer, x, verifying: verifying) }
+        func apply(_ layer: Linear) -> MLXArray {
+            if verification?.shareGDPWeights == true,
+                let projected = nemoSharedVerificationProjection(layer, x)
+            {
+                return projected
+            }
+            return nemoProject(layer, x, verifying: verification != nil)
+        }
         return (
             concatenated([apply(qProj), apply(kProj), apply(vProj)], axis: -1),
             apply(oGate), apply(decayProj), apply(betaProj)
@@ -344,7 +351,7 @@ final class NemoGDP: Module {
             verification.record(cache, snapshots: snapshots)
             return result
         }
-        let (qkv, gate, decayInput, betaInput) = project(x, verifying: verification != nil)
+        let (qkv, gate, decayInput, betaInput) = project(x, verification: verification)
         let history =
             cache?[0]
             ?? MLXArray.zeros([b, gdp.convKernelSize - 1, qkv.dim(-1)], dtype: qkv.dtype)
@@ -393,6 +400,11 @@ final class NemoGDP: Module {
         let gated = y * silu(gate).reshaped(b, t, h, dv)
         let normalized =
             MLXFast.rmsNorm(gated, weight: .mlxNone, eps: eps).reshaped(b, t, h * dv) * oNorm
+        if verification?.shareGDPWeights == true,
+            let projected = nemoSharedVerificationProjection(oProj, normalized)
+        {
+            return projected
+        }
         return nemoProject(oProj, normalized, verifying: verification != nil)
     }
 }
