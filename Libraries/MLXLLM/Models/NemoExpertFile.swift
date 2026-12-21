@@ -78,7 +78,14 @@ final class NemoExpertFile: @unchecked Sendable {
         lock.withLock { (entries.count, payloadBytes, restored, readBytes) }
     }
 
-    init?(_ tensors: [NemoExpertPages.Tensor], store: URL? = nil, build: Bool = false) {
+    // Keep a shared directory lock while an adaptive file is still in use.
+    private let lease: FileHandle?
+
+    init?(
+        _ tensors: [NemoExpertPages.Tensor], store: URL? = nil, build: Bool = false,
+        maxFileBytes: Int = .max, lease: FileHandle? = nil
+    ) {
+        self.lease = lease
         guard tensors.count == 4, tensors[0].shape.count == 3, tensors[2].shape.count == 3
         else { return nil }
         let count = tensors[0].shape[0]
@@ -103,7 +110,8 @@ final class NemoExpertFile: @unchecked Sendable {
         if let store, !build {
             let fd = open(store.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
             guard fd >= 0 else { return nil }
-            guard
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_size <= maxFileBytes,
                 let saved = Self.reopen(
                     fd: fd, sources: sources, count: count, width: width, latent: latent,
                     stride: stride),
@@ -149,6 +157,9 @@ final class NemoExpertFile: @unchecked Sendable {
             guard let record = NemoPackedExpert.encode(source, width: width, latent: latent),
                 record.payload.count <= stride * 9 / 10
             else { continue }
+            guard offset <= maxFileBytes, record.payload.count <= maxFileBytes - offset else {
+                return nil
+            }
             let written = record.payload.withUnsafeBytes { buf in
                 pwrite(fileno(handle), buf.baseAddress!, buf.count, off_t(offset))
             }
@@ -172,7 +183,7 @@ final class NemoExpertFile: @unchecked Sendable {
             else { return nil }
             let trailer = [UInt32(body.count), body.withUnsafeBytes(Self.checksum)]
             trailer.withUnsafeBytes { body.append(contentsOf: $0) }
-            guard
+            guard body.count <= maxFileBytes - offset,
                 body.withUnsafeBytes({
                     pwrite(fileno(handle), $0.baseAddress!, $0.count, off_t(offset))
                 }) == body.count,

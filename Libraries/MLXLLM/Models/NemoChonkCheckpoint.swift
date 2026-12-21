@@ -20,7 +20,8 @@ extension NemoChonkModel {
 
     // Benchmark opt-in. Packing incurs a full scan and temporary disk space for each layer.
     package static func streaming(
-        directory: URL, cacheBytes: Int, prefetch: Bool, packLayers: Set<Int>
+        directory: URL, cacheBytes: Int, prefetch: Bool, packLayers: Set<Int>,
+        adaptive: NemoFlashPacking? = nil
     ) throws -> NemoChonkModel {
         let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
         let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
@@ -28,13 +29,20 @@ extension NemoChonkModel {
         let pages = try NemoExpertPages(
             directory: directory, args: args, budget: cacheBytes, prefetch: prefetch,
             quantization: base.perLayerQuantization, wrapped: base.modelType == "mistral_large5",
-            packLayers: packLayers)
+            packLayers: packLayers, adaptive: adaptive)
         let model = NemoChonkModel(args, pages: pages)
         try loadWeights(
             modelDirectory: directory, model: model, perLayerQuantization: base.perLayerQuantization
         )
         return model
     }
+    package func savePackingProfile(_ config: NemoFlashPacking, cacheBytes: Int) throws {
+        guard let pages, config.calibrate else {
+            throw NemoExpertPages.invalid("Not calibrating Flash")
+        }
+        try config.save(pages, cacheBytes: cacheBytes)
+    }
+
     package func benchmarkExpertLayers() -> [[Int]] {
         guard let pages else { return [] }
         return pages.layers.keys.sorted().compactMap { id in

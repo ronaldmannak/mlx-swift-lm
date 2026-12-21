@@ -39,8 +39,26 @@ import MLXLMCommon
         let model: any LanguageModel
         Memory.cacheLimit = 512 << 20
         let start = Date()
+        let env = ProcessInfo.processInfo.environment
+        let setting = env["MLX_NEMO_PACK_FLASH"] ?? ""
+        let calibrate = env["MLX_NEMO_PACK_CALIBRATE"] == "1"
+        let adaptive: NemoFlashPacking?
+        if calibrate || env["MLX_NEMO_PACK_BUDGET_MIB"] != nil {
+            guard setting.isEmpty, args[5] != "resident",
+                let path = env["MLX_NEMO_PACK_DIR"], !path.isEmpty,
+                let budget = Int(env["MLX_NEMO_PACK_BUDGET_MIB"] ?? "0")
+            else {
+                throw ModelFactoryError.invalidConfiguration(
+                    "Adaptive Flash needs streaming, a packing directory, an integer MiB budget and no manual layers"
+                )
+            }
+            adaptive = try NemoFlashPacking(
+                directory: URL(fileURLWithPath: path), budgetMiB: budget,
+                calibrate: calibrate, build: env["MLX_NEMO_PACK_BUILD"] == "1")
+        } else {
+            adaptive = nil
+        }
         if args[5] != "resident" {
-            let setting = ProcessInfo.processInfo.environment["MLX_NEMO_PACK_FLASH"] ?? ""
             let layers = try setting.split(separator: ",").map { item in
                 guard let layer = Int(item), layer >= 0 else {
                     throw ModelFactoryError.invalidConfiguration("Expected Flash layer numbers")
@@ -49,7 +67,7 @@ import MLXLMCommon
             }
             model = try NemoChonkModel.streaming(
                 directory: dir, cacheBytes: mib << 20, prefetch: args[5] == "early",
-                packLayers: Set(layers))
+                packLayers: Set(layers), adaptive: adaptive)
         } else {
             model = try await LLMTypeRegistry.shared.createModel(
                 configuration: data, modelType: base.modelType)
@@ -78,6 +96,11 @@ import MLXLMCommon
                 "Expected depths 0...4 or auto separated by commas and optional eos")
         }
         var head: NemoChonkPredictor?
+        if calibrate
+            && (depths != ["0"] || repeats != 1 || batches.count != 1 || batches[0].count != 1)
+        {
+            throw ModelFactoryError.invalidConfiguration("Calibrate a single greedy Flash decode")
+        }
         for depth in depths {
             let policy: NemoChonkDraftPolicy? =
                 depth == "0" ? nil : Int(depth).map(NemoChonkDraftPolicy.fixed) ?? .adaptive
@@ -97,6 +120,9 @@ import MLXLMCommon
                     model: model, head: head, prompts: prompts, policy: policy, limit: limit,
                     repeats: repeats, stopAtEOS: stopAtEOS)
             }
+        }
+        if let adaptive, adaptive.calibrate, let target = model as? NemoChonkModel {
+            try target.savePackingProfile(adaptive, cacheBytes: mib << 20)
         }
     }
 
