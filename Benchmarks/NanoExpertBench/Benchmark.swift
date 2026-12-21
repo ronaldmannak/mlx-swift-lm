@@ -6,6 +6,10 @@ import MLXLMCommon
 @main struct Bench {
     static func main() async throws {
         let args = CommandLine.arguments
+        if args.dropFirst().first == "parity" {
+            try NanoParity.run(Array(args.dropFirst(2)))
+            return
+        }
         guard (7 ... 9).contains(args.count), let limit = Int(args[3]), limit >= 2,
             let repeats = Int(args[4]), repeats > 0, let mib = Int(args[6]),
             (0 ... 65536).contains(mib), ["resident", "demand", "early"].contains(args[5])
