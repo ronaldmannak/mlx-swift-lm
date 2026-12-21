@@ -2853,9 +2853,9 @@ public final class Qwen4MTPHead: Module, BaseLanguageModel {
     package let streams: Int
     package let vocabulary: Int
 
-    /// Set deltaNorms for checkpoints storing zero-centered norm weights.
     package let proposals: Qwen4Proposals?
 
+    /// Set deltaNorms for checkpoints storing zero-centered norm weights.
     public convenience init(_ configuration: Qwen4ExpConfiguration, deltaNorms: Bool) {
         self.init(configuration, deltaNorms: deltaNorms, proposals: nil)
     }

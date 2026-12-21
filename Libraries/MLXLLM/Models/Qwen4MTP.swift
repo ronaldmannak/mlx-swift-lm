@@ -134,6 +134,29 @@ public final class Qwen4MTPGreedyIterator: IteratorProtocol {
 }
 
 /// Use this head with MTPSpeculativeTokenIterator and an explicit rewind cache.
+extension Qwen4MTPHead {
+    /// Build an edit drafter for a loaded, resident Qwen4 35B-A3B target.
+    /// Load the predictor weights and enter inference mode before creating the iterator.
+    /// Use greedy decoding with up to 16 positions and a matching cache rewind window.
+    public convenience init(
+        _ configuration: Qwen4ExpConfiguration, deltaNorms: Bool,
+        copyingFrom target: Qwen4ExpModel
+    ) throws {
+        guard target.isResident35BA3B,
+            configuration.text.hiddenSize == target.configuration.hiddenSize,
+            configuration.text.vocabularySize == target.vocabularySize,
+            configuration.text.hcCount == target.configuration.hcCount,
+            let plan = Qwen4Proposals(
+                head: target.mtpVocabulary, threshold: 0.6, copyEnabled: true)
+        else {
+            throw MTPDrafterCompatibilityError.incompatibleTarget(
+                drafter: "Qwen4MTPHead", expected: "resident Qwen4 35B-A3B with a Q6 output head",
+                actual: "incompatible target or vocabulary")
+        }
+        self.init(configuration, deltaNorms: deltaNorms, proposals: plan)
+    }
+}
+
 /// The predictor drafts autoregressively. The target verifies the entire block once.
 extension Qwen4MTPHead: VariableGreedyMTPDrafter {
     public var maximumBlockSize: Int? { proposals?.copyEnabled == true ? 16 : 8 }

@@ -82,6 +82,9 @@ import Testing
                     .replacingOccurrences(
                         of: #""indexer_head_dim": 16"#, with: #""indexer_head_dim": 32"#
                     ).utf8))
+        #expect(throws: MTPDrafterCompatibilityError.self) {
+            try Qwen4MTPHead(config, deltaNorms: false, copyingFrom: model)
+        }
         let params = try speculativeParameters()
         let input = LMInput(tokens: MLXArray(Int32(40) ..< 69))
         var ordinary = try TokenIterator(input: input, model: model, parameters: params)

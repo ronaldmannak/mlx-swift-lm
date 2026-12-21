@@ -87,12 +87,12 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
 }
 
 extension Qwen4ExpModel: DecodeCommandBufferProviding {
-    package var decodeBufferOperations: Int32? {
-        guard !training, configuration.hiddenLayers == 40, configuration.hiddenSize == 2048,
-            configuration.numExperts == 256, configuration.numExpertsPerTok == 8,
-            vocabularySize == 248320, model.supportsResidentDecode
-        else { return nil }
-        return 400
+    package var decodeBufferOperations: Int32? { isResident35BA3B ? 400 : nil }
+
+    var isResident35BA3B: Bool {
+        !training && configuration.hiddenLayers == 40 && configuration.hiddenSize == 2048
+            && configuration.numExperts == 256 && configuration.numExpertsPerTok == 8
+            && vocabularySize == 248320 && model.supportsResidentDecode
     }
 }
 

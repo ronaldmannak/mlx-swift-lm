@@ -826,6 +826,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 _ = cache.update(keys: write.0, values: write.1)
             }
             mainResult = verified.output
+        } else if drafterState?.qwen4Context != nil {
+            mainResult = Qwen4Verification.$shareWeights.withValue(true) {
+                mainModel(verifyInput[text: .newAxis], cache: verifyCache, state: verifyState)
+            }
         } else {
             mainResult = mainModel(
                 verifyInput[text: .newAxis], cache: verifyCache, state: verifyState)
