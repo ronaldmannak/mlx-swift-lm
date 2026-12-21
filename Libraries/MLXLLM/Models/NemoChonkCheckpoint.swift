@@ -21,16 +21,17 @@ extension NemoChonkModel {
     // Benchmark opt-in. Packing incurs a full scan and temporary disk space for each layer.
     package static func streaming(
         directory: URL, cacheBytes: Int, prefetch: Bool, packLayers: Set<Int>,
-        adaptive: NemoFlashPacking? = nil
+        adaptive: NemoFlashPacking? = nil, nanoDecode: NanoDecode? = nil
     ) throws -> NemoChonkModel {
         let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
         let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
         let args = try parseConfig(data)
+        let decode = try NanoDecode.streaming(args, override: nanoDecode)
         let pages = try NemoExpertPages(
             directory: directory, args: args, budget: cacheBytes, prefetch: prefetch,
             quantization: base.perLayerQuantization, wrapped: base.modelType == "mistral_large5",
             packLayers: packLayers, adaptive: adaptive)
-        let model = NemoChonkModel(args, pages: pages)
+        let model = NemoChonkModel(args, pages: pages, decode: decode)
         try loadWeights(
             modelDirectory: directory, model: model, perLayerQuantization: base.perLayerQuantization
         )

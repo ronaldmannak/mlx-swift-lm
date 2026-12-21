@@ -267,7 +267,10 @@ final class NemoExpertPages {
             }
         }
 
-        func project(_ latent: MLXArray, indices: MLXArray, verifying: Bool = false) -> MLXArray {
+        func project(
+            _ latent: MLXArray, indices: MLXArray, verifying: Bool = false,
+            reusePrefill: Bool = false
+        ) -> MLXArray {
             func run(_ input: MLXArray, _ weights: [MLXArray], _ routes: MLXArray) -> MLXArray {
                 var x = expandedDimensions(input, axes: [-2, -3])
                 var idx = routes
@@ -284,7 +287,7 @@ final class NemoExpertPages {
                 if let inverse { x = scatterUnsort(x: x, invOrder: inverse, shape: routes.shape) }
                 return x.squeezed(axis: -2)
             }
-            // Stage only the union for this prefill layer, outside the decode LRU.
+            // Stage the current union outside the decode bank.
             // Feeding an entire file mapping to Metal can fault unused pages in.
             func transient(_ ids: [Int]) -> MLXArray {
                 let unique = Set(ids).sorted()
@@ -304,7 +307,10 @@ final class NemoExpertPages {
             }
             let ids = indices.asArray(Int32.self).map(Int.init)
             let distinct = Set(ids).count
-            guard latent.dim(1) == 1 || verifying else {
+            let prompt = latent.dim(1) != 1 && !verifying
+            // MLX can switch to a matrix kernel at four routes per expert. A larger
+            // bank changes that ratio, so retain compact staging at this cutoff.
+            if prompt && (!reusePrefill || distinct <= ids.count / 4) {
                 lock.withLock { prefillBytes += distinct * bytes }
                 return transient(ids)
             }
@@ -379,6 +385,11 @@ final class NemoExpertPages {
                 direct = nil
                 let target = min(
                     512, min(pressure.adjust(budget), (bank?.count ?? 0) + headroom) / bytes)
+                // An oversized prompt must leave the active decode rows intact.
+                if prompt && target < distinct {
+                    prefillBytes += distinct * bytes
+                    return transient(ids)
+                }
                 let steps = latent.dim(1)
                 let perStep = indices.size / steps
                 let splitBlock = verifying && target < distinct && target >= perStep
@@ -408,8 +419,12 @@ final class NemoExpertPages {
                     let copies = selection.copies
                     let storage = bank!
                     let parts = tensors
-                    requests += count
-                    misses += copies.count
+                    if prompt {
+                        prefillBytes += copies.count * bytes
+                    } else {
+                        requests += count
+                        misses += copies.count
+                    }
                     let file = self.file
                     Self.copyRows(copies.count, packed: file != nil) { index in
                         let (id, row) = copies[index]

@@ -1,5 +1,6 @@
 // Copyright © 2026 PicoMLX
 
+import Foundation
 import MLX
 import MLXNN
 import Testing
@@ -7,6 +8,66 @@ import Testing
 @testable import MLXLLM
 
 struct NanoDecodeTests {
+    @Test("Only streamed Nano selects the parity and reuse defaults")
+    func streamingDefaults() throws {
+        var fields = try #require(
+            JSONSerialization.jsonObject(with: Data(NemoChonkTests.configJSON.utf8))
+                as? [String: Any])
+        func config() throws -> NemoChonkConfiguration {
+            try JSONDecoder().decode(
+                NemoChonkConfiguration.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        fields["hidden_size"] = 3072
+        fields["num_attention_heads"] = 16
+        fields["head_dim"] = 256
+        var moe = try #require(fields["moe"] as? [String: Any])
+        moe["expert_latent_dim"] = 768
+        fields["moe"] = moe
+        let nano = try config()
+        let selected = try NanoDecode.streaming(nano, override: nil)
+        #expect(selected.quantized == .share)
+        #expect(selected.dense && selected.padding && selected.reusePrefill)
+        #expect(try NanoDecode.streaming(nano, override: .stock) == .stock)
+        for field in ["hidden_size", "num_attention_heads", "head_dim"] {
+            let saved = fields[field]
+            fields[field] = 128
+            let other = try config()
+            #expect(try NanoDecode.streaming(other, override: nil) == .stock)
+            #expect(throws: (any Error).self) {
+                try NanoDecode.streaming(other, override: .standard)
+            }
+            fields[field] = saved
+        }
+        moe["expert_latent_dim"] = 1536
+        fields["moe"] = moe
+        let flashExperts = try config()
+        #expect(try NanoDecode.streaming(flashExperts, override: nil) == .stock)
+    }
+
+    @Test(
+        "Default projections preserve serial rows and leave prefill and biased layers alone",
+        .enabled(if: Device.defaultDevice().deviceType == .gpu))
+    func projections() {
+        let w = MLXRandom.normal([256, 1024], key: MLXRandom.key(72)).asType(.bfloat16)
+        let x = MLXRandom.normal([7, 1, 1024], key: MLXRandom.key(12)).asType(.bfloat16)
+        let layers: [Linear] = [
+            Linear(weight: w, bias: nil),
+            QuantizedLinear(weight: w, bias: nil, groupSize: 64, bits: 4),
+            QuantizedLinear(weight: w, bias: nil, groupSize: 64, bits: 8),
+        ]
+        let decode = NanoDecode.standard
+        for layer in layers {
+            let expected = concatenated((0 ..< 7).map { layer(x[$0 ..< ($0 + 1)]) }, axis: 0)
+            #expect(arrayEqual(expected, decode.project(layer, x)).item(Bool.self))
+            #expect(arrayEqual(layer(x), NanoDecode.stock.project(layer, x)).item(Bool.self))
+            for input in [x[0 ..< 1], concatenated([x, x], axis: 1)] {
+                #expect(arrayEqual(layer(input), decode.project(layer, input)).item(Bool.self))
+            }
+        }
+        let biased = Linear(weight: w, bias: MLXArray.ones([256], dtype: .bfloat16))
+        #expect(arrayEqual(biased(x), decode.project(biased, x)).item(Bool.self))
+    }
+
     @Test(
         "Shared projections preserve each decode row, including partial tiles",
         .enabled(if: Device.defaultDevice().deviceType == .gpu), arguments: [2, 4, 7, 13, 16],
