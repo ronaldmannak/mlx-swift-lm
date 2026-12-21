@@ -158,3 +158,61 @@ extension NemoExpertPagesTests {
         #expect(layer.staged.decode == 20 * layer.bytes)
     }
 }
+
+extension NemoExpertPagesTests {
+    @Test(arguments: [[0], [63], [0, 3, 8, 15, 16, 17, 30, 31, 32, 63], Array(1 ..< 64)])
+    func packedChannels(live: [Int]) throws {
+        let width = 64
+        let latent = 32
+        let sizes = [1024, 64, 1024, 64]
+        let source = sizes.map {
+            UnsafeMutableRawBufferPointer.allocate(byteCount: $0, alignment: 8)
+        }
+        let output = sizes.map {
+            UnsafeMutableRawBufferPointer.allocate(byteCount: $0, alignment: 8)
+        }
+        defer { for buffer in source + output { buffer.deallocate() } }
+        for buffer in source + output { buffer.initializeMemory(as: UInt8.self, repeating: 0x88) }
+        for i in 0 ..< source[0].count { source[0][i] = UInt8(i % 251) }
+        for i in 0 ..< width {
+            source[1][i] = UInt8(i + 40)
+            source[3][i] = UInt8(i + 90)
+        }
+        let parts = source.map { UnsafeRawBufferPointer($0) }
+        #expect(NemoPackedExpert.encode(parts, width: width, latent: latent) == nil)
+        for row in 0 ..< latent {
+            for i in live {
+                let position = row * width / 2 + i / 2
+                let shift = (i % 2) * 4
+                let value = UInt8((i + row) % 15 + 1)
+                source[2][position] = (source[2][position] & ~(15 << shift)) | (value << shift)
+            }
+        }
+        let (layout, payload) = try #require(
+            NemoPackedExpert.encode(parts, width: width, latent: latent))
+        #expect(payload.count == live.count * 33 + 64)
+        try payload.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            #expect(
+                !layout.restore(UnsafeRawBufferPointer(rebasing: bytes.dropLast()), into: output))
+            try #require(layout.restore(bytes, into: output))
+        }
+        #expect(Array(source[3]) == Array(output[3]))
+        for i in 0 ..< width {
+            let present = live.contains(i)
+            #expect(output[1][i] == (present ? source[1][i] : 127))
+            let range = i * 16 ..< (i + 1) * 16
+            let expected = present ? Array(source[0][range]) : [UInt8](repeating: 0, count: 16)
+            #expect(Array(output[0][range]) == expected)
+            for row in 0 ..< latent {
+                let position = row * width / 2 + i / 2
+                let shift = (i % 2) * 4
+                let actual = output[2][position] >> shift & 15
+                let original = source[2][position] >> shift & 15
+                #expect(actual == (present ? original : 0))
+            }
+        }
+        source[1][0] = 255
+        #expect(NemoPackedExpert.encode(parts, width: width, latent: latent) == nil)
+        #expect(NemoPackedExpert.encode(parts, width: 32, latent: latent) == nil)
+    }
+}

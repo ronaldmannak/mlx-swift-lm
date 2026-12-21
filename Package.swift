@@ -87,9 +87,11 @@ let package = Package(
         .package(url: "https://github.com/swiftlang/swift-syntax.git", "602.0.0" ..< "604.0.0"),
     ],
     targets: [
+        .target(name: "CNemoPacking", path: "Libraries/CNemoPacking"),
         .target(
             name: "MLXLLM",
             dependencies: [
+                "CNemoPacking",
                 "MLXLMCommon",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
