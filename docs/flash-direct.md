@@ -29,3 +29,22 @@ Apple M5 Max, 128 GiB, MLX Community NemoChonk Flash 422B A24B Preview oQ4e MTP 
 | Story cache misses | 24,971 | — | 22,180 |
 
 All recorded tokens matched. The allocation remained 31.77 GiB. These twelve files added 32.01 GiB on disk. The experiment covers two prompts.
+
+## Adaptive layer selection
+
+Use a separate, trusted directory owned by the benchmark. The disk limit in MiB is independent of the GPU expert-cache size. Choose a representative single greedy prompt for calibration and a different one for timing. The default path remains unchanged.
+
+```sh
+unset MLX_NEMO_PACK_FLASH MLX_NEMO_DIRECT MLX_NEMO_PACK_BUILD MLX_NEMO_PACK_CALIBRATE
+export MLX_NEMO_PACK_DIR="$(mktemp -d)"
+MLX_NEMO_PACK_CALIBRATE=1 NanoExpertBench "$MODEL" "$CALIBRATION" 128 1 early 32768 0
+export MLX_NEMO_PACK_BUDGET_MIB=4096
+MLX_NEMO_PACK_BUILD=1 NanoExpertBench "$MODEL" "$PROMPTS" 768 1 early 32768 0 eos
+NanoExpertBench "$MODEL" "$PROMPTS" 768 1 early 32768 0 eos
+MLX_NEMO_PACK_BUDGET_MIB=0 NanoExpertBench "$MODEL" "$PROMPTS" 768 1 early 32768 0 eos
+```
+
+1. Calibration records at most 512 single-position decode steps per layer in memory. It scans all 36 Flash expert layers once for size estimates, without writing expert payloads. Only aggregate counters, file identities and the expert-cache budget are saved to `flash-profile-v1.json`. Recalibrate after changing checkpoint files, expert-cache size or workload.
+2. Replay compares the dense LRU with the same page-aligned span allocator used by direct decode, given the same cache bytes. The score is the predicted reduction in bytes staged on misses. It ignores dynamic memory pressure and does not predict wall time. The existing 10% minimum saving per packed record still applies. A layer must also reduce simulated staging by at least 10% to justify moving all its routes to the specialized kernels. A 0/1 knapsack maximizes total savings, preferring smaller reservations on ties.
+3. Preparation reuses valid files and removes obsolete ones from the dedicated `nemo-flash-v1` directory before writing replacements. The cap covers logical file lengths including payloads, indices, trailers and in-progress writes. Space for each layer includes a 128 KiB metadata allowance and rounds up to whole MiB. It excludes the small profile, directory metadata, filesystem overhead, the checkpoint and manual files. Use an explicit build after changing the cap. A zero-budget build clears managed expert files. File locks prevent replacement during use.
+4. Inference opens only available files from the chosen plan. Missing, stale or unreadable entries fall back to the original weights. A smaller runtime cap limits the active selection without pruning on disk. Set the runtime budget to zero for the dense control. Direct execution is limited to supported single-position GPU decode. This is a package benchmark experiment.

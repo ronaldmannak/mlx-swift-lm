@@ -202,18 +202,23 @@ final class NemoExpertPages {
             lock.withLock { (directCalls, directReads, direct?.slots.count ?? 0, savedBytes) }
         }
         private var previous: MLXArray?
+        private var trace: [[Int]]?
+        var calibrationRoutes: [[Int]] { lock.withLock { trace ?? [] } }
         private var requests = 0
         private var misses = 0
         private var prefillBytes = 0
 
         init(
             tensors: [Tensor], budget: Int, layerCount: Int, prefetch: Bool, limit: Float,
-            pressure: Pressure, pack: Bool = false, store: URL? = nil, build: Bool = false
+            pressure: Pressure, pack: Bool = false, store: URL? = nil, build: Bool = false,
+            prepared: NemoExpertFile? = nil, calibrate: Bool = false
         ) {
-            file = pack ? NemoExpertFile(tensors, store: store, build: build) : nil
+            trace = calibrate ? [] : nil
+            file = prepared ?? (pack ? NemoExpertFile(tensors, store: store, build: build) : nil)
             directEnabled =
                 file != nil && tensors[0].shape == [512, 7168, 192]
-                && ProcessInfo.processInfo.environment["MLX_NEMO_DIRECT"] == "1"
+                && (prepared != nil
+                    || ProcessInfo.processInfo.environment["MLX_NEMO_DIRECT"] == "1")
             self.layerCount = layerCount
             self.pressure = pressure
             self.tensors = tensors
@@ -305,6 +310,7 @@ final class NemoExpertPages {
             }
             return lock.withLock {
                 if let previous { eval(previous) }
+                if let count = trace?.count, count < 512, latent.dim(1) == 1 { trace?.append(ids) }
                 let available = max(
                     0, Memory.memoryLimit - Memory.activeMemory - Memory.cacheMemory)
                 // Share half of remaining MLX headroom over all routed layers.
@@ -466,7 +472,7 @@ final class NemoExpertPages {
     init(
         directory: URL, args: NemoChonkConfiguration, budget: Int, prefetch: Bool,
         quantization: BaseConfiguration.PerLayerQuantization?, wrapped: Bool,
-        packLayers: Set<Int> = []
+        packLayers: Set<Int> = [], adaptive: NemoFlashPacking? = nil
     ) throws {
         root = wrapped ? "language_model.model.layers" : "model.layers"
         guard args.moe.numExperts == 512, args.moe.numExpertsPerTok == 10, budget >= 0
@@ -482,6 +488,7 @@ final class NemoExpertPages {
         let pressure = Pressure()
         var mapped = [String: Mapping]()
         var layers = [Int: Layer]()
+        var parts = [Int: [Tensor]]()
         for (i, block) in blocks.enumerated() where block.last == "E" {
             var tensors = [Tensor]()
             for (part, input, output) in layout.projections {
@@ -503,6 +510,13 @@ final class NemoExpertPages {
                         try Tensor(mapped[name]!, key, [512, output, input / divisor], dtype))
                 }
             }
+            parts[i] = tensors
+        }
+        guard adaptive == nil || packLayers.isEmpty else {
+            throw Self.invalid("Cannot combine adaptive and manual layers")
+        }
+        let ready = try adaptive?.open(parts, cacheBytes: budget) ?? [:]
+        for (i, tensors) in parts {
             let env = ProcessInfo.processInfo.environment
             let store = env["MLX_NEMO_PACK_DIR"].map {
                 URL(fileURLWithPath: $0).appendingPathComponent("flash-\(i).npk")
@@ -512,7 +526,8 @@ final class NemoExpertPages {
                 prefetch: prefetch,
                 limit: args.squaredReluTanhClampScale, pressure: pressure,
                 pack: layout.width == 7168 && packLayers.contains(i), store: store,
-                build: env["MLX_NEMO_PACK_BUILD"] == "1")
+                build: env["MLX_NEMO_PACK_BUILD"] == "1", prepared: ready[i],
+                calibrate: adaptive?.calibrate == true)
         }
         self.layers = layers
     }

@@ -78,6 +78,14 @@ struct NemoExpertPagesTests {
             #expect(NemoExpertFile(tensors, store: path) == nil)
             let built = try #require(NemoExpertFile(tensors, store: path, build: true))
             #expect(built.stats.records == 11)
+            let original = try Data(contentsOf: path)
+            #expect(NemoExpertFile(tensors, store: path, maxFileBytes: original.count) != nil)
+            #expect(NemoExpertFile(tensors, store: path, maxFileBytes: original.count - 1) == nil)
+            // Both a payload overflow and a trailer overflow preserve the previous file.
+            for cap in [1, original.count - 1] {
+                #expect(NemoExpertFile(tensors, store: path, build: true, maxFileBytes: cap) == nil)
+                #expect(try Data(contentsOf: path) == original)
+            }
             func reopen() -> NemoExpertPages.Layer {
                 NemoExpertPages.Layer(
                     tensors: tensors, budget: 8 * bytes, layerCount: 1,
@@ -334,5 +342,70 @@ extension NemoExpertPagesTests {
         for bytes in [Data(), Data([0]), Data([1, 0, 1, 0]), Data([32, 0]), Data([5, 0, 1, 0])] {
             #expect(NemoPackedExpert.checked(width: 32, latent: 32, indices: bytes) == nil)
         }
+    }
+}
+
+extension NemoExpertPagesTests {
+    @Test func diskBudgetOptimizesWholeLayers() {
+        typealias Packing = NemoFlashPacking
+        func choice(_ layer: Int, _ cost: Int, _ saved: Int) -> Packing.Candidate {
+            .init(layer: layer, costMiB: cost, saved: saved, dense: 100, packable: 1)
+        }
+        let options = [choice(9, 4, 40), choice(3, 3, 27), choice(7, 3, 27), choice(2, 1, 9)]
+        #expect(Packing.select(options, budgetMiB: 0).isEmpty)
+        #expect(Packing.select(options, budgetMiB: 2).isEmpty)
+        #expect(Packing.select(options, budgetMiB: 3).map(\.layer) == [3])
+        #expect(Packing.select(options, budgetMiB: 4).map(\.layer) == [9])
+        #expect(Packing.select(options.reversed(), budgetMiB: 6).map(\.layer) == [3, 7])
+        #expect(Packing.select(options, budgetMiB: Int.max).map(\.layer) == [3, 7, 9])
+        #expect(
+            Packing.select([choice(3, 4, 40), choice(7, 3, 40)], budgetMiB: 4).map(\.layer) == [7])
+    }
+
+    @Test func replayAccountsForReuseAndDenseOutliers() {
+        let dense = 1 << 20
+        func score(_ ids: [Int], slots: Int = 1) -> NemoFlashPacking.Candidate {
+            NemoFlashPacking.replay(
+                layer: 0, sizes: [dense / 4, dense / 4, 0], indexBytes: 512,
+                routes: ids.map { [$0] }, cacheBytes: slots * dense, dense: dense, page: 16384)
+        }
+        let hot = score([0, 1, 0, 1])
+        #expect(hot.costMiB == 1)
+        #expect(hot.dense == 4 * dense)
+        #expect(hot.saved == 4 * dense - dense / 2)
+        #expect(score([0, 1, 0, 1], slots: 2).saved == 2 * dense - dense / 2)
+        #expect(!score([2, 2, 2, 2]).eligible)
+        #expect(!score([0], slots: 0).eligible)
+    }
+
+    @Test func adaptivePackingOnlyPrunesManagedFiles() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let cache = dir.appendingPathComponent("nemo-flash-v1")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let parts = Dictionary(
+            uniqueKeysWithValues: (0 ..< 36).map { ($0, [NemoExpertPages.Tensor]()) })
+        func config(_ budget: Int, build: Bool = true) throws -> NemoFlashPacking {
+            try NemoFlashPacking(directory: dir, budgetMiB: budget, calibrate: false, build: build)
+        }
+        #expect(throws: (any Error).self) { try config(-1) }
+        #expect(throws: (any Error).self) { try config(.max) }
+        #expect(try config(3, build: false).open(parts, cacheBytes: 1).isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: dir.path))
+        #expect(throws: (any Error).self) { try config(3).open(parts, cacheBytes: 1) }
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        let file = cache.appendingPathComponent("layer-2.npk")
+        try Data([123]).write(to: file)
+        #expect(throws: (any Error).self) { try config(0).open(parts, cacheBytes: 1) }
+        #expect(try Data(contentsOf: file) == Data([123]))
+        try FileManager.default.removeItem(at: file)
+        #expect(try config(0).open(parts, cacheBytes: 1).isEmpty)
+        let part = cache.appendingPathComponent(UUID().uuidString + ".part")
+        try Data([123]).write(to: part)
+        try Data([123]).write(to: file)
+        #expect(try config(0, build: false).open(parts, cacheBytes: 1).isEmpty)
+        #expect(FileManager.default.fileExists(atPath: file.path))
+        #expect(try config(0).open(parts, cacheBytes: 1).isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+        #expect(!FileManager.default.fileExists(atPath: part.path))
     }
 }

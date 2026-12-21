@@ -47,9 +47,9 @@ struct NemoPackedExpert: Sendable {
         return Self(width: width, latent: latent, columns: columns)
     }
 
-    static func encode(
+    static func inspect(
         _ source: [UnsafeRawBufferPointer], width: Int, latent: Int
-    ) -> (layout: Self, payload: Data)? {
+    ) -> Self? {
         guard (32 ... 7168).contains(width), width.isMultiple(of: 32),
             (32 ... 1536).contains(latent), latent.isMultiple(of: 32)
         else { return nil }
@@ -72,7 +72,15 @@ struct NemoPackedExpert: Sendable {
             live.append(UInt16(i))
         }
         guard !live.isEmpty, live.count < width else { return nil }
-        let layout = Self(width: width, latent: latent, columns: live)
+        return Self(width: width, latent: latent, columns: live)
+    }
+
+    static func encode(
+        _ source: [UnsafeRawBufferPointer], width: Int, latent: Int
+    ) -> (layout: Self, payload: Data)? {
+        guard let layout = inspect(source, width: width, latent: latent) else { return nil }
+        let live = layout.columns
+        let down = source[2].baseAddress!.assumingMemoryBound(to: UInt8.self)
         var data = Data(count: layout.byteCount)
         data.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) in
             let dst = buffer.baseAddress!
