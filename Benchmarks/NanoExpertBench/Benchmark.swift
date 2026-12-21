@@ -93,11 +93,11 @@ import MLXLMCommon
         let depths = (args.count > 7 ? args[7] : "0").split(
             separator: ",", omittingEmptySubsequences: false)
         guard !batches.isEmpty,
-            depths.allSatisfy({ ["0", "1", "2", "3", "4", "auto"].contains($0) }),
+            depths.allSatisfy({ ["0", "1", "2", "3", "4", "auto", "lookup"].contains($0) }),
             args.count < 9 || stopAtEOS
         else {
             throw ModelFactoryError.invalidConfiguration(
-                "Expected depths 0...4 or auto separated by commas and optional eos")
+                "Expected depths 0...4, lookup or auto separated by commas and optional eos")
         }
         var head: NemoChonkPredictor?
         if calibrate
@@ -107,7 +107,9 @@ import MLXLMCommon
         }
         for depth in depths {
             let policy: NemoChonkDraftPolicy? =
-                depth == "0" ? nil : Int(depth).map(NemoChonkDraftPolicy.fixed) ?? .adaptive
+                depth == "lookup"
+                ? .fixed(4)
+                : depth == "0" ? nil : Int(depth).map(NemoChonkDraftPolicy.fixed) ?? .adaptive
             if policy != nil && head == nil {
                 guard let target = model as? NemoChonkModel else {
                     throw ModelFactoryError.invalidConfiguration("Expected a NemoChonk target")
@@ -122,7 +124,7 @@ import MLXLMCommon
                 print("batch", index, "depth", depth)
                 try run(
                     model: model, head: head, prompts: prompts, policy: policy, limit: limit,
-                    repeats: repeats, stopAtEOS: stopAtEOS)
+                    repeats: repeats, stopAtEOS: stopAtEOS, usePromptLookup: depth == "lookup")
             }
         }
         if let adaptive, adaptive.calibrate, let target = model as? NemoChonkModel {
@@ -133,7 +135,7 @@ import MLXLMCommon
     static func run(
         model: any LanguageModel, head: NemoChonkPredictor?, prompts: [[Int]],
         policy: NemoChonkDraftPolicy?,
-        limit: Int, repeats: Int, stopAtEOS: Bool
+        limit: Int, repeats: Int, stopAtEOS: Bool, usePromptLookup: Bool
     ) throws {
         guard let first = prompts.first, !first.isEmpty, prompts.count <= (stopAtEOS ? 1 : 2),
             prompts.allSatisfy({
@@ -158,7 +160,8 @@ import MLXLMCommon
             let iterator: NemoChonkMTPGreedyIterator?
             if let policy, let head {
                 iterator = try NemoChonkMTPGreedyIterator(
-                    predictor: head, prompts: prompts, policy: policy)
+                    predictor: head, prompts: prompts, policy: policy,
+                    usePromptLookup: usePromptLookup)
             } else {
                 iterator = nil
             }
@@ -190,6 +193,11 @@ import MLXLMCommon
                     "rounds", iterator.rounds, "proposed", iterator.proposed, "accepted",
                     iterator.accepted)
                 print("rounds_by_depth", iterator.roundsByDepth)
+                if usePromptLookup {
+                    print(
+                        "lookup_rounds", iterator.promptLookupRounds,
+                        "lookup_accepted", iterator.promptLookupAccepted)
+                }
             }
             if let visible { print("visible", visible) }
             if let nemo, let initialBytes, let initialStats {
