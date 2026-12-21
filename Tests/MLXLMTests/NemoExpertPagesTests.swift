@@ -73,9 +73,98 @@ struct NemoExpertPagesTests {
             let prefill = layer.project(x, indices: routes)
             #expect(arrayEqual(prefill, expected).item(Bool.self))
             #expect(file.stats.restored == 22)
+            let path = url.appendingPathExtension("npk")
+            defer { try? FileManager.default.removeItem(at: path) }
+            #expect(NemoExpertFile(tensors, store: path) == nil)
+            let built = try #require(NemoExpertFile(tensors, store: path, build: true))
+            #expect(built.stats.records == 11)
+            func reopen() -> NemoExpertPages.Layer {
+                NemoExpertPages.Layer(
+                    tensors: tensors, budget: 8 * bytes, layerCount: 1,
+                    prefetch: true, limit: 16, pressure: NemoExpertPages.Pressure(), pack: true,
+                    store: path)
+            }
+            let reopened = reopen()
+            #expect(
+                arrayEqual(reopened.project(x, indices: routes, verifying: true), expected).item(
+                    Bool.self))
+            #expect(reopened.file?.stats.restored == 11)
+            // A new inode with identical offsets cannot use these records.
+            let copy = url.appendingPathExtension("clone")
+            defer { try? FileManager.default.removeItem(at: copy) }
+            try FileManager.default.copyItem(at: url, to: copy)
+            let clone = try NemoExpertPages.Mapping(copy)
+            let changed = try zip(tensors, keys).map { tensor, key in
+                try NemoExpertPages.Tensor(clone, key, tensor.shape, tensor.dtype)
+            }
+            #expect(NemoExpertFile(changed, store: path) == nil)
+            var data = try Data(contentsOf: path)
+            data[0] ^= 1
+            try data.write(to: path, options: .atomic)
+            let corrupt = reopen()
+            #expect(
+                arrayEqual(corrupt.project(x, indices: routes, verifying: true), expected).item(
+                    Bool.self))
+            #expect(corrupt.file?.stats.restored == 10)
+            data.removeLast()
+            try data.write(to: path, options: .atomic)
+            let truncated = reopen()
+            #expect(truncated.file == nil)
+            #expect(
+                arrayEqual(truncated.project(x, indices: routes, verifying: true), expected).item(
+                    Bool.self))
             #expect(layer.stats.1 == 12)
         } else {
             #expect(layer.file == nil)
+        }
+    }
+
+    @Test func compactRanksRetainOriginalGroups() throws {
+        let live: [UInt16] = [0, 2, 15, 16, 47, 7167]
+        let layout = try #require(
+            NemoPackedExpert.checked(
+                width: 7168, latent: 1536, indices: live.withUnsafeBytes { Data($0) }))
+        var ranks = [UInt32](repeating: .max, count: 448)
+        ranks.withUnsafeMutableBytes { layout.writeRanks($0.baseAddress!) }
+        #expect(ranks[0] == 0x8005_0000)
+        #expect(ranks[1] == 0x0001_0003)
+        #expect(ranks[2] == 0x8000_0004)
+        #expect(ranks[3] == 5)
+        #expect(ranks[447] == 0x8000_0005)
+    }
+
+    @Test func compactSpansProtectResidentRows() throws {
+        var slots = NemoExpertPages.Spans(12)
+        let sizes = [3, 5, 4, 5, 6, 9]
+        let firstSelection = slots.select([0, 1, 2], sizes: sizes)
+        let first = try #require(firstSelection)
+        #expect(first.offsets == [0, 3, 8])
+        let secondSelection = slots.select([3, 0, 2, 3], sizes: sizes)
+        let second = try #require(secondSelection)
+        #expect(second.offsets == [3, 0, 8, 3])
+        #expect(second.copies.map { $0.0 } == [3])
+        #expect(slots.select([4, 5], sizes: sizes) == nil)
+        #expect(slots.select([2, 0, 3], sizes: sizes)?.copies.isEmpty == true)
+    }
+
+    @Test func compactSpanReuseAndFragmentation() throws {
+        var slots = NemoExpertPages.Spans(251)
+        let sizes = (0 ..< 41).map { 1 + ($0 * 7) % 29 }
+        var arena = [Int](repeating: -1, count: 251)
+        var state: UInt32 = 1905
+        for step in 0 ..< 1024 {
+            let ids = (0 ..< (step % 7 + 1)).map { _ in
+                state = state &* 1_664_525 &+ 1_013_904_223
+                return Int((state >> 10) % 41)
+            }
+            let selectedSelection = slots.select(ids, sizes: sizes)
+            let selected = try #require(selectedSelection)
+            for (id, offset) in selected.copies {
+                for i in 0 ..< sizes[id] { arena[offset + i] = id }
+            }
+            for (id, offset) in zip(ids, selected.offsets) {
+                #expect(arena[offset ..< (offset + sizes[id])].allSatisfy { $0 == id })
+            }
         }
     }
 
@@ -237,5 +326,13 @@ extension NemoExpertPagesTests {
         source[1][0] = 255
         #expect(NemoPackedExpert.encode(parts, width: width, latent: latent) == nil)
         #expect(NemoPackedExpert.encode(parts, width: 32, latent: latent) == nil)
+    }
+}
+
+extension NemoExpertPagesTests {
+    @Test func rejectUnsafeColumns() {
+        for bytes in [Data(), Data([0]), Data([1, 0, 1, 0]), Data([32, 0]), Data([5, 0, 1, 0])] {
+            #expect(NemoPackedExpert.checked(width: 32, latent: 32, indices: bytes) == nil)
+        }
     }
 }

@@ -3,7 +3,7 @@
 import CNemoPacking
 import Foundation
 
-/// Session-local layout for an MXFP4 expert. Column numbers stay in memory.
+/// MXFP4 expert layout. The index stores the original live column numbers.
 /// Each live W2 column costs one byte per output pair. Its W1 row keeps
 /// its original group scales, as does the complete W2 projection.
 struct NemoPackedExpert: Sendable {
@@ -15,6 +15,37 @@ struct NemoPackedExpert: Sendable {
     private var upScales: Int { columns.count * latent / 32 }
     private var downScales: Int { width * latent / 32 }
     var byteCount: Int { pairs + up + upScales + downScales }
+
+    var liveCount: Int { columns.count }
+
+    // Store the first compact column and the 16-bit mask for each SIMD lane.
+    func writeRanks(_ dst: UnsafeMutableRawPointer) {
+        var i = 0
+        for block in 0 ..< 448 {
+            var rank = UInt32(i)
+            while i < columns.count, Int(columns[i]) < (block + 1) * 16 {
+                rank |= 1 << (16 + Int(columns[i] & 15))
+                i += 1
+            }
+            dst.storeBytes(of: rank, toByteOffset: block * 4, as: UInt32.self)
+        }
+    }
+
+    var columnData: Data { columns.withUnsafeBytes { Data($0) } }
+
+    static func checked(width: Int, latent: Int, indices: Data) -> Self? {
+        guard indices.count > 0, indices.count < 2 * width, indices.count.isMultiple(of: 2) else {
+            return nil
+        }
+        var columns = [UInt16](repeating: 0, count: indices.count / 2)
+        _ = columns.withUnsafeMutableBytes { indices.copyBytes(to: $0) }
+        var previous = -1
+        for value in columns {
+            guard Int(value) > previous, Int(value) < width else { return nil }
+            previous = Int(value)
+        }
+        return Self(width: width, latent: latent, columns: columns)
+    }
 
     static func encode(
         _ source: [UnsafeRawBufferPointer], width: Int, latent: Int

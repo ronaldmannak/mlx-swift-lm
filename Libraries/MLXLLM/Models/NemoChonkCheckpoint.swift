@@ -35,6 +35,31 @@ extension NemoChonkModel {
         )
         return model
     }
+    package func benchmarkExpertLayers() -> [[Int]] {
+        guard let pages else { return [] }
+        return pages.layers.keys.sorted().compactMap { id in
+            guard let layer = pages.layers[id] else { return nil }
+            let stats = layer.stats
+            let direct = layer.directStats
+            return [
+                id, stats.0, stats.1, stats.2, layer.activeRecords, direct.0, direct.1, direct.3,
+            ]
+        }
+    }
+
+    package var directExpertStatistics:
+        (calls: Int, packedReads: Int, residentExperts: Int, savedBytes: Int)
+    {
+        var result = (0, 0, 0, 0)
+        for layer in pages?.layers.values.compactMap({ $0.directStats }) ?? [] {
+            result.0 += layer.0
+            result.1 += layer.1
+            result.2 += layer.2
+            result.3 += layer.3
+        }
+        return result
+    }
+
     package var packedExpertStatistics:
         (records: Int, bytes: Int, dense: Int, restored: Int, read: Int)
     {

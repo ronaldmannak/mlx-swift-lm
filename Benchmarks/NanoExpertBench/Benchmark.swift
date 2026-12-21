@@ -5,6 +5,25 @@ import MLXLMCommon
 
 @main struct Bench {
     static func main() async throws {
+        guard let raw = ProcessInfo.processInfo.environment["MLX_NEMO_WIRED_MIB"] else {
+            return try await execute()
+        }
+        guard let mib = Int(raw), mib > 0, mib <= Int.max >> 20 else {
+            throw ModelFactoryError.invalidConfiguration("Invalid MLX_NEMO_WIRED_MIB")
+        }
+        let ticket = MLX.WiredMemoryTicket(
+            size: mib << 20, policy: MLX.WiredSumPolicy(), manager: .shared, kind: .active)
+        print("wired", await ticket.start())
+        do {
+            try await execute()
+        } catch {
+            _ = await ticket.end()
+            throw error
+        }
+        _ = await ticket.end()
+    }
+
+    static func execute() async throws {
         let args = CommandLine.arguments
         guard (7 ... 9).contains(args.count), let limit = Int(args[3]), limit >= 2,
             let repeats = Int(args[4]), repeats > 0, let mib = Int(args[6]),
@@ -40,6 +59,7 @@ import MLXLMCommon
         // Direct checkpoint loading bypasses ModelContext and its inference mode.
         model.train(false)
         print("loaded", Date().timeIntervalSince(start), Memory.activeMemory)
+        if ProcessInfo.processInfo.environment["MLX_NEMO_PACK_BUILD"] == "1" { return }
         let dataSet = try Data(contentsOf: URL(fileURLWithPath: args[2]))
         let batches: [[[Int]]]
         if let single = try? JSONDecoder().decode([[Int]].self, from: dataSet) {
@@ -143,6 +163,8 @@ import MLXLMCommon
             }
             if let visible { print("visible", visible) }
             if let nemo, let initialBytes, let initialStats {
+                print("by_layer", nemo.benchmarkExpertLayers())
+                print("direct_total", nemo.directExpertStatistics)
                 let packed = nemo.packedExpertStatistics
                 if packed.records > 0 { print("packed_total", packed) }
                 let stats = nemo.expertStatistics

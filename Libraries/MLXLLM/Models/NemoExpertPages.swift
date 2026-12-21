@@ -20,6 +20,7 @@ final class NemoExpertPages {
         let address: UnsafeMutableRawPointer
         let count: Int
         let start: Int
+        let sourceID: String
         let header: [String: Any]
 
         // Flash's routed weights exceed the file cache on a 128 GB Mac.
@@ -44,6 +45,13 @@ final class NemoExpertPages {
                     nil, Int(statInfo.st_size), PROT_READ, MAP_PRIVATE, file.fileDescriptor, 0),
                 ptr != MAP_FAILED
             else { throw invalid(url.lastPathComponent) }
+            let stamp = statInfo.st_mtimespec
+            let change = statInfo.st_ctimespec
+            sourceID = [
+                String(statInfo.st_dev), String(statInfo.st_ino), String(statInfo.st_size),
+                String(stamp.tv_sec), String(stamp.tv_nsec), String(change.tv_sec),
+                String(change.tv_nsec),
+            ].joined(separator: "-")
             self.header = header
             address = ptr
             count = Int(statInfo.st_size)
@@ -112,6 +120,7 @@ final class NemoExpertPages {
     struct Slots {
         let capacity: Int
         private var assigned = [Int: Int]()
+        var count: Int { assigned.count }
         private var order = [Int]()
         init(_ capacity: Int) { self.capacity = capacity }
 
@@ -181,6 +190,17 @@ final class NemoExpertPages {
         private var bank: Bank?
         private var slots = Slots(0)
         private var packed: [MLXArray] = []
+        private var direct: DirectBank?
+        private var directEnabled = false
+        private var directCalls = 0
+        private var directReads = 0
+        private var savedBytes = 0
+        var activeRecords: Int {
+            lock.withLock { direct?.slots.count ?? slots.count }
+        }
+        var directStats: (Int, Int, Int, Int) {
+            lock.withLock { (directCalls, directReads, direct?.slots.count ?? 0, savedBytes) }
+        }
         private var previous: MLXArray?
         private var requests = 0
         private var misses = 0
@@ -188,9 +208,12 @@ final class NemoExpertPages {
 
         init(
             tensors: [Tensor], budget: Int, layerCount: Int, prefetch: Bool, limit: Float,
-            pressure: Pressure, pack: Bool = false
+            pressure: Pressure, pack: Bool = false, store: URL? = nil, build: Bool = false
         ) {
-            file = pack ? NemoExpertFile(tensors) : nil
+            file = pack ? NemoExpertFile(tensors, store: store, build: build) : nil
+            directEnabled =
+                file != nil && tensors[0].shape == [512, 7168, 192]
+                && ProcessInfo.processInfo.environment["MLX_NEMO_DIRECT"] == "1"
             self.layerCount = layerCount
             self.pressure = pressure
             self.tensors = tensors
@@ -200,10 +223,12 @@ final class NemoExpertPages {
             self.limit = limit
         }
 
-        var stats: (Int, Int, Int) { lock.withLock { (requests, misses, bank?.count ?? 0) } }
+        var stats: (Int, Int, Int) {
+            lock.withLock { (requests, misses, direct?.storage.count ?? bank?.count ?? 0) }
+        }
 
         var staged: (prefill: Int, decode: Int) {
-            lock.withLock { (prefillBytes, misses * bytes) }
+            lock.withLock { (prefillBytes, misses * bytes - savedBytes) }
         }
 
         // Bound temporary packed records even if prefill touches every expert.
@@ -284,6 +309,68 @@ final class NemoExpertPages {
                     0, Memory.memoryLimit - Memory.activeMemory - Memory.cacheMemory)
                 // Share half of remaining MLX headroom over all routed layers.
                 let headroom = max(0, available - (2 << 30)) / (2 * layerCount)
+                if directEnabled, let file, latent.dim(1) == 1, latent.dim(2) == 1536,
+                    Device.defaultDevice().deviceType == .gpu,
+                    latent.dtype == .bfloat16 || latent.dtype == .float16
+                {
+                    // Verification can leave a dense bank. Retire its views before
+                    // switching back to the compact cache on the next decode call.
+                    if bank != nil {
+                        previous = nil
+                        bank = nil
+                        packed = []
+                        slots = Slots(0)
+                    }
+                    let bytesAvailable = min(
+                        pressure.adjust(budget), (direct?.storage.count ?? 0) + headroom)
+                    // Match the byte allocation of the dense control, including rounding.
+                    let targetBytes = min(bytesAvailable, Int(Int32.max)) / bytes * bytes
+                    if direct?.storage.count != targetBytes {
+                        direct = nil
+                        if targetBytes >= bytes {
+                            direct = DirectBank(bytes: targetBytes, file: file, dense: bytes)
+                        }
+                    }
+                    if let direct, let selection = direct.slots.select(ids, sizes: direct.sizes) {
+                        let copies = selection.copies
+                        let parts = tensors
+                        Self.copyRows(copies.count, packed: true) { index in
+                            let (id, offset) = copies[index]
+                            var dst = direct.storage.address + offset
+                            if direct.widths[id] > 0 {
+                                if !file.readDirect(id, into: dst) { direct.markInvalid() }
+                            } else {
+                                for part in parts {
+                                    part.mapping.copy(
+                                        to: dst, offset: part.offset + id * part.stride,
+                                        bytes: part.stride)
+                                    dst += part.stride
+                                }
+                            }
+                        }
+                        if direct.isValid {
+                            requests += distinct
+                            misses += copies.count
+                            directCalls += 1
+                            for (id, _) in copies {
+                                if let n = file.recordSize(id) {
+                                    directReads += 1
+                                    savedBytes += bytes - (n - 1792)
+                                }
+                            }
+                            let out = direct.project(
+                                latent, ids: ids, offsets: selection.offsets, limit: limit)
+                            previous = out
+                            return out
+                        }
+                        directEnabled = false
+                    }
+                    direct = nil
+                    requests += distinct
+                    misses += distinct
+                    return transient(ids)
+                }
+                direct = nil
                 let target = min(
                     512, min(pressure.adjust(budget), (bank?.count ?? 0) + headroom) / bytes)
                 let steps = latent.dim(1)
@@ -416,12 +503,238 @@ final class NemoExpertPages {
                         try Tensor(mapped[name]!, key, [512, output, input / divisor], dtype))
                 }
             }
+            let env = ProcessInfo.processInfo.environment
+            let store = env["MLX_NEMO_PACK_DIR"].map {
+                URL(fileURLWithPath: $0).appendingPathComponent("flash-\(i).npk")
+            }
             layers[i] = Layer(
                 tensors: tensors, budget: budget / layout.layerCount, layerCount: layout.layerCount,
                 prefetch: prefetch,
                 limit: args.squaredReluTanhClampScale, pressure: pressure,
-                pack: layout.width == 7168 && packLayers.contains(i))
+                pack: layout.width == 7168 && packLayers.contains(i), store: store,
+                build: env["MLX_NEMO_PACK_BUILD"] == "1")
         }
         self.layers = layers
     }
 }
+
+extension NemoExpertPages {
+    // Variable-sized records occupy page-aligned spans of one MLX-visible arena.
+    // Only the layer lock may change membership, after the last output has completed.
+    struct Spans {
+        let capacity: Int
+        private var free: [Range<Int>]
+        private var active = [Int: Range<Int>]()
+        private var lru = [Int]()
+        var count: Int { active.count }
+        init(_ capacity: Int) {
+            self.capacity = capacity
+            free = [0 ..< capacity]
+        }
+
+        private mutating func release(_ span: Range<Int>) {
+            var start = span.lowerBound
+            var end = span.upperBound
+            var i = free.firstIndex { $0.lowerBound > start } ?? free.count
+            if i > 0 && free[i - 1].upperBound == start {
+                i -= 1
+                start = free.remove(at: i).lowerBound
+            }
+            if i < free.count && free[i].lowerBound == end {
+                end = free.remove(at: i).upperBound
+            }
+            free.insert(start ..< end, at: i)
+        }
+
+        private mutating func reserve(_ length: Int, keeping: Set<Int>) -> Range<Int>? {
+            while true {
+                var best: Int?
+                for i in free.indices where free[i].count >= length {
+                    if let best, free[i].count >= free[best].count { continue }
+                    best = i
+                    if free[i].count == length { break }
+                }
+                if let best {
+                    let span = free[best]
+                    let end = span.lowerBound + length
+                    if end == span.upperBound {
+                        free.remove(at: best)
+                    } else {
+                        free[best] = end ..< span.upperBound
+                    }
+                    return span.lowerBound ..< end
+                }
+                guard let idx = lru.firstIndex(where: { !keeping.contains($0) }) else { return nil }
+                release(active.removeValue(forKey: lru.remove(at: idx))!)
+            }
+        }
+
+        mutating func select(_ ids: [Int], sizes: [Int]) -> (offsets: [Int], copies: [(Int, Int)])?
+        {
+            let needed = Set(ids)
+            guard needed.reduce(0, { $0 + sizes[$1] }) <= capacity else { return nil }
+            for _ in 0 ..< 2 {
+                var copies = [(Int, Int)]()
+                for id in ids {
+                    if active[id] != nil {
+                        lru.removeAll { $0 == id }
+                    } else {
+                        guard let span = reserve(sizes[id], keeping: needed) else { break }
+                        active[id] = span
+                        copies.append((id, span.lowerBound))
+                    }
+                    lru.append(id)
+                }
+                if needed.allSatisfy({ active[$0] != nil }) {
+                    return (ids.map { active[$0]!.lowerBound }, copies)
+                }
+                // Fragmentation can split the remaining space around pinned records.
+                self = Spans(capacity)
+            }
+            return nil
+        }
+    }
+
+    final class DirectBank: @unchecked Sendable {
+        let storage: Bank
+        let view: MLXArray
+        let sizes: [Int]
+        let widths: [Int]
+        private let lock = NSLock()
+        private var valid = true
+        var isValid: Bool { lock.withLock { valid } }
+        func markInvalid() { lock.withLock { valid = false } }
+        var slots: Spans
+        init(bytes: Int, file: NemoExpertFile, dense: Int) {
+            let page = Int(getpagesize())
+            let buffer = Bank(bytes / page, bytes: page)
+            storage = buffer
+            slots = Spans(buffer.count)
+            view = MLXArray(rawPointer: buffer.address, [buffer.capacity, page], dtype: .uint8) {
+                withExtendedLifetime(buffer) {}
+            }
+            sizes = (0 ..< 512).map { id in
+                let n = file.recordSize(id) ?? dense
+                return (n + page - 1) / page * page
+            }
+            widths = (0 ..< 512).map { file.liveCount($0) }
+        }
+
+        func project(_ input: MLXArray, ids: [Int], offsets: [Int], limit: Float) -> MLXArray {
+            let k = ids.count / input.dim(0)
+            var descriptors = [UInt32]()
+            for (id, offset) in zip(ids, offsets) {
+                descriptors.append(UInt32(offset))
+                descriptors.append(UInt32(widths[id]))
+            }
+            let plan = MLXArray(descriptors)
+            let up = directUp(
+                [input, view, plan], template: [("T", input.dtype), ("K", k)],
+                grid: (32, 1792, ids.count), threadGroup: (32, 2, 1),
+                outputShapes: [[ids.count, 7168]], outputDTypes: [input.dtype])[0]
+            return directDown(
+                [squaredReLU(up, limit: limit), view, plan], template: [("T", input.dtype)],
+                grid: (32, 384, ids.count), threadGroup: (32, 2, 1),
+                outputShapes: [[input.dim(0), 1, k, 1536]], outputDTypes: [input.dtype])[0]
+        }
+    }
+}
+
+// Benchmark-only Flash projections. Each SIMD lane reduces the same 16 input
+// positions as MLX's fast MXFP4 gather, including the original scale groups.
+private let directHeader = """
+    inline float nf4(uint v) {
+        const float a = float(as_type<half>(ushort((v & 7u) << 9)) * half(16384));
+        return v & 8u ? -a : a;
+    }
+    inline float nscale(uchar x) {
+        return as_type<float>(x == 0 ? 0x400000u : (uint(x) << 23));
+    }
+    inline float nfull(const device uchar *w, const thread float *x) {
+        float r = 0;
+        for (int j=0; j<16; j+=4) {
+            uint v = uint(w[j/2]) | (uint(w[j/2+1]) << 8);
+            r += x[j] * nf4(v) + x[j+1] * nf4(v >> 4)
+                + x[j+2] * nf4(v >> 8) + x[j+3] * nf4(v >> 12);
+        }
+        return r;
+    }
+    """
+
+private let directUp = MLXFast.metalKernel(
+    name: "nemo_direct_flash_up", inputNames: ["src", "arena", "plan"], outputNames: ["dst"],
+    source: """
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = thread_position_in_grid.y * 4;
+        const uint e = thread_position_in_grid.z;
+        const uint n = plan[2*e+1];
+        const uint count = n ? n : 7168;
+        const device uchar *w = arena + plan[2*e] + (n ? 1792 + n * 768 : 0);
+        const device uchar *s = w + count * 768;
+        float sums[4] = {0};
+        if (row < count) {
+            for (uint block=0; block<1536; block+=512) {
+                const uint k = block + lane*16;
+                float x[16];
+                for (uint j=0; j<16; ++j) x[j] = float(src[(e/K)*1536+k+j]);
+                for (uint r=0; r<4; ++r) {
+                    uint i = min(row+r, count-1);
+                    sums[r] += nscale(s[i*48+k/32]) * nfull(w+i*768+k/2, x);
+                }
+            }
+        }
+        for (uint r=0; r<4; ++r) {
+            float a = simd_sum(sums[r]);
+            if (lane == 0) dst[e*7168+row+r] = T(row+r<count ? a : 0.0f);
+        }
+        """, header: directHeader)
+
+private let directDown = MLXFast.metalKernel(
+    name: "nemo_direct_flash_down", inputNames: ["src", "arena", "plan"], outputNames: ["dst"],
+    source: """
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = thread_position_in_grid.y * 4;
+        const uint e = thread_position_in_grid.z;
+        const uint n = plan[2*e+1];
+        const device uchar *base = arena + plan[2*e];
+        const device uchar *w = base + (n ? 1792u : 7168u * 816u);
+        const device uchar *s = w + (n ? n * 1584u : 7168u * 768u);
+        float sums[4] = {0};
+        for (uint k=lane*16; k<7168; k+=512) {
+            if (n) {
+                uint info = ((const device uint*)base)[k/16];
+                uint mask = info >> 16;
+                uint start = info & 65535u;
+                float x[16];
+                uint rel[16];
+                for (uint j=0; j<16; ++j) {
+                    uint bit = 1u<<j;
+                    uint idx = min(n-1,start+popcount(mask & (bit - 1u)));
+                    rel[j] = idx;
+                    x[j] = (bit & mask) ? float(src[e*7168+idx]) : 0.f;
+                }
+                for (uint pair=0; pair<2; ++pair) {
+                    const device uchar *p = w + (row/2+pair)*n;
+                    float2 a(0);
+                    for (uint j=0; j<16; j+=4) {
+                        uint b0=p[rel[j]], b1=p[rel[j+1]], b2=p[rel[j+2]], b3=p[rel[j+3]];
+                        a.x += x[j]*nf4(b0)+x[j+1]*nf4(b1)+x[j+2]*nf4(b2)+x[j+3]*nf4(b3);
+                        a.y += x[j]*nf4(b0>>4)+x[j+1]*nf4(b1>>4)+x[j+2]*nf4(b2>>4)+x[j+3]*nf4(b3>>4);
+                    }
+                    uint si = (row+2*pair)*224+k/32;
+                    sums[2*pair] += nscale(s[si]) * a.x;
+                    sums[2*pair+1] += nscale(s[si+224]) * a.y;
+                }
+            } else {
+                float x[16];
+                for (uint j=0; j<16; ++j) x[j]=float(src[e*7168+k+j]);
+                for (uint r=0; r<4; ++r) {
+                    sums[r] += nscale(s[(row+r)*224+k/32]) * nfull(w+(row+r)*3584+k/2,x);
+                }
+            }
+        }
+        for (uint r=0; r<4; ++r) {
+            float a = simd_sum(sums[r]);
+            if (lane == 0) dst[e*1536+row+r] = T(a);
+        }
+        """, header: directHeader)
