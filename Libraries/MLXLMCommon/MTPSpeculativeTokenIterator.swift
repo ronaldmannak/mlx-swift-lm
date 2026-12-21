@@ -368,7 +368,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             let compatible = drafter as? any PromptLookupDrafter,
             effectiveBlockSize >= 3, effectiveBlockSize <= compatible.maximumLookupWidth,
             input.image == nil, input.video == nil, input.audio == nil, input.text.mask == nil,
-            input.text.tokens.ndim == 1, mainCacheStorage.processedTokenCount == 0,
+            input.text.tokens.ndim == 1
+                || (input.text.tokens.ndim == 2 && input.text.tokens.dim(0) == 1),
+            mainCacheStorage.processedTokenCount == 0,
             mtpContinuation == nil
         {
             promptLookup = VerifiedPromptLookup()
