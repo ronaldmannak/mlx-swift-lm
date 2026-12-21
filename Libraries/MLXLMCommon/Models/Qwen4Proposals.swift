@@ -90,33 +90,19 @@ package final class Qwen4ProposalContext {
     fileprivate var overflow = false
     fileprivate var extra: QuantizedLinear?
     fileprivate var lookup: MLXArray?
-    private var history = [Int32]()
-    private var ends = [UInt64: [Int]]()
-    private var copiedCount = 0
-    private var widen = false
-    private var cooldown = 0
-    package private(set) var copyRounds = 0
-    package private(set) var copyAccepted = 0
+    private var history: VerifiedPromptLookup?
+    package var copyRounds: Int { history?.copyRounds ?? 0 }
+    package var copyAccepted: Int { history?.copyAccepted ?? 0 }
 
-    package init(_ plan: Qwen4Proposals) { self.plan = plan }
-
-    private var key: UInt64 {
-        history.suffix(3).reduce(UInt64(0)) { ($0 << 20) | UInt64($1) }
+    package init(_ plan: Qwen4Proposals) {
+        self.plan = plan
+        if plan.copyEnabled { history = VerifiedPromptLookup() }
     }
 
     package func append(_ tokens: [Int32], accepted: Int = 0) {
-        if copiedCount > 0 {
-            widen = accepted == copiedCount && accepted >= 7
-            copyAccepted += accepted
-            if accepted == 0 { cooldown = 8 }
-            copiedCount = 0
-        }
+        history?.append(tokens, accepted: accepted)
         var changed = false
         for token in tokens {
-            if plan.copyEnabled {
-                history.append(token)
-                if history.count >= 3 { ends[key, default: []].append(history.count) }
-            }
             if !overflow, token >= Int32(plan.count), additional.insert(token).inserted {
                 changed = true
                 if additional.count > 64 { overflow = true }
@@ -130,33 +116,7 @@ package final class Qwen4ProposalContext {
         }
     }
 
-    /// Require a six-token verbatim suffix and two available source tokens.
     package func copied(limit: Int) -> [Int32]? {
-        guard plan.copyEnabled, limit >= 2, history.count >= 8 else { return nil }
-        if cooldown > 0 {
-            cooldown -= 1
-            return nil
-        }
-        let n = history.count
-        var best = 5
-        var source = 0
-        for end in (ends[key] ?? []).suffix(33).reversed() where end <= n - 2 {
-            var length = 3
-            while length < min(64, end), history[n - length - 1] == history[end - length - 1] {
-                length += 1
-            }
-            if length > best {
-                best = length
-                source = end
-            }
-        }
-        guard source > 0 else {
-            widen = false
-            return nil
-        }
-        // Only widen after the previous seven-token copy was accepted in full.
-        copiedCount = min(limit, widen ? 15 : 7, n - source)
-        copyRounds += 1
-        return Array(history[source ..< source + copiedCount])
+        history?.copied(limit: limit)
     }
 }
