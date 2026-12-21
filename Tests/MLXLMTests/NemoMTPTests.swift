@@ -105,6 +105,24 @@ struct NemoMTPTests {
                 usePromptLookup: true)
         }
 
+        if accepted == 1 {
+            var p = GenerateParameters(maxTokens: 12, temperature: 0.65)
+            p.topK = 4
+            let sampled = try NemoChonkMTPGreedyIterator(
+                predictor: predictor, prompts: [prompt], policy: .adaptive, usePromptLookup: true,
+                samplingParameters: p)
+            for _ in 0 ..< 16 {
+                let token = try #require(sampled.next()?.first)
+                #expect((0 ..< cfg.vocabSize).contains(token))
+            }
+            p.seed = 42
+            #expect(throws: ModelFactoryError.self) {
+                try NemoChonkMTPGreedyIterator(
+                    predictor: predictor, prompts: [prompt], policy: .adaptive,
+                    usePromptLookup: true,
+                    samplingParameters: p)
+            }
+        }
         // The suffix aligns only after a greedy step. The copy must leave the
         // controller in its initial greedy window even after full acceptance.
         let anchor = [1, 2, 3, 4, 0, 0]

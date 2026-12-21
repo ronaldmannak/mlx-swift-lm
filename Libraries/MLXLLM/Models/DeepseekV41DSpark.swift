@@ -18,6 +18,24 @@ public struct DeepseekV41DSparkConfiguration: Decodable, Sendable {
     let markovRank: Int
     let targetLayers: [Int]
 
+    /// Check a companion before allocating its weights alongside the target.
+    public func validateCompatibility(with target: any LanguageModel) throws {
+        let args = decoder
+        guard let target = target as? DeepseekV41Model,
+            target.configuration.vocabSize == args.vocabSize,
+            target.configuration.hiddenSize == args.hiddenSize,
+            target.configuration.numHiddenLayers == args.numHiddenLayers,
+            target.configuration.hcMult == args.hcMult,
+            target.configuration.slidingWindow == args.slidingWindow,
+            target.configuration.ropeTheta == args.ropeTheta
+        else {
+            throw MTPDrafterCompatibilityError.incompatibleTarget(
+                drafter: "DeepseekV41DSparkDraftModel",
+                expected: "a matching DeepSeek V4.1 Flash text decoder",
+                actual: String(describing: type(of: target)))
+        }
+    }
+
     private enum CodingKeys: String, CodingKey {
         case textConfig = "text_config"
         case stages = "n_mtp_layers"
@@ -84,12 +102,15 @@ private final class DeepseekV41DraftLayers: Module {
 
 /// Five parallel noise positions share the target's embedding and vocabulary projection.
 /// The iterator owns three sliding windows containing only verified target features.
-public final class DeepseekV41DSparkDraftModel: Module, WindowedMTPDrafterModel {
+public final class DeepseekV41DSparkDraftModel: Module, WindowedMTPDrafterModel, PromptLookupDrafter
+{
+    package var maximumLookupWidth: Int { configuration.blockSize + 1 }
     public let configuration: DeepseekV41DSparkConfiguration
     public var maximumBlockSize: Int? { configuration.blockSize + 1 }
     public let requiresSharedTargetKV = false
     public let requiresPromptPrefill = true
-    public let requiresGreedySampling = true
+    // The Markov head draws every draft through the iterator's proposal sampler.
+    public let requiresGreedySampling = false
     public var targetLayerIds: [Int]? { configuration.targetLayers }
     package var promptWindowSize: Int { configuration.decoder.slidingWindow }
 
@@ -137,20 +158,7 @@ public final class DeepseekV41DSparkDraftModel: Module, WindowedMTPDrafterModel 
     }
 
     public func validateCompatibility(with target: any LanguageModel) throws {
-        let args = configuration.decoder
-        guard let target = target as? DeepseekV41Model,
-            target.configuration.vocabSize == args.vocabSize,
-            target.configuration.hiddenSize == args.hiddenSize,
-            target.configuration.numHiddenLayers == args.numHiddenLayers,
-            target.configuration.hcMult == args.hcMult,
-            target.configuration.slidingWindow == args.slidingWindow,
-            target.configuration.ropeTheta == args.ropeTheta
-        else {
-            throw MTPDrafterCompatibilityError.incompatibleTarget(
-                drafter: "DeepseekV41DSparkDraftModel",
-                expected: "a matching DeepSeek V4.1 Flash text decoder",
-                actual: String(describing: type(of: target)))
-        }
+        try configuration.validateCompatibility(with: target)
     }
 
     public func makeState(parameters _: GenerateParameters?) -> MTPDrafterState {

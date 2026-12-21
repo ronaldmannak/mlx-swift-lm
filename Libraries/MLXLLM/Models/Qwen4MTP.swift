@@ -158,11 +158,12 @@ extension Qwen4MTPHead {
 }
 
 /// The predictor drafts autoregressively. The target verifies the entire block once.
-extension Qwen4MTPHead: VariableGreedyMTPDrafter {
+extension Qwen4MTPHead: VariableMTPDrafter {
     public var maximumBlockSize: Int? { proposals?.copyEnabled == true ? 16 : 8 }
     public var requiresSharedTargetKV: Bool { false }
     public var requiresPromptPrefill: Bool { true }
-    public var requiresGreedySampling: Bool { true }
+    // The edit head proposes deterministic tokens. The verifier samples the full target.
+    public var requiresGreedySampling: Bool { proposals?.copyEnabled != true }
 
     public func validateCompatibility(with target: any LanguageModel) throws {
         guard let qwen = target as? Qwen4ExpModel, qwen.qwen4Backbone.supportsBlockVerification,
