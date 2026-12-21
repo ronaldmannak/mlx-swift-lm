@@ -243,7 +243,6 @@ let package = Package(
             dependencies: [
                 "MLXLMCommon",
                 "MLXLLM",
-                .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLX", package: "mlx-swift"),
             ],
             path: "Benchmarks/NanoExpertBench",

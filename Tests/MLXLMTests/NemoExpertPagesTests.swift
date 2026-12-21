@@ -6,11 +6,9 @@ import Testing
 @testable import MLXLLM
 
 struct NemoExpertPagesTests {
-    @Test(arguments: [1, 2], [false, true])
-    func verificationLargerThanBank(rows: Int, packing: Bool) throws {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString + ".safetensors")
-        defer { try? FileManager.default.removeItem(at: url) }
+    private func expertFixture(url: URL, rows: Int, packing: Bool) throws
+        -> ([NemoExpertPages.Tensor], [String], MLXArray, MLXArray)
+    {
         var arrays = [String: MLXArray]()
         var keys = [String]()
         for i in 0 ..< 2 {
@@ -37,13 +35,6 @@ struct NemoExpertPagesTests {
             let array = try #require(arrays[key])
             return try NemoExpertPages.Tensor(file, key, array.shape, array.dtype)
         }
-        let bytes = tensors.reduce(0) { $0 + $1.stride }
-        func makeLayer(_ slots: Int, pack: Bool = false) -> NemoExpertPages.Layer {
-            NemoExpertPages.Layer(
-                tensors: tensors, budget: slots * bytes, layerCount: 1, prefetch: true, limit: 16,
-                pressure: NemoExpertPages.Pressure(), pack: pack)
-        }
-        let layer = makeLayer(8, pack: packing)
         // Groups of two positions touch 0...7 then 4...11. The last position
         // reuses four slots and must survive the preceding bank overwrite.
         let k = 4 / rows
@@ -55,6 +46,63 @@ struct NemoExpertPagesTests {
         }
         let routes = MLXArray(ids).asType(.uint32).reshaped(rows, 5, k)
         let x = MLXRandom.normal([rows, 5, 256], key: MLXRandom.key(51)).asType(.bfloat16)
+        return (tensors, keys, x, routes)
+    }
+
+    @Test(arguments: [1, 2])
+    func promptExpertsSurviveIntoDecode(rows: Int) throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (tensors, _, x, routes) = try expertFixture(url: url, rows: rows, packing: false)
+        let bytes = tensors.reduce(0) { $0 + $1.stride }
+        func makeLayer(_ slots: Int) -> NemoExpertPages.Layer {
+            NemoExpertPages.Layer(
+                tensors: tensors, budget: slots * bytes, layerCount: 1, prefetch: true, limit: 16,
+                pressure: NemoExpertPages.Pressure(), pack: false)
+        }
+        let expected = makeLayer(0).project(x, indices: routes)
+        let cached = makeLayer(12)
+        for _ in 0 ..< 2 {
+            let prompt = cached.project(x, indices: routes, reusePrefill: true)
+            #expect(arrayEqual(prompt, expected).item(Bool.self))
+            #expect(cached.staged.prefill == 12 * bytes)
+            #expect(cached.stats.0 == 0)
+        }
+        let tail = cached.project(x[0..., 4..., 0...], indices: routes[0..., 4..., 0...])
+        #expect(arrayEqual(tail, expected[0..., 4..., 0...]).item(Bool.self))
+        #expect(cached.stats.0 == 4)
+        #expect(cached.staged.decode == 0)
+
+        // Neither oversized prompts nor high route density should evict a live decode row.
+        let small = makeLayer(4)
+        let last = x[0..., 4..., 0...]
+        let ids = routes[0..., 4..., 0...]
+        let first = small.project(last, indices: ids)
+        let oversized = small.project(x, indices: routes, reusePrefill: true)
+        #expect(arrayEqual(oversized, expected).item(Bool.self))
+        let repeated = concatenated(Array(repeating: ids, count: 5), axis: 1)
+        let dense = small.project(x, indices: repeated, reusePrefill: true)
+        let compact = makeLayer(0).project(x, indices: repeated)
+        #expect(arrayEqual(dense, compact).item(Bool.self))
+        #expect(small.staged.prefill == 16 * bytes)
+        #expect(arrayEqual(first, small.project(last, indices: ids)).item(Bool.self))
+        #expect(small.stats.1 == 4)
+    }
+
+    @Test(arguments: [1, 2], [false, true])
+    func verificationLargerThanBank(rows: Int, packing: Bool) throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (tensors, keys, x, routes) = try expertFixture(url: url, rows: rows, packing: packing)
+        let bytes = tensors.reduce(0) { $0 + $1.stride }
+        func makeLayer(_ slots: Int, pack: Bool = false) -> NemoExpertPages.Layer {
+            NemoExpertPages.Layer(
+                tensors: tensors, budget: slots * bytes, layerCount: 1, prefetch: true, limit: 16,
+                pressure: NemoExpertPages.Pressure(), pack: pack)
+        }
+        let layer = makeLayer(8, pack: packing)
         let expected = makeLayer(0).project(x, indices: routes, verifying: true)
         let actual = layer.project(x, indices: routes, verifying: true)
         #expect(arrayEqual(actual, expected).item(Bool.self))

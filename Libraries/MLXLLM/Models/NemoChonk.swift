@@ -201,8 +201,10 @@ public struct NemoChonkConfiguration: Codable, Sendable, ModelConfigurationValid
 
 // Keep the time axis out of the matrix rows during verification. This selects
 // the same reduction as a decode step while broadcasting one set of weights.
-func nemoProject(_ layer: Linear, _ x: MLXArray, verifying: Bool) -> MLXArray {
-    guard verifying else { return layer(x) }
+func nemoProject(_ layer: Linear, _ x: MLXArray, verifying: Bool, decode: NanoDecode = .stock)
+    -> MLXArray
+{
+    guard verifying else { return decode.project(layer, x) }
     if x.dim(0) == 1, type(of: layer) == QuantizedLinear.self, let q = layer as? QuantizedLinear,
         q.mode == .affine, q.bias == nil
     {
@@ -231,6 +233,7 @@ private let computeDecay: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXArray =
 }
 
 final class NemoGDP: Module {
+    private let decode: NanoDecode
     let gdp: NemoChonkConfiguration.GDP
     let eps: Float
     @ModuleInfo(key: "q_proj") var qProj: Linear
@@ -246,7 +249,8 @@ final class NemoGDP: Module {
     let conv1d: Conv1d
     private let inputProjection = FusedQuantizedLinearProjectionCache()
 
-    init(_ args: NemoChonkConfiguration) {
+    init(_ args: NemoChonkConfiguration, decode: NanoDecode = .stock) {
+        self.decode = decode
         let gdp = args.gdp
         self.gdp = gdp
         eps = args.rmsNormEps
@@ -320,7 +324,7 @@ final class NemoGDP: Module {
             {
                 return projected
             }
-            return nemoProject(layer, x, verifying: verification != nil)
+            return nemoProject(layer, x, verifying: verification != nil, decode: decode)
         }
         return (
             concatenated([apply(qProj), apply(kProj), apply(vProj)], axis: -1),
@@ -405,7 +409,7 @@ final class NemoGDP: Module {
         {
             return projected
         }
-        return nemoProject(oProj, normalized, verifying: verification != nil)
+        return nemoProject(oProj, normalized, verifying: verification != nil, decode: decode)
     }
 }
 
@@ -577,6 +581,7 @@ private final class NemoIndexerCache: BaseKVCache, AuxiliaryKVCache, BatchableKV
 }
 
 private final class NemoIndexer: Module {
+    private let decode: NanoDecode
     let dsa: NemoChonkConfiguration.DSA
     @ModuleInfo(key: "q_input_norm") var inputNorm: LayerNorm
     @ModuleInfo(key: "wq_b") var wq: Linear
@@ -584,7 +589,8 @@ private final class NemoIndexer: Module {
     @ModuleInfo(key: "k_norm") var keyNorm: LayerNorm
     @ModuleInfo(key: "weights_proj") var weights: Linear
 
-    init(_ args: NemoChonkConfiguration, dsa: NemoChonkConfiguration.DSA) {
+    init(_ args: NemoChonkConfiguration, dsa: NemoChonkConfiguration.DSA, decode: NanoDecode) {
+        self.decode = decode
         let hidden = args.hiddenSize
         self.dsa = dsa
         _inputNorm.wrappedValue = LayerNorm(dimensions: hidden, eps: dsa.normEps)
@@ -595,7 +601,7 @@ private final class NemoIndexer: Module {
     }
 
     func keys(_ x: MLXArray, cache: NemoIndexerCache?) -> MLXArray {
-        let key = keyNorm(wk(x)).reshaped(x.dim(0), 1, x.dim(1), dsa.headDim)
+        let key = keyNorm(decode.project(wk, x)).reshaped(x.dim(0), 1, x.dim(1), dsa.headDim)
         return cache?.append(key) ?? key
     }
 
@@ -603,9 +609,12 @@ private final class NemoIndexer: Module {
         let b = x.dim(0)
         let t = x.dim(1)
         let n = keys.dim(2)
-        let q = wq(inputNorm(x)).reshaped(b, t, dsa.nHeads, dsa.headDim).swappedAxes(1, 2).asType(
-            .float32)
-        let w = (weights(x).asType(.float32) * pow(Float(dsa.headDim * dsa.nHeads), -0.5))
+        let q = decode.project(wq, inputNorm(x)).reshaped(b, t, dsa.nHeads, dsa.headDim)
+            .swappedAxes(1, 2).asType(
+                .float32)
+        let w =
+            (decode.project(weights, x).asType(.float32)
+            * pow(Float(dsa.headDim * dsa.nHeads), -0.5))
             .swappedAxes(1, 2)[.ellipsis, .newAxis]
         let kt = keys.asType(.float32).swappedAxes(-1, -2)
         // Accumulate one index head at a time during prefill to bound score storage.
@@ -626,7 +635,7 @@ private final class NemoIndexer: Module {
 }
 
 private final class NemoAttention: Module {
-    var decodePadding = false
+    private let decode: NanoDecode
     let heads: Int
     let dim: Int
     let indexer: NemoIndexer
@@ -635,10 +644,14 @@ private final class NemoAttention: Module {
     @ModuleInfo(key: "v_proj") var vProj: Linear
     @ModuleInfo(key: "o_proj") var oProj: Linear
 
-    init(_ args: NemoChonkConfiguration, dsa: NemoChonkConfiguration.DSA? = nil) {
+    init(
+        _ args: NemoChonkConfiguration, dsa: NemoChonkConfiguration.DSA? = nil,
+        decode: NanoDecode = .stock
+    ) {
+        self.decode = decode
         heads = args.numAttentionHeads
         dim = args.headDim
-        indexer = NemoIndexer(args, dsa: dsa ?? args.dsa)
+        indexer = NemoIndexer(args, dsa: dsa ?? args.dsa, decode: decode)
         _qProj.wrappedValue = Linear(args.hiddenSize, heads * dim, bias: false)
         _kProj.wrappedValue = Linear(args.hiddenSize, dim, bias: false)
         _vProj.wrappedValue = Linear(args.hiddenSize, dim, bias: false)
@@ -648,9 +661,9 @@ private final class NemoAttention: Module {
     func callAsFunction(_ x: MLXArray, cache: CacheList?) -> MLXArray {
         let b = x.dim(0)
         let t = x.dim(1)
-        let q = qProj(x).reshaped(b, t, heads, dim).swappedAxes(1, 2)
-        var k = kProj(x).reshaped(b, 1, t, dim)
-        var v = vProj(x).reshaped(b, 1, t, dim)
+        let q = decode.project(qProj, x).reshaped(b, t, heads, dim).swappedAxes(1, 2)
+        var k = decode.project(kProj, x).reshaped(b, 1, t, dim)
+        var v = decode.project(vProj, x).reshaped(b, 1, t, dim)
         let topK = indexer.dsa.topK
         let scale = pow(Float(dim), -0.5)
         let indexCache = cache?[1] as? NemoIndexerCache
@@ -661,7 +674,7 @@ private final class NemoAttention: Module {
         let padding =
             (kv as? BatchKVCache)?.leftPadding
             ?? (kv as? BatchQuantizedKVCache)?.leftPadding
-        if decodePadding, t == 1, n <= topK, let batch = kv as? BatchKVCache, let padding {
+        if decode.padding, t == 1, n <= topK, let batch = kv as? BatchKVCache, let padding {
             // Start at each row's first key so padding does not shift the reduction.
             if indexCache != nil { _ = indexer.keys(x, cache: indexCache) }
             let (k, v) = batch.update(keys: k, values: v)
@@ -742,7 +755,7 @@ private final class NemoAttention: Module {
                 y = parts.count == 1 ? parts[0] : concatenated(parts, axis: 2)
             }
         }
-        return oProj(y.swappedAxes(1, 2).reshaped(b, t, heads * dim))
+        return decode.project(oProj, y.swappedAxes(1, 2).reshaped(b, t, heads * dim))
     }
 }
 
@@ -762,19 +775,22 @@ func squaredReLU(_ x: MLXArray, limit: Float) -> MLXArray {
 }
 
 private final class NemoMLP: Module {
+    private let decode: NanoDecode
     @ModuleInfo var w1: Linear
     @ModuleInfo var w2: Linear
     let limit: Float
 
-    init(_ args: NemoChonkConfiguration, width: Int) {
+    init(_ args: NemoChonkConfiguration, width: Int, decode: NanoDecode) {
+        self.decode = decode
         _w1.wrappedValue = Linear(args.hiddenSize, width, bias: false)
         _w2.wrappedValue = Linear(width, args.hiddenSize, bias: false)
         limit = args.squaredReluTanhClampScale
     }
 
     func callAsFunction(_ x: MLXArray, verifying: Bool) -> MLXArray {
-        let hidden = squaredReLU(nemoProject(w1, x, verifying: verifying), limit: limit)
-        return nemoProject(w2, hidden, verifying: verifying)
+        let hidden = squaredReLU(
+            nemoProject(w1, x, verifying: verifying, decode: decode), limit: limit)
+        return nemoProject(w2, hidden, verifying: verifying, decode: decode)
     }
 }
 
@@ -811,6 +827,7 @@ private final class NemoExperts: Module {
 }
 
 private final class NemoMoE: Module {
+    private let decode: NanoDecode
     var rankGroup: MLXDistributed.Group?
     let moe: NemoChonkConfiguration.MoE
     @ModuleInfo var gate: Linear
@@ -822,7 +839,9 @@ private final class NemoMoE: Module {
     let pages: NemoExpertPages.Layer?
     @ModuleInfo(key: "shared_experts") var shared: NemoMLP
 
-    init(_ args: NemoChonkConfiguration, pages: NemoExpertPages.Layer?) {
+    init(_ args: NemoChonkConfiguration, pages: NemoExpertPages.Layer?, decode: NanoDecode = .stock)
+    {
+        self.decode = decode
         self.pages = pages
         let moe = args.moe
         self.moe = moe
@@ -832,7 +851,7 @@ private final class NemoMoE: Module {
         _up.wrappedValue = Linear(moe.expertLatentDim, args.hiddenSize, bias: false)
         _norm.wrappedValue = RMSNorm(dimensions: moe.expertLatentDim, eps: args.rmsNormEps)
         if pages == nil { _experts.wrappedValue = NemoExperts(args) }
-        _shared.wrappedValue = NemoMLP(args, width: moe.expertHiddenDim)
+        _shared.wrappedValue = NemoMLP(args, width: moe.expertHiddenDim, decode: decode)
     }
 
     func route(_ shortcut: MLXArray, verifying: Bool = false) -> (MLXArray, MLXArray) {
@@ -845,7 +864,7 @@ private final class NemoMoE: Module {
                 concatenated(rows.map { $0.0 }, axis: 1), concatenated(rows.map { $0.1 }, axis: 1)
             )
         }
-        let logits = gate(shortcut).asType(.float32)
+        let logits = decode.project(gate, shortcut).asType(.float32)
         let probs = sigmoid(logits)
         let selection = (moe.routerBiasSpace == "logit" ? logits : probs) + routerBiases
         let topExperts = moe.numExpertsPerTok
@@ -872,19 +891,20 @@ private final class NemoMoE: Module {
     ) -> MLXArray {
         let (indices, weights) = early ?? route(shortcut, verifying: verifying)
         let common = shared(x, verifying: verifying)
-        let latent = nemoProject(down, shortcut, verifying: verifying)
+        let latent = nemoProject(down, shortcut, verifying: verifying, decode: decode)
         let y: MLXArray
         if let pages {
             if x.dim(1) == 1 || (verifying && early != nil) {
                 if early != nil { asyncEval(common, latent) } else { eval(common, latent, indices) }
             }
-            y = pages.project(latent, indices: indices, verifying: verifying)
+            y = pages.project(
+                latent, indices: indices, verifying: verifying, reusePrefill: decode.reusePrefill)
         } else {
             y = experts!(latent, indices: indices)
         }
         var routed = (y * weights[.ellipsis, .newAxis]).sum(axis: -2)
         if let rankGroup { routed = MLXDistributed.allSum(routed, group: rankGroup) }
-        return common + nemoProject(up, norm(routed), verifying: verifying)
+        return common + nemoProject(up, norm(routed), verifying: verifying, decode: decode)
     }
 }
 
@@ -931,14 +951,17 @@ private final class NemoBlock: Module {
     @ModuleInfo(key: "shortcut_pre_norm") var shortcutNorm: RMSNorm?
     @ModuleInfo var mlp: Module?
 
-    init(_ args: NemoChonkConfiguration, block: String, pages: NemoExpertPages.Layer?) {
+    init(
+        _ args: NemoChonkConfiguration, block: String, pages: NemoExpertPages.Layer?,
+        decode: NanoDecode
+    ) {
         func norm() -> RMSNorm { RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps) }
         _inputNorm.wrappedValue = norm()
         _attnConnection.wrappedValue = NemoConnection(args.streams)
         if block.first == "M" {
-            _linear.wrappedValue = NemoGDP(args)
+            _linear.wrappedValue = NemoGDP(args, decode: decode)
         } else {
-            _attention.wrappedValue = NemoAttention(args)
+            _attention.wrappedValue = NemoAttention(args, decode: decode)
         }
         if block.count == 2 {
             _postNorm.wrappedValue = norm()
@@ -946,9 +969,9 @@ private final class NemoBlock: Module {
             if block.last == "E" {
                 _shortcutNorm.wrappedValue = norm()
                 _shortcutWeight.wrappedValue = MLXArray.ones([args.streams]) / Float(args.streams)
-                _mlp.wrappedValue = NemoMoE(args, pages: pages)
+                _mlp.wrappedValue = NemoMoE(args, pages: pages, decode: decode)
             } else {
-                _mlp.wrappedValue = NemoMLP(args, width: args.intermediateSize)
+                _mlp.wrappedValue = NemoMLP(args, width: args.intermediateSize, decode: decode)
             }
         }
     }
@@ -1034,11 +1057,11 @@ private final class NemoChonkModelInner: Module {
     @ParameterInfo(key: "head_read_weight") var headReadWeight: MLXArray
     let norm: RMSNorm
 
-    init(_ args: NemoChonkConfiguration, pages: NemoExpertPages?) {
+    init(_ args: NemoChonkConfiguration, pages: NemoExpertPages?, decode: NanoDecode) {
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabSize, dimensions: args.hiddenSize)
         layers = args.blocks.enumerated().map {
-            NemoBlock(args, block: $0.element, pages: pages?.layers[$0.offset])
+            NemoBlock(args, block: $0.element, pages: pages?.layers[$0.offset], decode: decode)
         }
         _headReadWeight.wrappedValue = MLXArray.ones([args.streams]) / Float(args.streams)
         norm = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
@@ -1064,6 +1087,7 @@ private final class NemoChonkModelInner: Module {
 /// NemoChonk decoder with recurrent and sparse attention blocks.
 /// Checkpoint loading skips the optional multi-token prediction weights under `mtp.*`.
 public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel {
+    private let decode: NanoDecode
     public var toolCallFormat: ToolCallFormat? { .mistral }
 
     public var reasoningConfig: ReasoningConfig? {
@@ -1079,27 +1103,18 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
 
     let pages: NemoExpertPages?
     public convenience init(_ args: NemoChonkConfiguration) { self.init(args, pages: nil) }
-    init(_ args: NemoChonkConfiguration, pages: NemoExpertPages?) {
+    init(_ args: NemoChonkConfiguration, pages: NemoExpertPages?, decode: NanoDecode = .stock) {
+        self.decode = decode
         self.pages = pages
         configuration = args
         _ = NemoIndexerCache.registration
-        model = NemoChonkModelInner(args, pages: pages)
+        model = NemoChonkModelInner(args, pages: pages, decode: decode)
         _lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabSize, bias: false)
         kvHeads = Array(repeating: args.numKeyValueHeads, count: args.blocks.count)
     }
 
     var isTensorParallel: Bool {
         model.layers.contains { ($0.mlp as? NemoMoE)?.rankGroup != nil }
-    }
-
-    // NanoExpertBench configures a fresh streaming model before generation.
-    package func configureNanoDecode(padding: Bool) throws {
-        guard pages != nil, !isTensorParallel, configuration.hiddenSize == 3072,
-            configuration.numAttentionHeads == 16, configuration.headDim == 256
-        else { throw ModelFactoryError.invalidConfiguration("Expected a streamed Nano model") }
-        for layer in model.layers {
-            layer.attention?.decodePadding = padding
-        }
     }
 
     func embedForPrediction(_ tokens: MLXArray) -> MLXArray { model.embedTokens(tokens) }
@@ -1110,14 +1125,16 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        lmHead(model(inputs, cache: cache))
+        decode.project(lmHead, model(inputs, cache: cache))
     }
 
     public func nextTokenLogits(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
         let hidden = model(input.tokens, cache: cache)
-        return .init(logits: lmHead(quantizedVocabularyProjectionInput(hidden, projection: lmHead)))
+        return .init(
+            logits: decode.project(
+                lmHead, quantizedVocabularyProjectionInput(hidden, projection: lmHead)))
     }
 
     public func prepare() throws {
@@ -1177,7 +1194,8 @@ extension NemoChonkModel: TensorParallelImageModel {
         let embeddings = model.embedTokens(tokens)
         input.insert(into: embeddings)
         let hidden = model.run(embeddings, cache: cache.isEmpty ? nil : cache)
-        return lmHead(quantizedVocabularyProjectionInput(hidden, projection: lmHead))
+        return decode.project(
+            lmHead, quantizedVocabularyProjectionInput(hidden, projection: lmHead))
     }
 
     /// Split each routed expert's inner width. Replicate the mixer and routing

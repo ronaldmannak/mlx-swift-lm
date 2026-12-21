@@ -1,6 +1,7 @@
 // Copyright © 2026 PicoMLX
 
 import MLX
+import MLXLMCommon
 import MLXNN
 
 // Keep the affine Q8 decode reduction (eight values per lane, 32 lanes).
@@ -54,7 +55,7 @@ func nemoSharedVerificationProjection(_ layer: Linear, _ hidden: MLXArray) -> ML
     return sharedProjection(q, hidden, tile: hidden.dim(1))
 }
 
-package func nemoSharedDecodeProjection(
+func nemoSharedDecodeProjection(
     _ q: QuantizedLinear, _ hidden: MLXArray, tile: Int = 4
 ) -> MLXArray? {
     guard Device.defaultDevice().deviceType == .gpu, hidden.ndim == 3,
@@ -81,4 +82,66 @@ private func sharedProjection(_ q: QuantizedLinear, _ hidden: MLXArray, tile: In
         template: [("K", k), ("V", v), ("Rows", tile), ("T", hidden.dtype)],
         grid: (v / 8 * 64, (rows + tile - 1) / tile, 1), threadGroup: (64, 1, 1),
         outputShapes: [[hidden.dim(0), hidden.dim(1), v]], outputDTypes: [hidden.dtype])[0]
+}
+
+// Keep each decode row's reduction independent without replacing the checkpoint
+// modules. Prefill, MTP and vocabulary trimming still see the original linears.
+package struct NanoDecode: Sendable, Equatable {
+    package enum Quantized: Sendable { case stock, rows, share, wide }
+
+    package let quantized: Quantized
+    package let dense: Bool
+    package let padding: Bool
+    package let reusePrefill: Bool
+
+    package init(
+        quantized: Quantized = .stock, dense: Bool = false, padding: Bool = false,
+        reusePrefill: Bool = false
+    ) {
+        self.quantized = quantized
+        self.dense = dense
+        self.padding = padding
+        self.reusePrefill = reusePrefill
+    }
+
+    static let stock = NanoDecode()
+    static let standard = NanoDecode(
+        quantized: .share, dense: true, padding: true, reusePrefill: true)
+
+    static func streaming(_ args: NemoChonkConfiguration, override: NanoDecode?) throws
+        -> NanoDecode
+    {
+        guard args.hiddenSize == 3072, args.numAttentionHeads == 16, args.headDim == 256,
+            args.moe.expertLatentDim == 768
+        else {
+            if override != nil {
+                throw ModelFactoryError.invalidConfiguration("Expected a streamed Nano model")
+            }
+            return .stock
+        }
+        return override ?? .standard
+    }
+
+    func project(_ layer: Linear, _ x: MLXArray) -> MLXArray {
+        guard dense || quantized != .stock, x.ndim == 3, x.dim(0) > 1, x.dim(1) == 1 else {
+            return layer(x)
+        }
+        if dense, type(of: layer) == Linear.self, layer.bias == nil {
+            // Multiplying column vectors prevents folding the batch into a GEMM.
+            return matmul(layer.weight, x.swappedAxes(1, 2)).swappedAxes(1, 2)
+        }
+        guard quantized != .stock, type(of: layer) == QuantizedLinear.self,
+            let q = layer as? QuantizedLinear, q.mode == .affine, q.bias == nil,
+            q.globalScale == nil
+        else { return layer(x) }
+        if quantized != .rows,
+            let y = nemoSharedDecodeProjection(q, x, tile: quantized == .wide ? 8 : 4)
+        {
+            return y
+        }
+        return quantizedMM(
+            x, q.weight.expandedDimensions(axis: 0), scales: q.scales.expandedDimensions(axis: 0),
+            biases: q.biases?.expandedDimensions(axis: 0), groupSize: q.groupSize, bits: q.bits,
+            mode: q.mode)
+    }
 }
