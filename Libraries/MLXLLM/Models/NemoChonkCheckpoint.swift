@@ -14,18 +14,42 @@ extension NemoChonkModel {
     public static func streaming(directory: URL, cacheBytes: Int, prefetch: Bool) throws
         -> NemoChonkModel
     {
+        try streaming(
+            directory: directory, cacheBytes: cacheBytes, prefetch: prefetch, packLayers: [])
+    }
+
+    // Benchmark opt-in. Packing incurs a full scan and temporary disk space for each layer.
+    package static func streaming(
+        directory: URL, cacheBytes: Int, prefetch: Bool, packLayers: Set<Int>
+    ) throws -> NemoChonkModel {
         let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
         let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
         let args = try parseConfig(data)
         let pages = try NemoExpertPages(
             directory: directory, args: args, budget: cacheBytes, prefetch: prefetch,
-            quantization: base.perLayerQuantization, wrapped: base.modelType == "mistral_large5")
+            quantization: base.perLayerQuantization, wrapped: base.modelType == "mistral_large5",
+            packLayers: packLayers)
         let model = NemoChonkModel(args, pages: pages)
         try loadWeights(
             modelDirectory: directory, model: model, perLayerQuantization: base.perLayerQuantization
         )
         return model
     }
+    package var packedExpertStatistics:
+        (records: Int, bytes: Int, dense: Int, restored: Int, read: Int)
+    {
+        var result = (0, 0, 0, 0, 0)
+        for layer in pages?.layers.values.compactMap({ $0.file }) ?? [] {
+            let stats = layer.stats
+            result.0 += stats.records
+            result.1 += stats.bytes
+            result.2 += layer.denseBytes
+            result.3 += stats.restored
+            result.4 += stats.readBytes
+        }
+        return result
+    }
+
     static func parseConfig(_ data: Data) throws -> NemoChonkConfiguration {
         if let args = try? JSONDecoder.json5().decode(NemoChonkConfiguration.self, from: data) {
             try args.validateModelConfiguration()

@@ -21,8 +21,16 @@ import MLXLMCommon
         Memory.cacheLimit = 512 << 20
         let start = Date()
         if args[5] != "resident" {
+            let setting = ProcessInfo.processInfo.environment["MLX_NEMO_PACK_FLASH"] ?? ""
+            let layers = try setting.split(separator: ",").map { item in
+                guard let layer = Int(item), layer >= 0 else {
+                    throw ModelFactoryError.invalidConfiguration("Expected Flash layer numbers")
+                }
+                return layer
+            }
             model = try NemoChonkModel.streaming(
-                directory: dir, cacheBytes: mib << 20, prefetch: args[5] == "early")
+                directory: dir, cacheBytes: mib << 20, prefetch: args[5] == "early",
+                packLayers: Set(layers))
         } else {
             model = try await LLMTypeRegistry.shared.createModel(
                 configuration: data, modelType: base.modelType)
@@ -135,6 +143,8 @@ import MLXLMCommon
             }
             if let visible { print("visible", visible) }
             if let nemo, let initialBytes, let initialStats {
+                let packed = nemo.packedExpertStatistics
+                if packed.records > 0 { print("packed_total", packed) }
                 let stats = nemo.expertStatistics
                 let bytes = nemo.stagedExpertBytes
                 print(
