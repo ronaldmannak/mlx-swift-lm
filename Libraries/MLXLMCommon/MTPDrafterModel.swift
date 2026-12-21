@@ -202,6 +202,10 @@ extension MTPChunkedPromptPrefillModel {
 /// belongs to the target model's step output, while this value is owned by the
 /// MTP iterator and passed only to the drafter.
 public struct MTPDrafterState {
+    package var qwen4Context: Qwen4ProposalContext?
+    /// DFlash context keys advance only over rows retained by verification.
+    package var dflashContext: DFlash2DrafterState?
+
     public var cache: [KVCache]
 
     /// Absolute next position in a drafter-owned autoregressive cache.
@@ -278,6 +282,9 @@ public protocol StatefulMTPDrafterModel: MTPDrafterModel {
         sampler: any LogitSampler
     )
 }
+
+/// May propose fewer rows than the requested upper bound on greedy rounds.
+package protocol VariableGreedyMTPDrafter: StatefulMTPDrafterModel {}
 
 /// A drafter that only reads the final window of a text prompt. Earlier tokens
 /// can be processed by the target's ordinary resumable prefill.

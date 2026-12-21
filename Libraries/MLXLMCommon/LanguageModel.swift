@@ -736,3 +736,8 @@ package protocol HiddenStateLanguageModel: LanguageModel {
     /// same logits as ``LanguageModel/callAsFunction(_:cache:)``.
     func projectLogits(_ hiddenStates: MLXArray) -> MLXArray
 }
+
+/// A single-request model can suggest a dispatch limit for ordinary decode.
+package protocol DecodeCommandBufferProviding {
+    var decodeBufferOperations: Int32? { get }
+}

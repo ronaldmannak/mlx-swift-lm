@@ -132,3 +132,142 @@ public final class Qwen4MTPGreedyIterator: IteratorProtocol {
         return concatenated(tokens, axis: 1).asArray(Int32.self)
     }
 }
+
+/// Use this head with MTPSpeculativeTokenIterator and an explicit rewind cache.
+extension Qwen4MTPHead {
+    /// Build an edit drafter for a loaded, resident Qwen4 35B-A3B target.
+    /// Load the predictor weights and enter inference mode before creating the iterator.
+    /// Use greedy decoding with up to 16 positions and a matching cache rewind window.
+    public convenience init(
+        _ configuration: Qwen4ExpConfiguration, deltaNorms: Bool,
+        copyingFrom target: Qwen4ExpModel
+    ) throws {
+        guard target.isResident35BA3B,
+            configuration.text.hiddenSize == target.configuration.hiddenSize,
+            configuration.text.vocabularySize == target.vocabularySize,
+            configuration.text.hcCount == target.configuration.hcCount,
+            let plan = Qwen4Proposals(
+                head: target.mtpVocabulary, threshold: 0.6, copyEnabled: true)
+        else {
+            throw MTPDrafterCompatibilityError.incompatibleTarget(
+                drafter: "Qwen4MTPHead", expected: "resident Qwen4 35B-A3B with a Q6 output head",
+                actual: "incompatible target or vocabulary")
+        }
+        self.init(configuration, deltaNorms: deltaNorms, proposals: plan)
+    }
+}
+
+/// The predictor drafts autoregressively. The target verifies the entire block once.
+extension Qwen4MTPHead: VariableGreedyMTPDrafter {
+    public var maximumBlockSize: Int? { proposals?.copyEnabled == true ? 16 : 8 }
+    public var requiresSharedTargetKV: Bool { false }
+    public var requiresPromptPrefill: Bool { true }
+    public var requiresGreedySampling: Bool { true }
+
+    public func validateCompatibility(with target: any LanguageModel) throws {
+        guard let qwen = target as? Qwen4ExpModel, qwen.qwen4Backbone.supportsBlockVerification,
+            !training, proposals?.matches(qwen.mtpVocabulary) ?? true,
+            width == qwen.configuration.hiddenSize, streams == qwen.configuration.hcCount,
+            vocabulary == qwen.vocabularySize
+        else {
+            throw MTPDrafterCompatibilityError.incompatibleTarget(
+                drafter: "Qwen4MTPHead", expected: "matching Qwen4 text model in inference mode",
+                actual: String(describing: type(of: target)))
+        }
+    }
+
+    public func makeState(parameters: GenerateParameters?) -> MTPDrafterState {
+        MTPDrafterState(cache: [newHistory()])
+    }
+
+    public func prepareDrafterState(
+        target: any LanguageModel, promptTokens: MLXArray, targetHidden: MLXArray,
+        firstBonus: MLXArray, positionDeltas: MLXArray?, state: inout MTPDrafterState,
+        sampler: any LogitSampler
+    ) {
+        let shifted = concatenated([
+            promptTokens.flattened()[1...].asType(.int32),
+            firstBonus.flattened().asType(.int32),
+        ])
+        if let proposals {
+            let context = Qwen4ProposalContext(proposals)
+            context.append(promptTokens.asArray(Int32.self) + [firstBonus.item(Int32.self)])
+            state.qwen4Context = context
+        }
+        absorb(target as! Qwen4ExpModel, shifted, targetHidden, &state)
+    }
+
+    private func absorb(
+        _ target: Qwen4ExpModel, _ shifted: MLXArray, _ hidden: MLXArray,
+        _ state: inout MTPDrafterState
+    ) {
+        let ids = shifted.reshaped(1, -1)
+        let result = advance(
+            ids, embeddings: target.qwen4Backbone.embedTokens(ids),
+            previous: hidden, cache: state.cache[0] as! CacheList)
+        state.seedHidden = contiguous(result[0..., (-1)..., 0...])
+        state.nextPosition += ids.size
+        asyncEval(state.cache, state.seedHidden!)
+    }
+
+    public func draftBlock(
+        target: any LanguageModel, lastToken: MLXArray, lastHidden: MLXArray,
+        sharedKV: [String: (MLXArray, MLXArray)], positionDeltas: MLXArray?,
+        queryOffset: Int, blockSize: Int, sampler: any LogitSampler
+    ) -> MLXArray {
+        var state = makeState(parameters: nil)
+        absorb(target as! Qwen4ExpModel, lastToken, lastHidden, &state)
+        return draftBlock(
+            target: target, lastToken: lastToken, lastHidden: lastHidden, sharedKV: sharedKV,
+            positionDeltas: positionDeltas, queryOffset: queryOffset, blockSize: blockSize,
+            state: &state, sampler: sampler)
+    }
+
+    public func draftBlock(
+        target: any LanguageModel, lastToken: MLXArray, lastHidden: MLXArray,
+        sharedKV: [String: (MLXArray, MLXArray)], positionDeltas: MLXArray?,
+        queryOffset: Int, blockSize: Int, state: inout MTPDrafterState, sampler: any LogitSampler
+    ) -> MLXArray {
+        let model = target as! Qwen4ExpModel
+        if let copy = state.qwen4Context?.copied(limit: blockSize - 1) {
+            return MLXArray(copy).reshaped(1, -1)
+        }
+        var stream = state.seedHidden!
+        let limit = proposals?.threshold == nil ? min(blockSize, 8) : min(blockSize, 3)
+        let history = draftHistory(state.cache[0] as! CacheList, scratch: true)
+        var tokens = [MLXArray]()
+        for i in 1 ..< limit {
+            let token: MLXArray
+            if let proposals, let context = state.qwen4Context {
+                let (next, keepGoing) = proposals.propose(
+                    mix(stream), context: context, checkDepth: i == 1 && limit > 2)
+                token = next
+                if !keepGoing { return token }
+            } else {
+                token = argMax(model.mtpProjection(mix(stream)), axis: -1).asType(.int32)
+            }
+            tokens.append(token)
+            if i + 1 < limit {
+                stream = advance(
+                    token, embeddings: model.qwen4Backbone.embedTokens(token),
+                    previous: stream, cache: history)
+            }
+        }
+        return concatenated(tokens, axis: 1)
+    }
+
+    public func commitDrafterState(
+        target: any LanguageModel, targetHidden: MLXArray, draftTokens: MLXArray,
+        acceptedCount: Int, finalToken: MLXArray, positionDeltas: MLXArray?,
+        state: inout MTPDrafterState, sampler: any LogitSampler
+    ) {
+        let shifted = concatenated([
+            draftTokens.flattened()[..<acceptedCount].asType(.int32),
+            finalToken.flattened().asType(.int32),
+        ])
+        state.qwen4Context?.append(shifted.asArray(Int32.self), accepted: acceptedCount)
+        absorb(
+            target as! Qwen4ExpModel, shifted, targetHidden[0..., ..<(acceptedCount + 1), 0...],
+            &state)
+    }
+}

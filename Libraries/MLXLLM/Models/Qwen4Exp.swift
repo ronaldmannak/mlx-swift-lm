@@ -86,6 +86,16 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 }
 
+extension Qwen4ExpModel: DecodeCommandBufferProviding {
+    package var decodeBufferOperations: Int32? { isResident35BA3B ? 400 : nil }
+
+    var isResident35BA3B: Bool {
+        !training && configuration.hiddenLayers == 40 && configuration.hiddenSize == 2048
+            && configuration.numExperts == 256 && configuration.numExpertsPerTok == 8
+            && vocabularySize == 248320 && model.supportsResidentDecode
+    }
+}
+
 extension Qwen4ExpModel: Qwen4GroupedPrefillModel {
     package func acceptsGroupedText(_ tokens: [Int]) -> Bool { true }
     package var qwen4Backbone: Qwen4ExpModelInner { model }
@@ -133,9 +143,62 @@ extension Qwen4ExpModel {
 }
 
 extension Qwen4ExpModel {
+    package var mtpVocabulary: QuantizedLinear? { lmHead as? QuantizedLinear }
+
     func mtpProjection(_ hidden: MLXArray, lastOnly: Bool = false) -> MLXArray {
         let projection: Module = lmHead ?? model.embedTokens
         return logits(
             lastOnly ? quantizedVocabularyProjectionInput(hidden, projection: projection) : hidden)
+    }
+}
+
+extension Qwen4ExpModel: MTPChunkedPromptPrefillModel {
+    /// Keep ordinary prompt boundaries, including the final one-token forward.
+    public func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        guard var state, state[mtpEmitFlagKey] == true else {
+            return try prepareInChunks(input, cache: cache, state: state, prefill: prefill)
+        }
+        let tokens = input.text.tokens
+        var chunks = [MLXArray]()
+        let ranges = prefillChunks(for: input.text, prefill: prefill)
+        let processed = try prefill.forEachChunk(in: ranges, total: tokens.size) { range in
+            let streams = model.forwardStreams(tokens[.newAxis, range], cache: cache)
+            chunks.append(streams)
+            asyncEval(streams, cache)
+        }
+        let tail = model.forwardStreams(tokens[.newAxis, processed...], cache: cache)
+        state[mtpSharedKVSourceIndicesKey] = [:]
+        state[mtpLastHiddenStatesKey] =
+            chunks.isEmpty ? tail : concatenated(chunks + [tail], axis: 1)
+        prefill.progress?(tokens.size, tokens.size)
+        return .logits(.init(logits: mtpProjection(model.mix(tail), lastOnly: true), state: state))
+    }
+
+    public func callAsFunction(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        guard var state, state[mtpEmitFlagKey] == true else {
+            return .init(logits: self(input.tokens, cache: cache))
+        }
+        let verify = model.isVerificationCache(cache)
+        let layers = state[mtpTargetLayerIdsKey] ?? []
+        guard layers.allSatisfy({ $0 >= 0 && $0 < configuration.hiddenLayers - 1 }) else {
+            return .init(logits: self(input.tokens, cache: cache))
+        }
+        var taps = [Int: MLXArray]()
+        let streams = model.forwardStreams(
+            input.tokens, cache: cache, decodeOrder: verify,
+            captureAfter: Set(layers)
+        ) { taps[$0] = $1 }
+        state[mtpSharedKVSourceIndicesKey] = [:]
+        state[mtpLastHiddenStatesKey] =
+            layers.isEmpty ? streams : concatenated(layers.map { taps[$0]! }, axis: -1)
+        let h = model.mix(streams, decodeOrder: verify)
+        if let lmHead, verify {
+            return .init(logits: decodeOrderProjection(lmHead, h, decodeOrder: true), state: state)
+        }
+        return .init(logits: mtpProjection(h, lastOnly: !verify), state: state)
     }
 }

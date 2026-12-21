@@ -318,6 +318,9 @@ public struct GenerateParameters: Sendable {
     /// See ``KVCacheEvaluationPolicy`` before opting out of the default state evaluation.
     public var cacheEvaluationPolicy: KVCacheEvaluationPolicy
 
+    /// Allow a supported model to tune Metal command buffers during ordinary decode.
+    public var useModelDecodeCommandBuffers = false
+
     /// Request-level controls for block-diffusion generation.
     public var diffusion: BlockDiffusionParameters = .init()
 
@@ -1232,6 +1235,7 @@ extension LanguageModel {
 ///
 /// Note: this uses `asyncEval()` and there may be an async evaluation running after a call to `next()`.
 public struct TokenIterator: TokenIteratorProtocol {
+    package private(set) var decodeBufferOperations: Int32?
     /// The streams prefill and decode ran on, which can differ from the loop's.
     private let generationStreams = GenerationStreamTracker()
 
@@ -1374,6 +1378,10 @@ public struct TokenIterator: TokenIteratorProtocol {
         self.logProbabilitySource = parameters.logProbabilitySource
         self.maxTokens = parameters.maxTokens
         self.cacheEvaluationPolicy = parameters.cacheEvaluationPolicy
+        if parameters.useModelDecodeCommandBuffers {
+            decodeBufferOperations =
+                (model as? any DecodeCommandBufferProviding)?.decodeBufferOperations
+        }
 
         self.promptPrefillTime = try measure {
             try prepare(
@@ -1577,7 +1585,7 @@ public struct TokenIterator: TokenIteratorProtocol {
     /// - Throws: `MLXError` when MLX cannot submit the evaluation, such as when an allocation
     ///   fails.
     private mutating func evaluateTokenAndLogProbabilities(
-        _ token: MLXArray, cacheState: [MLXArray] = []
+        _ token: MLXArray, cacheState: [MLXArray] = [], operations: Int32? = nil
     ) throws {
         var evaluationState = [token] + cacheState
         if let pendingRawLogits {
@@ -1587,6 +1595,14 @@ public struct TokenIterator: TokenIteratorProtocol {
             evaluationState += deferredLogProbabilities.arrays
         }
         try withError {
+            #if canImport(Metal)
+            if let operations, Device.defaultDevice().deviceType == .gpu {
+                GPU.withCommandBufferLimits(operations: operations, megabytes: 1 << 20) {
+                    asyncEval(evaluationState)
+                }
+                return
+            }
+            #endif
             asyncEval(evaluationState)
         }
         pendingRawLogits = nil
@@ -1638,7 +1654,8 @@ public struct TokenIterator: TokenIteratorProtocol {
                 // The default settles every cache. Opting in omits only attention
                 // state the caller guarantees is already consumed by the logits.
                 try evaluateTokenAndLogProbabilities(
-                    token, cacheState: evaluationPolicy.evaluationState(for: cache))
+                    token, cacheState: evaluationPolicy.evaluationState(for: cache),
+                    operations: decodeBufferOperations)
             } catch {
                 // The step's cache writes cannot be undone, so generation ends here.
                 failure = error
