@@ -1239,7 +1239,8 @@ extension LanguageModel {
 ///
 /// Note: this uses `asyncEval()` and there may be an async evaluation running after a call to `next()`.
 public struct TokenIterator: TokenIteratorProtocol {
-    package private(set) var decodeBufferOperations: Int32?
+    /// The model's preferred operation limit, if enabled, before the device check.
+    public private(set) var decodeBufferOperations: Int32?
     /// The streams prefill and decode ran on, which can differ from the loop's.
     private let generationStreams = GenerationStreamTracker()
 
@@ -1325,7 +1326,7 @@ public struct TokenIterator: TokenIteratorProtocol {
     /// Initialize a `TokenIterator` with the given input.
     ///
     /// If more control is needed over the generation,
-    /// ``init(input:model:cache:state:processor:sampler:prefill:maxTokens:cacheEvaluationPolicy:)``
+    /// ``init(input:model:cache:state:processor:sampler:prefill:maxTokens:cacheEvaluationPolicy:useModelDecodeCommandBuffers:)``
     /// allows a caller to specify ``LogitProcessor`` and ``LogitSampler``
     /// directly.
     ///
@@ -1407,13 +1408,15 @@ public struct TokenIterator: TokenIteratorProtocol {
     ///   - prefill: prefill parameters (step size, chunking, progress)
     ///   - maxTokens: maximum number of tokens to generate
     ///   - cacheEvaluationPolicy: cache evaluation roots; see ``KVCacheEvaluationPolicy``
+    ///   - useModelDecodeCommandBuffers: Allow model-specific Metal limits on decode.
     public init(
         input: LMInput, model: any LanguageModel, cache: [KVCache]? = nil,
         state: LMOutput.State? = nil,
         processor: LogitProcessor?, sampler: LogitSampler,
         prefill: PrefillParameters = .init(),
         maxTokens: Int? = nil,
-        cacheEvaluationPolicy: KVCacheEvaluationPolicy = .allState
+        cacheEvaluationPolicy: KVCacheEvaluationPolicy = .allState,
+        useModelDecodeCommandBuffers: Bool = false
     ) throws {
         self.model = model
         self.state = state
@@ -1427,6 +1430,10 @@ public struct TokenIterator: TokenIteratorProtocol {
         self.logProbabilitySource = .processed
         self.maxTokens = maxTokens
         self.cacheEvaluationPolicy = cacheEvaluationPolicy
+        if useModelDecodeCommandBuffers {
+            decodeBufferOperations =
+                (model as? any DecodeCommandBufferProviding)?.decodeBufferOperations
+        }
 
         self.promptPrefillTime = try measure {
             try prepare(input: input, prefill: prefill)
@@ -1436,7 +1443,7 @@ public struct TokenIterator: TokenIteratorProtocol {
     @available(
         *, deprecated,
         renamed:
-            "init(input:model:cache:state:processor:sampler:prefill:maxTokens:cacheEvaluationPolicy:)",
+            "init(input:model:cache:state:processor:sampler:prefill:maxTokens:cacheEvaluationPolicy:useModelDecodeCommandBuffers:)",
         message:
             "prefill now defaults to balanced chunking; use prefill.chunking = .remainder for the legacy chunk boundaries"
     )
@@ -1598,17 +1605,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         if let deferredLogProbabilities {
             evaluationState += deferredLogProbabilities.arrays
         }
-        try withError {
-            #if canImport(Metal)
-            if let operations, Device.defaultDevice().deviceType == .gpu {
-                GPU.withCommandBufferLimits(operations: operations, megabytes: 1 << 20) {
-                    asyncEval(evaluationState)
-                }
-                return
-            }
-            #endif
-            asyncEval(evaluationState)
-        }
+        try submitTokenEvaluation(evaluationState, operations: operations)
         pendingRawLogits = nil
     }
 
@@ -4122,5 +4119,20 @@ public enum TokenGeneration: Sendable {
         -> [TokenGeneration]
     {
         (batch ?? []) + [element]
+    }
+}
+
+/// Scope the model's Metal limits to the actual submission, never the graph construction.
+func submitTokenEvaluation(_ evaluationState: [MLXArray], operations: Int32?) throws {
+    try withError {
+        #if canImport(Metal)
+        if let operations, operations > 0, Device.defaultDevice().deviceType == .gpu {
+            GPU.withCommandBufferLimits(operations: operations, megabytes: 1 << 20) {
+                asyncEval(evaluationState)
+            }
+            return
+        }
+        #endif
+        asyncEval(evaluationState)
     }
 }

@@ -15,6 +15,47 @@ import Testing
 @Suite(.serialized)
 struct BatchTokenIteratorTests {
 
+    @Test("Custom processor and sampler callers must opt into model decode limits")
+    func customDecodeLimits() throws {
+        let model = BatchTextOnlyModel(preparation: .tokens)
+        for enabled in [false, true] {
+            var iterator = try TokenIterator(
+                input: LMInput(tokens: MLXArray([Int32(1)])), model: model,
+                processor: nil, sampler: ArgMaxSampler(), maxTokens: 2,
+                useModelDecodeCommandBuffers: enabled)
+            #expect(iterator.decodeBufferOperations == (enabled ? 400 : nil))
+            #expect(Array(iterator) == [2, 3])
+            iterator.synchronizeGeneration()
+        }
+    }
+
+    @Test("Model decode limits follow a single active row across batch resizes")
+    func modelDecodeCommandBuffers() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = BatchTextOnlyModel(preparation: .tokens)
+            var baseline = BatchTokenIterator(model: model)
+            _ = baseline.insert(prompts: [[1]])
+            _ = try baseline.next()
+            #expect(baseline.decodeBufferOperations == nil)
+            baseline.synchronizeGeneration()
+
+            var parameters = GenerateParameters(maxTokens: 8, temperature: 0)
+            parameters.useModelDecodeCommandBuffers = true
+            var iterator = try BatchTokenIterator(model: model, parameters: parameters)
+            defer { iterator.synchronizeGeneration() }
+            _ = iterator.insert(prompts: [[1]])
+            #expect(iterator.decodeBufferOperations == nil)
+            #expect(tokens(try iterator.next()) == [2])
+            #expect(iterator.decodeBufferOperations == 400)
+            let peer = iterator.insert(prompts: [[4]])
+            #expect(tokens(try iterator.next()) == [3, 5])
+            #expect(iterator.decodeBufferOperations == nil)
+            iterator.remove(peer)
+            #expect(iterator.decodeBufferOperations == 400)
+            #expect(tokens(try iterator.next()) == [4])
+        }
+    }
+
     static let prompts: [[Int]] = [[1, 2, 3], [4, 5, 6, 7, 8], [9]]
 
     @Test(
@@ -2434,7 +2475,8 @@ private func handoffProbeCacheWrite(stream: StreamOrDevice) -> MLXArray {
 }
 
 /// The array convenience overload remains unimplemented, as on stateful VLM adapters.
-private final class BatchTextOnlyModel: Module, LanguageModel {
+private final class BatchTextOnlyModel: Module, LanguageModel, DecodeCommandBufferProviding {
+    var decodeBufferOperations: Int32? { 400 }
     private static let counterKey = LMOutput.Key<Int>("batch-test.counter")
     private let preparation: BatchTextOnlyPreparation
     private let stateful: Bool
