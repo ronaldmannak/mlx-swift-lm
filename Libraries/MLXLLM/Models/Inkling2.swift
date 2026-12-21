@@ -132,3 +132,9 @@ extension Inkling2Model: Inkling2LanguageModel {
     package var inkling2TextModel: Inkling2TextModel { model.languageModel }
     package var inkling2Head: Linear { lmHead }
 }
+
+extension Inkling2Model: DecodeCommandBufferProviding {
+    package var decodeBufferOperations: Int32? {
+        !training && inkling2TextModel.supportsMiniDecodeBuffers ? 400 : nil
+    }
+}

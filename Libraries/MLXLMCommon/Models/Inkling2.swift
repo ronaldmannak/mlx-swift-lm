@@ -1855,6 +1855,15 @@ public final class Inkling2TextModel: Module {
             && layers.allSatisfy { $0.supportsOrderedAttention }
     }
 
+    /// The measured Mini policy requires resident, unsharded experts on every visit.
+    package var supportsMiniDecodeBuffers: Bool {
+        !training && configuration.hiddenSize == 2304 && configuration.hiddenLayers == 24
+            && configuration.routedExperts == 128 && configuration.expertsPerToken == 8
+            && configuration.vocabularySize == 201024 && configuration.loop?.passes == 3
+            && configuration.recurrentKVCacheMode == .perLoop
+            && layers.allSatisfy { $0.supportsOrderedAttention }
+    }
+
     /// Only single-stream, unpadded verification on a resident target uses this path.
     func supportsDecodeOrder(_ x: MLXArray, cache: [KVCache]?) -> Bool {
         guard !training, inkling2UsesKernels(), x.dtype == .bfloat16, x.dim(0) == 1,

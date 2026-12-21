@@ -207,6 +207,18 @@ struct Inkling2KernelTests {
         return model
     }
 
+    @Test("Decode buffer tuning skips other Inkling geometries")
+    func miniDecodeBuffers() throws {
+        let model = try bfloat16Model()
+        model.train(false)
+        #expect(model.decodeBufferOperations == nil)
+        var params = GenerateParameters(maxTokens: 2, temperature: 0)
+        params.useModelDecodeCommandBuffers = true
+        let iterator = try TokenIterator(
+            input: LMInput(tokens: MLXArray([Int32(1), 2])), model: model, parameters: params)
+        #expect(iterator.decodeBufferOperations == nil)
+    }
+
     @Test("A bfloat16 model prefills through the kernels as through the reference path")
     func modelPrefill() throws {
         MLXRandom.seed(0)
