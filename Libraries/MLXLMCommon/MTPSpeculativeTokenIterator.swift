@@ -101,6 +101,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     var mainCache: [KVCache] { mainCacheStorage.cache }
     var kvCachePlan: KVCachePlan { mainCacheStorage.plan }
     var drafterState: MTPDrafterState?
+    private var promptLookup: VerifiedPromptLookup?
+    /// Rounds that used a copied proposal and tokens accepted from those proposals.
+    public var promptLookupRounds: Int { promptLookup?.copyRounds ?? qwen4CopyRounds }
+    public var promptLookupAccepted: Int { promptLookup?.copyAccepted ?? qwen4CopyAccepted }
+
     package var qwen4CopyRounds: Int { drafterState?.qwen4Context?.copyRounds ?? 0 }
     package var qwen4CopyAccepted: Int { drafterState?.qwen4Context?.copyAccepted ?? 0 }
     private var continuationToResume: MTPDrafterContinuation?
@@ -358,6 +363,15 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             // reference single-forward computation for this architecture.
             mtpPrefill.stepSize = Int.max
             mtpPrefill.chunking = .unchunked
+        }
+        if parameters.usePromptLookup, parameters.temperature == 0, sampler is ArgMaxSampler,
+            let compatible = drafter as? any PromptLookupDrafter,
+            effectiveBlockSize >= 3, effectiveBlockSize <= compatible.maximumLookupWidth,
+            input.image == nil, input.video == nil, input.audio == nil, input.text.mask == nil,
+            input.text.tokens.ndim == 1, mainCacheStorage.processedTokenCount == 0,
+            mtpContinuation == nil
+        {
+            promptLookup = VerifiedPromptLookup()
         }
         try prepare(input: input, prefill: mtpPrefill)
         self.promptPrefillTime = Date.timeIntervalSinceReferenceDate - prefillStart
@@ -619,6 +633,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 state: &currentDrafterState,
                 sampler: drafterSampler)
             drafterState = currentDrafterState
+            promptLookup?.append(
+                input.text.tokens.asArray(Int32.self) + [y.tokens.item(Int32.self)])
         } else if cachePositionBeforePrefill > 0,
             drafter is any StatefulMTPDrafterModel
         {
@@ -635,6 +651,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // A grouped pass is only valid when every row will consume the same width.
         // Timed adaptive choices and distributed collectives stay on the solo path.
         guard pendingIndex == pendingTokens.count, !passthrough, blockSizer == nil,
+            promptLookup == nil,
             (drafter as? any GroupedWindowDraft)?.canGroup(target: mainModel) == true,
             drafterState != nil,
             mainState?[mtpLastHiddenStatesKey] != nil, kvCachePlan == .disabled,
@@ -681,6 +698,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         guard numDraft > 0 else {
             if let step = passthroughStep(maintainingDrafterState: true) {
                 pendingTokens.append(step.token)
+                promptLookup?.append([Int32(step.token)])
                 if let logProbabilities = step.logProbabilities {
                     pendingLogProbabilities.append(logProbabilities)
                 }
@@ -760,8 +778,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         let bonusToken = y.tokens
         let draftTokens: MLXArray
+        let copy = verified == nil ? promptLookup?.copied(limit: numDraft) : nil
         if let verified {
             draftTokens = verified.drafts
+        } else if let copy {
+            numDraft = copy.count
+            draftTokens = MLXArray(copy).reshaped(1, -1)
         } else if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
             var currentDrafterState = drafterState
         {
@@ -915,6 +937,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             emittedFinalToken = finalToken!
         }
         committedPendingTokenCount = accepted
+        promptLookup?.append(pendingTokens.map { Int32($0) }, accepted: accepted)
 
         proposedCount += numDraft
         acceptedCount += accepted
@@ -930,7 +953,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             drafted: numDraft,
             accepted: accepted,
             targetVerified: numDraft + 1,
-            draftModelCalls: 1
+            draftModelCalls: copy == nil ? 1 : 0
         )
 
         if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,

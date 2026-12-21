@@ -605,3 +605,8 @@ extension Inkling2DSparkDraftModel: MTPDrafterArchitecture {
         self.init(configuration)
     }
 }
+
+extension Inkling2DSparkDraftModel: PromptLookupDrafter {
+    // Stay within the ordered verification kernels' supported widths.
+    package var maximumLookupWidth: Int { 4 }
+}

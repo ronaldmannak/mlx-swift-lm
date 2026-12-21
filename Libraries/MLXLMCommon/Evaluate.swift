@@ -321,6 +321,10 @@ public struct GenerateParameters: Sendable {
     /// Allow a supported model to tune Metal command buffers during ordinary decode.
     public var useModelDecodeCommandBuffers = false
 
+    /// Allow compatible greedy MTP drafters to propose verbatim continuations from this request.
+    /// The target verifies every position. Sampled, warm and grouped requests keep normal drafting.
+    public var usePromptLookup = false
+
     /// Request-level controls for block-diffusion generation.
     public var diffusion: BlockDiffusionParameters = .init()
 

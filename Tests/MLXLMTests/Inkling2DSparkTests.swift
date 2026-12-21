@@ -162,6 +162,56 @@ private final class ScriptedDrafter: Module, MTPDrafterModel {
 struct Inkling2DSparkTests {
 
     @Test(
+        "Lookup verifies copied tokens and keeps the DSpark context on rejection",
+        arguments: [Int32(0), 1])
+    func promptLookup(source: Int32) throws {
+        try onCPU {
+            let model = try makeTarget()
+            // A zero vocabulary projection makes every greedy target token zero.
+            model.lmHead.update(
+                parameters: ModuleParameters.unflattened([
+                    ("weight", MLXArray.zeros(like: model.lmHead.weight))
+                ]))
+            let tokens =
+                [Int32](repeating: 0, count: 6) + [source, 1, 2, 3]
+                + [Int32](repeating: 0, count: 5)
+            let input = LMInput(tokens: MLXArray(tokens))
+            let expected = try greedy(model, input, maxTokens: 8)
+            #expect(expected == Array(repeating: 0, count: 8))
+            for enabled in [false, true] {
+                var params = try speculative(maxTokens: 8)
+                params.usePromptLookup = enabled
+                var iterator = try MTPSpeculativeTokenIterator(
+                    input: input, mainModel: model, drafter: try makeDraft(),
+                    parameters: params, blockSize: 4)
+                var result = [Int]()
+                while let token = iterator.next() { result.append(token) }
+                #expect(result == expected)
+                #expect(iterator.passthroughReason == nil)
+                #expect((iterator.promptLookupRounds > 0) == enabled)
+                let stats = try #require(iterator.speculativeDecodingTelemetry)
+                #expect(stats.draftModelCallCount + iterator.promptLookupRounds == stats.roundCount)
+                if enabled && source == 1 {
+                    #expect(iterator.promptLookupAccepted == 0)
+                    #expect(stats.draftModelCallCount > 0)
+                }
+            }
+        }
+    }
+
+    @Test("Lookup matches the complete suffix and handles signed token IDs")
+    func promptLookupSuffix() {
+        var history = VerifiedPromptLookup()
+        let prefix: [Int32] = [1, 2, 3, -1, .max, 5]
+        history.append(prefix + [6, 7, 8] + prefix)
+        #expect(history.copied(limit: 1) == nil)
+        #expect(history.copied(limit: 3) == [6, 7, 8])
+        history.append([6, 9], accepted: 1)
+        #expect(history.copyAccepted == 1)
+        #expect(history.copied(limit: 3) == nil)
+    }
+
+    @Test(
         "Rounds that keep none to all of their proposals give the greedy tokens",
         arguments: [5, 21])
     func roundsRewindExactly(promptLength: Int) throws {
