@@ -97,7 +97,28 @@ struct NemoMTPTests {
         }
         #expect(throws: ModelFactoryError.self) {
             try NemoChonkMTPGreedyIterator(
-                predictor: predictor, prompts: [prompt], policy: .adaptive, usePromptLookup: true)
+                predictor: predictor, prompts: [prompt], policy: .fixed(1), usePromptLookup: true)
+        }
+        #expect(throws: ModelFactoryError.self) {
+            try NemoChonkMTPGreedyIterator(
+                predictor: predictor, prompts: [prompt, prompt], policy: .adaptive,
+                usePromptLookup: true)
+        }
+
+        // The suffix aligns only after a greedy step. The copy must leave the
+        // controller in its initial greedy window even after full acceptance.
+        let anchor = [1, 2, 3, 4, 0, 0]
+        let adaptive = try NemoChonkMTPGreedyIterator(
+            predictor: predictor, prompts: [anchor + source + Array(anchor.dropLast(2))],
+            policy: .adaptive, usePromptLookup: true)
+        for _ in 0 ..< 3 {
+            #expect(adaptive.next() == [0])
+        }
+        #expect(adaptive.roundsByDepth == [1, 0, 0, 0, 1])
+        #expect(adaptive.promptLookupProposed == 4)
+        #expect(adaptive.promptLookupAccepted == accepted)
+        for _ in 0 ..< 16 {
+            #expect(adaptive.next() == [0])
         }
     }
 

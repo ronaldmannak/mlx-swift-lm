@@ -308,6 +308,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     private let fixedDepth: Int
     private var controller: NemoDraftController?
     private var lookup: VerifiedPromptLookup?
+    public private(set) var promptLookupProposed = 0
     public var promptLookupRounds: Int { lookup?.copyRounds ?? 0 }
     public var promptLookupAccepted: Int { lookup?.copyAccepted ?? 0 }
     private var deferredTokens = [MLXArray]()
@@ -339,7 +340,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     /// unset preserves the individual benchmark environment switches.
     /// For one resident prompt, pass the ordinary balanced prefill step size
     /// to reproduce its cache and first-token projection. Nil keeps a single pass.
-    /// Prompt lookup requires one row, one rank and fixed depth 2...4.
+    /// Prompt lookup requires one row, one rank and adaptive or fixed depth 2...4.
     /// Each copied block still passes through the same target and recurrent commit.
     public init(
         predictor: NemoChonkPredictor, prompts: [[Int]], policy: NemoChonkDraftPolicy,
@@ -372,9 +373,11 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
                 "Expected one or two aligned NemoChonk prompts")
         }
         if usePromptLookup {
-            guard prompts.count == 1, !target.isTensorParallel, fixedDepth >= 2 else {
+            guard prompts.count == 1, !target.isTensorParallel, controller != nil || fixedDepth >= 2
+            else {
                 throw ModelFactoryError.invalidConfiguration(
-                    "Nemo prompt lookup requires one row, one rank and fixed depth 2...4")
+                    "Nemo prompt lookup requires one row, one rank and adaptive or fixed depth 2...4"
+                )
             }
             lookup = VerifiedPromptLookup()
         }
@@ -439,7 +442,8 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     public func next() -> [Int]? {
         if !pending.isEmpty { return pending.removeFirst() }
         let requested = controller?.depth ?? fixedDepth
-        let copy = lookup?.copied(limit: requested)
+        // Copying skips the predictor, so it can pay off even during greedy cooldown.
+        let copy = lookup?.copied(limit: controller == nil ? fixedDepth : 4)
         let depth = copy?.count ?? requested
         let start = controller == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         rounds += 1
@@ -452,6 +456,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             controller?.observe(kept: 1, nanoseconds: DispatchTime.now().uptimeNanoseconds - start)
             // Delay draft work during greedy decoding. At most 32 verified pairs
             // accumulate before the next probe, regardless of generation length.
+            lookup?.append([Int32(step[0])])
             deferredTokens.append(bonus)
             deferredHidden.append(hidden)
             return step
@@ -467,6 +472,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         }
         let block: MLXArray
         if let copy {
+            promptLookupProposed += depth
             block = concatenated([bonus, MLXArray(copy).reshaped(1, -1)], axis: 1)
         } else {
             block = propose(depth: depth)
@@ -509,7 +515,11 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         seed =
             predictor.advance(verified, previous: hidden[0..., ..<kept, 0...], history: history)[
                 0..., (-1)..., 0...]
-        controller?.observe(kept: kept, nanoseconds: DispatchTime.now().uptimeNanoseconds - start)
+        // Measure only the policy the controller selected.
+        if copy == nil {
+            controller?.observe(
+                kept: kept, nanoseconds: DispatchTime.now().uptimeNanoseconds - start)
+        }
         return pending.removeFirst()
     }
 }
