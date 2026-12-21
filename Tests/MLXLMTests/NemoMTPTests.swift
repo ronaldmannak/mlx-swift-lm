@@ -71,7 +71,10 @@ struct NemoMTPTests {
         let cache = try target.newCache(parameters: nil)
         var x = MLXArray(prompts.flatMap { $0 }).reshaped(rows, -1)
         let iterator = try NemoChonkMTPGreedyIterator(
-            predictor: predictor, prompts: prompts, policy: depth == 0 ? .adaptive : .fixed(depth))
+            predictor: predictor, prompts: prompts, policy: depth == 0 ? .adaptive : .fixed(depth),
+            sharedVerification: depth == 0)
+        #expect(iterator.sharedVerificationHead == (rows == 1 && depth == 0))
+        #expect(iterator.shareGDPWeights == (rows == 1 && depth == 0))
         for _ in 0 ..< (depth == 0 ? 64 : 9) {
             x = argMax(target(x, cache: cache)[0..., -1, 0...], axis: -1).reshaped(rows, 1)
             #expect(iterator.next() == x.asArray(Int.self))
@@ -265,5 +268,41 @@ extension NemoMTPTests {
         }
         let next = x[0..., 2 ..< 3]
         #expect(arrayEqual(layer(next, cache: ordered), layer(next, cache: shared)).item(Bool.self))
+    }
+}
+
+extension NemoMTPTests {
+    @Test func draftPeak() {
+        let w = MLXArray.ones([32, 256], dtype: .bfloat16)
+        let head = QuantizedLinear(weight: w, bias: nil, groupSize: 64, bits: 8)
+        #expect(NemoChonkPredictor.q4DraftPeakBytes(for: head) == 32 * (4 * 36 + 256 * 2))
+        #expect(NemoChonkPredictor.q4DraftPeakBytes(for: Linear(256, 32)) == nil)
+        let q4 = QuantizedLinear(weight: w, bias: nil, groupSize: 64, bits: 4)
+        #expect(NemoChonkPredictor.q4DraftPeakBytes(for: q4) == nil)
+    }
+}
+
+extension NemoMTPTests {
+    @Test(arguments: [1, 3, 4, 10])
+    func balancedPrefill(step: Int) throws {
+        let target = try NemoChonkTests.makeModel()
+        target.train(false)
+        let cfg = target.configuration
+        let head = NemoPredictionHead(cfg, dsa: cfg.dsa, shortcut: true, quantization: nil)
+        head.train(false)
+        let prompt = [3, 17, 5, 9, 22, 41, 8, 30, 12, 7]
+        var params = GenerateParameters(maxTokens: 24, temperature: 0)
+        params.prefill = .init(stepSize: step)
+        var ordinary = try TokenIterator(
+            input: LMInput(tokens: MLXArray(prompt.map(Int32.init))), model: target,
+            parameters: params)
+        let adaptive = try NemoChonkMTPGreedyIterator(
+            predictor: NemoChonkPredictor(target: target, head: head), prompts: [prompt],
+            policy: .adaptive, sharedVerification: true, promptChunkSize: step)
+        for _ in 0 ..< 24 {
+            let token = ordinary.next()
+            let expected = try #require(token)
+            #expect(adaptive.next() == [expected])
+        }
     }
 }
