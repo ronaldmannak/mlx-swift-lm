@@ -15,6 +15,20 @@ import Testing
 @Suite(.serialized)
 struct BatchTokenIteratorTests {
 
+    @Test("Custom processor and sampler callers must opt into model decode limits")
+    func customDecodeLimits() throws {
+        let model = BatchTextOnlyModel(preparation: .tokens)
+        for enabled in [false, true] {
+            var iterator = try TokenIterator(
+                input: LMInput(tokens: MLXArray([Int32(1)])), model: model,
+                processor: nil, sampler: ArgMaxSampler(), maxTokens: 2,
+                useModelDecodeCommandBuffers: enabled)
+            #expect(iterator.decodeBufferOperations == (enabled ? 400 : nil))
+            #expect(Array(iterator) == [2, 3])
+            iterator.synchronizeGeneration()
+        }
+    }
+
     @Test("Model decode limits follow a single active row across batch resizes")
     func modelDecodeCommandBuffers() throws {
         try Device.withDefaultDevice(.cpu) {

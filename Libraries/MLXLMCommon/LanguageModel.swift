@@ -737,7 +737,8 @@ package protocol HiddenStateLanguageModel: LanguageModel {
     func projectLogits(_ hiddenStates: MLXArray) -> MLXArray
 }
 
-/// A single-request model can suggest a dispatch limit for ordinary decode.
-package protocol DecodeCommandBufferProviding {
+/// A model or forwarding wrapper can suggest a Metal limit for ordinary single-row decode.
+public protocol DecodeCommandBufferProviding {
+    /// Positive operation count, or nil to keep the usual limits.
     var decodeBufferOperations: Int32? { get }
 }

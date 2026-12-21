@@ -134,7 +134,7 @@ extension Inkling2Model: Inkling2LanguageModel {
 }
 
 extension Inkling2Model: DecodeCommandBufferProviding {
-    package var decodeBufferOperations: Int32? {
+    public var decodeBufferOperations: Int32? {
         !training && inkling2TextModel.supportsMiniDecodeBuffers ? 400 : nil
     }
 }
