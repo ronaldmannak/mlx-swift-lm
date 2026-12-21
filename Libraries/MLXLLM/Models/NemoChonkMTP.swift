@@ -307,6 +307,9 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     private let predictor: NemoChonkPredictor
     private let fixedDepth: Int
     private var controller: NemoDraftController?
+    private var lookup: VerifiedPromptLookup?
+    public var promptLookupRounds: Int { lookup?.copyRounds ?? 0 }
+    public var promptLookupAccepted: Int { lookup?.copyAccepted ?? 0 }
     private var deferredTokens = [MLXArray]()
     private var deferredHidden = [MLXArray]()
     private let cache: [KVCache]
@@ -336,9 +339,11 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     /// unset preserves the individual benchmark environment switches.
     /// For one resident prompt, pass the ordinary balanced prefill step size
     /// to reproduce its cache and first-token projection. Nil keeps a single pass.
+    /// Prompt lookup requires one row, one rank and fixed depth 2...4.
+    /// Each copied block still passes through the same target and recurrent commit.
     public init(
         predictor: NemoChonkPredictor, prompts: [[Int]], policy: NemoChonkDraftPolicy,
-        sharedVerification: Bool? = nil, promptChunkSize: Int? = nil
+        sharedVerification: Bool? = nil, promptChunkSize: Int? = nil, usePromptLookup: Bool = false
     ) throws {
         let target = predictor.target
         switch policy {
@@ -365,6 +370,13 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         else {
             throw ModelFactoryError.invalidConfiguration(
                 "Expected one or two aligned NemoChonk prompts")
+        }
+        if usePromptLookup {
+            guard prompts.count == 1, !target.isTensorParallel, fixedDepth >= 2 else {
+                throw ModelFactoryError.invalidConfiguration(
+                    "Nemo prompt lookup requires one row, one rank and fixed depth 2...4")
+            }
+            lookup = VerifiedPromptLookup()
         }
         self.predictor = predictor
         rows = prompts.count
@@ -402,6 +414,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             .reshaped(rows, 1)
         pending = [firstToken.asArray(Int.self)]
         bonus = firstToken
+        lookup?.append(first.map { Int32($0) } + [Int32(pending[0][0])])
         let shifted =
             first.count == 1
             ? firstToken : concatenated([ids[0..., 1...].asType(.int32), firstToken], axis: 1)
@@ -425,7 +438,9 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
 
     public func next() -> [Int]? {
         if !pending.isEmpty { return pending.removeFirst() }
-        let depth = controller?.depth ?? fixedDepth
+        let requested = controller?.depth ?? fixedDepth
+        let copy = lookup?.copied(limit: requested)
+        let depth = copy?.count ?? requested
         let start = controller == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         rounds += 1
         roundsByDepth[depth] += 1
@@ -450,7 +465,12 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             deferredTokens.removeAll()
             deferredHidden.removeAll()
         }
-        let block = propose(depth: depth)
+        let block: MLXArray
+        if let copy {
+            block = concatenated([bonus, MLXArray(copy).reshaped(1, -1)], axis: 1)
+        } else {
+            block = propose(depth: depth)
+        }
         let verification = NemoVerification(shareGDPWeights: shareGDPWeights)
         let target = predictor.target
         let hidden = target.predictionHidden(block, cache: cache, verification: verification)
@@ -479,7 +499,8 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         }
         // Rebuild the draft tail with verified target states. The speculative
         // hidden states are not valid context, even for a correct token.
-        if depth > 1 {
+        lookup?.append(Array(tokens[base ..< base + kept]), accepted: matched)
+        if copy == nil && depth > 1 {
             let removed = history.trim(depth - 1)
             precondition(removed == depth - 1)
         }

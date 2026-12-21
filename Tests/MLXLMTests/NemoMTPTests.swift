@@ -59,6 +59,48 @@ struct NemoMTPTests {
         }
     }
 
+    @Test(
+        "Nemo verifies copied spans and resumes ordinary drafting after a rejection",
+        arguments: [0, 1, 2, 3, 4])
+    func copiedPrefix(accepted: Int) throws {
+        let target = try NemoChonkTests.makeModel()
+        target.train(false)
+        target.lmHead.update(
+            parameters: ModuleParameters.unflattened([
+                ("weight", MLXArray.zeros(like: target.lmHead.weight))
+            ]))
+        let cfg = target.configuration
+        let head = NemoPredictionHead(cfg, dsa: cfg.dsa, shortcut: true, quantization: nil)
+        head.train(false)
+        let predictor = NemoChonkPredictor(target: target, head: head)
+        // A unique six-token suffix repeats after the first greedy token.
+        let prefix = [1, 2, 3, 4, 5, 0]
+        let source = Array(repeating: 0, count: accepted) + Array(repeating: 1, count: 4 - accepted)
+        let prompt = prefix + source + Array(prefix.dropLast())
+        let iterator = try NemoChonkMTPGreedyIterator(
+            predictor: predictor, prompts: [prompt], policy: .fixed(4), usePromptLookup: true)
+        #expect(iterator.next() == [0])
+        #expect(iterator.next() == [0])
+        #expect(iterator.promptLookupRounds == 1)
+        #expect(iterator.promptLookupAccepted == accepted)
+        for _ in 0 ..< 12 {
+            #expect(iterator.next() == [0])
+        }
+        #expect(
+            iterator.roundsByDepth.enumerated().reduce(0) {
+                $0 + $1.offset * $1.element
+            } == iterator.proposed)
+        #expect(throws: ModelFactoryError.self) {
+            try NemoChonkMTPGreedyIterator(
+                predictor: predictor, prompts: [prompt, prompt], policy: .fixed(4),
+                usePromptLookup: true)
+        }
+        #expect(throws: ModelFactoryError.self) {
+            try NemoChonkMTPGreedyIterator(
+                predictor: predictor, prompts: [prompt], policy: .adaptive, usePromptLookup: true)
+        }
+    }
+
     @Test(arguments: [1, 2], [0, 1, 2, 3, 4])
     func greedy(rows: Int, depth: Int) throws {
         let target = try NemoChonkTests.makeModel()

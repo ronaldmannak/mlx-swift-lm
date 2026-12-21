@@ -39,3 +39,35 @@ Use `default` to test the public streaming loader. For Nano it enables `share+pa
 - `share` and `wide` replace `rows` with a shared Q8 reduction for eligible projections, in groups of up to four and eight rows respectively. Other affine projections use the row path.
 
 Only the benchmark accepts overrides. The streaming loader selects these defaults for Nano on a single device. Resident models and Flash keep their existing behavior. Projection changes apply to multi-row, single-token decode and preserve the original vocabulary head for long prompts. The parity fixtures cover greedy text generation with unquantized KV caches.
+
+## Verified lookup with Mistral 5
+
+The ordinary benchmark accepts `lookup` in its list of depths. It runs
+fixed depth four and replaces the predictor with a matching continuation
+when a verified suffix of at least six tokens repeats. It can copy two to
+four tokens. The target verifies all positions and only the committed
+prefix updates the recurrent cache and predictor state.
+
+For the copy control below, render one user message with low reasoning
+effort using the checkpoint's own chat template. Ask for an exact copy of
+a numbered list of records. Store the rendered IDs as a JSON array
+containing one array of integers. Compare several orders with fresh
+generation caches. The prompt, expert cache warmth and available memory
+affect the results.
+
+```sh
+"$BENCH" "$MODEL" copy.json 128 1 resident 0 0,1,4,lookup,lookup,4,1,0
+"$BENCH" "$MODEL" copy.json 128 1 demand 16384 0,1,4,lookup,lookup,4,1,0
+```
+
+Check every output ID against depth zero. The benchmark reports
+`lookup_rounds` and `lookup_accepted` separately from total proposals.
+Compare the per-run staged bytes and expert misses on streamed models.
+These are logical copies and misses. They do not measure physical SSD
+traffic. Time after the first token excludes loading and prefill.
+
+To use the library directly, pass `usePromptLookup: true` to
+`NemoChonkMTPGreedyIterator` with a single prompt, one rank and
+`policy: .fixed(4)`. Depths two and three are also supported. Adaptive
+sizing and multi-row batches reject this explicit option. The default
+remains off. The per-request index grows linearly with sequence length.
