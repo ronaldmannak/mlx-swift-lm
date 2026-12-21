@@ -1598,17 +1598,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         if let deferredLogProbabilities {
             evaluationState += deferredLogProbabilities.arrays
         }
-        try withError {
-            #if canImport(Metal)
-            if let operations, Device.defaultDevice().deviceType == .gpu {
-                GPU.withCommandBufferLimits(operations: operations, megabytes: 1 << 20) {
-                    asyncEval(evaluationState)
-                }
-                return
-            }
-            #endif
-            asyncEval(evaluationState)
-        }
+        try submitTokenEvaluation(evaluationState, operations: operations)
         pendingRawLogits = nil
     }
 
@@ -4122,5 +4112,20 @@ public enum TokenGeneration: Sendable {
         -> [TokenGeneration]
     {
         (batch ?? []) + [element]
+    }
+}
+
+/// Scope the model's Metal limits to the actual submission, never the graph construction.
+func submitTokenEvaluation(_ evaluationState: [MLXArray], operations: Int32?) throws {
+    try withError {
+        #if canImport(Metal)
+        if let operations, Device.defaultDevice().deviceType == .gpu {
+            GPU.withCommandBufferLimits(operations: operations, megabytes: 1 << 20) {
+                asyncEval(evaluationState)
+            }
+            return
+        }
+        #endif
+        asyncEval(evaluationState)
     }
 }
