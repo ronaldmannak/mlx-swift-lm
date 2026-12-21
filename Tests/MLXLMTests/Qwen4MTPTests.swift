@@ -106,6 +106,15 @@ import Testing
             let stats = try #require(it.speculativeDecodingTelemetry)
             #expect(stats.roundCount > 0)
             #expect(it.proposedCount == stats.roundCount)
+            var sampled = params
+            sampled.temperature = 0.65
+            sampled.topK = 1
+            sampled.usePromptLookup = true
+            var sampling = try MTPSpeculativeTokenIterator(
+                input: input, mainModel: model, drafter: head, parameters: sampled, blockSize: 8)
+            for token in reference { #expect(sampling.next() == token) }
+            #expect(sampling.passthroughReason == nil)
+            #expect(sampling.proposedCount > 0)
             let state = Qwen4ProposalContext(plan)
             state.append([1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6])
             // The second occurrence is already committed and can be copied too.

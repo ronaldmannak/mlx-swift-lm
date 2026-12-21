@@ -253,7 +253,8 @@ private final class CandidateSelector: Module {
     }
 }
 
-public final class MuseGlimmerDFlashDraftModel: Module, GroupedWindowDraft {
+public final class MuseGlimmerDFlashDraftModel: Module, GroupedWindowDraft, PromptLookupDrafter {
+    package var maximumLookupWidth: Int { config.dflashConfig.blockSize }
     public let config: MuseGlimmerDFlashConfiguration
     @ModuleInfo var fc: Linear
     @ModuleInfo(key: "hidden_norm") var hiddenNorm: RMSNorm

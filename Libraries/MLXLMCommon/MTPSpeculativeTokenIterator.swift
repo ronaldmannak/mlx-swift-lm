@@ -364,11 +364,13 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             mtpPrefill.stepSize = Int.max
             mtpPrefill.chunking = .unchunked
         }
-        if parameters.usePromptLookup, parameters.temperature == 0, sampler is ArgMaxSampler,
+        if parameters.usePromptLookup,
             let compatible = drafter as? any PromptLookupDrafter,
             effectiveBlockSize >= 3, effectiveBlockSize <= compatible.maximumLookupWidth,
             input.image == nil, input.video == nil, input.audio == nil, input.text.mask == nil,
-            input.text.tokens.ndim == 1, mainCacheStorage.processedTokenCount == 0,
+            input.text.tokens.ndim == 1
+                || (input.text.tokens.ndim == 2 && input.text.tokens.dim(0) == 1),
+            mainCacheStorage.processedTokenCount == 0,
             mtpContinuation == nil
         {
             promptLookup = VerifiedPromptLookup()
@@ -811,9 +813,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 sampler: draftSampler
             )
         }
-        // A greedy drafter can shorten a round after seeing the first score.
+        // A deterministic drafter can shorten a round even when the target samples.
         // The staged cache reserved the maximum, but only actual rows are written.
-        if drafter is any VariableGreedyMTPDrafter, sampler is ArgMaxSampler,
+        if drafter is any VariableMTPDrafter,
             verified == nil, (1 ... numDraft).contains(draftTokens.size)
         {
             numDraft = draftTokens.size

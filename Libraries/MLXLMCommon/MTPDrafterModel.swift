@@ -283,8 +283,8 @@ public protocol StatefulMTPDrafterModel: MTPDrafterModel {
     )
 }
 
-/// May propose fewer rows than the requested upper bound on greedy rounds.
-package protocol VariableGreedyMTPDrafter: StatefulMTPDrafterModel {}
+/// May propose fewer rows than the requested upper bound on each round.
+package protocol VariableMTPDrafter: StatefulMTPDrafterModel {}
 
 /// A drafter that only reads the final window of a text prompt. Earlier tokens
 /// can be processed by the target's ordinary resumable prefill.

@@ -43,7 +43,7 @@ final class DeepseekV41DSparkTests: XCTestCase {
         let model = try await MTPDrafterTypeRegistry.shared.createModel(
             configuration: Data(config.utf8), modelType: "deepseek_v41_dspark")
         XCTAssertEqual(model.maximumBlockSize, 6)
-        XCTAssertTrue(model.requiresGreedySampling)
+        XCTAssertFalse(model.requiresGreedySampling)
         XCTAssertFalse(model.requiresSharedTargetKV)
         XCTAssertEqual(model.targetLayerIds, [0, 1, 2])
         for (key, invalid) in [
@@ -267,6 +267,34 @@ final class DeepseekV41DSparkTests: XCTestCase {
                 XCTAssertNil(iterator.passthroughReason)
                 XCTAssertGreaterThan(iterator.proposedCount, 0)
             }
+        }
+    }
+
+    func testPromptLookupCommitsOnlyVerifiedContext() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let (target, draft) = try models()
+            try target.update(
+                parameters: .unflattened(["lm_head.weight": MLXArray.zeros([64, 32])]),
+                verify: [.noUnusedKeys])
+            let ids: [Int32] = [1, 2, 3, 4, 5, 0, 0, 1, 2, 3, 4, 5]
+            var p = GenerateParameters(maxTokens: 12, temperature: 0, prefill: .init(stepSize: 3))
+            p.usePromptLookup = true
+            var it = try MTPSpeculativeTokenIterator(
+                input: LMInput(tokens: MLXArray(ids)), mainModel: target, drafter: draft,
+                parameters: p, blockSize: 6)
+            XCTAssertEqual(it.next(), 0)
+            XCTAssertEqual(it.next(), 0)
+            XCTAssertEqual(it.promptLookupRounds, 1)
+            XCTAssertEqual(it.promptLookupAccepted, 1)
+            while let token = it.next() { XCTAssertEqual(token, 0) }
+            XCTAssertNil(it.passthroughReason)
+            p.temperature = 0.6
+            var sampled = try MTPSpeculativeTokenIterator(
+                input: LMInput(tokens: MLXArray(ids)), mainModel: target, drafter: draft,
+                parameters: p, blockSize: 6)
+            for _ in 0 ..< 12 { XCTAssertNotNil(sampled.next()) }
+            XCTAssertNil(sampled.passthroughReason)
+            XCTAssertGreaterThan(sampled.proposedCount, 0)
         }
     }
 

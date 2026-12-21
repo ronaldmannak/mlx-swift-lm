@@ -883,6 +883,29 @@ struct MuseGlimmerForwardTests {
         #expect(lfm is LFM2DSparkDraftModel)
     }
 
+    @Test(
+        "DFlash resumes its sliding context after rejecting a prompt copy",
+        arguments: [false, true])
+    func verifiedCopies(singletonBatch: Bool) throws {
+        let target = try Self.model()
+        target.apply { MLXArray.zeros(like: $0) }
+        let draft = try MuseGlimmerDFlashDraftModel(configuration: Data(Self.tinyDFlashJSON.utf8))
+        let ids: [Int32] = [1, 2, 3, 4, 5, 0, 0, 1, 2, 3, 4, 5]
+        var p = GenerateParameters(maxTokens: 12, temperature: 0)
+        p.usePromptLookup = true
+        let tokens = singletonBatch ? MLXArray(ids).reshaped(1, -1) : MLXArray(ids)
+        var it = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: tokens), mainModel: target, drafter: draft,
+            parameters: p, blockSize: 4)
+        #expect(it.next() == 0)
+        #expect(it.next() == 0)
+        #expect(it.promptLookupRounds == 1)
+        #expect(it.promptLookupAccepted == 1)
+        while let token = it.next() { #expect(token == 0) }
+        #expect(it.passthroughReason == nil)
+        #expect(it.proposedCount > 3)
+    }
+
     @Test("Interleaving two seeded rows keeps each standalone sampling stream")
     func groupedSampling() throws {
         try withRandomState(MLXRandom.RandomState(seed: 125)) {

@@ -308,6 +308,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     private let fixedDepth: Int
     private var controller: NemoDraftController?
     private var lookup: VerifiedPromptLookup?
+    private let targetSampler: (any LogitSampler)?
     public private(set) var promptLookupProposed = 0
     public var promptLookupRounds: Int { lookup?.copyRounds ?? 0 }
     public var promptLookupAccepted: Int { lookup?.copyAccepted ?? 0 }
@@ -342,11 +343,24 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     /// to reproduce its cache and first-token projection. Nil keeps a single pass.
     /// Prompt lookup requires one row, one rank and adaptive or fixed depth 2...4.
     /// Each copied block still passes through the same target and recurrent commit.
+    /// For unseeded sampled edits, only the target samples. Drafts remain deterministic.
     public init(
         predictor: NemoChonkPredictor, prompts: [[Int]], policy: NemoChonkDraftPolicy,
-        sharedVerification: Bool? = nil, promptChunkSize: Int? = nil, usePromptLookup: Bool = false
+        sharedVerification: Bool? = nil, promptChunkSize: Int? = nil, usePromptLookup: Bool = false,
+        samplingParameters: GenerateParameters? = nil
     ) throws {
         let target = predictor.target
+        if let p = samplingParameters {
+            guard usePromptLookup, p.temperature.isFinite, p.temperature > 0,
+                p.seed == nil, p.processor() == nil, p.logProbabilities == nil
+            else {
+                throw ModelFactoryError.invalidConfiguration(
+                    "Expected an unseeded sampled Nemo edit")
+            }
+            targetSampler = p.sampler()
+        } else {
+            targetSampler = nil
+        }
         switch policy {
         case .fixed(let depth):
             guard (1 ... 4).contains(depth) else {
@@ -413,7 +427,11 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         }
         let last = target.predictionHidden(offset == 0 ? ids : ids[0..., offset...], cache: cache)
         let input = quantizedVocabularyProjectionInput(last, projection: target.lmHead)
-        let firstToken = argMax(target.lmHead(input)[0..., -1, 0...], axis: -1).asType(.int32)
+        let firstLogits = target.lmHead(input)[0..., -1, 0...]
+        let firstToken =
+            (targetSampler?.sample(logits: firstLogits) ?? argMax(firstLogits, axis: -1)).asType(
+                .int32
+            )
             .reshaped(rows, 1)
         pending = [firstToken.asArray(Int.self)]
         bonus = firstToken
@@ -451,7 +469,12 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         if depth == 0 {
             let target = predictor.target
             let hidden = target.predictionHidden(bonus, cache: cache)
-            bonus = argMax(target.lmHead(hidden), axis: -1).asType(.int32)
+            let scores = target.lmHead(hidden)
+            bonus =
+                targetSampler.map {
+                    $0.sample(logits: scores.reshaped(1, -1)).reshaped(1, 1).asType(.int32)
+                }
+                ?? argMax(scores, axis: -1).asType(.int32)
             let step = bonus.asArray(Int.self)
             controller?.observe(kept: 1, nanoseconds: DispatchTime.now().uptimeNanoseconds - start)
             // Delay draft work during greedy decoding. At most 32 verified pairs
@@ -483,7 +506,11 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         let shared =
             sharedVerificationHead ? nemoSharedVerificationProjection(target.lmHead, hidden) : nil
         let logits = shared ?? nemoProject(target.lmHead, hidden, verifying: !bulkVerificationHead)
-        let choices = argMax(logits, axis: -1).asType(.int32)
+        // A point proposal survives exactly when the target draw matches it.
+        // The first mismatch already follows the conditional residual distribution.
+        let choices =
+            targetSampler.map { $0.sample(logits: logits[0]).reshaped(1, -1).asType(.int32) }
+            ?? argMax(logits, axis: -1).asType(.int32)
         let tokens = stacked([block, choices], axis: 0).asArray(Int32.self)
         let width = depth + 1
         let base = rows * width
