@@ -239,6 +239,16 @@ let package = Package(
             path: "Benchmarks/Qwen4PrefixBench"
         ),
         .executableTarget(
+            name: "MuseVerificationBench",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXVLM",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Benchmarks/MuseVerificationBench",
+            exclude: ["README.md", "prompt.json"]
+        ),
+        .executableTarget(
             name: "NanoExpertBench",
             dependencies: [
                 "MLXLMCommon",
