@@ -23,6 +23,224 @@ import Testing
         return (target, head)
     }
 
+    private func speculativeParameters() throws -> GenerateParameters {
+        var params = GenerateParameters(maxTokens: 13, temperature: 0)
+        params.prefill = .init(stepSize: 12)
+        params.kvCache = KVCacheConfiguration(rewind: try .init(maxTokens: 8))
+        return params
+    }
+
+    @Test func sharedVerificationPreservesQ8Projection() throws {
+        let layer = Linear(256, 128, bias: false)
+        layer.apply { $0.asType(.bfloat16) }
+        let quant = QuantizedLinear(layer, groupSize: 64, bits: 8)
+        for width in 2 ... 16 {
+            let x = MLXRandom.uniform(low: -1, high: 1, [1, width, 256]).asType(.bfloat16)
+            let control = decodeOrderProjection(quant, x, decodeOrder: true)
+            let shared = Qwen4Verification.$shareWeights.withValue(true) {
+                qwen4Projection(quant, x, decodeOrder: true)
+            }
+            #expect(arrayEqual(control, shared).item(Bool.self))
+        }
+    }
+
+    @Test func commandBufferOptInRequiresSupportedGeometry() throws {
+        let (target, _) = try fixture()
+        var params = GenerateParameters(temperature: 0)
+        #expect(!params.useModelDecodeCommandBuffers)
+        params.useModelDecodeCommandBuffers = true
+        let input = LMInput(tokens: MLXArray(Int32(0) ..< 13))
+        let iterator = try TokenIterator(input: input, model: target, parameters: params)
+        #expect(iterator.decodeBufferOperations == nil)
+    }
+
+    @Test func copiesWidenOnlyAfterAFullMatch() throws {
+        let (target, _) = try fixture()
+        quantize(model: target, groupSize: 64, bits: 6) { path, _ in path == "lm_head" }
+        let plan = try #require(
+            Qwen4Proposals(head: target.mtpVocabulary, count: 64, copyEnabled: true))
+        let history = Qwen4ProposalContext(plan)
+        let source = Array(Int32(0) ..< 60)
+        history.append(source + Array(source.prefix(6)))
+        #expect(history.copied(limit: 15) == Array(source[6 ..< 13]))
+        history.append(Array(source[6 ..< 14]), accepted: 7)
+        #expect(history.copied(limit: 15) == Array(source[14 ..< 29]))
+        history.append(Array(source[14 ..< 18]), accepted: 3)
+        #expect(history.copied(limit: 15) == Array(source[18 ..< 25]))
+    }
+
+    @Test func reducedDraftVocabularyKeepsTargetAndPrefix() throws {
+        let (model, _) = try fixture()
+        quantize(model: model, groupSize: 64, bits: 6) { path, _ in path == "lm_head" }
+        let vocabulary = try #require(model.mtpVocabulary)
+        let original = vocabulary.weight
+        let config = try JSONDecoder().decode(
+            Qwen4ExpConfiguration.self,
+            from: Data(
+                Qwen4MoEReferenceValues.configuration
+                    .replacingOccurrences(of: #""head_dim": 32"#, with: #""head_dim": 64"#)
+                    .replacingOccurrences(
+                        of: #""indexer_head_dim": 16"#, with: #""indexer_head_dim": 32"#
+                    ).utf8))
+        let params = try speculativeParameters()
+        let input = LMInput(tokens: MLXArray(Int32(40) ..< 69))
+        var ordinary = try TokenIterator(input: input, model: model, parameters: params)
+        var reference = [Int]()
+        while let x = ordinary.next() { reference.append(x) }
+        for rescore in [false, true] {
+            let plan = try #require(
+                Qwen4Proposals(
+                    head: vocabulary, count: 64, rescore: rescore, threshold: 1, copyEnabled: true))
+            let head = Qwen4MTPHead(config, deltaNorms: false, proposals: plan)
+            head.apply { $0.dtype.isFloatingPoint ? $0.asType(.bfloat16) : $0 }
+            head.train(false)
+            var it = try MTPSpeculativeTokenIterator(
+                input: input, mainModel: model, drafter: head, parameters: params, blockSize: 8)
+            var result = [Int]()
+            while let x = it.next() { result.append(x) }
+            #expect(result == reference)
+            #expect(it.passthroughReason == nil)
+            let stats = try #require(it.speculativeDecodingTelemetry)
+            #expect(stats.roundCount > 0)
+            #expect(it.proposedCount == stats.roundCount)
+            let state = Qwen4ProposalContext(plan)
+            state.append([1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6])
+            // The second occurrence is already committed and can be copied too.
+            #expect(state.copied(limit: 7) == [7, 8, 9, 1, 2, 3, 4])
+            state.append([1], accepted: 0)
+            state.append([2, 3, 4, 5, 6], accepted: 4)
+            #expect(state.copied(limit: 7) == nil)
+            #expect(state.copyAccepted == 0)
+            #expect(Qwen4ProposalContext(plan).copied(limit: 7) == nil)
+            state.append(Array(Int32(65) ..< 131))
+            let h = MLXArray.ones([1, 1, 64], dtype: .bfloat16)
+            let (predicted, _) = plan.propose(h, context: state, checkDepth: false)
+            #expect(predicted.item(Int.self) == argMax(vocabulary(h)).item(Int.self))
+        }
+        #expect(arrayEqual(original, vocabulary.weight).item(Bool.self))
+        #expect(Qwen4Proposals(head: nil) == nil)
+    }
+
+    @Test func shortRemainderUsesPromptProcessing() throws {
+        let (target, head) = try fixture()
+        var params = try speculativeParameters()
+        params.prefill = .init(stepSize: 12, chunking: .remainder)
+        let input = LMInput(tokens: MLXArray(Int32(1) ..< 27))
+        var control = try TokenIterator(input: input, model: target, parameters: params)
+        var parallel = try MTPSpeculativeTokenIterator(
+            input: input, mainModel: target, drafter: head, parameters: params, blockSize: 4)
+        while let expected = control.next() {
+            let next = parallel.next()
+            #expect(next == expected)
+        }
+        #expect(parallel.proposedCount > 0)
+        #expect(parallel.passthroughReason == nil)
+    }
+
+    @Test func causalDraftRequiresExplicitAdapter() throws {
+        let json = """
+            {"architectures":["DFlash2DraftModel"],"is_causal":true,
+             "hidden_size":64,"intermediate_size":128,"num_attention_heads":2,
+             "num_key_value_heads":1,"head_dim":32,"num_hidden_layers":1,
+             "vocab_size":128,"sliding_window":64,"layer_types":["sliding_attention"],
+             "dflash_config":{"block_size":8,"target_layer_ids":[19,23,27,31,35],
+              "mask_token_id":126,"conv_kernel_size":2,"conv_group_size":16,
+              "selector_top_k":8,"selector_rank":16}}
+            """
+        let data = Data(json.utf8)
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(DFlash2Configuration.self, from: data)
+        }
+        let adapter = try Qwen4DFlash2(configuration: data)
+        #expect(adapter.maximumBlockSize == 8)
+        #expect(adapter.draft.config.attendsCausally(layer: 0))
+        let (target, _) = try fixture()
+        adapter.train(false)
+        #expect(!adapter.isCompatible(with: target))
+        #expect(throws: DecodingError.self) {
+            try Qwen4DFlash2(
+                configuration: Data(json.replacingOccurrences(of: "true", with: "false").utf8))
+        }
+    }
+
+    @Test func oneVerificationCallPerRound() throws {
+        let (target, head) = try fixture()
+        let params = try speculativeParameters()
+        let input = LMInput(tokens: MLXArray(Int32(2) ..< 29))
+        var control = try TokenIterator(input: input, model: target, parameters: params)
+        var expected = [Int]()
+        while let token = control.next() { expected.append(token) }
+        #expect(expected.count == 13)
+        for width in [2, 4, 8] {
+            var it = try MTPSpeculativeTokenIterator(
+                input: input, mainModel: target, drafter: head, parameters: params, blockSize: width
+            )
+            var result = [Int]()
+            while let token = it.next() { result.append(token) }
+            let t = try #require(it.speculativeDecodingTelemetry)
+            #expect(it.passthroughReason == nil)
+            #expect(t.roundCount > 0)
+            #expect(t.targetModelCallCount - t.roundCount <= 1)
+            #expect(t.targetVerifiedTokenCount == t.targetModelCallCount + it.proposedCount)
+            #expect(result == expected)
+        }
+    }
+
+    @Test(arguments: [8, 16]) func everyRejectionAndEarlyStopRestoresTheCommittedPrefix(width: Int)
+        throws
+    {
+        let (target, _) = try fixture()
+        var params = try speculativeParameters()
+        params.kvCache = KVCacheConfiguration(rewind: try .init(maxTokens: width))
+        let cache = try target.newCache(parameters: params)
+        let prefix = MLXArray(Int32(0) ..< 25).reshaped(1, -1)
+        eval(target(prefix, cache: cache), cache)
+        let tokens = MLXArray(Int32(25) ..< Int32(25 + width)).reshaped(1, -1)
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = true
+        state[mtpTargetLayerIdsKey] = [2, 0]
+        for kept in 0 ... width {
+            let storage = KVCacheStorage(
+                cache.map { $0.copy() }, plan: .disabled, processedTokenCount: 25)
+            let round = try #require(storage.beginRound(maximumPositions: width))
+            let out = target(LMInput.Text(tokens: tokens), cache: round.caches, state: state)
+            #expect(out.state?[mtpLastHiddenStatesKey]?.shape == [1, width, 128])
+            #expect(out.logits.dim(1) == width)
+            #expect(round.writtenPositions == width)
+            storage.commit(round, retaining: kept)
+            let reference = cache.map { $0.copy() }
+            if kept > 0 {
+                for i in 0 ..< kept {
+                    eval(target(tokens[0..., i ..< (i + 1)], cache: reference), reference)
+                }
+            }
+            func check(_ expected: [KVCache], _ length: Int) {
+                #expect(storage.processedTokenCount == length)
+                for (a, b) in zip(storage.cache, expected) {
+                    if let list = a as? CacheList {
+                        #expect(list[0].offset == length && list[1].offset == length)
+                    }
+                    #expect(a.state.count == b.state.count)
+                    for (x, y) in zip(a.state, b.state) {
+                        #expect(x.shape == y.shape)
+                        if x.dtype.isFloatingPoint {
+                            #expect(allClose(x, y, rtol: 0.02, atol: 0.02).item(Bool.self))
+                        } else {
+                            #expect(arrayEqual(x, y).item(Bool.self))
+                        }
+                    }
+                }
+            }
+            check(reference, 25 + kept)
+            if kept > 1 {
+                #expect(storage.rewindLastRound(kept - 1) == kept - 1)
+                let anchor = cache.map { $0.copy() }
+                eval(target(tokens[0..., 0 ..< 1], cache: anchor), anchor)
+                check(anchor, 26)
+            }
+        }
+    }
+
     @Test func scratchIsReadOnlyAcrossProposalChains() throws {
         let (target, head) = try fixture()
         let ids = MLXArray(Int32(0) ..< 25).reshaped(1, -1)

@@ -285,11 +285,11 @@ struct Inkling2KernelTests {
         ] {
             layer.train(false)
             let x = MLXRandom.normal([1, width, layer.shape.1])
-            let result = inkling2Project(layer, x, decodeOrder: true)
+            let result = decodeOrderProjection(layer, x, decodeOrder: true)
             let expected = concatenated(
                 (0 ..< width).map { i in layer(x[0..., i ..< (i + 1), 0...]) }, axis: 1)
             #expect(sameBits(result, expected))
-            #expect(sameBits(inkling2Project(layer, x, decodeOrder: false), layer(x)))
+            #expect(sameBits(decodeOrderProjection(layer, x, decodeOrder: false), layer(x)))
         }
     }
 

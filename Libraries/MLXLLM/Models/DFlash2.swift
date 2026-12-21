@@ -233,6 +233,10 @@ public struct DFlash2Configuration: Decodable, Sendable {
     public init() {}
 
     public init(from decoder: Decoder) throws {
+        try self.init(from: decoder, causalQwen4: false)
+    }
+
+    init(from decoder: Decoder, causalQwen4: Bool) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         hiddenSize = try container.decodeIfPresent(Int.self, forKey: .hiddenSize) ?? 5120
         hiddenLayers = try container.decodeIfPresent(Int.self, forKey: .hiddenLayers) ?? 5
@@ -315,10 +319,12 @@ public struct DFlash2Configuration: Decodable, Sendable {
         }
         isCausal = try container.decodeIfPresent(Bool.self, forKey: .isCausal)
         // The reference treats a missing `is_causal` as causal for sliding layers.
-        if isDFlash2, isCausal != false {
+        if isDFlash2, isCausal != causalQwen4 {
             throw DecodingError.dataCorruptedError(
                 forKey: .isCausal, in: container,
-                debugDescription: "DFlash2 needs a non-causal (is_causal: false) drafter")
+                debugDescription: causalQwen4
+                    ? "Qwen4 requires a causal draft"
+                    : "DFlash2 needs a non-causal (is_causal: false) drafter")
         }
         guard !dflash.targetLayerIds.isEmpty else {
             throw DecodingError.dataCorruptedError(
@@ -364,11 +370,13 @@ public struct DFlash2Configuration: Decodable, Sendable {
 final class DFlash2DynamicConv: Module {
     let kernelSize: Int
     let groupSize: Int
+    let combineCoefficients: Bool
 
     @ParameterInfo(key: "base_kernel") var baseKernel: MLXArray
     @ModuleInfo(key: "kernel_projection") var kernelProjection: Linear
 
-    init(hiddenSize: Int, kernelSize: Int, groupSize: Int) {
+    init(hiddenSize: Int, kernelSize: Int, groupSize: Int, combineCoefficients: Bool = false) {
+        self.combineCoefficients = combineCoefficients
         precondition(hiddenSize % groupSize == 0, "conv groups must divide hidden size")
         self.kernelSize = kernelSize
         self.groupSize = groupSize
@@ -380,7 +388,7 @@ final class DFlash2DynamicConv: Module {
 
     /// hidden `[B, L, H]`, dynamic `[B, L, K, groups]`, base `[K, H]`. The first
     /// position reads zeros before it.
-    private static func convolve(
+    private func convolve(
         _ hidden: MLXArray, dynamic: MLXArray, base: MLXArray, groupSize: Int
     ) -> MLXArray {
         let (b, l, h) = (hidden.dim(0), hidden.dim(1), hidden.dim(2))
@@ -397,8 +405,14 @@ final class DFlash2DynamicConv: Module {
                     axis: 1)
             }
             let baseKernel = base[tap].asType(hidden.dtype).reshaped(1, 1, groups, groupSize)
-            output = output + baseKernel * values
-            output = output + dynamic[0..., 0..., tap, 0..., .newAxis] * values
+            let delta = dynamic[0..., 0..., tap, 0..., .newAxis]
+            if combineCoefficients {
+                // The causal Qwen4 reference rounds the sum before multiplying in BF16.
+                output = output + (baseKernel + delta) * values
+            } else {
+                output = output + baseKernel * values
+                output = output + delta * values
+            }
         }
         return output.reshaped(hidden.shape)
     }
@@ -408,7 +422,7 @@ final class DFlash2DynamicConv: Module {
         let dynamic = kernelProjection(hidden).reshaped(
             hidden.dim(0), hidden.dim(1), 2, kernelSize, groups)
         return (
-            Self.convolve(
+            convolve(
                 hidden, dynamic: dynamic[0..., 0..., 0, 0..., 0...],
                 base: baseKernel[0], groupSize: groupSize),
             dynamic[0..., 0..., 1, 0..., 0...]
@@ -416,7 +430,7 @@ final class DFlash2DynamicConv: Module {
     }
 
     func finish(_ hidden: MLXArray, kernel: MLXArray) -> MLXArray {
-        Self.convolve(hidden, dynamic: kernel, base: baseKernel[1], groupSize: groupSize)
+        convolve(hidden, dynamic: kernel, base: baseKernel[1], groupSize: groupSize)
     }
 }
 
@@ -509,11 +523,13 @@ final class DFlash2DecoderLayer: Module {
             _attentionConv.wrappedValue = DFlash2DynamicConv(
                 hiddenSize: config.hiddenSize,
                 kernelSize: config.dflash.convKernelSize,
-                groupSize: config.dflash.convGroupSize)
+                groupSize: config.dflash.convGroupSize, combineCoefficients: config.isCausal == true
+            )
             _mlpConv.wrappedValue = DFlash2DynamicConv(
                 hiddenSize: config.hiddenSize,
                 kernelSize: config.dflash.convKernelSize,
-                groupSize: config.dflash.convGroupSize)
+                groupSize: config.dflash.convGroupSize, combineCoefficients: config.isCausal == true
+            )
         }
         super.init()
     }
@@ -736,6 +752,15 @@ public final class DFlash2DraftModel: Module, DFlash2DrafterModel {
         _ request: DFlash2ProposalRequest, target: any DFlash2TargetModel,
         state: inout DFlash2DrafterState
     ) -> DFlash2Proposal {
+        propose(request, embedding: target.dflash2Embedding, state: &state) {
+            target.dflash2Head?($0) ?? target.dflash2Embedding.asLinear($0)
+        }
+    }
+
+    func propose(
+        _ request: DFlash2ProposalRequest, embedding: Embedding,
+        state: inout DFlash2DrafterState, projection: (MLXArray) -> MLXArray
+    ) -> DFlash2Proposal {
         let block = request.block
         precondition(block.dim(0) == 1, "DFlash2 drafts one stream at a time")
         precondition(
@@ -771,7 +796,7 @@ public final class DFlash2DraftModel: Module, DFlash2DrafterModel {
         }
 
         // The target's embedding and head run outside the traces.
-        var x = target.dflash2Embedding(block) * config.dflash.inputEmbeddingScale
+        var x = embedding(block) * config.dflash.inputEmbeddingScale
         var attention: MLXArray? = nil
         var kernel: MLXArray? = nil
         if recordsIntermediates { lastLayerOutputs = [] }
@@ -799,7 +824,7 @@ public final class DFlash2DraftModel: Module, DFlash2DrafterModel {
         }
 
         let hidden = x[0..., 1..., 0...]
-        var logits = target.dflash2Head?(hidden) ?? target.dflash2Embedding.asLinear(hidden)
+        var logits = projection(hidden)
         logits = logits * config.dflash.outputMultiplier
         if let cap = config.dflash.finalLogitSoftcapping, cap > 0 {
             logits = tanh(logits / cap) * cap

@@ -21,35 +21,6 @@ import MLXNN
 private let inkling2DecodeOrder =
     ProcessInfo.processInfo.environment["MLX_INKLING2_DECODE_ORDER"] == "1"
 
-/// Preserve the one-token matrix reduction. Affine projections can broadcast their
-/// weights over time without dispatching a separate matrix multiply per position.
-func inkling2Project(_ layer: Linear, _ x: MLXArray, decodeOrder: Bool) -> MLXArray {
-    guard decodeOrder else { return layer(x) }
-    if type(of: layer) == QuantizedLinear.self, let q = layer as? QuantizedLinear,
-        q.mode == .affine, q.bias == nil, q.globalScale == nil
-    {
-        let result = quantizedMM(
-            x.swappedAxes(0, 1), expandedDimensions(q.weight, axis: 0),
-            scales: expandedDimensions(q.scales, axis: 0),
-            biases: q.biases.map { expandedDimensions($0, axis: 0) },
-            groupSize: q.groupSize, bits: q.bits, mode: q.mode)
-        return result.swappedAxes(0, 1)
-    }
-    if type(of: layer) == Linear.self, layer.bias == nil {
-        return inkling2MatrixVector(layer.weight, x)
-    }
-    return concatenated(
-        (0 ..< x.dim(1)).map { i in
-            layer(x[0..., i ..< (i + 1), 0...].contiguous())
-        }, axis: 1)
-}
-
-// With the shared matrix on the left, MLX cannot collapse the time batch into
-// matrix rows. Each vector gets the same reduction as a single decode token.
-private func inkling2MatrixVector(_ weight: MLXArray, _ x: MLXArray) -> MLXArray {
-    matmul(weight[.newAxis], x.transposed(1, 2, 0)).transposed(2, 0, 1)
-}
-
 private let routerScoreEpsilon: Float = 1e-20
 
 /// `rms_norm` without a weight on `x` in float32, as `mx.fast.rms_norm(x, None, eps)`,
@@ -230,7 +201,7 @@ final class Inkling2DynamicConvolution: Module {
     ) -> (MLXArray, MLXArray) {
         let (B, L, C) = (x.dim(0), x.dim(1), x.dim(2))
         let K = kernelSize
-        let dynamicWeights = inkling2Project(
+        let dynamicWeights = decodeOrderProjection(
             weightProjection, dynamicInput, decodeOrder: decodeOrder
         ).asType(.float32)
             .reshaped(B, L, heads, 1, K)
@@ -312,10 +283,12 @@ final class Inkling2MessageGate: Module {
             axis: -1)
         let dtype =
             (downProjection as? QuantizedLinear)?.scales.dtype ?? downProjection.weight.dtype
-        states = inkling2Project(downProjection, states.asType(dtype), decodeOrder: decodeOrder)
-            .asType(.float32)
-        let forget = tanh(inkling2Project(forgetGate, states, decodeOrder: decodeOrder))
-        let gain = tanh(inkling2Project(messageGate, states, decodeOrder: decodeOrder))
+        states = decodeOrderProjection(
+            downProjection, states.asType(dtype), decodeOrder: decodeOrder
+        )
+        .asType(.float32)
+        let forget = tanh(decodeOrderProjection(forgetGate, states, decodeOrder: decodeOrder))
+        let gain = tanh(decodeOrderProjection(messageGate, states, decodeOrder: decodeOrder))
         return (1 - forget) * x + gain * message
     }
 }
@@ -483,7 +456,7 @@ final class Inkling2Router: Module {
     ) -> (indices: MLXArray, weights: MLXArray) {
         let inputs = x.asType(.float32)
         let w = weight.asType(.float32)
-        let logits = decodeOrder ? inkling2MatrixVector(w, inputs) : matmul(inputs, w.T)
+        let logits = decodeOrder ? decodeOrderMatrixVector(w, inputs) : matmul(inputs, w.T)
         if !forceReference, !training, usesGPU(), supportsFusedRouterTopK(logits, k: topK) {
             if let routed = inkling2SIMDRouterKernel(
                 logits: logits, bias: correctionBias.asType(.float32), k: topK,
@@ -1005,18 +978,21 @@ final class Inkling2Attention: Module {
         }
         let (B, L) = (query.dim(0), query.dim(1))
         let (keys, keyState) = convolve(
-            keyConvolution, inkling2Project(kProjection, key, decodeOrder: decodeOrder), input: key,
+            keyConvolution, decodeOrderProjection(kProjection, key, decodeOrder: decodeOrder),
+            input: key,
             state: states.0, mask: mask,
             lengths: lengths, keepWindow: keepWindows, decodeOrder: decodeOrder)
         let (values, valueState) = convolve(
-            valueConvolution, inkling2Project(vProjection, value, decodeOrder: decodeOrder),
+            valueConvolution, decodeOrderProjection(vProjection, value, decodeOrder: decodeOrder),
             input: value, state: states.1, mask: mask,
             lengths: lengths, keepWindow: keepWindows, decodeOrder: decodeOrder)
 
         let queries = queryClip(
-            inkling2Project(qProjection, query, decodeOrder: decodeOrder).reshaped(B, L, heads, -1))
+            decodeOrderProjection(qProjection, query, decodeOrder: decodeOrder).reshaped(
+                B, L, heads, -1))
         let relative = relativeClip(
-            inkling2Project(rProjection, query, decodeOrder: decodeOrder).reshaped(B, L, heads, -1))
+            decodeOrderProjection(rProjection, query, decodeOrder: decodeOrder).reshaped(
+                B, L, heads, -1))
         let clippedKeys = inkling2L2Clip(
             keys.reshaped(B, L, kvHeads, -1), scale: nil, threshold: qkClipThreshold,
             useKernel: !training)
@@ -1026,8 +1002,8 @@ final class Inkling2Attention: Module {
         return (
             queries, relative, clippedKeys.transposed(0, 2, 1, 3),
             normedValues.transposed(0, 2, 1, 3),
-            inkling2Project(gateProjection, query, decodeOrder: decodeOrder),
-            inkling2Project(sinkProjection, query, decodeOrder: decodeOrder),
+            decodeOrderProjection(gateProjection, query, decodeOrder: decodeOrder),
+            decodeOrderProjection(sinkProjection, query, decodeOrder: decodeOrder),
             keyState, valueState
         )
     }
@@ -1051,7 +1027,8 @@ final class Inkling2Attention: Module {
     func output(_ attention: MLXArray, gate: MLXArray, decodeOrder: Bool = false) -> MLXArray {
         let (B, L) = (attention.dim(0), attention.dim(1))
         let gated = attention.reshaped(B, L, -1).asType(.float32) * sigmoid(gate.asType(.float32))
-        return inkling2Project(oProjection, gated.asType(gate.dtype), decodeOrder: decodeOrder)
+        return decodeOrderProjection(
+            oProjection, gated.asType(gate.dtype), decodeOrder: decodeOrder)
     }
 
     /// `query`, `key` and `value` are the normed inputs of the three projections. Returns
@@ -2071,7 +2048,8 @@ package func inkling2Logits(
 ) -> MLXArray {
     let cap = configuration.finalLogitSoftcap
     let logits =
-        tanh(inkling2Project(lmHead, hidden, decodeOrder: decodeOrder).asType(.float32) / cap) * cap
+        tanh(decodeOrderProjection(lmHead, hidden, decodeOrder: decodeOrder).asType(.float32) / cap)
+        * cap
     return logits[.ellipsis, ..<configuration.unpaddedVocabularySize]
 }
 

@@ -293,12 +293,11 @@ enum KVCacheRoundStrategyFactory {
     static func make(
         for leaf: KVCacheLeaf, slot: Int, maximumPositions: Int
     ) -> (any KVCacheRoundStrategy)? {
-        // Recurrent state has no rewindable position and no staged form, and deliberately does
-        // not participate in the shared timeline at all.
-        guard leaf.isAttentionCache else { return nil }
+        // A model may explicitly stage its recurrent state outside the attention timeline.
         if let custom = leaf.cache as? any KVCacheRoundProviding {
             return custom.makeRoundStrategy(slot: slot, maximumPositions: maximumPositions)
         }
+        guard leaf.isAttentionCache else { return nil }
 
         switch leaf.kind {
         case .rotating(let rotating):

@@ -101,6 +101,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     var mainCache: [KVCache] { mainCacheStorage.cache }
     var kvCachePlan: KVCachePlan { mainCacheStorage.plan }
     var drafterState: MTPDrafterState?
+    package var qwen4CopyRounds: Int { drafterState?.qwen4Context?.copyRounds ?? 0 }
+    package var qwen4CopyAccepted: Int { drafterState?.qwen4Context?.copyAccepted ?? 0 }
     private var continuationToResume: MTPDrafterContinuation?
     private var finalizedContinuation: MTPDrafterContinuation?
 
@@ -420,25 +422,25 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             // draft window. Only keep target features inside that final window.
             let start = Swift.max(0, inputLength - window)
             let cache = mainCache
-            var processed = 0
-            if inputLength > prefill.resolvedStepSize() {
-                processed = try prefill.forEachChunk(total: inputLength, reserving: 1) { range in
-                    if range.upperBound <= start {
-                        target.prefillChunk(input.text, range: range, cache: cache)
-                    } else {
-                        let output = target(
-                            input.text[.newAxis, range], cache: cache, state: prefillState)
-                        if let hidden = output.state?[mtpLastHiddenStatesKey] {
-                            let skip = Swift.max(0, start - range.lowerBound)
-                            let rows = hidden[0..., skip..., 0...]
-                            windowFeatures.append(rows)
-                            asyncEval(rows)
-                        }
-                        asyncEval(cache)
+            // The target owns the final forward's shape. A fixed reservation
+            // of one can split a short remainder and change the prompt state.
+            let ranges = target.prefillChunks(for: input.text, prefill: prefill)
+            let processed = try prefill.forEachChunk(in: ranges, total: inputLength) { range in
+                if range.upperBound <= start {
+                    target.prefillChunk(input.text, range: range, cache: cache)
+                } else {
+                    let output = target(
+                        input.text[.newAxis, range], cache: cache, state: prefillState)
+                    if let hidden = output.state?[mtpLastHiddenStatesKey] {
+                        let skip = Swift.max(0, start - range.lowerBound)
+                        let rows = hidden[0..., skip..., 0...]
+                        windowFeatures.append(rows)
+                        asyncEval(rows)
                     }
+                    asyncEval(cache)
                 }
-                if processed > 0 { eval(cache) }
             }
+            if processed > 0 { eval(cache) }
             prepared = .tokens(input.text[processed...])
         } else {
             prepared = try mainModel.prepare(
@@ -668,7 +670,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // A speculative round can emit up to `numDraft + 1` tokens: the
         // accepted draft prefix plus the verifier's correction/bonus token.
         // Keep the whole pending buffer within the remaining output budget.
-        let numDraft: Int
+        var numDraft: Int
         if let maxTokens {
             let remaining = maxTokens - tokenCount
             guard remaining > 0 else { return }
@@ -786,6 +788,13 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 blockSize: numDraft + 1,  // total round size: bonus + numDraft
                 sampler: draftSampler
             )
+        }
+        // A greedy drafter can shorten a round after seeing the first score.
+        // The staged cache reserved the maximum, but only actual rows are written.
+        if drafter is any VariableGreedyMTPDrafter, sampler is ArgMaxSampler,
+            verified == nil, (1 ... numDraft).contains(draftTokens.size)
+        {
+            numDraft = draftTokens.size
         }
         // draftTokens shape [B, numDraft] -> flatten to [numDraft].
         let flatDraftTokens = draftTokens.flattened()
