@@ -243,9 +243,11 @@ let package = Package(
             dependencies: [
                 "MLXLMCommon",
                 "MLXLLM",
+                .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLX", package: "mlx-swift"),
             ],
-            path: "Benchmarks/NanoExpertBench"
+            path: "Benchmarks/NanoExpertBench",
+            exclude: ["README.md", "nano-prompts.json", "long-prompts.json"]
         ),
         // PicoMLX fork only: one rank of the two-rank tensor-parallel decode check that
         // Tests/ShardedDecodeParity/run.sh launches.

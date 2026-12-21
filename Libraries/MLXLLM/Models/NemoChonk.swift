@@ -626,6 +626,7 @@ private final class NemoIndexer: Module {
 }
 
 private final class NemoAttention: Module {
+    var decodePadding = false
     let heads: Int
     let dim: Int
     let indexer: NemoIndexer
@@ -660,7 +661,13 @@ private final class NemoAttention: Module {
         let padding =
             (kv as? BatchKVCache)?.leftPadding
             ?? (kv as? BatchQuantizedKVCache)?.leftPadding
-        if let padding {
+        if decodePadding, t == 1, n <= topK, let batch = kv as? BatchKVCache, let padding {
+            // Start at each row's first key so padding does not shift the reduction.
+            if indexCache != nil { _ = indexer.keys(x, cache: indexCache) }
+            let (k, v) = batch.update(keys: k, values: v)
+            y = MLXFast.scaledDotProductAttention(
+                queries: q, keys: k, values: v, scale: scale, leftPadding: padding)
+        } else if let padding {
             let keys = indexer.keys(x, cache: indexCache)
             let valid = MLXArray(0 ..< n).reshaped(1, 1, 1, n) .>= padding.reshaped(-1, 1, 1, 1)
             var mask = valid & createCausalMask(n: t, offset: offset)
@@ -1083,6 +1090,16 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
 
     var isTensorParallel: Bool {
         model.layers.contains { ($0.mlp as? NemoMoE)?.rankGroup != nil }
+    }
+
+    // NanoExpertBench configures a fresh streaming model before generation.
+    package func configureNanoDecode(padding: Bool) throws {
+        guard pages != nil, !isTensorParallel, configuration.hiddenSize == 3072,
+            configuration.numAttentionHeads == 16, configuration.headDim == 256
+        else { throw ModelFactoryError.invalidConfiguration("Expected a streamed Nano model") }
+        for layer in model.layers {
+            layer.attention?.decodePadding = padding
+        }
     }
 
     func embedForPrediction(_ tokens: MLXArray) -> MLXArray { model.embedTokens(tokens) }
