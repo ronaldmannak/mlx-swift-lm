@@ -147,8 +147,21 @@ final class NemoExpertPages {
         private var order = [Int]()
         init(_ capacity: Int) { self.capacity = capacity }
 
+        static func victim(_ order: [Int], needed: Set<Int>, preferred: Set<Int>?) -> Int? {
+            if let preferred, !preferred.isEmpty,
+                let index = order.firstIndex(where: {
+                    !needed.contains($0) && !preferred.contains($0)
+                })
+            {
+                return index
+            }
+            return order.firstIndex { !needed.contains($0) }
+        }
+
         // Protect the entire union of both rows before replacing a cold entry.
-        mutating func select(_ ids: [Int]) -> (rows: [Int], copies: [(Int, Int)]) {
+        mutating func select(_ ids: [Int], heat: NemoExpertHeat? = nil) -> (
+            rows: [Int], copies: [(Int, Int)]
+        ) {
             let needed = Set(ids)
             precondition(needed.count <= capacity)
             var rows = [Int]()
@@ -162,7 +175,8 @@ final class NemoExpertPages {
                     if assigned.count < capacity {
                         slot = assigned.count
                     } else {
-                        let victim = order.firstIndex { !needed.contains($0) }!
+                        let preferred = heat?.protectedIDs(capacity: capacity, sizes: nil)
+                        let victim = Self.victim(order, needed: needed, preferred: preferred)!
                         slot = assigned.removeValue(forKey: order.remove(at: victim))!
                     }
                     assigned[id] = slot
@@ -212,6 +226,7 @@ final class NemoExpertPages {
         let budget: Int
         let layerCount: Int
         private let layerID: Int
+        private let heat: NemoExpertHeat?
         private let flashCache: NemoFlashCache?
         let file: NemoExpertFile?
         let lock = NSLock()
@@ -244,6 +259,7 @@ final class NemoExpertPages {
         ) {
             self.layerID = layerID
             self.flashCache = flashCache
+            heat = flashCache?.policy == .frequencyMLX ? NemoExpertHeat() : nil
             trace = calibrate ? [] : nil
             file = prepared ?? (pack ? NemoExpertFile(tensors, store: store, build: build) : nil)
             directEnabled =
@@ -365,6 +381,8 @@ final class NemoExpertPages {
             }
             return lock.withLock {
                 if let previous { eval(previous) }
+                // A verification block may include rejected drafts.
+                if !verifying && latent.dim(1) == 1 { heat?.record(ids) }
                 if let count = trace?.count, count < 512, latent.dim(1) == 1 { trace?.append(ids) }
                 let available = max(
                     0, Memory.memoryLimit - Memory.activeMemory - Memory.cacheMemory)
@@ -399,7 +417,9 @@ final class NemoExpertPages {
                                 owned: flashCache?.policy.owned == true)
                         }
                     }
-                    if let direct, let selection = direct.slots.select(ids, sizes: direct.sizes) {
+                    if let direct,
+                        let selection = direct.slots.select(ids, sizes: direct.sizes, heat: heat)
+                    {
                         let copies = selection.copies
                         let parts = tensors
                         Self.copyRows(copies.count, packed: true) { index in
@@ -478,7 +498,7 @@ final class NemoExpertPages {
                     slots = Slots(target)
                 }
                 func cached(_ input: MLXArray, ids: [Int], count: Int) -> MLXArray {
-                    let selection = slots.select(ids)
+                    let selection = slots.select(ids, heat: heat)
                     let copies = selection.copies
                     let storage = bank!
                     let parts = tensors
@@ -648,7 +668,9 @@ extension NemoExpertPages {
             free.insert(start ..< end, at: i)
         }
 
-        private mutating func reserve(_ length: Int, keeping: Set<Int>) -> Range<Int>? {
+        private mutating func reserve(_ length: Int, keeping: Set<Int>, preferred: Set<Int>?)
+            -> Range<Int>?
+        {
             while true {
                 var best: Int?
                 for i in free.indices where free[i].count >= length {
@@ -666,13 +688,16 @@ extension NemoExpertPages {
                     }
                     return span.lowerBound ..< end
                 }
-                guard let idx = lru.firstIndex(where: { !keeping.contains($0) }) else { return nil }
+                guard let idx = Slots.victim(lru, needed: keeping, preferred: preferred) else {
+                    return nil
+                }
                 release(active.removeValue(forKey: lru.remove(at: idx))!)
             }
         }
 
-        mutating func select(_ ids: [Int], sizes: [Int]) -> (offsets: [Int], copies: [(Int, Int)])?
-        {
+        mutating func select(_ ids: [Int], sizes: [Int], heat: NemoExpertHeat? = nil) -> (
+            offsets: [Int], copies: [(Int, Int)]
+        )? {
             let needed = Set(ids)
             guard needed.reduce(0, { $0 + sizes[$1] }) <= capacity else { return nil }
             for _ in 0 ..< 2 {
@@ -681,7 +706,9 @@ extension NemoExpertPages {
                     if active[id] != nil {
                         lru.removeAll { $0 == id }
                     } else {
-                        guard let span = reserve(sizes[id], keeping: needed) else { break }
+                        let preferred = heat?.protectedIDs(capacity: capacity, sizes: sizes)
+                        guard let span = reserve(sizes[id], keeping: needed, preferred: preferred)
+                        else { break }
                         active[id] = span
                         copies.append((id, span.lowerBound))
                     }

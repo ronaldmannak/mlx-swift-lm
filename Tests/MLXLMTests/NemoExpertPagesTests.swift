@@ -100,7 +100,9 @@ struct NemoExpertPagesTests {
         func makeLayer(_ slots: Int, pack: Bool = false) -> NemoExpertPages.Layer {
             NemoExpertPages.Layer(
                 tensors: tensors, budget: slots * bytes, layerCount: 1, prefetch: true, limit: 16,
-                pressure: NemoExpertPages.Pressure(), pack: pack)
+                pressure: NemoExpertPages.Pressure(), pack: pack,
+                flashCache: NemoFlashCache(
+                    policy: .frequencyMLX, count: 1, budget: slots * bytes, stride: bytes))
         }
         let layer = makeLayer(8, pack: packing)
         let expected = makeLayer(0).project(x, indices: routes, verifying: true)
@@ -459,6 +461,22 @@ extension NemoExpertPagesTests {
 }
 
 extension NemoExpertPagesTests {
+    @Test func flashProtectionIsSoftAndNeverEvictsARoutedExpert() {
+        let preference = NemoExpertHeat()
+        for _ in 0 ..< 32 { preference.record([0, 1]) }
+        var dense = NemoExpertPages.Slots(4)
+        var spans = NemoExpertPages.Spans(64)
+        let sizes = Array(repeating: 16, count: 6)
+        _ = dense.select([0, 1, 2, 3])
+        _ = spans.select([0, 1, 2, 3], sizes: sizes)
+        let next = [4, 2, 2]
+        #expect(dense.select(next, heat: preference).rows == [3, 2, 2])
+        #expect(spans.select(next, sizes: sizes, heat: preference)?.offsets == [48, 32, 32])
+        #expect(dense.select([5, 4, 2, 1], heat: preference).rows == [0, 3, 2, 1])
+        #expect(
+            spans.select([5, 4, 2, 1], sizes: sizes, heat: preference)?.offsets == [0, 48, 32, 16])
+    }
+
     @Test func adaptiveFlashRecyclesSurplusAndKeepsFloor() {
         typealias Demand = NemoFlashCache.Demand
         let samples = [
