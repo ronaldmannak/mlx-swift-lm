@@ -421,13 +421,18 @@ final class DeepseekV41StreamedExperts {
             }
         }
 
+        func recordDecode(_ routes: [Int32]) {
+            guard let heat else { return }
+            // The counters deduplicate all rows within one projection.
+            lock.withLock { heat.record(routes.map(Int.init)) }
+        }
+
         func projectBank(
             _ ids: [Int], decode: Bool, projections: [Projection],
             direct: (Expert, [Int32]) -> MLXArray, compact: ([Expert]) -> MLXArray,
             load: ([Int]) -> [Expert]
         ) -> MLXArray {
             lock.withLock {
-                if decode { heat?.record(ids) }
                 if let previous = bank?.previous { eval(previous) }
                 bank?.previous = nil
                 let output: MLXArray
@@ -450,11 +455,10 @@ final class DeepseekV41StreamedExperts {
             }
         }
 
-        func experts(for ids: [Int], retain: Bool, decode: Bool, load: ([Int]) -> [Expert])
+        func experts(for ids: [Int], retain: Bool, load: ([Int]) -> [Expert])
             -> [Expert]
         {
             lock.withLock {
-                if decode { heat?.record(ids) }
                 let needed = heat == nil ? Set<Int>() : Set(ids)
                 // Keep hits alive even when inserting an earlier miss evicts them.
                 let hits = ids.map { entries[$0] }
@@ -636,6 +640,7 @@ final class DeepseekV41StreamedExperts {
         let routes = indices.asArray(Int32.self)
         let k = indices.dim(1)
         let decode = x.dim(0) == batchRows
+        if decode { cache.recordDecode(routes) }
         if let allocation {
             if decode {
                 cache.activate(allocation.grant(layer))
@@ -731,7 +736,7 @@ final class DeepseekV41StreamedExperts {
                     }
                 }, compact: compact, load: load)
         }
-        return compact(cache.experts(for: unique, retain: retain, decode: decode, load: load))
+        return compact(cache.experts(for: unique, retain: retain, load: load))
     }
 
     private func stackedProjection(

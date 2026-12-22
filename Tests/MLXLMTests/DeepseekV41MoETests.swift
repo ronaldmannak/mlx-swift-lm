@@ -286,7 +286,13 @@ final class DeepseekV41MoETests: XCTestCase {
                 let routes = MLXArray([Int32(start), Int32(start + 1)], [1, 2])
                 eval(reader(x[..<1], routes, scores[..<1]))
             }
-            for _ in 0 ..< 4 { request(0) }
+            // 34 routes cross the serial grouping threshold. The single
+            // request below cannot qualify for protection on its own.
+            let repeatedIDs = MLXArray((0 ..< 34).map { Int32($0 % 2) }, [17, 2])
+            for _ in 0 ..< 3 {
+                eval(reader(x[..<17], repeatedIDs, scores[..<17], batchRows: 17))
+            }
+            request(0)
             request(2)
             request(4)
             let before = reader.statistics.hits
