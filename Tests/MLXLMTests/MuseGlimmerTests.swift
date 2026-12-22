@@ -1139,40 +1139,83 @@ struct MuseGlimmerForwardTests {
         }
     }
 
-    @Test("bfloat16 checkpoints run the text model and drafter in float16")
-    func textRunsInFloat16() throws {
-        func released(_ model: Module) -> ModelCheckpoint {
-            .init(
-                weights: Dictionary(
-                    uniqueKeysWithValues: model.parameters().flattened().map {
-                        ($0, $1.asType(.bfloat16))
-                    }))
-        }
+    /// The released weights are bfloat16.
+    fileprivate static func released(_ model: Module) -> [String: MLXArray] {
+        Dictionary(
+            uniqueKeysWithValues: model.parameters().flattened().map {
+                ($0, $1.dtype.isFloatingPoint ? $1.asType(.bfloat16) : $1)
+            })
+    }
+
+    @Test(
+        "bfloat16 checkpoints run the text model and drafter in float16",
+        arguments: [nil, .affine, .mxfp4] as [QuantizationMode?])
+    func textRunsInFloat16(mode: QuantizationMode?) throws {
         let target = try Self.model()
-        try applyCheckpoint(target.prepareCheckpoint(released(target)), to: target)
-        let weights = target.parameters().flattened()
-        let vision = weights.filter { $0.0.hasPrefix("vision_") }
+        if let mode {
+            quantize(
+                model: target, groupSize: 32, bits: 4, mode: mode,
+                filter: { path, _ in path.hasPrefix("language_model.") })
+        }
+        try applyCheckpoint(
+            target.prepareCheckpoint(.init(weights: Self.released(target))), to: target)
+        let vision = target.parameters().flattened().filter { $0.0.hasPrefix("vision_") }
         #expect(!vision.isEmpty)
         #expect(vision.allSatisfy { $0.1.dtype == .bfloat16 })
-        let cache = try target.newCache(parameters: nil)
-        #expect(target(MLXArray([Int32(1), 2, 3], [1, 3]), cache: cache).dtype == .float16)
-        #expect(cache.flatMap(\.state).allSatisfy { $0.dtype == .float16 })
 
         let draft = try MuseGlimmerDFlashDraftModel(configuration: Data(Self.tinyDFlashJSON.utf8))
-        let drafter = try draft.prepareCheckpoint(released(draft))
-        #expect(drafter.weights.values.allSatisfy { $0.dtype == .float16 })
+        try applyCheckpoint(
+            draft.prepareCheckpoint(.init(weights: Self.released(draft))), to: draft)
+        #expect(draft.parameters().flattened().allSatisfy { $0.1.dtype == .float16 })
 
-        // An mxfp4 table has integer scales and embeds as bfloat16.
-        let table = "language_model.model.embed_tokens"
-        let norm = "language_model.model.norm.weight"
-        let mxfp4 = try target.prepareCheckpoint(
-            .init(
-                weights: [
-                    table + ".weight": MLXArray.zeros([64, 4], type: UInt32.self),
-                    table + ".scales": MLXArray.zeros([64, 1], type: UInt8.self),
-                    norm: MLXArray.ones([32], dtype: .bfloat16),
-                ]))
-        #expect(mxfp4.weights[norm]?.dtype == .bfloat16)
+        let tokens = MLXArray([Int32(1), 2, 3])
+        let cache = try target.newCache(parameters: nil)
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = true
+        state[mtpTargetLayerIdsKey] = draft.targetLayerIds
+        let output = target(.init(tokens: tokens.reshaped(1, -1)), cache: cache, state: state)
+        #expect(output.logits.dtype == .float16)
+        #expect(cache.flatMap(\.state).allSatisfy { $0.dtype == .float16 })
+
+        // The drafter mixes the target's embeddings and taps with its own weights.
+        let taps = try #require(output.state?[mtpLastHiddenStatesKey])
+        #expect(taps.dtype == .float16)
+        #expect(target.draftEmbedding(tokens).dtype == .float16)
+        var drafterState = draft.makeState(parameters: nil)
+        draft.prepareDrafterState(
+            target: target, promptTokens: tokens, targetHidden: taps, firstBonus: tokens[2],
+            positionDeltas: nil, state: &drafterState, sampler: ArgMaxSampler())
+        let context = drafterState.cache.flatMap(\.state)
+        #expect(!context.isEmpty)
+        #expect(context.allSatisfy { $0.dtype == .float16 })
+    }
+
+    @Test("an mxfp4 build converted from bfloat16 weights runs in float16")
+    func convertedMXFP4RunsInFloat16() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MuseGlimmerConversion-\(UUID().uuidString)")
+        let source = root.appendingPathComponent("source")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try save(
+            arrays: Self.released(Self.model()),
+            url: source.appendingPathComponent("model.safetensors"))
+        let converted = root.appendingPathComponent("mxfp4")
+        _ = try convert(
+            modelDirectory: source, model: Self.model(), to: converted,
+            options: .init(
+                mode: .mxfp4,
+                quantizationPredicate: { path, _ in
+                    path.hasPrefix("language_model.") ? .quantize() : .skip
+                }))
+
+        let model = try Self.model()
+        try loadWeights(
+            modelDirectory: converted, model: model,
+            quantization: .init(groupSize: 32, bits: 4, mode: .mxfp4))
+        let table = try #require(model.inputOnlyEmbeddings.first as? QuantizedEmbedding)
+        #expect(table.mode == .mxfp4)
+        #expect(model(MLXArray([Int32(1), 2, 3], [1, 3]), cache: nil).dtype == .float16)
     }
 
     @Test("Muse DFlash-2 validates the architecture and taps and verifies across window rollover")
@@ -1570,6 +1613,37 @@ struct MuseGlimmerOnDemandVisionTests {
         #expect(backed.inputOnlyEmbeddings.first is FileBackedQuantizedEmbedding)
         let expected = try Self.logits(load(.resident), Self.textInput())
         #expect(all(try Self.logits(backed, Self.textInput()) .== expected).item())
+    }
+
+    @Test("a bfloat16 token table maps from the checkpoint file", arguments: [false, true])
+    func bfloat16TokenTableStaysMapped(quantized: Bool) throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MuseGlimmerMappedTable-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try MuseGlimmerForwardTests.model()
+        if quantized {
+            quantize(
+                model: model, groupSize: 32, bits: 4,
+                filter: { path, _ in path.hasSuffix("embed_tokens") })
+        }
+        // Only frozen tables are eligible. Quantized ones are always frozen.
+        model.freeze()
+        let url = directory.appendingPathComponent("model.safetensors")
+        try save(arrays: MuseGlimmerForwardTests.released(model), url: url)
+
+        // The same steps as `loadWeights`.
+        let storage = try #require(
+            CheckpointTensorStorage(
+                model: model, policy: .backed, urls: [url], directory: directory))
+        var checkpoint = try loadModelCheckpoint(urls: [url], leavesUnread: storage.isCandidate)
+        storage.record(checkpoint.weights)
+        checkpoint = storage.backTables(in: try model.prepareCheckpoint(checkpoint), of: model)
+        for name in quantized ? ["weight", "scales", "biases"] : ["weight"] {
+            let array = try #require(
+                checkpoint.weights["language_model.model.embed_tokens.\(name)"])
+            #expect(storage.array(matching: array) != nil, "\(name) was read into memory")
+        }
     }
 
     @Test(

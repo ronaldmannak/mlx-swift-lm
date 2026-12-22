@@ -573,6 +573,13 @@ private class MuseGlimmerTextModel: Module {
         super.init()
     }
 
+    /// Token embeddings in the text model's float16. The table keeps its stored type so that it
+    /// can stay file-backed, and an mxfp4 table always embeds as bfloat16.
+    func embed(_ tokens: MLXArray) -> MLXArray {
+        let embeddings = embedTokens(tokens)
+        return embeddings.dtype == .bfloat16 ? embeddings.asType(.float16) : embeddings
+    }
+
     func callAsFunction(
         _ inputs: MLXArray?,
         cache: [KVCache?]? = nil,
@@ -583,7 +590,7 @@ private class MuseGlimmerTextModel: Module {
         if let inputEmbedding {
             h = inputEmbedding
         } else {
-            h = embedNorm(embedTokens(inputs!))
+            h = embedNorm(embed(inputs!))
         }
 
         let layerCache = cache ?? Array(repeating: nil, count: layers.count)
@@ -1249,7 +1256,7 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
     ) throws -> MLXArray {
         let ids = inputIds.ndim == 1 ? inputIds.expandedDimensions(axis: 0) : inputIds
         let textModel = languageModel.model
-        var embeddings = textModel.embedNorm(textModel.embedTokens(ids))
+        var embeddings = textModel.embedNorm(textModel.embed(ids))
         if embeddings.ndim == 2 {
             embeddings = embeddings.expandedDimensions(axis: 0)
         }
@@ -1351,7 +1358,7 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         state?[mtpEmitFlagKey] == true ? state?[mtpTargetLayerIdsKey] ?? [] : []
     }
 
-    func draftEmbedding(_ tokens: MLXArray) -> MLXArray { languageModel.model.embedTokens(tokens) }
+    func draftEmbedding(_ tokens: MLXArray) -> MLXArray { languageModel.model.embed(tokens) }
     func draftLogits(_ hidden: MLXArray) -> MLXArray { languageModel.lmHead(hidden) }
 
     public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?)
@@ -1368,18 +1375,14 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         var checkpoint = checkpoint
         checkpoint.weights = sanitize(weights: checkpoint.weights)
         checkpoint = checkpoint.convertingPackedQ4()
-        // The text model computes in float16. bfloat16 keeps 8 significant bits, so scoring a
-        // token alone or in a block rounds differently, and greedy DFlash output then differs
-        // from ordinary output. A table in another format, such as mxfp4, embeds as bfloat16, and
-        // mixing the two types would promote everything to float32.
-        let table = "language_model.model.embed_tokens"
-        let embeds =
-            (checkpoint.weights[table + ".scales"] ?? checkpoint.weights[table + ".weight"])
-        let usesFloat16 = [.bfloat16, .float16].contains(embeds?.dtype)
+        // The text model computes in float16. In bfloat16, scoring a token alone or in a block
+        // rounds differently, so greedy DFlash output differs from ordinary output.
         for (key, value) in checkpoint.weights {
             if !key.hasPrefix("language_model.") {
                 if value.dtype == .float16 { checkpoint.weights[key] = value.asType(.bfloat16) }
-            } else if usesFloat16, value.dtype == .bfloat16 {
+            } else if value.dtype == .bfloat16,
+                !key.hasPrefix("language_model.model.embed_tokens.")
+            {
                 checkpoint.weights[key] = value.asType(.float16)
             }
         }
