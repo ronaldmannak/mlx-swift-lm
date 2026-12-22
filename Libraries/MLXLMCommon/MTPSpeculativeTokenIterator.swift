@@ -102,6 +102,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     var kvCachePlan: KVCachePlan { mainCacheStorage.plan }
     var drafterState: MTPDrafterState?
     private var promptLookup: VerifiedPromptLookup?
+    /// Target-only steps after a Qwen4 edit proposal fell below its confidence threshold.
+    @_spi(Pico) public private(set) var qwen4EditPlainSteps = 0
+
     /// Rounds that used a copied proposal and tokens accepted from those proposals.
     public var promptLookupRounds: Int { promptLookup?.copyRounds ?? qwen4CopyRounds }
     public var promptLookupAccepted: Int { promptLookup?.copyAccepted ?? qwen4CopyAccepted }
@@ -181,7 +184,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     public var promptPrefillTime: TimeInterval = 0.0
     private var telemetry = SpeculativeDecodingTelemetry()
     public var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? {
-        telemetry.roundCount > 0 ? telemetry : nil
+        telemetry.roundCount > 0 || qwen4EditPlainSteps > 0 ? telemetry : nil
     }
 
     public var evictedTokenCount: Int {
@@ -226,11 +229,14 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     @_spi(Pico) public init(
         input: LMInput, mainModel: any LanguageModel, drafter: any MTPDrafterModel,
         parameters: GenerateParameters, blockSize: Int, editPrefix: VerifiedEditPrompt?,
-        captureEditPrompt: Bool
+        captureEditPrompt: Bool, adaptiveQwen4Edits: Bool = false
     ) throws {
-        guard parameters.usePromptLookup, drafter is Qwen4MTPHead,
+        let window = (drafter as? any WindowedEditDrafter)?.promptWindowSize
+        guard parameters.usePromptLookup, drafter is Qwen4MTPHead || (window ?? 0) > 0,
             input.image == nil, input.video == nil, input.audio == nil, input.text.mask == nil,
-            input.text.tokens.ndim == 1, input.text.tokens.size > 1,
+            input.text.tokens.ndim == 1
+                || (window != nil && input.text.tokens.ndim == 2 && input.text.tokens.dim(0) == 1),
+            input.text.tokens.size > 1,
             parameters.kvBits == nil, parameters.kvScheme == nil, parameters.maxKVSize == nil,
             parameters.kvCache?.capacity == nil
         else {
@@ -239,7 +245,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 parameters: parameters, blockSize: blockSize)
             return
         }
-        let prompt = input.text.tokens
+        let prompt = input.text.tokens.flattened()
         let ids = prompt.asArray(Int32.self)
         let hit = editPrefix.flatMap {
             $0.matches(
@@ -255,9 +261,24 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 cache, plan: try parameters.kvCachePlan(), processedTokenCount: offset),
             parameters: parameters, blockSize: blockSize, editPrefix: hit, fullPrompt: prompt)
         self.reusedPromptTokens = offset
-        if captureEditPrompt, passthroughReason == nil,
-            mainCacheStorage.processedTokenCount == ids.count,
-            let state = drafterState, state.nextPosition == ids.count,
+        if adaptiveQwen4Edits, sampler is ArgMaxSampler,
+            (drafter as? Qwen4MTPHead)?.proposals?.copyEnabled == true
+        {
+            drafterState?.qwen4Context?.adaptive = true
+        }
+        guard captureEditPrompt, passthroughReason == nil,
+            mainCacheStorage.processedTokenCount == ids.count
+        else { return }
+        if let window {
+            guard let hidden = mainState?[mtpLastHiddenStatesKey],
+                hidden.dim(1) >= Swift.min(window, ids.count)
+            else { return }
+            let start = Swift.max(0, hidden.dim(1) - window)
+            editPrompt = VerifiedEditPrompt(
+                target: mainModel, predictor: drafter, tokens: ids,
+                configuration: parameters.kvCache, cache: mainCache, history: [],
+                features: hidden[0..., start..., 0...])
+        } else if let state = drafterState, state.nextPosition == ids.count,
             let history = state.cache.first?.copy() as? CacheList,
             history.trim(1) == 1, history[0].offset == ids.count - 1,
             history[1].offset == ids.count - 1,
@@ -687,7 +708,17 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             }
             proposalSampler?.discardProposals()
             let conditioning: MLXArray
-            if let editPrefix {
+            if let editPrefix, let window {
+                let keep = Swift.min(window, targetHidden.dim(1))
+                let suffix = targetHidden[0..., (targetHidden.dim(1) - keep)..., 0...]
+                let start = Swift.max(0, editPrefix.features.dim(1) + keep - window)
+                conditioning =
+                    keep == window
+                    ? suffix
+                    : concatenated(
+                        [editPrefix.features[0..., start..., 0...], suffix], axis: 1)
+                mainState?[mtpLastHiddenStatesKey] = conditioning
+            } else if let editPrefix {
                 currentDrafterState = MTPDrafterState(
                     cache: editPrefix.history.map { $0.copy() },
                     nextPosition: editPrefix.tokens.count - 1)
@@ -744,6 +775,18 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         speculateRound(verified: row)
     }
 
+    private mutating func queuePlainStep() {
+        if let step = passthroughStep(maintainingDrafterState: true) {
+            pendingTokens.append(step.token)
+            promptLookup?.append([Int32(step.token)])
+            if let logProbabilities = step.logProbabilities {
+                pendingLogProbabilities.append(logProbabilities)
+            }
+        }
+        // The step's hidden state has one position, which the next round drafts from.
+        lastRoundAccepted = nil
+    }
+
     /// Single round: draft `blockSize - 1` tokens, verify with main, accept
     /// the longest matching prefix, emit the bonus correction.
     mutating func speculateRound(verified: VerifiedWindowRow? = nil) {
@@ -767,15 +810,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             numDraft = drafts
         }
         guard numDraft > 0 else {
-            if let step = passthroughStep(maintainingDrafterState: true) {
-                pendingTokens.append(step.token)
-                promptLookup?.append([Int32(step.token)])
-                if let logProbabilities = step.logProbabilities {
-                    pendingLogProbabilities.append(logProbabilities)
-                }
-            }
-            // The step's hidden state has one position, which the next round drafts from.
-            lastRoundAccepted = nil
+            queuePlainStep()
             blockSizer?.record(drafted: 0, accepted: 0, duration: roundStart.duration(to: .now))
             return
         }
@@ -848,6 +883,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         )
 
         let bonusToken = y.tokens
+        let copiesBefore = qwen4CopyRounds
         let draftTokens: MLXArray
         let copy = verified == nil ? promptLookup?.copied(limit: numDraft) : nil
         if let verified {
@@ -881,6 +917,15 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 blockSize: numDraft + 1,  // total round size: bonus + numDraft
                 sampler: draftSampler
             )
+        }
+        // Only the adaptive Qwen4 head can decline an entire proposal.
+        // Release the unused staging buffers before committing one real token.
+        if draftTokens.size == 0, drafterState?.qwen4Context?.adaptive == true {
+            if let round { mainCacheStorage.rollback(round) }
+            queuePlainStep()
+            telemetry.recordDeclinedDraft()
+            qwen4EditPlainSteps += 1
+            return
         }
         // A deterministic drafter can shorten a round even when the target samples.
         // The staged cache reserved the maximum, but only actual rows are written.
@@ -1010,6 +1055,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         committedPendingTokenCount = accepted
         promptLookup?.append(pendingTokens.map { Int32($0) }, accepted: accepted)
 
+        if copiesBefore == qwen4CopyRounds {
+            drafterState?.qwen4Context?.missedHead = accepted == 0
+        }
         proposedCount += numDraft
         acceptedCount += accepted
         lastRoundAccepted = accepted
@@ -1024,7 +1072,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             drafted: numDraft,
             accepted: accepted,
             targetVerified: numDraft + 1,
-            draftModelCalls: copy == nil ? 1 : 0
+            draftModelCalls: copy == nil && copiesBefore == qwen4CopyRounds ? 1 : 0
         )
 
         if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,

@@ -1,12 +1,37 @@
 import Foundation
 import MLX
-import MLXLMCommon
+@_spi(Pico) import MLXLMCommon
 import MLXNN
 import Testing
 
-@testable import MLXLLM
+@_spi(Pico) @testable import MLXLLM
 
 struct NemoMTPTests {
+    @Test func verifiedEditReusesOnlyTargetPrompt() throws {
+        let target = try NemoChonkTests.makeModel()
+        target.train(false)
+        let cfg = target.configuration
+        let head = NemoPredictionHead(cfg, dsa: cfg.dsa, shortcut: true, quantization: nil)
+        head.train(false)
+        let predictor = NemoChonkPredictor(target: target, head: head)
+        let ids = [1, 2, 3, 4, 5, 0, 0, 1, 2, 3, 4, 5]
+        func start(_ ids: [Int], _ prefix: VerifiedEditPrompt?) throws -> NemoChonkMTPGreedyIterator
+        {
+            try NemoChonkMTPGreedyIterator(
+                predictor: predictor, prompts: [ids], policy: .fixed(4),
+                promptChunkSize: 4, usePromptLookup: true, editPrefix: prefix,
+                captureEditPrompt: true)
+        }
+        let first = try start(ids, nil)
+        let checkpoint = try #require(first.editPrompt)
+        for _ in 0 ..< 4 { _ = first.next() }
+        let more = ids + [6, 5]
+        let warm = try start(more, checkpoint)
+        let cold = try start(more, nil)
+        #expect(warm.reusedPromptTokens == ids.count)
+        for _ in 0 ..< 8 { #expect(warm.next() == cold.next()) }
+    }
+
     @Test(arguments: [1, 2, 3, 4])
     func rollback(kept: Int) throws {
         let target = try NemoChonkTests.makeModel()

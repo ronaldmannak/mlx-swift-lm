@@ -50,3 +50,7 @@ import MLX
             && tokens.starts(with: self.tokens)
     }
 }
+
+/// Opt-in only for predictors fully rebuilt from an absolute-positioned
+/// window of target features. No token from the old draft is replayed.
+package protocol WindowedEditDrafter: WindowedMTPDrafterModel, PromptLookupDrafter {}

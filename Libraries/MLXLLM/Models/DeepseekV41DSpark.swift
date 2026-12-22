@@ -102,8 +102,7 @@ private final class DeepseekV41DraftLayers: Module {
 
 /// Five parallel noise positions share the target's embedding and vocabulary projection.
 /// The iterator owns three sliding windows containing only verified target features.
-public final class DeepseekV41DSparkDraftModel: Module, WindowedMTPDrafterModel, PromptLookupDrafter
-{
+public final class DeepseekV41DSparkDraftModel: Module, WindowedEditDrafter {
     package var maximumLookupWidth: Int { configuration.blockSize + 1 }
     public let configuration: DeepseekV41DSparkConfiguration
     public var maximumBlockSize: Int? { configuration.blockSize + 1 }

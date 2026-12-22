@@ -9,11 +9,15 @@ import Testing
 @_spi(Pico) @testable import MLXLMCommon
 
 @Suite(.serialized) struct Qwen4MTPTests {
-    private func fixture() throws -> (Qwen4ExpModel, Qwen4MTPHead) {
+    private func configuration() throws -> Qwen4ExpConfiguration {
         let text = Qwen4MoEReferenceValues.configuration
             .replacingOccurrences(of: #""head_dim": 32"#, with: #""head_dim": 64"#)
             .replacingOccurrences(of: #""indexer_head_dim": 16"#, with: #""indexer_head_dim": 32"#)
-        let config = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: Data(text.utf8))
+        return try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: Data(text.utf8))
+    }
+
+    private func fixture() throws -> (Qwen4ExpModel, Qwen4MTPHead) {
+        let config = try configuration()
         let target = Qwen4ExpModel(config)
         let head = Qwen4MTPHead(config, deltaNorms: false)
         target.apply { $0.dtype.isFloatingPoint ? $0.asType(.bfloat16) : $0 }
@@ -47,7 +51,7 @@ import Testing
     }
 
     @Test func verifiedEditResumesOnlyThePrompt() throws {
-        let (model, head) = try fixture()
+        let (model, head) = try withRandomState(MLXRandom.RandomState(seed: 41)) { try fixture() }
         var params = try speculativeParameters()
         params.usePromptLookup = true
         func start(_ ids: [Int32], _ prefix: VerifiedEditPrompt?) throws
@@ -77,15 +81,15 @@ import Testing
         #expect(changed.reusedPromptTokens == 0)
     }
 
-    @Test func sharedVerificationPreservesQ8Projection() throws {
-        let layer = Linear(256, 128, bias: false)
+    @Test(arguments: [6, 8]) func sharedVerificationPreservesProjection(bits: Int) throws {
+        let layer = Linear(2048, 512, bias: false)
         layer.apply { $0.asType(.bfloat16) }
-        let quant = QuantizedLinear(layer, groupSize: 64, bits: 8)
+        let quant = QuantizedLinear(layer, groupSize: 64, bits: bits)
         for width in 2 ... 16 {
-            let x = MLXRandom.uniform(low: -1, high: 1, [1, width, 256]).asType(.bfloat16)
+            let x = MLXRandom.uniform(low: -1, high: 1, [1, width, 2048]).asType(.bfloat16)
             let control = decodeOrderProjection(quant, x, decodeOrder: true)
             let shared = Qwen4Verification.$shareWeights.withValue(true) {
-                qwen4Projection(quant, x, decodeOrder: true)
+                qwen4Projection(quant, x, decodeOrder: true, bits: bits)
             }
             #expect(arrayEqual(control, shared).item(Bool.self))
         }
@@ -116,19 +120,58 @@ import Testing
         #expect(history.copied(limit: 15) == Array(source[18 ..< 25]))
     }
 
+    @Test(arguments: [69, 140]) func adaptiveEditsKeepGreedyTokensAndReprobe(end: Int32) throws {
+        try withRandomState(MLXRandom.RandomState(seed: 73)) {
+            let (model, _) = try fixture()
+            quantize(model: model, groupSize: 64, bits: 6) { path, _ in path == "lm_head" }
+            let plan = try #require(
+                Qwen4Proposals(
+                    head: model.mtpVocabulary, count: 64, threshold: 1, copyEnabled: true))
+            let head = Qwen4MTPHead(try configuration(), deltaNorms: false, proposals: plan)
+            head.apply { $0.dtype.isFloatingPoint ? $0.asType(.bfloat16) : $0 }
+            head.train(false)
+            var params = try speculativeParameters()
+            params.maxTokens = 21
+            params.usePromptLookup = true
+            let input = LMInput(tokens: MLXArray(Int32(40) ..< end))
+            var ordinary = try TokenIterator(input: input, model: model, parameters: params)
+            let expected = (0 ..< 21).compactMap { _ in ordinary.next() }
+            #expect(expected.count == 21)
+            for (adaptive, sampled) in [(true, false), (false, false), (true, true)] {
+                params.temperature = sampled ? 0.65 : 0
+                params.topK = sampled ? 1 : 0
+                var it = try MTPSpeculativeTokenIterator(
+                    input: input, mainModel: model, drafter: head, parameters: params,
+                    blockSize: 8, editPrefix: nil, captureEditPrompt: false,
+                    adaptiveQwen4Edits: adaptive)
+                for token in expected { #expect(it.next() == token) }
+                #expect(it.next() == nil)
+                #expect(it.passthroughReason == nil)
+                let stats = try #require(it.speculativeDecodingTelemetry)
+                if adaptive && !sampled {
+                    // Two remaining output slots allow one draft without a depth check.
+                    // The full vocabulary checks confidence only after a missed prediction.
+                    let full = end == 140
+                    #expect(it.qwen4EditPlainSteps == (full ? 17 : 18))
+                    #expect(stats.roundCount == (full ? 2 : 1))
+                    #expect(stats.draftModelCallCount == 19)
+                    #expect(
+                        stats.targetVerifiedTokenCount == stats.targetModelCallCount
+                            + (full ? 3 : 1))
+                } else {
+                    #expect(it.qwen4EditPlainSteps == 0)
+                    #expect(stats.roundCount > 1)
+                }
+            }
+        }
+    }
+
     @Test func reducedDraftVocabularyKeepsTargetAndPrefix() throws {
         let (model, _) = try fixture()
         quantize(model: model, groupSize: 64, bits: 6) { path, _ in path == "lm_head" }
         let vocabulary = try #require(model.mtpVocabulary)
         let original = vocabulary.weight
-        let config = try JSONDecoder().decode(
-            Qwen4ExpConfiguration.self,
-            from: Data(
-                Qwen4MoEReferenceValues.configuration
-                    .replacingOccurrences(of: #""head_dim": 32"#, with: #""head_dim": 64"#)
-                    .replacingOccurrences(
-                        of: #""indexer_head_dim": 16"#, with: #""indexer_head_dim": 32"#
-                    ).utf8))
+        let config = try configuration()
         #expect(throws: MTPDrafterCompatibilityError.self) {
             try Qwen4MTPHead(config, deltaNorms: false, copyingFrom: model)
         }
