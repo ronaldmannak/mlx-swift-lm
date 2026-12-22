@@ -19,6 +19,9 @@ struct MuseVerificationBench {
         let firstTokenSeconds: Double
         let decodeTokensPerSecond: Double
         let thermalState: Int
+        let copyRounds: Int
+        let copyAccepted: Int
+        let plainSteps: Int
     }
 
     static func main() async throws {
@@ -55,9 +58,12 @@ struct MuseVerificationBench {
             throw ModelFactoryError.invalidConfiguration("Missing assistant block width")
         }
 
+        let edits = ProcessInfo.processInfo.environment["MUSE_BENCH_SAMPLED_EDITS"] == "1"
         let modes =
-            ["ordinary"] + [2, 4, 8, 16].filter { $0 <= maximum }.map(String.init)
-            + ["adaptive"]
+            edits
+            ? ["edit-fixed", "edit-adaptive"]
+            : ["ordinary"] + [2, 4, 8, 16].filter { $0 <= maximum }.map(String.init)
+                + ["adaptive"]
         var reference = [Int]()
         let clock = ProcessInfo.processInfo
         for repetition in 0 ... repeats {
@@ -66,7 +72,12 @@ struct MuseVerificationBench {
                 var rounds = 0
                 var accepted = 0
                 var proposed = 0
-                var parameters = GenerateParameters(maxTokens: count, temperature: 0)
+                var copyRounds = 0
+                var copyAccepted = 0
+                var plainSteps = 0
+                var parameters = GenerateParameters(
+                    maxTokens: count, temperature: edits ? 0.7 : 0, topP: edits ? 0.9 : 1)
+                parameters.usePromptLookup = edits
                 Stream.gpu.synchronize()
                 let start = clock.systemUptime
                 var first = start
@@ -84,13 +95,18 @@ struct MuseVerificationBench {
                         input: input, model: target, parameters: parameters)
                     consume(&iterator)
                 } else {
-                    let width = Int(mode) ?? maximum
+                    let width = edits ? min(maximum, 8) : (Int(mode) ?? maximum)
                     parameters.kvCache = KVCacheConfiguration(rewind: try .init(maxTokens: width))
                     var iterator = try MTPSpeculativeTokenIterator(
                         input: input, mainModel: target, drafter: draft, parameters: parameters,
-                        blockSize: width, blockSizing: mode == "adaptive" ? .adaptive : .fixed)
+                        blockSize: width,
+                        blockSizing: mode.hasSuffix("adaptive") ? .adaptive : .fixed)
                     consume(&iterator)
                     rounds = iterator.speculativeDecodingTelemetry?.roundCount ?? 0
+                    copyRounds = iterator.promptLookupRounds
+                    copyAccepted = iterator.promptLookupAccepted
+                    plainSteps =
+                        (iterator.speculativeDecodingTelemetry?.targetModelCallCount ?? 0) - rounds
                     accepted = iterator.acceptedCount
                     proposed = iterator.proposedCount
                     guard iterator.passthroughReason == nil, rounds > 0, proposed > 0 else {
@@ -102,13 +118,14 @@ struct MuseVerificationBench {
                     throw ModelFactoryError.invalidConfiguration("Incomplete run for \(mode)")
                 }
                 if reference.isEmpty { reference = ids }
-                let mismatch = ids.indices.first { reference[$0] != ids[$0] }
+                let mismatch = edits ? nil : ids.indices.first { reference[$0] != ids[$0] }
                 let row = Result(
                     repetition: repetition, mode: mode, promptTokens: prompt.count,
                     ids: ids, firstMismatch: mismatch, rounds: rounds, accepted: accepted,
                     proposed: proposed, firstTokenSeconds: first - start,
                     decodeTokensPerSecond: Double(count - 1) / (end - first),
-                    thermalState: clock.thermalState.rawValue)
+                    thermalState: clock.thermalState.rawValue, copyRounds: copyRounds,
+                    copyAccepted: copyAccepted, plainSteps: plainSteps)
                 print(String(decoding: try JSONEncoder().encode(row), as: UTF8.self))
             }
         }

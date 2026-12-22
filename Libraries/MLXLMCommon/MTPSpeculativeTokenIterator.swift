@@ -234,7 +234,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     @_spi(Pico) public init(
         input: LMInput, mainModel: any LanguageModel, drafter: any MTPDrafterModel,
         parameters: GenerateParameters, blockSize: Int, editPrefix: VerifiedEditPrompt?,
-        captureEditPrompt: Bool, adaptiveQwen4Edits: Bool = false
+        captureEditPrompt: Bool, adaptiveQwen4Edits: Bool = false,
+        blockSizing: MTPBlockSizing = .fixed
     ) throws {
         let window = (drafter as? any WindowedEditDrafter)?.promptWindowSize
         guard parameters.usePromptLookup, drafter is Qwen4MTPHead || (window ?? 0) > 0,
@@ -247,7 +248,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         else {
             try self.init(
                 input: input, mainModel: mainModel, drafter: drafter,
-                parameters: parameters, blockSize: blockSize)
+                parameters: parameters, blockSize: blockSize, blockSizing: blockSizing)
             return
         }
         let prompt = input.text.tokens.flattened()
@@ -264,7 +265,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             mainModel: mainModel, drafter: drafter,
             mainCacheStorage: KVCacheStorage(
                 cache, plan: try parameters.kvCachePlan(), processedTokenCount: offset),
-            parameters: parameters, blockSize: blockSize, editPrefix: hit, fullPrompt: prompt)
+            parameters: parameters, blockSize: blockSize, blockSizing: blockSizing, editPrefix: hit,
+            fullPrompt: prompt)
         self.reusedPromptTokens = offset
         if adaptiveQwen4Edits, sampler is ArgMaxSampler,
             (drafter as? Qwen4MTPHead)?.proposals?.copyEnabled == true
@@ -808,19 +810,13 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         discardSpeculativePromptCacheCheckpoints(mainCache)
 
         let roundStart = ContinuousClock.now
-        let drafts = (blockSizer?.blockSize ?? blockSize) - 1
-
-        // A speculative round can emit up to `numDraft + 1` tokens: the
-        // accepted draft prefix plus the verifier's correction/bonus token.
-        // Keep the whole pending buffer within the remaining output budget.
-        var numDraft: Int
-        if let maxTokens {
-            let remaining = maxTokens - tokenCount
-            guard remaining > 0 else { return }
-            numDraft = Swift.min(remaining - 1, drafts)
-        } else {
-            numDraft = drafts
-        }
+        // Reserve one output for the correction. A prompt hit skips the learned
+        // drafter and can still pay even when the sizer prefers a plain step.
+        let remaining = (maxTokens ?? Int.max) - tokenCount
+        guard remaining > 0 else { return }
+        let limit = Swift.min(remaining, blockSize) - 1
+        let copy = verified == nil ? promptLookup?.copied(limit: limit) : nil
+        var numDraft = copy?.count ?? Swift.min(limit, (blockSizer?.blockSize ?? blockSize) - 1)
         guard numDraft > 0 else {
             queuePlainStep()
             blockSizer?.record(drafted: 0, accepted: 0, duration: roundStart.duration(to: .now))
@@ -897,11 +893,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let bonusToken = y.tokens
         let copiesBefore = qwen4CopyRounds
         let draftTokens: MLXArray
-        let copy = verified == nil ? promptLookup?.copied(limit: numDraft) : nil
         if let verified {
             draftTokens = verified.drafts
         } else if let copy {
-            numDraft = copy.count
             draftTokens = MLXArray(copy).reshaped(1, -1)
         } else if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
             var currentDrafterState = drafterState
@@ -1151,8 +1145,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // at which point the target's emit-hook cannot provide full_attention
         // shared K/V and the next round transitions to passthrough.
         kvCachePlan.apply(to: mainCacheStorage)
-        blockSizer?.record(
-            drafted: numDraft, accepted: accepted, duration: roundStart.duration(to: .now))
+        // Copy acceptance and cost do not estimate the next DFlash proposal.
+        if copy == nil {
+            blockSizer?.record(
+                drafted: numDraft, accepted: accepted, duration: roundStart.duration(to: .now))
+        }
 
         y = .init(tokens: emittedFinalToken)
     }

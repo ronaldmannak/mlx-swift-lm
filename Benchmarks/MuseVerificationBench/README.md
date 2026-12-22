@@ -34,3 +34,12 @@ computed attention over each query's visible prefix. Either change alone
 still diverged at width 8. Together they matched the fixture at widths 4,
 8 and 16 but slowed decode. The benchmark uses the unchanged production
 kernels. A single matching prompt gives no general guarantee of parity.
+
+## Sampled edits
+
+Set `MUSE_BENCH_SAMPLED_EDITS=1` with a rendered edit prompt. This compares
+fixed and adaptive verification at Pico's width cap of eight, temperature 0.7
+and top-p 0.9. Both use prompt lookup. The adaptive arm sizes only learned
+rounds. Check `copyRounds`, `copyAccepted`, `plainSteps` and the sampled
+outputs alongside decode throughput. There is no token identity comparison
+for these unseeded draws. Exclude repetition zero.

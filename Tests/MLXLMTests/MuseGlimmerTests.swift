@@ -938,6 +938,52 @@ struct MuseGlimmerForwardTests {
         #expect(it.proposedCount > 3)
     }
 
+    @Test func adaptiveEditKeepsCopiesDuringPlainSteps() throws {
+        let target = try Self.model()
+        target.apply { MLXArray.zeros(like: $0) }
+        let draft = try MuseGlimmerDFlashDraftModel(configuration: Data(Self.tinyDFlashJSON.utf8))
+        let ids: [Int32] = [1, 2, 3, 4, 5, 0, 0, 0, 1, 2, 3, 4, 5]
+        var p = GenerateParameters(maxTokens: 6, temperature: 0)
+        p.usePromptLookup = true
+        // The sizer starts with a plain step. A hit still verifies three rows.
+        func start(_ tokens: [Int32], _ prefix: VerifiedEditPrompt?) throws
+            -> MTPSpeculativeTokenIterator
+        {
+            try MTPSpeculativeTokenIterator(
+                input: LMInput(tokens: MLXArray(tokens)), mainModel: target, drafter: draft,
+                parameters: p, blockSize: 4, editPrefix: prefix,
+                captureEditPrompt: true, blockSizing: .adaptive)
+        }
+        let prefix = try #require(start(Array(ids.prefix(8)), nil).editPrompt)
+        var it = try start(ids, prefix)
+        #expect(it.reusedPromptTokens == 8)
+        #expect(it.next() == 0)
+        #expect(it.next() == 0)
+        #expect(it.promptLookupRounds == 1)
+        #expect(it.promptLookupAccepted == 2)
+        #expect(it.proposedCount == 3)
+        for _ in 0 ..< 4 { #expect(it.next() == 0) }
+        #expect(it.next() == nil)
+        #expect(it.passthroughReason == nil)
+    }
+
+    @Test func sampledEditSizesLearnedRounds() throws {
+        let target = try Self.model()
+        let draft = try MuseGlimmerDFlashDraftModel(configuration: Data(Self.tinyDFlashJSON.utf8))
+        var p = GenerateParameters(maxTokens: 24, temperature: 0.7, topP: 0.9)
+        p.usePromptLookup = true
+        var it = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray(Int32(1) ... Int32(10))), mainModel: target,
+            drafter: draft, parameters: p, blockSize: 4, blockSizing: .adaptive)
+        for _ in 0 ..< 24 { #expect(it.next() != nil) }
+        #expect(it.next() == nil)
+        #expect(it.passthroughReason == nil)
+        let stats = try #require(it.speculativeDecodingTelemetry)
+        #expect(stats.draftModelCallCount > 0)
+        #expect(stats.targetModelCallCount > stats.roundCount)
+        #expect(stats.targetModelCallCount + stats.acceptedDraftTokenCount == 23)
+    }
+
     @Test("Interleaving two seeded rows keeps each standalone sampling stream")
     func groupedSampling() throws {
         try withRandomState(MLXRandom.RandomState(seed: 125)) {
