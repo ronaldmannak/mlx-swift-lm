@@ -109,6 +109,11 @@ public struct SpeculativeDecodingTelemetry: Sendable, Equatable {
         targetVerifiedTokenCount += targetVerified
     }
 
+    /// A confidence probe used the drafter but supplied no tokens to verify.
+    package mutating func recordDeclinedDraft() {
+        draftModelCallCount += 1
+    }
+
     /// Records a target-model call that verifies no drafts, as a step of passthrough decoding or
     /// a block of one under ``MTPBlockSizing/adaptive``.
     package mutating func recordPlainStep() {

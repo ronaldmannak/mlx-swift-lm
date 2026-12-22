@@ -59,7 +59,20 @@ package final class Qwen4Proposals {
     package func propose(_ x: MLXArray, context: Qwen4ProposalContext, checkDepth: Bool) -> (
         MLXArray, Bool
     ) {
-        if context.overflow { return (argMax(full(x), axis: -1).asType(.int32), true) }
+        func prediction(_ token: MLXArray, scores: MLXArray) -> (MLXArray, Bool) {
+            guard checkDepth, let threshold else { return (token, true) }
+            let confidence = softmax(scores, axis: -1).max()
+            eval(token, confidence)
+            return (token, confidence.item(Float.self) >= threshold)
+        }
+        if context.overflow {
+            let scores = full(x)
+            let token = argMax(scores, axis: -1).asType(.int32)
+            // Full-vocabulary drafts normally have no confidence barrier.
+            // Only pay for it after the target rejected the first prediction.
+            return context.adaptive && context.missedHead
+                ? prediction(token, scores: scores) : (token, true)
+        }
         let prefix = leading(x)
         let scores = context.extra.map { concatenated([prefix, $0(x)], axis: -1) } ?? prefix
         func ids(_ indices: MLXArray) -> MLXArray {
@@ -74,18 +87,15 @@ package final class Qwen4Proposals {
         } else {
             token = ids(argMax(scores, axis: -1))
         }
-        if checkDepth, let threshold {
-            let confidence = softmax(scores, axis: -1).max()
-            eval(token, confidence)
-            return (token, confidence.item(Float.self) >= threshold)
-        }
-        return (token, true)
+        return prediction(token, scores: scores)
     }
 }
 
 /// A request owns its token history, index and supplementary vocabulary rows.
 package final class Qwen4ProposalContext {
     private let plan: Qwen4Proposals
+    package var adaptive = false
+    var missedHead = false
     private var additional = Set<Int32>()
     fileprivate var overflow = false
     fileprivate var extra: QuantizedLinear?

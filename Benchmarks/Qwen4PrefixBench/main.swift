@@ -4,7 +4,7 @@ import CryptoKit
 import Foundation
 import MLX
 import MLXLLM
-import MLXLMCommon
+@_spi(Pico) import MLXLMCommon
 
 enum BenchError: Error {
     case usage, badCheckpoint, incompleteBatch, variantDrift
@@ -120,10 +120,91 @@ private func comparePrefill(
     if drift { throw BenchError.variantDrift }
 }
 
-// Keep checkpoint preparation, serial controls and isolated variants comparable
-// to the original runs. The "default" variant opts into the current serving policy.
+// QWEN4_BENCH_EDIT points to rendered int32 little-endian prompt IDs.
+// The prefix length is the previous edit checkpoint, or zero for a cold turn.
+private func measureEdit(
+    _ path: String, model: Qwen4ExpModel, directory: URL, config: Qwen4ExpConfiguration,
+    base: BaseConfiguration, length: Int, steps: Int, rounds: Int
+) throws {
+    let raw = try Data(contentsOf: URL(fileURLWithPath: path))
+    guard raw.count.isMultiple(of: 4), raw.count / 4 > max(length, 1),
+        raw.count / 4 <= 1_048_576 - steps
+    else { throw BenchError.usage }
+    let ids = raw.withUnsafeBytes { bytes in
+        stride(from: 0, to: raw.count, by: 4).map {
+            Int32(littleEndian: bytes.loadUnaligned(fromByteOffset: $0, as: Int32.self))
+        }
+    }
+    guard ids.allSatisfy({ $0 >= 0 && $0 < model.vocabularySize }) else { throw BenchError.usage }
+    let head = try Qwen4MTPHead(config, deltaNorms: true, copyingFrom: model)
+    try loadWeights(
+        modelDirectory: directory, model: head, perLayerQuantization: base.perLayerQuantization)
+    head.train(false)
+    var p = GenerateParameters(maxTokens: steps + 16, temperature: 0)
+    p.usePromptLookup = true
+    p.kvCache = KVCacheConfiguration(rewind: try .init(maxTokens: 16))
+    func make(
+        _ prompt: [Int32], _ prefix: VerifiedEditPrompt?, _ capture: Bool, adaptive: Bool = false
+    ) throws
+        -> MTPSpeculativeTokenIterator
+    {
+        try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray(prompt)), mainModel: model, drafter: head,
+            parameters: p, blockSize: 16, editPrefix: prefix, captureEditPrompt: capture,
+            adaptiveQwen4Edits: adaptive)
+    }
+    let prefix = length == 0 ? nil : try make(Array(ids.prefix(length)), nil, true).editPrompt
+    var reference: [Int32]?
+    if prefix == nil {
+        var ordinary = try TokenIterator(
+            input: LMInput(tokens: MLXArray(ids)), model: model, parameters: p)
+        reference = (0 ..< steps).compactMap { _ in ordinary.next().map { Int32($0) } }
+        ordinary.synchronizeGeneration()
+    }
+    for round in 0 ..< rounds {
+        for adaptive in round.isMultiple(of: 2) ? [false, true] : [true, false] {
+            var it = try make(ids, prefix, false, adaptive: adaptive)
+            guard it.reusedPromptTokens == length else { throw BenchError.badCheckpoint }
+            var tokens = [Int32]()
+            var timings = [[String: Any]]()
+            let start = now()
+            for _ in 0 ..< steps {
+                let (proposed, accepted, copies) = (
+                    it.proposedCount, it.acceptedCount, it.promptLookupRounds
+                )
+                let plain = it.qwen4EditPlainSteps
+                let before = now()
+                guard let token = it.next(), it.passthroughReason == nil else {
+                    throw BenchError.incompleteBatch
+                }
+                let ms = (now() - before) * 1000
+                tokens.append(Int32(token))
+                if it.proposedCount > proposed || it.qwen4EditPlainSteps > plain {
+                    timings.append([
+                        "drafts": it.proposedCount - proposed,
+                        "accepted": it.acceptedCount - accepted,
+                        "copy": it.promptLookupRounds > copies, "ms": ms,
+                    ])
+                }
+            }
+            it.synchronizeGeneration()
+            let elapsed = now() - start
+            let data = tokens.withUnsafeBytes { Data($0) }
+            try emit([
+                "round": round, "seconds": elapsed, "prefix": length, "steps": steps,
+                "timings": timings, "adaptive": adaptive, "plainSteps": it.qwen4EditPlainSteps,
+                "sha256": SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
+            ])
+            if let reference, tokens != reference { throw BenchError.variantDrift }
+            reference = tokens
+        }
+    }
+}
+
 private func run() throws {
-    try Qwen4ServingOptions.$current.withValue(.disabled, operation: runBenchmark)
+    try Qwen4ServingOptions.$current.withValue(
+        ProcessInfo.processInfo.environment["QWEN4_BENCH_EDIT"] == nil ? .disabled : .init(),
+        operation: runBenchmark)
 }
 
 private func runBenchmark() throws {
@@ -131,7 +212,10 @@ private func runBenchmark() throws {
     let mode = args.count == 7 ? args[6] : "both"
     guard (6 ... 7).contains(args.count), ["stock", "shared", "both"].contains(mode),
         let length = Int(args[2]), let rows = Int(args[3]),
-        let steps = Int(args[4]), let rounds = Int(args[5]), length > 0, rows > 0, steps > 0,
+        let steps = Int(args[4]), let rounds = Int(args[5]),
+        length > 0
+            || (length == 0 && ProcessInfo.processInfo.environment["QWEN4_BENCH_EDIT"] != nil),
+        rows > 0, steps > 0,
         rounds > 0, length <= 1_048_576, steps <= 1_048_576 - length - 24, rows <= 512
     else { throw BenchError.usage }
     if let value = ProcessInfo.processInfo.environment["QWEN4_BENCH_CACHE_MB"] {
@@ -167,6 +251,13 @@ private func runBenchmark() throws {
         modelDirectory: directory, model: model,
         perLayerQuantization: base.perLayerQuantization, qwen4NGramPolicy: storage)
     model.train(false)
+    if let path = env["QWEN4_BENCH_EDIT"] {
+        guard rows == 1, args.count == 6, turnSizes == nil else { throw BenchError.usage }
+        try measureEdit(
+            path, model: model, directory: directory, config: config, base: base, length: length,
+            steps: steps, rounds: rounds)
+        return
+    }
     if let path = env["QWEN4_BENCH_MTP"] {
         guard rows == 1 else { throw BenchError.usage }
         try measureHead(
