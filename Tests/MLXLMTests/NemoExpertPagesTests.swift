@@ -284,8 +284,10 @@ extension NemoExpertPagesTests {
     }
 
     // Optional full-size comparison with a single local Flash oQ4e shard.
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["NEMO_FLASH_LAYER"] != nil))
-    func realFlashLayer() throws {
+    @Test(
+        .enabled(if: ProcessInfo.processInfo.environment["NEMO_FLASH_LAYER"] != nil),
+        arguments: [false, true])
+    func realFlashLayer(adaptive: Bool) throws {
         let path = try #require(ProcessInfo.processInfo.environment["NEMO_FLASH_LAYER"])
         let url = URL(fileURLWithPath: path)
         let layout = try NemoExpertPages.Layout(width: 7168, latent: 1536, layerCount: 36)
@@ -298,9 +300,16 @@ extension NemoExpertPagesTests {
             tensors.append(try .init(file, name + ".scales", [512, output, input / 32], .uint8))
         }
         let resident = try loadArrays(url: url)
+        let budget = 256 << 20
+        let cache =
+            adaptive
+            ? NemoFlashCache(
+                policy: .frequencyMLX, count: 1, budget: budget,
+                stride: tensors.reduce(0) { $0 + $1.stride })
+            : nil
         let layer = NemoExpertPages.Layer(
-            tensors: tensors, budget: 256 << 20, layerCount: layout.layerCount, prefetch: true,
-            limit: 16, pressure: NemoExpertPages.Pressure())
+            tensors: tensors, budget: budget, layerCount: layout.layerCount, prefetch: true,
+            limit: 16, pressure: NemoExpertPages.Pressure(), flashCache: cache)
         func check(_ ids: [Int32], rows: Int) {
             let routes = MLXArray(ids).reshaped(rows, -1, 10).asType(.uint32)
             let x = (MLXArray(0 ..< (ids.count / 10 * layout.latent)).asType(.float32) * 0.01)
