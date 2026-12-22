@@ -211,6 +211,15 @@ let package = Package(
             exclude: ["README.md"]
         ),
         .executableTarget(
+            name: "DeepSeekExpertBench",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXLLM",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Benchmarks/DeepSeekExpertBench"
+        ),
+        .executableTarget(
             name: "Inkling2ExpertBench",
             dependencies: [
                 "MLXLMCommon",
