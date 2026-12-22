@@ -1139,6 +1139,42 @@ struct MuseGlimmerForwardTests {
         }
     }
 
+    @Test("bfloat16 checkpoints run the text model and drafter in float16")
+    func textRunsInFloat16() throws {
+        func released(_ model: Module) -> ModelCheckpoint {
+            .init(
+                weights: Dictionary(
+                    uniqueKeysWithValues: model.parameters().flattened().map {
+                        ($0, $1.asType(.bfloat16))
+                    }))
+        }
+        let target = try Self.model()
+        try applyCheckpoint(target.prepareCheckpoint(released(target)), to: target)
+        let weights = target.parameters().flattened()
+        let vision = weights.filter { $0.0.hasPrefix("vision_") }
+        #expect(!vision.isEmpty)
+        #expect(vision.allSatisfy { $0.1.dtype == .bfloat16 })
+        let cache = try target.newCache(parameters: nil)
+        #expect(target(MLXArray([Int32(1), 2, 3], [1, 3]), cache: cache).dtype == .float16)
+        #expect(cache.flatMap(\.state).allSatisfy { $0.dtype == .float16 })
+
+        let draft = try MuseGlimmerDFlashDraftModel(configuration: Data(Self.tinyDFlashJSON.utf8))
+        let drafter = try draft.prepareCheckpoint(released(draft))
+        #expect(drafter.weights.values.allSatisfy { $0.dtype == .float16 })
+
+        // An mxfp4 table has integer scales and embeds as bfloat16.
+        let table = "language_model.model.embed_tokens"
+        let norm = "language_model.model.norm.weight"
+        let mxfp4 = try target.prepareCheckpoint(
+            .init(
+                weights: [
+                    table + ".weight": MLXArray.zeros([64, 4], type: UInt32.self),
+                    table + ".scales": MLXArray.zeros([64, 1], type: UInt8.self),
+                    norm: MLXArray.ones([32], dtype: .bfloat16),
+                ]))
+        #expect(mxfp4.weights[norm]?.dtype == .bfloat16)
+    }
+
     @Test("Muse DFlash-2 validates the architecture and taps and verifies across window rollover")
     func dflash() throws {
         let json = Self.tinyDFlashJSON

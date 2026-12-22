@@ -47,7 +47,7 @@ struct PackedQ4CheckpointTests {
 
     @Test func fractionalOffsetsKeepTheirCodesOnANarrowerGrid() throws {
         let (values, packed) = codes(rows: 2, columns: 512)
-        // Powers of two and eighths survive the conversion to bfloat16 exactly.
+        // float16 holds these scales and biases exactly.
         let scale: [Float] = [0.5, 0.25, 0.125, 2]
         let offset: [Float] = [-7.5, -8.125, -6.25, -7.875]
         let layer = try load(
@@ -58,7 +58,7 @@ struct PackedQ4CheckpointTests {
             ], inputs: 512, outputs: 2)
         #expect(layer.groupSize == 128)
         #expect(layer.bits == 4)
-        #expect(layer.scales.dtype == .bfloat16)
+        #expect(layer.scales.dtype == .float16)
         #expect(all(layer.weight.view(dtype: .uint8) .== packed).item())
         let expected = values.enumerated().map { ($1 + offset[$0 / 256]) * scale[$0 / 256] }
         #expect(weight(layer).asArray(Float.self) == expected)

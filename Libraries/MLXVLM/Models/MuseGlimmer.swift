@@ -1367,7 +1367,23 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
         var checkpoint = checkpoint
         checkpoint.weights = sanitize(weights: checkpoint.weights)
-        return checkpoint.convertingPackedQ4()
+        checkpoint = checkpoint.convertingPackedQ4()
+        // The text model computes in float16. bfloat16 keeps 8 significant bits, so scoring a
+        // token alone or in a block rounds differently, and greedy DFlash output then differs
+        // from ordinary output. A table in another format, such as mxfp4, embeds as bfloat16, and
+        // mixing the two types would promote everything to float32.
+        let table = "language_model.model.embed_tokens"
+        let embeds =
+            (checkpoint.weights[table + ".scales"] ?? checkpoint.weights[table + ".weight"])
+        let usesFloat16 = [.bfloat16, .float16].contains(embeds?.dtype)
+        for (key, value) in checkpoint.weights {
+            if !key.hasPrefix("language_model.") {
+                if value.dtype == .float16 { checkpoint.weights[key] = value.asType(.bfloat16) }
+            } else if usesFloat16, value.dtype == .bfloat16 {
+                checkpoint.weights[key] = value.asType(.float16)
+            }
+        }
+        return checkpoint
     }
 
     /// Key renaming only — a byte-for-byte port of `muse_glimmer.Model.sanitize`.
