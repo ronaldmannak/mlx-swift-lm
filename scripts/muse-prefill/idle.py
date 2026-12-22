@@ -72,7 +72,7 @@ def wait_for_idle(out):
     print(time.ctime(), "Idle confirmed", flush=True)
 
 
-def run(worker, request):
+def run(worker, request, on_sample=None):
     before = snapshot()
     previous = before
     worker.stdin.write(json.dumps(request) + "\n")
@@ -84,6 +84,8 @@ def run(worker, request):
             line = worker.stdout.readline()
             if not line:
                 raise RuntimeError(f"Worker stopped ({worker.poll()})")
+        if on_sample is not None:
+            on_sample(worker.pid)
         sample = snapshot()
         samples.append(delta(previous, sample, worker.pid))
         previous = sample

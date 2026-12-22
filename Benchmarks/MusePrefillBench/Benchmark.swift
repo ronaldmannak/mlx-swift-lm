@@ -19,6 +19,8 @@ struct MusePrefillBench {
         let chunks: [Int]
         let started: Double
         let firstTokenSeconds: Double
+        let firstAnswerSeconds: Double?
+        let firstTokenPeakBytes: Int
         let decodeSeconds: Double
         let drainSeconds: Double
         let idleBytes: Int
@@ -60,10 +62,18 @@ struct MusePrefillBench {
             throw ModelFactoryError.invalidConfiguration("Missing first token")
         }
         let first = clock.systemUptime
+        let firstPeak = Memory.peakMemory
+        var answer: Double?
         ids.append(token)
         while ids.count < count, !(stopAtEOS && (ids.last == 200001 || ids.last == 200008)),
             let token = iterator.next()
         {
+            // Muse renders the final recipient as " to=user<|message|>".
+            if stopAtEOS, answer == nil, ids.suffix(3).elementsEqual([328, 76976, 200023]),
+                token != 200001, token != 200008
+            {
+                answer = clock.systemUptime - start
+            }
             ids.append(token)
         }
         let delivered = clock.systemUptime
@@ -96,7 +106,8 @@ struct MusePrefillBench {
             prompt: prompt, inputs: tokens.count, repetition: repetition, position: position,
             step: parameters.prefill.resolvedStepSize(), nativeWindow: nativeWindow,
             windowCalls: model.nativeWindowCalls, chunks: chunks, started: started,
-            firstTokenSeconds: first - start,
+            firstTokenSeconds: first - start, firstAnswerSeconds: answer,
+            firstTokenPeakBytes: firstPeak,
             decodeSeconds: end - first, drainSeconds: end - delivered, idleBytes: idle,
             peakBytes: peak,
             thermalBefore: thermal, thermalAfter: clock.thermalState.rawValue, ids: ids,

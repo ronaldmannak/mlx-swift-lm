@@ -136,3 +136,38 @@ python3 -B "$S/score.py" "$MODEL" "$B/extra-inputs/manifest.json" "$B/extra"
 
 See [the idle M5 Max measurements](../../docs/muse-prefill-idle.md)
 for the quality results and raw logs.
+
+## Long-context comparison
+
+For 16,384, 32,768 and 65,536 input IDs, the benchmark compares the default
+512 and ordinary 1,024 paths against native sliding attention at a 2,048
+ceiling. Use the build above with the pinned Pico revision, then run these
+commands from the repository root. Both output directories must be new.
+The runner can wait indefinitely for other GPU work to finish.
+
+```sh
+S=scripts/muse-prefill
+python3 -B "$S/long_prompts.py" "$MODEL" "$B/long-inputs"
+python3 -B "$S/long_run.py" "$BENCH" "$MODEL" "$B/long-inputs" "$B/long-runs"
+python3 -B "$S/long_summary.py" "$MODEL" "$B/long-inputs/manifest.json" "$B/long-runs"
+```
+
+Each length has a separate Swift-code warmup with 32 output IDs per setting
+and six ordinary-chat tasks. The six tasks cover every run order. Each
+setting goes first, second and last twice per length. Each fact block is
+placed near 4%, 33%, 64% or 95% of the prompt. The question and distractor
+generator stay fixed as the archive grows. The runner checks input hashes
+and records a digest of the full greedy output plus final answer IDs.
+Generation stops on EOS or at 1,024 generated IDs. The grader reports both
+exact JSON success and credit for individual fields with correct types.
+Truncations are failures. The grader checks native dispatch counts,
+chunk sizes, timings and GPU monitoring thresholds before summarizing.
+
+The benchmark records peak active MLX bytes through the first returned ID
+and over the full request. The physical footprint is the highest sampled
+macOS process reading during the request. It can miss transient allocations
+and includes allocator and process overhead. The two measurements overlap
+and must not be summed. Time to first answer is the first generated content
+ID after the public user header, measured from the same start as TTFT.
+
+The long-context results are not in this repository yet.
