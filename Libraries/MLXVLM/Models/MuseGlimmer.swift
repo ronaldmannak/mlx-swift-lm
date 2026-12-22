@@ -1364,6 +1364,12 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         languageModel(inputs, cache: cache).logits
     }
 
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var checkpoint = checkpoint
+        checkpoint.weights = sanitize(weights: checkpoint.weights)
+        return checkpoint.convertingPackedQ4()
+    }
+
     /// Key renaming only — a byte-for-byte port of `muse_glimmer.Model.sanitize`.
     ///
     /// The `mlx-community` repos are already published in the target layout, so
