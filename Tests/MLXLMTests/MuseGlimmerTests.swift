@@ -966,6 +966,42 @@ struct MuseGlimmerForwardTests {
         }
     }
 
+    @Test("A sampled request draws its drafts, and a greedy request keeps the best path")
+    func drawnProposals() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 125)) {
+            let target = try Self.model()
+            let draft = try MuseGlimmerDFlashDraftModel(
+                configuration: Data(Self.tinyDFlashJSON.utf8))
+            func drafts(_ sampler: any LogitSampler) -> [Int32] {
+                draft.draftBlock(
+                    target: target, lastToken: MLXArray([Int32(5)]),
+                    lastHidden: MLXArray.ones([1, 3, 64]), sharedKV: [:], positionDeltas: nil,
+                    queryOffset: 3, blockSize: 4, sampler: sampler
+                ).flattened().asType(.int32).asArray(Int32.self)
+            }
+            let greedy = drafts(ArgMaxSampler())
+            #expect(greedy == drafts(ArgMaxSampler()))
+            var paths = Set<[Int32]>()
+            for seed in 0 ..< 8 {
+                let sampler = DraftProposalSampler(
+                    distribution: CategoricalSampler(temperature: 1), suppressor: nil,
+                    randomState: MLXRandom.RandomState(seed: UInt64(seed)))
+                let path = drafts(sampler)
+                paths.insert(path)
+                let proposal = try #require(sampler.takeProposals())
+                #expect(proposal.shape == [3, 64])
+                let chosen = takeAlong(
+                    proposal, MLXArray(path).reshaped(3, 1), axis: -1)
+                #expect((chosen .> -Float.infinity).all().item(Bool.self))
+                // Only the four shortlisted tokens carry probability, and it sums to one.
+                let listed = (proposal .> -Float.infinity).sum(axis: -1).asArray(Int32.self)
+                #expect(listed == [4, 4, 4])
+                #expect(abs(exp(proposal).sum().item(Float.self) - 3) < 1e-4)
+            }
+            #expect(paths.count > 1)
+        }
+    }
+
     @Test("Adaptive rows never consume an independently sized verification block")
     func adaptiveGroupFallback() throws {
         try withRandomState(MLXRandom.RandomState(seed: 123)) {

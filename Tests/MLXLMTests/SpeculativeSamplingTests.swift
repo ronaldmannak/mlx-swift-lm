@@ -67,6 +67,31 @@ struct SpeculativeSamplingTests {
         }
     }
 
+    @Test("Drafts drawn from a shortlist still emit the target distribution")
+    func shortlistedDrafts() throws {
+        let rows = 200_000
+        let sampler = DraftProposalSampler(
+            distribution: CategoricalSampler(temperature: 1), suppressor: nil,
+            randomState: MLXRandom.RandomState(seed: 13))
+        let drafts = sampler.sample(
+            candidates: broadcast(MLXArray([Int32(3), 0]).reshaped(1, 2), to: [rows, 2]),
+            scores: broadcast(log(MLXArray([Float(0.25), 0.75])).reshaped(1, 2), to: [rows, 2]),
+            vocabularySize: 5)
+        #expect(drafts.shape == [rows, 1])
+        let drawn = frequencies(drafts, vocabulary: 5)
+        #expect(abs(drawn[0] - 0.75) < 0.005)
+        #expect(abs(drawn[3] - 0.25) < 0.005)
+
+        let (kept, corrections) = speculativeSamplingDecisions(
+            target: repeated(Self.target, rows: rows),
+            proposal: try #require(sampler.takeProposals()), drafts: drafts.flattened(),
+            randomState: sampler.randomState)
+        let emitted = MLX.where(kept, drafts.flattened(), corrections)
+        for (frequency, probability) in zip(frequencies(emitted, vocabulary: 5), Self.target) {
+            #expect(abs(frequency - probability) < 0.005)
+        }
+    }
+
     @Test(
         "Samplers draw from the distribution they report",
         arguments: [

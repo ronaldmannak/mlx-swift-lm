@@ -44,7 +44,7 @@ func speculativeSamplingDecisions(
 ///
 /// It draws from the target sampler's distribution, with the suppressed tokens masked, and keeps
 /// the distribution of each draw so the verify pass can apply ``speculativeSamplingDecisions``.
-final class DraftProposalSampler: LogitSampler {
+package final class DraftProposalSampler: LogitSampler {
     let distribution: any LogitDistributionSampler
     let suppressor: SuppressTokensProcessor?
     let randomState: MLXRandom.RandomState
@@ -59,11 +59,31 @@ final class DraftProposalSampler: LogitSampler {
         self.randomState = randomState
     }
 
-    func sample(logits: MLXArray) -> MLXArray {
+    package func sample(logits: MLXArray) -> MLXArray {
         let proposal = distribution.logProbabilities(
             logits: suppressor?.process(logits: logits) ?? logits)
         proposals.append(proposal.reshaped(-1, proposal.dim(-1)))
         return categorical(proposal, key: randomState)
+    }
+
+    /// Draws one draft per row from a shortlist and records it as a proposal over the vocabulary.
+    ///
+    /// The target never keeps a token it suppresses, so the shortlist needs no mask here.
+    ///
+    /// - Parameters:
+    ///   - candidates: the distinct shortlisted tokens `[N, K]`.
+    ///   - scores: their logits `[N, K]`.
+    ///   - vocabularySize: the width of the recorded proposal.
+    /// - Returns: the drafts `[N, 1]`.
+    package func sample(
+        candidates: MLXArray, scores: MLXArray, vocabularySize: Int
+    ) -> MLXArray {
+        let proposal = distribution.logProbabilities(logits: scores)
+        let unlisted = MLXArray.full(
+            [proposal.dim(0), vocabularySize], values: MLXArray(-Float.infinity))
+        proposals.append(putAlong(unlisted, candidates, values: proposal, axis: -1))
+        let choice = categorical(proposal, key: randomState).expandedDimensions(axis: -1)
+        return takeAlong(candidates, choice, axis: -1)
     }
 
     /// The proposals `[N, V']` of the draws since the last call, in draw order, and forgets them.

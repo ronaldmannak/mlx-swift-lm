@@ -7,7 +7,8 @@ import MLX
 package protocol GroupedWindowDraft: WindowedMTPDrafterModel {
     func canGroup(target: any LanguageModel) -> Bool
     func draftRows(
-        target: any LanguageModel, anchors: MLXArray, states: [MTPDrafterState], blockSize: Int
+        target: any LanguageModel, anchors: MLXArray, states: [MTPDrafterState], blockSize: Int,
+        samplers: [any LogitSampler]
     ) -> MLXArray
 }
 
@@ -165,7 +166,8 @@ extension MTPSpeculativeTokenIterator {
 
         let anchors = concatenated(rows.map { $0.y.tokens.reshaped(1, 1) })
         let proposals = draft.draftRows(
-            target: first.mainModel, anchors: anchors, states: states, blockSize: width)
+            target: first.mainModel, anchors: anchors, states: states, blockSize: width,
+            samplers: rows.map { $0.draftSampler })
         var flags = LMOutput.State()
         flags[mtpEmitFlagKey] = true
         flags[mtpTargetLayerIdsKey] = draft.targetLayerIds
