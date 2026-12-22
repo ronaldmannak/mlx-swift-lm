@@ -1,0 +1,17 @@
+# DeepSeek 1214 expert reader benchmark
+
+Build the macOS `DeepSeekExpertBench` scheme in Release on Apple silicon. Use an intact local DeepSeek V4.1 Flash 1214 oQ2e checkpoint with all shards. A fresh process loads one model, runs a single long request, then submits two shorter requests together against the same expert cache with new KV caches.
+
+```sh
+export DEEPSEEK_WIRED_MIB=27648
+DeepSeekExpertBench "$MODEL" parallel 16384 32 4096
+DeepSeekExpertBench "$MODEL" mapped 16384 32 4096
+```
+
+Arguments after the directory are the reader, total expert budget in MiB, greedy output count per stream and first prompt length. The last two short inputs contain 32 and 48 synthetic tokens. Optionally pass a final JSON file containing three arrays of token IDs. Its first row must match the requested length. Avoid private input when sharing results. Omit the wired ticket variable when testing without a ticket. A ticket covers the whole model, including its expert budget, and must fit the device.
+
+Both readers use the same fast prefill with a 4,096 token step and speculation disabled. `parallel` retains packed tensor copies. `mapped` retains read-only views of checkpoint pages and still assembles each routed batch. macOS manages the residency of those pages. An expert-cache miss need not cause disk I/O.
+
+The three JSON lines separate model load, single request and pair. The pair reports aggregate throughput during steps that emit tokens for both rows without admission work. Wall time includes prefill and synchronization. Lookups and disk reads after the first tokens can include lookahead. Compare all emitted IDs, first-token latency, wall time and memory pressure alongside throughput. Report OS file cache conditions and measure whole-system reads separately from process I/O.
+
+Run alternate orders when the GPU is idle. Repeat any trials contaminated by another workload. Reserve room for attention, KV state, prefill, filesystem cache and other applications. Stop a sweep on sustained memory pressure or swap growth.
