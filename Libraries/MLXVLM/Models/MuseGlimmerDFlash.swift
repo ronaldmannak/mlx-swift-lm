@@ -234,7 +234,11 @@ private final class CandidateSelector: Module {
         super.init()
     }
 
-    func callAsFunction(_ hidden: MLXArray, logits: MLXArray, anchor: MLXArray) -> MLXArray {
+    /// Each row follows its best path, or draws one when its sampler records proposals.
+    func callAsFunction(
+        _ hidden: MLXArray, logits: MLXArray, anchor: MLXArray, samplers: [any LogitSampler]
+    ) -> MLXArray {
+        let drawing = samplers.map { $0 as? DraftProposalSampler }
         let start = logits.dim(-1) - topK
         let candidates = argPartition(logits, kth: start, axis: -1)[.ellipsis, start...]
         let unary = takeAlong(logits, candidates, axis: -1)
@@ -245,8 +249,17 @@ private final class CandidateSelector: Module {
             let ids = candidates[0..., i]
             let weights = (predecessor(previous) * projected[0..., i]).expandedDimensions(axis: 1)
             let scores = unary[0..., i] + (weights * successor(ids)).sum(axis: -1)
-            let best = argMax(scores, axis: -1, keepDims: true)
-            previous = takeAlong(ids, best, axis: -1).reshaped(-1)
+            var next = takeAlong(ids, argMax(scores, axis: -1, keepDims: true), axis: -1)
+            if drawing.contains(where: { $0 != nil }) {
+                next = concatenated(
+                    drawing.enumerated().map { row, sampler in
+                        let range = row ..< row + 1
+                        return sampler?.sample(
+                            candidates: ids[range], scores: scores[range],
+                            vocabularySize: logits.dim(-1)) ?? next[range]
+                    })
+            }
+            previous = next.reshaped(-1)
             path.append(previous)
         }
         return stacked(path, axis: 1).asType(anchor.dtype)
@@ -383,8 +396,8 @@ public final class MuseGlimmerDFlashDraftModel: Module, GroupedWindowDraft, Wind
             x = layer(x, position: state.nextPosition, cache: cache)
         }
         let hidden = norm(x)[0..., 1..., 0...]
-        // The target iterator applies the user's sampler when verifying the greedy path.
-        return selector(hidden, logits: muse.draftLogits(hidden), anchor: anchor)
+        return selector(
+            hidden, logits: muse.draftLogits(hidden), anchor: anchor, samplers: [sampler])
     }
 
     package func canGroup(target: any LanguageModel) -> Bool {
@@ -393,7 +406,8 @@ public final class MuseGlimmerDFlashDraftModel: Module, GroupedWindowDraft, Wind
     }
 
     package func draftRows(
-        target: any LanguageModel, anchors: MLXArray, states: [MTPDrafterState], blockSize: Int
+        target: any LanguageModel, anchors: MLXArray, states: [MTPDrafterState], blockSize: Int,
+        samplers: [any LogitSampler]
     ) -> MLXArray {
         guard let muse = target as? MuseGlimmer else {
             preconditionFailure("Expected Muse-Glimmer")
@@ -413,7 +427,8 @@ public final class MuseGlimmerDFlashDraftModel: Module, GroupedWindowDraft, Wind
             x = h + layer.mlpConv(layer.postNorm(h)) { layer.mlp($0) }
         }
         let hidden = norm(x)[0..., 1..., 0...]
-        return selector(hidden, logits: muse.draftLogits(hidden), anchor: anchors)
+        return selector(
+            hidden, logits: muse.draftLogits(hidden), anchor: anchors, samplers: samplers)
     }
 }
 
