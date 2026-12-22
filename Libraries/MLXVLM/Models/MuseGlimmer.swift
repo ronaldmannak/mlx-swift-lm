@@ -415,6 +415,7 @@ private class MuseGlimmerTextAttention: Module {
     let useRope: Bool
     let isSliding: Bool
     let slidingWindow: Int
+    var nativeWindowCalls: Int?
 
     init(_ config: MuseGlimmerTextConfiguration, layerIndex: Int) {
         slidingWindow = config.slidingWindow
@@ -479,7 +480,18 @@ private class MuseGlimmerTextAttention: Module {
         }
 
         var output: MLXArray
-        if isSliding, length == 1, let batch = cache as? BatchRotatingKVCache,
+        if nativeWindowCalls != nil, isSliding, length > 1, batch == 1,
+            case .array = mask, let ring = cache as? RotatingKVCache,
+            ring.maxSize == slidingWindow, ring.preservedPrefixTokens == 0, ring.rewindCapacity == 0
+        {
+            // With an ordinary ring the only mask is the causal window. Let Metal
+            // enforce it directly instead of evaluating a dense mask.
+            let (k, v) = ring.update(keys: keys, values: values)
+            output = MLXFast.scaledDotProductAttention(
+                queries: queries, keys: k, values: v, scale: scale,
+                windowSize: slidingWindow, mask: .causal)
+            nativeWindowCalls? += 1
+        } else if isSliding, length == 1, let batch = cache as? BatchRotatingKVCache,
             let padding = batch.decodePadding(windowSize: slidingWindow)
         {
             // Start the reduction at each row's first real key, as in solo decode.
@@ -1192,6 +1204,17 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         self._perceptionEmbNorm.wrappedValue = MuseRMSNormNoScale(
             eps: config.textConfiguration.rmsNormEps)
         super.init()
+    }
+
+    // Benchmark-only. Configure before starting a single, unshared text request.
+    package func benchmarkNativeWindow(_ enabled: Bool) {
+        for layer in languageModel.model.layers {
+            layer.selfAttention.nativeWindowCalls = enabled ? 0 : nil
+        }
+    }
+
+    package var nativeWindowCalls: Int {
+        languageModel.model.layers.reduce(0) { $0 + ($1.selfAttention.nativeWindowCalls ?? 0) }
     }
 
     /// Prefer single-row arithmetic for concurrent 4-bit text decode. Call once after loading

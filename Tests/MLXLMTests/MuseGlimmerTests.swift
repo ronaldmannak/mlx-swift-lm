@@ -1171,6 +1171,50 @@ struct MuseGlimmerForwardTests {
         #expect(output.logits.dim(-1) == 64)
     }
 
+    @Test("Native causal windows match dense masks across chunk boundaries", arguments: [8, 128])
+    func nativeWindowPrefill(headDim: Int) throws {
+        // Cover both the fallback and a width eligible for Metal's full attention kernel.
+        let window = headDim == 8 ? 8 : 64
+        let json = Self.tinyJSON
+            .replacingOccurrences(of: #""head_dim": 8"#, with: "\"head_dim\": \(headDim)")
+            .replacingOccurrences(
+                of: #""sliding_window": 8"#, with: "\"sliding_window\": \(window)")
+        let config = try JSONDecoder().decode(MuseGlimmerConfiguration.self, from: Data(json.utf8))
+        let model = withRandomState(MLXRandom.RandomState(seed: 42)) { MuseGlimmer(config) }
+        let ids = MLXArray((0 ... (window * 3)).map { Int32(10 + $0 % 49) })
+        let input = LMInput(tokens: ids)
+
+        func run(_ step: Int, keep: Int = 0) throws -> MLXArray {
+            var cache = try model.newCache(parameters: nil)
+            if keep > 0 {
+                for index in cache.indices where cache[index] is RotatingKVCache {
+                    cache[index] = RotatingKVCache(maxSize: window, keep: keep)
+                }
+            }
+            let result = try model.prepare(
+                input, cache: cache, state: nil, prefill: .init(stepSize: step))
+            guard case .logits(let output) = result else {
+                throw ModelFactoryError.invalidConfiguration("Expected Muse logits")
+            }
+            eval(output.logits)
+            #expect(cache.allSatisfy { $0.offset == ids.size })
+            return output.logits
+        }
+
+        for step in [window / 2, window, window * 3 / 2, window * 3] {
+            model.benchmarkNativeWindow(false)
+            let baseline = try run(step)
+            #expect(model.nativeWindowCalls == 0)
+            model.benchmarkNativeWindow(true)
+            let candidate = try run(step)
+            #expect(model.nativeWindowCalls > 0)
+            #expect(allClose(candidate, baseline, rtol: 1e-4, atol: 1e-4).item(Bool.self))
+        }
+        model.benchmarkNativeWindow(true)
+        _ = try run(window, keep: 1)
+        #expect(model.nativeWindowCalls == 0)
+    }
+
     @Test func groupedImagesKeepTheirOwnFeaturesAndFailures() throws {
         let model = try withRandomState(MLXRandom.RandomState(seed: 42)) { try Self.model() }
         func image(_ width: Int, _ value: Float, markers: Int) -> LMInput {

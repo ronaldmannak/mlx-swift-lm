@@ -239,6 +239,16 @@ let package = Package(
             path: "Benchmarks/Qwen4PrefixBench"
         ),
         .executableTarget(
+            name: "MusePrefillBench",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXVLM",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Benchmarks/MusePrefillBench",
+            exclude: ["README.md", "fixtures.py", "summarize.py"]
+        ),
+        .executableTarget(
             name: "MuseVerificationBench",
             dependencies: [
                 "MLXLMCommon",
