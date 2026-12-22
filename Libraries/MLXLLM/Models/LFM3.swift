@@ -94,6 +94,18 @@ extension LFM3Model: HiddenStateLanguageModel {
         model(inputs, cache: cache)
     }
 
+    /// Concatenated post-layer residuals in the requested order, before the final norm.
+    package func replayHidden(
+        _ inputs: MLXArray, cache: [KVCache]?, layers: [Int]
+    ) -> (hidden: MLXArray, features: MLXArray) {
+        precondition(!layers.isEmpty && layers.allSatisfy(model.layers.indices.contains))
+        var captured = [Int: MLXArray]()
+        let hidden = model(embeddings: model.embed(inputs), cache: cache) { index, residual in
+            if layers.contains(index) { captured[index] = residual }
+        }
+        return (hidden, concatenated(layers.map { captured[$0]! }, axis: -1))
+    }
+
     /// Vocabulary logits for final hidden states, tied or untied.
     package func projectLogits(_ hiddenStates: MLXArray) -> MLXArray {
         model.projectLogits(hiddenStates, lmHead: lmHead)

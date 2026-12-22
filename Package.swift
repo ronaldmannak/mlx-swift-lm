@@ -211,6 +211,19 @@ let package = Package(
             exclude: ["README.md"]
         ),
         .executableTarget(
+            name: "LFM3ReplayBench",
+            dependencies: [
+                "MLXLMCommon", "MLXLLM",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+            ],
+            path: "Benchmarks/LFM3ReplayBench",
+            exclude: [
+                "README.md", "prompts.py", "report.py", "test_report.py",
+                "live_report.py", "test_live_report.py",
+            ]
+        ),
+        .executableTarget(
             name: "DeepSeekExpertBench",
             dependencies: [
                 "MLXLMCommon",
@@ -305,6 +318,7 @@ let package = Package(
             resources: [
                 .process("Resources/1080p_30.mov"), .process("Resources/audio_only.mov"),
                 .copy("Resources/dflash-v1-reference.safetensors"),
+                .copy("Resources/lfm3-dflash2-reference.safetensors"),
             ]
         ),
         .macro(
