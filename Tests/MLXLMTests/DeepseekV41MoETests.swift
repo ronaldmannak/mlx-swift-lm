@@ -256,6 +256,24 @@ final class DeepseekV41MoETests: XCTestCase {
             XCTAssertLessThan(abs(lazy - replaced).max().item(Float.self), 0.001)
         }
 
+        var sampled = DeepseekV41Model.ExpertOptions()
+        sampled.adaptive = true
+        for persistent in [false, true] {
+            sampled.persistent = persistent
+            let reader = try DeepseekV41StreamedExperts.load(
+                config, directory: directory, cacheBytes: 4 * 3840,
+                prefill: .fast, options: sampled)[0]
+            eval(reader(x, ids, scores))
+            XCTAssertEqual(reader.statistics.cached, 0)
+            reader.adjustCache(to: .critical)
+            eval(reader(x[..<2], ids[..<2], scores[..<2], batchRows: 2))
+            XCTAssertEqual(reader.slotLimit, 4)
+            XCTAssertEqual(reader.statistics.cached, 0)
+            reader.adjustCache(to: .normal)
+            eval(reader(x[..<2], ids[..<2], scores[..<2], batchRows: 2))
+            XCTAssertEqual(reader.statistics.cached, 4)
+        }
+
         // Two decode rows share four slots. A warning keeps only the hotter row.
         let adaptive = try DeepseekV41StreamedExperts.load(
             config, directory: directory, cacheBytes: 4 * 3840, prefill: .fast)[0]

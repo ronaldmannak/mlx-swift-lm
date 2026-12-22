@@ -368,6 +368,8 @@ final class DeepseekV41StreamedExperts {
         }
     }
 
+    private let allocation: DeepseekV41Allocation?
+    private let layer: Int
     private let persistent: Bool
     let prefill: DeepseekV41Model.StreamingPrefill
 
@@ -387,7 +389,8 @@ final class DeepseekV41StreamedExperts {
     private final class ExpertCache: @unchecked Sendable {
         private let lock = NSLock()
         private var bank: Bank?
-        private let maximum: Int
+        private var maximum: Int
+        private var pressure: Pressure = .normal
         private var capacity: Int
         private var entries = [Int: Expert]()
         private var order = [Int]()
@@ -401,6 +404,18 @@ final class DeepseekV41StreamedExperts {
 
         var statistics: (hits: Int, misses: Int, cached: Int) {
             lock.withLock { (hits, misses, bank?.count ?? entries.count) }
+        }
+
+        var limit: Int { lock.withLock { maximum } }
+
+        // No adaptive cache is populated before the split freezes.
+        func activate(_ slots: Int) {
+            lock.withLock {
+                guard maximum != slots else { return }
+                precondition(maximum == 0 && entries.isEmpty && bank == nil)
+                maximum = slots
+                applyPressure()
+            }
         }
 
         func projectBank(
@@ -457,17 +472,22 @@ final class DeepseekV41StreamedExperts {
 
         func adjust(to pressure: Pressure) {
             lock.withLock {
-                switch pressure {
-                case .normal: capacity = maximum
-                case .warning: capacity = maximum / 2
-                case .critical: capacity = 0
-                }
-                // Pending GPU consumers retain the old views independently.
-                if let bank, bank.capacity != capacity { self.bank = nil }
-                let count = max(0, order.count - capacity)
-                for id in order.prefix(count) { entries.removeValue(forKey: id) }
-                order.removeFirst(count)
+                self.pressure = pressure
+                applyPressure()
             }
+        }
+
+        private func applyPressure() {
+            switch pressure {
+            case .normal: capacity = maximum
+            case .warning: capacity = maximum / 2
+            case .critical: capacity = 0
+            }
+            // Pending GPU consumers retain the old views independently.
+            if let bank, bank.capacity != capacity { self.bank = nil }
+            let count = max(0, order.count - capacity)
+            for id in order.prefix(count) { entries.removeValue(forKey: id) }
+            order.removeFirst(count)
         }
     }
 
@@ -498,6 +518,7 @@ final class DeepseekV41StreamedExperts {
     }
     #endif
 
+    var slotLimit: Int { cache.limit }
     var statistics: (hits: Int, misses: Int, cached: Int) { cache.statistics }
 
     func adjustCache(to pressure: Pressure) {
@@ -507,8 +528,10 @@ final class DeepseekV41StreamedExperts {
     private init(
         reader: Reader, gate: Projection, up: Projection, down: Projection, limit: Float,
         maximum: Int, prefill: DeepseekV41Model.StreamingPrefill,
-        options: DeepseekV41Model.ExpertOptions
+        options: DeepseekV41Model.ExpertOptions, layer: Int, allocation: DeepseekV41Allocation?
     ) {
+        self.allocation = allocation
+        self.layer = layer
         persistent = options.persistent
         self.prefill = prefill
         self.reader = reader
@@ -516,7 +539,7 @@ final class DeepseekV41StreamedExperts {
         self.up = up
         self.down = down
         self.limit = limit
-        self.cache = ExpertCache(maximum: maximum)
+        self.cache = ExpertCache(maximum: allocation == nil ? maximum : 0)
     }
 
     static func load(
@@ -550,6 +573,7 @@ final class DeepseekV41StreamedExperts {
             shards[file] = shard
             return try Tensor(shard, key: key, shape: shape, dtype: dtype)
         }
+        var allocation: DeepseekV41Allocation?
         let layers = try (0 ..< args.numHiddenLayers).map { layer in
             func projection(_ name: String, _ input: Int, _ output: Int) throws -> Projection {
                 let path = "language_model.layers.\(layer).ffn.experts." + name
@@ -569,12 +593,19 @@ final class DeepseekV41StreamedExperts {
             let down = try projection("w2", width, h)
             let rowBytes = gate.bytes + up.bytes + down.bytes
             let maximum = min(args.nRoutedExperts, cacheBytes / args.numHiddenLayers / rowBytes)
-            guard !options.persistent || maximum <= Int(Int32.max) / (rowBytes / 4) else {
+            if options.adaptive && allocation == nil {
+                allocation = DeepseekV41Allocation(
+                    layerCount: args.numHiddenLayers, expertCount: args.nRoutedExperts,
+                    equal: maximum, topK: args.numExpertsPerTok)
+            }
+            let largest = options.adaptive ? args.nRoutedExperts : maximum
+            guard !options.persistent || largest <= Int(Int32.max) / (rowBytes / 4) else {
                 throw DeepseekV41Error("Expert bank exceeds MLX dimension limit")
             }
             return DeepseekV41StreamedExperts(
                 reader: reader, gate: gate, up: up, down: down, limit: args.swigluLimit,
-                maximum: maximum, prefill: prefill, options: options)
+                maximum: maximum, prefill: prefill, options: options, layer: layer,
+                allocation: allocation)
         }
         #if canImport(Darwin)
         if cacheBytes > 0 { reader.monitor = PressureMonitor(layers.map { $0.cache }) }
@@ -587,6 +618,14 @@ final class DeepseekV41StreamedExperts {
     ) -> MLXArray {
         let routes = indices.asArray(Int32.self)
         let k = indices.dim(1)
+        let decode = x.dim(0) == batchRows
+        if let allocation {
+            if decode {
+                cache.activate(allocation.grant(layer))
+            } else {
+                allocation.observe(layer, routes: routes, rows: batchRows)
+            }
+        }
         // Decode directly. For prefill, group all uses of each expert so it is read
         // once even when the cache is too small to hold a layer.
         let mode = prefill.mode(for: x.dim(0))
@@ -595,7 +634,7 @@ final class DeepseekV41StreamedExperts {
         let sorted = mode == .fast
         let window = mode == .serial ? 32 : 64
         if routes.count <= window {
-            return projectRoutes(x, routes, weights, decode: x.dim(0) == batchRows).sum(axis: -2)
+            return projectRoutes(x, routes, weights, decode: decode).sum(axis: -2)
         }
         let metal = mode != .serial && k == 6 && DeepseekV41Metal.canRound(x)
         let order = routes.indices.sorted { routes[$0] < routes[$1] }

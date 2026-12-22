@@ -174,6 +174,10 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
         return (hits, misses)
     }
 
+    package var streamedExpertSlots: [Int] {
+        model.layers.compactMap { $0.mlp.streamed?.slotLimit }
+    }
+
     /// Controls arithmetic and memory use for long file-backed prompts. Decode is unchanged.
     public enum StreamingPrefill: Sendable {
         /// Original MLX implementation, also used for short prompts.
@@ -215,6 +219,7 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
 
     package struct ExpertOptions: Sendable {
         package var persistent = false
+        package var adaptive = false
 
         package init() {}
     }
