@@ -6,7 +6,7 @@ import MLXNN
 import XCTest
 
 @testable import MLXLLM
-@testable import MLXLMCommon
+@_spi(Pico) @testable import MLXLMCommon
 
 final class DeepseekV41DSparkTests: XCTestCase {
     private let config = """
@@ -266,6 +266,34 @@ final class DeepseekV41DSparkTests: XCTestCase {
                 while iterator.next() != nil {}
                 XCTAssertNil(iterator.passthroughReason)
                 XCTAssertGreaterThan(iterator.proposedCount, 0)
+            }
+        }
+    }
+
+    func testResumeAcrossCompressionBoundary() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let (target, draft) = try models()
+            var p = GenerateParameters(maxTokens: 10, temperature: 0, prefill: .init(stepSize: 3))
+            p.usePromptLookup = true
+            func start(_ ids: [Int32], _ prefix: VerifiedEditPrompt?) throws
+                -> MTPSpeculativeTokenIterator
+            {
+                try MTPSpeculativeTokenIterator(
+                    input: LMInput(tokens: MLXArray(ids)), mainModel: target,
+                    drafter: draft, parameters: p, blockSize: 6, editPrefix: prefix,
+                    captureEditPrompt: true)
+            }
+            let ids = (0 ..< 15).map { Int32($0 % 7) }
+            var first = try start(ids, nil)
+            let checkpoint = try XCTUnwrap(first.editPrompt)
+            for _ in 0 ..< 4 { _ = first.next() }
+            for more in [ids + [5], ids + ids] {
+                var warm = try start(more, checkpoint)
+                var cold = try start(more, nil)
+                XCTAssertEqual(warm.reusedPromptTokens, ids.count)
+                XCTAssertEqual(warm.editPrompt?.tokenCount, more.count)
+                for _ in 0 ..< 8 { XCTAssertEqual(warm.next(), cold.next()) }
+                XCTAssertNil(warm.passthroughReason)
             }
         }
     }
