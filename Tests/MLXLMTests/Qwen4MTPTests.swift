@@ -47,7 +47,7 @@ import Testing
     }
 
     @Test func verifiedEditResumesOnlyThePrompt() throws {
-        let (model, head) = try fixture()
+        let (model, head) = try withRandomState(MLXRandom.RandomState(seed: 41)) { try fixture() }
         var params = try speculativeParameters()
         params.usePromptLookup = true
         func start(_ ids: [Int32], _ prefix: VerifiedEditPrompt?) throws

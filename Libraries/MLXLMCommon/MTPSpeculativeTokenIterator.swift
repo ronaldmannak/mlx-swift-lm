@@ -228,9 +228,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         parameters: GenerateParameters, blockSize: Int, editPrefix: VerifiedEditPrompt?,
         captureEditPrompt: Bool
     ) throws {
-        guard parameters.usePromptLookup, drafter is Qwen4MTPHead,
+        let window = (drafter as? any WindowedEditDrafter)?.promptWindowSize
+        guard parameters.usePromptLookup, drafter is Qwen4MTPHead || (window ?? 0) > 0,
             input.image == nil, input.video == nil, input.audio == nil, input.text.mask == nil,
-            input.text.tokens.ndim == 1, input.text.tokens.size > 1,
+            input.text.tokens.ndim == 1
+                || (window != nil && input.text.tokens.ndim == 2 && input.text.tokens.dim(0) == 1),
+            input.text.tokens.size > 1,
             parameters.kvBits == nil, parameters.kvScheme == nil, parameters.maxKVSize == nil,
             parameters.kvCache?.capacity == nil
         else {
@@ -239,7 +242,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 parameters: parameters, blockSize: blockSize)
             return
         }
-        let prompt = input.text.tokens
+        let prompt = input.text.tokens.flattened()
         let ids = prompt.asArray(Int32.self)
         let hit = editPrefix.flatMap {
             $0.matches(
@@ -255,9 +258,19 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 cache, plan: try parameters.kvCachePlan(), processedTokenCount: offset),
             parameters: parameters, blockSize: blockSize, editPrefix: hit, fullPrompt: prompt)
         self.reusedPromptTokens = offset
-        if captureEditPrompt, passthroughReason == nil,
-            mainCacheStorage.processedTokenCount == ids.count,
-            let state = drafterState, state.nextPosition == ids.count,
+        guard captureEditPrompt, passthroughReason == nil,
+            mainCacheStorage.processedTokenCount == ids.count
+        else { return }
+        if let window {
+            guard let hidden = mainState?[mtpLastHiddenStatesKey],
+                hidden.dim(1) >= Swift.min(window, ids.count)
+            else { return }
+            let start = Swift.max(0, hidden.dim(1) - window)
+            editPrompt = VerifiedEditPrompt(
+                target: mainModel, predictor: drafter, tokens: ids,
+                configuration: parameters.kvCache, cache: mainCache, history: [],
+                features: hidden[0..., start..., 0...])
+        } else if let state = drafterState, state.nextPosition == ids.count,
             let history = state.cache.first?.copy() as? CacheList,
             history.trim(1) == 1, history[0].offset == ids.count - 1,
             history[1].offset == ids.count - 1,
@@ -687,7 +700,17 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             }
             proposalSampler?.discardProposals()
             let conditioning: MLXArray
-            if let editPrefix {
+            if let editPrefix, let window {
+                let keep = Swift.min(window, targetHidden.dim(1))
+                let suffix = targetHidden[0..., (targetHidden.dim(1) - keep)..., 0...]
+                let start = Swift.max(0, editPrefix.features.dim(1) + keep - window)
+                conditioning =
+                    keep == window
+                    ? suffix
+                    : concatenated(
+                        [editPrefix.features[0..., start..., 0...], suffix], axis: 1)
+                mainState?[mtpLastHiddenStatesKey] = conditioning
+            } else if let editPrefix {
                 currentDrafterState = MTPDrafterState(
                     cache: editPrefix.history.map { $0.copy() },
                     nextPosition: editPrefix.tokens.count - 1)
