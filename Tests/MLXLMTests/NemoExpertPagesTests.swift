@@ -473,7 +473,7 @@ extension NemoExpertPagesTests {
 
 extension NemoExpertPagesTests {
     @Test func flashProtectionIsSoftAndNeverEvictsARoutedExpert() {
-        let preference = NemoExpertHeat()
+        let preference = ExpertHeat(expertCount: 512)
         for _ in 0 ..< 32 { preference.record([0, 1]) }
         var dense = NemoExpertPages.Slots(4)
         var spans = NemoExpertPages.Spans(64)

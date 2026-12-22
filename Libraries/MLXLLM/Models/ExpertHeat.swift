@@ -1,8 +1,8 @@
 // Copyright © 2026 PicoMLX
 
-/// Each Flash layer records decode demand under its own lock. Preferences
+/// Each layer records decode demand under its own lock. Preferences
 /// survive request boundaries and never require loading an unseen expert.
-final class NemoExpertHeat {
+final class ExpertHeat {
     private struct Counter {
         var lastStep = 0
         var long = 0.0
@@ -11,14 +11,15 @@ final class NemoExpertHeat {
 
     private let longShare: Double
     private let recentShare: Double
-    private var counters = Array(repeating: Counter(), count: 512)
+    private var counters: [Counter]
     private var step = 0
     private var cachedCapacity = -1
     private var cachedSizes: [Int]?
     private var preferred = Set<Int>()
 
-    init(longShare: Double = 0.5, recentShare: Double = 0.25) {
+    init(expertCount: Int, longShare: Double = 0.5, recentShare: Double = 0.25) {
         precondition(longShare >= 0 && recentShare >= 0 && longShare + recentShare <= 0.75)
+        counters = Array(repeating: Counter(), count: expertCount)
         self.longShare = longShare
         self.recentShare = recentShare
     }
@@ -41,9 +42,21 @@ final class NemoExpertHeat {
         }
     }
 
+    /// Prefer the oldest unprotected ID. Current routes are never victims.
+    static func victim(_ order: [Int], needed: Set<Int>, preferred: Set<Int>?) -> Int? {
+        if let preferred, !preferred.isEmpty,
+            let index = order.firstIndex(where: {
+                !needed.contains($0) && !preferred.contains($0)
+            })
+        {
+            return index
+        }
+        return order.firstIndex { !needed.contains($0) }
+    }
+
     /// Dense banks count rows. Packed banks count page-rounded bytes.
     /// The caller can still evict a preferred ID if the route union requires it.
-    func protectedIDs(capacity: Int, sizes: [Int]?) -> Set<Int> {
+    func protectedIDs(capacity: Int, sizes: [Int]? = nil) -> Set<Int> {
         guard capacity > 0 else { return [] }
         if cachedCapacity == capacity && cachedSizes == sizes { return preferred }
 

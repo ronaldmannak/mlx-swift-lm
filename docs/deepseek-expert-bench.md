@@ -25,3 +25,7 @@ Run alternate orders when the GPU is idle. Repeat any trials contaminated by ano
 Set `DEEPSEEK_ADAPTIVE=1` to collect the distinct experts for up to 32 prompt positions across the batch in each layer. Before the first decode, prefill uses temporary storage. Reserve half of the equal grant per layer and at least two rows of routes where possible. Split the remaining slots in proportion to demand, capping each layer at the expert count. Missing samples use equal grants. The plan stays fixed for later prompts. Memory pressure can still trim the cache.
 
 Compare `slotsByLayer` and its sum across trials. These are planned ceilings, independent of current occupancy or physical page residency.
+
+## Eviction preferences
+
+`DEEPSEEK_FREQUENCY=1` counts each route once per single-position decode across batch rows. The shared Flash and DeepSeek policy prefers up to half the slots for long-term reuse and another quarter for recent reuse. Within each group, evict the oldest entries first. A preference cannot block a current route, and the policy never proactively reads a preferred expert. Prefill does not increase the counts. This option works independently of adaptive allocation.

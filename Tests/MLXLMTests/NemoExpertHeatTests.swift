@@ -6,7 +6,7 @@ import Testing
 
 struct NemoExpertHeatTests {
     @Test func aSharedRouteCountsOncePerProjection() {
-        let heat = NemoExpertHeat()
+        let heat = ExpertHeat(expertCount: 512)
         #expect(heat.protectedIDs(capacity: 2, sizes: nil).isEmpty)
         heat.record([3, 3, 3, 3])
         #expect(heat.protectedIDs(capacity: 2, sizes: nil).isEmpty)
@@ -16,7 +16,7 @@ struct NemoExpertHeatTests {
     }
 
     @Test func preferenceRespectsNewCapacityAndReservesLRU() {
-        let heat = NemoExpertHeat()
+        let heat = ExpertHeat(expertCount: 512)
         for _ in 0 ..< 32 { heat.record(Array((0 ..< 10).reversed())) }
         for capacity in 0 ... 10 {
             let expected = Set(0 ..< (capacity / 2 + capacity / 4))
@@ -27,7 +27,7 @@ struct NemoExpertHeatTests {
 
     @Test func packedRankingUsesBytesAndUpdatesWhenSizesChange() {
         let unit = 256 << 10
-        let heat = NemoExpertHeat()
+        let heat = ExpertHeat(expertCount: 512)
         for _ in 0 ..< 32 { heat.record([0, 1, 2, 3]) }
         let sizes = [2 * unit, unit, unit, unit]
         let first = heat.protectedIDs(capacity: 4 * unit, sizes: sizes)
@@ -39,7 +39,7 @@ struct NemoExpertHeatTests {
     }
 
     @Test func recentDemandAndLongerHistoryCanCoexist() {
-        let heat = NemoExpertHeat()
+        let heat = ExpertHeat(expertCount: 512)
         for _ in 0 ..< 64 { heat.record([1, 2, 3]) }
         #expect(heat.protectedIDs(capacity: 4, sizes: nil) == Set([1, 2, 3]))
         for _ in 0 ..< 32 { heat.record([4, 5]) }
@@ -52,7 +52,7 @@ struct NemoExpertHeatTests {
 
     @Test func replayIsDeterministicAndSharesAreTunable() {
         func replay(reverse: Bool) -> [Set<Int>] {
-            let heat = NemoExpertHeat(longShare: 0, recentShare: 0.5)
+            let heat = ExpertHeat(expertCount: 512, longShare: 0, recentShare: 0.5)
             return (0 ..< 96).map { step in
                 let ids = step < 32 ? [7, 4, 9] : [3, 2, 1]
                 heat.record(reverse ? Array(ids.reversed()) : ids)

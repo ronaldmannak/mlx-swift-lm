@@ -161,19 +161,8 @@ final class NemoExpertPages {
         private var order = [Int]()
         init(_ capacity: Int) { self.capacity = capacity }
 
-        static func victim(_ order: [Int], needed: Set<Int>, preferred: Set<Int>?) -> Int? {
-            if let preferred, !preferred.isEmpty,
-                let index = order.firstIndex(where: {
-                    !needed.contains($0) && !preferred.contains($0)
-                })
-            {
-                return index
-            }
-            return order.firstIndex { !needed.contains($0) }
-        }
-
         // Protect the entire union of both rows before replacing a cold entry.
-        mutating func select(_ ids: [Int], heat: NemoExpertHeat? = nil) -> (
+        mutating func select(_ ids: [Int], heat: ExpertHeat? = nil) -> (
             rows: [Int], copies: [(Int, Int)]
         ) {
             let needed = Set(ids)
@@ -190,7 +179,7 @@ final class NemoExpertPages {
                         slot = assigned.count
                     } else {
                         let preferred = heat?.protectedIDs(capacity: capacity, sizes: nil)
-                        let victim = Self.victim(order, needed: needed, preferred: preferred)!
+                        let victim = ExpertHeat.victim(order, needed: needed, preferred: preferred)!
                         slot = assigned.removeValue(forKey: order.remove(at: victim))!
                     }
                     assigned[id] = slot
@@ -240,7 +229,7 @@ final class NemoExpertPages {
         let budget: Int
         let layerCount: Int
         private let layerID: Int
-        private let heat: NemoExpertHeat?
+        private let heat: ExpertHeat?
         private let flashCache: NemoFlashCache?
         let file: NemoExpertFile?
         let lock = NSLock()
@@ -273,7 +262,7 @@ final class NemoExpertPages {
         ) {
             self.layerID = layerID
             self.flashCache = flashCache
-            heat = flashCache?.policy == .frequencyMLX ? NemoExpertHeat() : nil
+            heat = flashCache?.policy == .frequencyMLX ? ExpertHeat(expertCount: 512) : nil
             trace = calibrate ? [] : nil
             file = prepared ?? (pack ? NemoExpertFile(tensors, store: store, build: build) : nil)
             directEnabled =
@@ -703,14 +692,14 @@ extension NemoExpertPages {
                     }
                     return span.lowerBound ..< end
                 }
-                guard let idx = Slots.victim(lru, needed: keeping, preferred: preferred) else {
+                guard let idx = ExpertHeat.victim(lru, needed: keeping, preferred: preferred) else {
                     return nil
                 }
                 release(active.removeValue(forKey: lru.remove(at: idx))!)
             }
         }
 
-        mutating func select(_ ids: [Int], sizes: [Int], heat: NemoExpertHeat? = nil) -> (
+        mutating func select(_ ids: [Int], sizes: [Int], heat: ExpertHeat? = nil) -> (
             offsets: [Int], copies: [(Int, Int)]
         )? {
             let needed = Set(ids)
