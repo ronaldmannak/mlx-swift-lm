@@ -19,3 +19,9 @@ Run alternate orders when the GPU is idle. Repeat any trials contaminated by ano
 ## Direct decode from MLX-owned banks
 
 `bank` fills private MLX storage with parallel positional reads. `mappedBank` copies missing rows directly from shared pages after advising their ranges. Decode uses slot indices into the packed weights, scales and biases of all three projections. The allocator protects every route required by the batch. The layer finishes the prior output before overwriting any of its rows. Prefill and oversized requests use compact projections, including any hits in the bank. A pressure change discards a mismatched bank. Later decode can recreate it under the new ceiling.
+
+## Initial layer allocation
+
+Set `DEEPSEEK_ADAPTIVE=1` to collect the distinct experts for up to 32 prompt positions across the batch in each layer. Before the first decode, prefill uses temporary storage. Reserve half of the equal grant per layer and at least two rows of routes where possible. Split the remaining slots in proportion to demand, capping each layer at the expert count. Missing samples use equal grants. The plan stays fixed for later prompts. Memory pressure can still trim the cache.
+
+Compare `slotsByLayer` and its sum across trials. These are planned ceilings, independent of current occupancy or physical page residency.

@@ -16,6 +16,7 @@ private enum Reader: String {
         -> DeepseekV41Model
     {
         var options = DeepseekV41Model.ExpertOptions()
+        options.adaptive = ProcessInfo.processInfo.environment["DEEPSEEK_ADAPTIVE"] == "1"
         options.persistent = self == .bank || self == .mappedBank
         return try DeepseekV41Model(
             config, streamingExpertsAt: directory, expertCacheBytes: budget,
@@ -100,6 +101,7 @@ private struct Trial {
         var record = fields
         record["workload"] = workload
         record["reader"] = reader.rawValue
+        record["adaptive"] = ProcessInfo.processInfo.environment["DEEPSEEK_ADAPTIVE"] == "1"
         record["cacheMiB"] = cacheMiB
         record["peakMLXBytes"] = Memory.peakMemory
         record["activeMLXBytes"] = Memory.activeMemory
@@ -186,6 +188,7 @@ private struct Trial {
         }
         var fields: [String: Any] = [
             "promptTokens": inputs.map(\.count), "outputTokens": tokens.map(\.count),
+            "slotsByLayer": model.streamedExpertSlots,
             "tokenIDs": tokens, "ttftSeconds": ttft, "wallSeconds": wall,
             "steadyTokens": steadyTokens, "steadySeconds": steadySeconds,
             "decodeTPS": Double(steadyTokens) / steadySeconds,
