@@ -269,3 +269,9 @@ Repetition zero warms both paths. Subsequent runs alternate order on one loaded
 target. The JSON lines include wall times, thermal state, token hash, target
 calls and rounds as [proposed, accepted, prompt copy flag]. A mismatch against
 ordered DSpark fails the run. Check ordinary decode separately with matched prefill.
+
+Set `INKLING_BENCH_MIN_CONFIDENCE` to a number in (0, 1] for a third arm.
+It uses the shared head and verifies the draft prefix up to the first token below
+that probability. A low first score costs one ordinary step after drafting. The
+timing includes the score readback. Compare `shortened` and `declined` with
+the other arms and exclude repetition zero.

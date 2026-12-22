@@ -446,20 +446,25 @@ public final class Inkling2DSparkDraftModel: Module, StatefulMTPDrafterModel,
         let vocabulary = configuration.target.text.unpaddedVocabularySize
         // The most likely proposal, past any suppressed tokens, whatever the request samples
         // with (see ``requiresGreedySampling``).
-        let proposer: any LogitSampler =
-            (sampler as? SuppressTokensSampler).map {
-                SuppressTokensSampler(base: ArgMaxSampler(), suppressor: $0.suppressor)
-            } ?? ArgMaxSampler()
+        let suppressor = (sampler as? SuppressTokensSampler)?.suppressor
+        var scores = [MLXArray]()
         for i in 0 ..< count {
             let (next, bias) = markovHead.step(
                 state: recurrent, previous: previous, context: context[0..., i], fold: folded)
             recurrent = next
             var logits = base[0..., i] + bias
             logits = (cap * tanh(logits.asType(.float32) / cap)).asType(x.dtype)
-            previous = proposer.sample(logits: logits[0..., ..<vocabulary]).reshaped(-1)
+            let valid = logits[0..., ..<vocabulary]
+            let allowed = suppressor?.process(logits: valid) ?? valid
+            previous = ArgMaxSampler().sample(logits: allowed).reshaped(-1)
+            if state.minimumDSparkConfidence != nil {
+                scores.append(softmax(allowed.asType(.float32), axis: -1).max(axis: -1))
+            }
             proposals.append(expandedDimensions(previous, axis: 1))
         }
-        return concatenated(proposals, axis: 1).asType(.int32)
+        let tokens = concatenated(proposals, axis: 1).asType(.int32)
+        guard !scores.isEmpty else { return tokens }
+        return state.confidentPrefix(tokens, scores: stacked(scores, axis: 1))
     }
 
     /// Adds target taps `[B, n, taps * hidden]` to the context: each layer stores its mix's
@@ -606,7 +611,7 @@ extension Inkling2DSparkDraftModel: MTPDrafterArchitecture {
     }
 }
 
-extension Inkling2DSparkDraftModel: PromptLookupDrafter {
+extension Inkling2DSparkDraftModel: PromptLookupDrafter, VariableMTPDrafter {
     // Stay within the ordered verification kernels' supported widths.
     package var maximumLookupWidth: Int { 4 }
 }

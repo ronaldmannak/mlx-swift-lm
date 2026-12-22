@@ -8,7 +8,7 @@ import MLXNN
 import Testing
 
 @testable import MLXLLM
-@testable import MLXLMCommon
+@_spi(Pico) @testable import MLXLMCommon
 
 /// Inkling 2 Mini at the size of `Inkling2Tests`' models, 14 layer visits, with a draft whose
 /// local layers see 4 context positions and whose block proposes 3 tokens.
@@ -326,6 +326,41 @@ struct Inkling2DSparkTests {
             #expect(output == expected)
             #expect(iterator.passthroughReason == nil)
             #expect(iterator.proposedCount > 0)
+        }
+    }
+
+    @Test func confidenceKeepsOnlyContiguousRows() throws {
+        try onCPU {
+            var state = try makeDraft().makeState(parameters: nil)
+            let ids = MLXArray([Int32(4), 8, 15]).reshaped(1, 3)
+            state.minimumDSparkConfidence = 0.5
+            for (index, scores) in [[Float.nan, 1, 1], [0.5, 0.4, 1], [1, 1, 0], [1, 1, 1]]
+                .enumerated()
+            {
+                let kept = state.confidentPrefix(ids, scores: MLXArray(scores))
+                #expect(kept.shape == [1, index])
+                #expect(kept.asArray(Int32.self) == Array([Int32(4), 8, 15].prefix(index)))
+            }
+        }
+    }
+
+    @Test func declinedProposalsAdvanceTheTargetAndDrafter() throws {
+        try onCPU {
+            let target = try makeTarget()
+            let input = prompt(13)
+            let expected = try greedy(target, input, maxTokens: 20)
+            var p = try speculative(maxTokens: 20)
+            p.usePromptLookup = true
+            p.minimumDSparkConfidence = 1
+            var iterator = try MTPSpeculativeTokenIterator(
+                input: input, mainModel: target, drafter: try makeDraft(), parameters: p,
+                blockSize: 4)
+            var output = [Int]()
+            while let token = iterator.next() { output.append(token) }
+            #expect(output == expected)
+            #expect(iterator.passthroughReason == nil)
+            #expect(iterator.dsparkEditPlainSteps > 0)
+            #expect(iterator.speculativeDecodingTelemetry != nil)
         }
     }
 

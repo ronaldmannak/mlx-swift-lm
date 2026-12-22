@@ -103,6 +103,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     var drafterState: MTPDrafterState?
     private var promptLookup: VerifiedPromptLookup?
     private let shareInklingHead: Bool
+    private var minimumDSparkConfidence: Float?
+    @_spi(Pico) public private(set) var dsparkEditPlainSteps = 0
+    @_spi(Pico) public private(set) var dsparkEditShortenedRounds = 0
     /// Target-only steps after a Qwen4 edit proposal fell below its confidence threshold.
     @_spi(Pico) public private(set) var qwen4EditPlainSteps = 0
 
@@ -185,7 +188,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     public var promptPrefillTime: TimeInterval = 0.0
     private var telemetry = SpeculativeDecodingTelemetry()
     public var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? {
-        telemetry.roundCount > 0 || qwen4EditPlainSteps > 0 ? telemetry : nil
+        telemetry.roundCount > 0 || qwen4EditPlainSteps > 0 || dsparkEditPlainSteps > 0
+            ? telemetry : nil
     }
 
     public var evictedTokenCount: Int {
@@ -453,6 +457,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             mtpContinuation == nil
         {
             promptLookup = VerifiedPromptLookup()
+            if sampler is ArgMaxSampler, blockSizing == .fixed,
+                let floor = parameters.minimumDSparkConfidence, floor > 0, floor <= 1
+            {
+                minimumDSparkConfidence = floor
+            }
         }
         try prepare(
             input: input, prefill: mtpPrefill, editPrefix: editPrefix, fullPrompt: fullPrompt)
@@ -897,6 +906,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         } else if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
             var currentDrafterState = drafterState
         {
+            currentDrafterState.minimumDSparkConfidence = minimumDSparkConfidence
             draftTokens = statefulDrafter.draftBlock(
                 target: mainModel,
                 lastToken: bonusToken,
@@ -908,6 +918,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 state: &currentDrafterState,
                 sampler: draftSampler
             )
+            currentDrafterState.minimumDSparkConfidence = nil
             drafterState = currentDrafterState
         } else {
             draftTokens = drafter.draftBlock(
@@ -921,13 +932,16 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 sampler: draftSampler
             )
         }
-        // Only the adaptive Qwen4 head can decline an entire proposal.
+        let trimmed =
+            minimumDSparkConfidence != nil && copy == nil && verified == nil
+            && draftTokens.size < numDraft
+        if trimmed && draftTokens.size > 0 { dsparkEditShortenedRounds += 1 }
         // Release the unused staging buffers before committing one real token.
-        if draftTokens.size == 0, drafterState?.qwen4Context?.adaptive == true {
+        if draftTokens.size == 0, trimmed || drafterState?.qwen4Context?.adaptive == true {
             if let round { mainCacheStorage.rollback(round) }
             queuePlainStep()
             telemetry.recordDeclinedDraft()
-            qwen4EditPlainSteps += 1
+            if trimmed { dsparkEditPlainSteps += 1 } else { qwen4EditPlainSteps += 1 }
             return
         }
         // A deterministic drafter can shorten a round even when the target samples.
