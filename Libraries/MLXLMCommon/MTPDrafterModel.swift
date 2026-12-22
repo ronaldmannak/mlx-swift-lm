@@ -202,6 +202,22 @@ extension MTPChunkedPromptPrefillModel {
 /// belongs to the target model's step output, while this value is owned by the
 /// MTP iterator and passed only to the drafter.
 public struct MTPDrafterState {
+    // Set only during a single-stream greedy DSpark proposal.
+    package var minimumDSparkConfidence: Float?
+
+    package func confidentPrefix(_ tokens: MLXArray, scores: MLXArray) -> MLXArray {
+        guard let minimumDSparkConfidence, tokens.ndim == 2, tokens.dim(0) == 1,
+            scores.size == tokens.size
+        else { return tokens }
+        // Read once after the full proposal graph, never once per Markov step.
+        let values = scores.asArray(Float.self)
+        guard let count = values.firstIndex(where: { !$0.isFinite || $0 < minimumDSparkConfidence })
+        else {
+            return tokens
+        }
+        return tokens[0..., ..<count]
+    }
+
     package var qwen4Context: Qwen4ProposalContext?
     /// DFlash context keys advance only over rows retained by verification.
     package var dflashContext: DFlash2DrafterState?

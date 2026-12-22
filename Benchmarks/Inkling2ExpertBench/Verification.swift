@@ -23,11 +23,20 @@ func verifyInkling(
     let input = LMInput(tokens: MLXArray(prompt))
     let clock = ProcessInfo.processInfo
     var reference: [Int32]?
-    let modes = ["ordered", "shared"]
+    var modes = ["ordered", "shared"]
+    var threshold: Float?
+    if let raw = clock.environment["INKLING_BENCH_MIN_CONFIDENCE"] {
+        guard let value = Float(raw), value > 0, value <= 1 else {
+            throw ModelFactoryError.invalidConfiguration("Expected confidence in (0, 1]")
+        }
+        threshold = value
+        modes.append("adaptive")
+    }
     for repetition in 0 ... repeats {
         for mode in repetition.isMultiple(of: 2) ? modes : Array(modes.reversed()) {
             var p = GenerateParameters(maxTokens: count, temperature: 0)
             p.usePromptLookup = true
+            if mode == "adaptive" { p.minimumDSparkConfidence = threshold }
             p.shareInklingVerificationHead = mode != "ordered"
             p.kvCache = KVCacheConfiguration(rewind: try .init(maxTokens: 4))
             Stream.gpu.synchronize()
@@ -55,7 +64,9 @@ func verifyInkling(
             }
             it.synchronizeGeneration()
             let end = clock.systemUptime
-            guard let stats = it.speculativeDecodingTelemetry, stats.roundCount > 0 else {
+            guard let stats = it.speculativeDecodingTelemetry,
+                stats.roundCount > 0 || it.dsparkEditPlainSteps > 0
+            else {
                 throw ModelFactoryError.invalidConfiguration("No verified proposals")
             }
             let hash = ids.withUnsafeBytes {
@@ -66,6 +77,8 @@ func verifyInkling(
                 "first": first - start, "seconds": end - start,
                 "decode": Double(count - 1) / (end - first),
                 "thermal": clock.thermalState.rawValue, "rounds": rounds,
+                "minimumConfidence": p.minimumDSparkConfidence ?? 0,
+                "declined": it.dsparkEditPlainSteps, "shortened": it.dsparkEditShortenedRounds,
                 "calls": stats.targetModelCallCount, "positions": stats.targetVerifiedTokenCount,
                 "copyAccepted": it.promptLookupAccepted, "copyRounds": it.promptLookupRounds,
             ]
