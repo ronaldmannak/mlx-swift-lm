@@ -1,5 +1,6 @@
 // Copyright © 2026 PicoMLX
 
+import Cmlx
 import Foundation
 import MLX
 import MLXLMCommon
@@ -97,11 +98,27 @@ final class NemoExpertPages {
         let capacity: Int
         let address: UnsafeMutableRawPointer
         let count: Int
-        init(_ capacity: Int, bytes: Int) {
+        let owner: MLXArray?
+
+        init(_ capacity: Int, bytes: Int, owned: Bool = false) {
             self.capacity = capacity
             let page = Int(getpagesize())
             count = (capacity * bytes + page - 1) / page * page
-            address = .allocate(byteCount: count, alignment: page)
+            if owned {
+                // Only allocate writable, private MLX storage for persistent decode
+                // banks. Raw-pointer wrappers bypass the MLX Metal residency sets.
+                // Keep the owner and its views alive, never donate it to a mutable
+                // operation. The layer lock evaluates the prior output before
+                // staging disjoint rows, just as for the external buffer.
+                let array = MLXArray.zeros([count / 4], dtype: .uint32)
+                array.eval()
+                precondition(mlx_array_strides(array.ctx)![0] == 1 && array.nbytes == count)
+                owner = array
+                address = UnsafeMutableRawPointer(mutating: mlx_array_data_uint32(array.ctx)!)
+            } else {
+                owner = nil
+                address = .allocate(byteCount: count, alignment: page)
+            }
         }
         func views(_ tensors: [Tensor]) -> [MLXArray] {
             // A full Flash layer is 5.58 GiB. A flat UInt8 shape overflows
@@ -109,12 +126,18 @@ final class NemoExpertPages {
             var offset = 0
             return tensors.map { t in
                 defer { offset += capacity * t.stride }
+                if let owner {
+                    let start = offset / 4
+                    let end = start + capacity * t.stride / 4
+                    return owner[start ..< end].view(dtype: t.dtype)
+                        .reshaped([capacity, t.shape[1], t.shape[2]])
+                }
                 return MLXArray(
                     rawPointer: address + offset, [capacity, t.shape[1], t.shape[2]], dtype: t.dtype
                 ) { [self] in withExtendedLifetime(self) {} }
             }
         }
-        deinit { address.deallocate() }
+        deinit { if owner == nil { address.deallocate() } }
     }
 
     struct Slots {
@@ -152,7 +175,7 @@ final class NemoExpertPages {
         }
     }
 
-    // Apply pressure changes on the next decode call. The notification thread
+    // Apply pressure changes on the next bank access. The notification thread
     // must never mutate a bank while an MLX command still references it.
     final class Pressure: @unchecked Sendable {
         private let lock = NSLock()
@@ -164,11 +187,14 @@ final class NemoExpertPages {
             source.setEventHandler { [weak self] in
                 guard let self else { return }
                 let events = source.data
-                lock.withLock {
-                    divisor = events.contains(.critical) ? 0 : events.contains(.warning) ? 2 : 1
-                }
+                update(events)
             }
             source.activate()
+        }
+        func update(_ events: DispatchSource.MemoryPressureEvent) {
+            lock.withLock {
+                divisor = events.contains(.critical) ? 0 : events.contains(.warning) ? 2 : 1
+            }
         }
         deinit { source.cancel() }
         #endif
@@ -185,6 +211,8 @@ final class NemoExpertPages {
         let limit: Float
         let budget: Int
         let layerCount: Int
+        private let layerID: Int
+        private let flashCache: NemoFlashCache?
         let file: NemoExpertFile?
         let lock = NSLock()
         private var bank: Bank?
@@ -211,8 +239,11 @@ final class NemoExpertPages {
         init(
             tensors: [Tensor], budget: Int, layerCount: Int, prefetch: Bool, limit: Float,
             pressure: Pressure, pack: Bool = false, store: URL? = nil, build: Bool = false,
-            prepared: NemoExpertFile? = nil, calibrate: Bool = false
+            prepared: NemoExpertFile? = nil, calibrate: Bool = false, layerID: Int = 0,
+            flashCache: NemoFlashCache? = nil
         ) {
+            self.layerID = layerID
+            self.flashCache = flashCache
             trace = calibrate ? [] : nil
             file = prepared ?? (pack ? NemoExpertFile(tensors, store: store, build: build) : nil)
             directEnabled =
@@ -311,7 +342,25 @@ final class NemoExpertPages {
             // MLX can switch to a matrix kernel at four routes per expert. A larger
             // bank changes that ratio, so retain compact staging at this cutoff.
             if prompt && (!reusePrefill || distinct <= ids.count / 4) {
-                lock.withLock { prefillBytes += distinct * bytes }
+                lock.withLock {
+                    prefillBytes += distinct * bytes
+                    if let flashCache {
+                        flashCache.observe(
+                            layerID, ids: ids, rows: latent.dim(0), file: directEnabled ? file : nil
+                        )
+                        // A new prompt may be the first call after a pressure event.
+                        // Release over-budget decode storage before staging its union.
+                        let held = direct?.storage.count ?? bank?.count ?? 0
+                        if held > 0 && held > pressure.adjust(flashCache.grant(layerID)) {
+                            if let previous { eval(previous) }
+                            previous = nil
+                            packed = []
+                            bank = nil
+                            direct = nil
+                            slots = Slots(0)
+                        }
+                    }
+                }
                 return transient(ids)
             }
             return lock.withLock {
@@ -319,8 +368,12 @@ final class NemoExpertPages {
                 if let count = trace?.count, count < 512, latent.dim(1) == 1 { trace?.append(ids) }
                 let available = max(
                     0, Memory.memoryLimit - Memory.activeMemory - Memory.cacheMemory)
-                // Share half of remaining MLX headroom over all routed layers.
-                let headroom = max(0, available - (2 << 30)) / (2 * layerCount)
+                // The Flash cache has one fixed grant shared by all
+                // layers. Allow each bank to grow once when there is headroom,
+                // since every partial resize discards the LRU and its contents.
+                let budget = flashCache?.grant(layerID) ?? self.budget
+                let headroom =
+                    max(0, available - (2 << 30)) / (flashCache == nil ? 2 * layerCount : 2)
                 if directEnabled, let file, latent.dim(1) == 1, latent.dim(2) == 1536,
                     Device.defaultDevice().deviceType == .gpu,
                     latent.dtype == .bfloat16 || latent.dtype == .float16
@@ -336,11 +389,14 @@ final class NemoExpertPages {
                     let bytesAvailable = min(
                         pressure.adjust(budget), (direct?.storage.count ?? 0) + headroom)
                     // Match the byte allocation of the dense control, including rounding.
-                    let targetBytes = min(bytesAvailable, Int(Int32.max)) / bytes * bytes
+                    let targetBytes = min(512, bytesAvailable / bytes) * bytes
                     if direct?.storage.count != targetBytes {
+                        previous = nil
                         direct = nil
                         if targetBytes >= bytes {
-                            direct = DirectBank(bytes: targetBytes, file: file, dense: bytes)
+                            direct = DirectBank(
+                                bytes: targetBytes, file: file, dense: bytes,
+                                owned: flashCache?.policy.owned == true)
                         }
                     }
                     if let direct, let selection = direct.slots.select(ids, sizes: direct.sizes) {
@@ -382,7 +438,10 @@ final class NemoExpertPages {
                     misses += distinct
                     return transient(ids)
                 }
-                direct = nil
+                if direct != nil {
+                    previous = nil
+                    direct = nil
+                }
                 let target = min(
                     512, min(pressure.adjust(budget), (bank?.count ?? 0) + headroom) / bytes)
                 // An oversized prompt must leave the active decode rows intact.
@@ -409,7 +468,11 @@ final class NemoExpertPages {
                     return transient(ids)
                 }
                 if bank == nil || slots.capacity != target {
-                    let allocation = Bank(target, bytes: bytes)
+                    previous = nil
+                    packed = []
+                    bank = nil
+                    let allocation = Bank(
+                        target, bytes: bytes, owned: flashCache?.policy.owned == true)
                     packed = allocation.views(tensors)
                     bank = allocation
                     slots = Slots(target)
@@ -487,7 +550,8 @@ final class NemoExpertPages {
     init(
         directory: URL, args: NemoChonkConfiguration, budget: Int, prefetch: Bool,
         quantization: BaseConfiguration.PerLayerQuantization?, wrapped: Bool,
-        packLayers: Set<Int> = [], adaptive: NemoFlashPacking? = nil
+        packLayers: Set<Int> = [], adaptive: NemoFlashPacking? = nil,
+        flashCachePolicy: NemoFlashCachePolicy? = nil
     ) throws {
         root = wrapped ? "language_model.model.layers" : "model.layers"
         guard args.moe.numExperts == 512, args.moe.numExpertsPerTok == 10, budget >= 0
@@ -530,7 +594,15 @@ final class NemoExpertPages {
         guard adaptive == nil || packLayers.isEmpty else {
             throw Self.invalid("Cannot combine adaptive and manual layers")
         }
+        guard flashCachePolicy == nil || layout.width == 7168 else {
+            throw Self.invalid("Flash cache allocation requires Flash expert shapes")
+        }
         let ready = try adaptive?.open(parts, cacheBytes: budget) ?? [:]
+        let flashCache = flashCachePolicy.map {
+            NemoFlashCache(
+                policy: $0, count: layout.layerCount, budget: budget,
+                stride: layout.width * layout.latent * 17 / 16)
+        }
         for (i, tensors) in parts {
             let env = ProcessInfo.processInfo.environment
             let store = env["MLX_NEMO_PACK_DIR"].map {
@@ -542,7 +614,7 @@ final class NemoExpertPages {
                 limit: args.squaredReluTanhClampScale, pressure: pressure,
                 pack: layout.width == 7168 && packLayers.contains(i), store: store,
                 build: env["MLX_NEMO_PACK_BUILD"] == "1", prepared: ready[i],
-                calibrate: adaptive?.calibrate == true)
+                calibrate: adaptive?.calibrate == true, layerID: i, flashCache: flashCache)
         }
         self.layers = layers
     }
@@ -635,26 +707,42 @@ extension NemoExpertPages {
         var isValid: Bool { lock.withLock { valid } }
         func markInvalid() { lock.withLock { valid = false } }
         var slots: Spans
-        init(bytes: Int, file: NemoExpertFile, dense: Int) {
+        init(bytes: Int, file: NemoExpertFile, dense: Int, owned: Bool = false) {
             let page = Int(getpagesize())
-            let buffer = Bank(bytes / page, bytes: page)
+            let buffer = Bank(bytes / page, bytes: page, owned: owned)
             storage = buffer
             slots = Spans(buffer.count)
-            view = MLXArray(rawPointer: buffer.address, [buffer.capacity, page], dtype: .uint8) {
-                withExtendedLifetime(buffer) {}
-            }
-            sizes = (0 ..< 512).map { id in
+            // A full Flash bank can exceed 4 GiB. Represent its length and
+            // descriptor offsets in words, keeping MLX element counts in Int32.
+            view =
+                buffer.owner
+                ?? MLXArray(
+                    rawPointer: buffer.address, [buffer.capacity, page / 4], dtype: .uint32
+                ) {
+                    withExtendedLifetime(buffer) {}
+                }
+            sizes = Self.sizes(file: file, dense: dense)
+            widths = (0 ..< 512).map { file.liveCount($0) }
+        }
+
+        static func sizes(file: NemoExpertFile, dense: Int) -> [Int] {
+            let page = Int(getpagesize())
+            return (0 ..< 512).map { id in
                 let n = file.recordSize(id) ?? dense
                 return (n + page - 1) / page * page
             }
-            widths = (0 ..< 512).map { file.liveCount($0) }
+        }
+
+        static func wordOffset(_ bytes: Int) -> UInt32 {
+            precondition(bytes.isMultiple(of: 4))
+            return UInt32(bytes / 4)
         }
 
         func project(_ input: MLXArray, ids: [Int], offsets: [Int], limit: Float) -> MLXArray {
             let k = ids.count / input.dim(0)
             var descriptors = [UInt32]()
             for (id, offset) in zip(ids, offsets) {
-                descriptors.append(UInt32(offset))
+                descriptors.append(Self.wordOffset(offset))
                 descriptors.append(UInt32(widths[id]))
             }
             let plan = MLXArray(descriptors)
@@ -699,7 +787,8 @@ private let directUp = MLXFast.metalKernel(
         const uint e = thread_position_in_grid.z;
         const uint n = plan[2*e+1];
         const uint count = n ? n : 7168;
-        const device uchar *w = arena + plan[2*e] + (n ? 1792 + n * 768 : 0);
+        const device uchar *base = (const device uchar *)(arena + plan[2*e]);
+        const device uchar *w = base + (n ? 1792 + n * 768 : 0);
         const device uchar *s = w + count * 768;
         float sums[4] = {0};
         if (row < count) {
@@ -726,7 +815,7 @@ private let directDown = MLXFast.metalKernel(
         const uint row = thread_position_in_grid.y * 4;
         const uint e = thread_position_in_grid.z;
         const uint n = plan[2*e+1];
-        const device uchar *base = arena + plan[2*e];
+        const device uchar *base = (const device uchar *)(arena + plan[2*e]);
         const device uchar *w = base + (n ? 1792u : 7168u * 816u);
         const device uchar *s = w + (n ? n * 1584u : 7168u * 768u);
         float sums[4] = {0};

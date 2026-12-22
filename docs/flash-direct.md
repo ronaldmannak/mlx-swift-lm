@@ -48,3 +48,35 @@ MLX_NEMO_PACK_BUDGET_MIB=0 NanoExpertBench "$MODEL" "$PROMPTS" 768 1 early 32768
 2. Replay compares the dense LRU with the same page-aligned span allocator used by direct decode, given the same cache bytes. The score is the predicted reduction in bytes staged on misses. It ignores dynamic memory pressure and does not predict wall time. The existing 10% minimum saving per packed record still applies. A layer must also reduce simulated staging by at least 10% to justify moving all its routes to the specialized kernels. A 0/1 knapsack maximizes total savings, preferring smaller reservations on ties.
 3. Preparation reuses valid files and removes obsolete ones from the dedicated `nemo-flash-v1` directory before writing replacements. The cap covers logical file lengths including payloads, indices, trailers and in-progress writes. Space for each layer includes a 128 KiB metadata allowance and rounds up to whole MiB. It excludes the small profile, directory metadata, filesystem overhead, the checkpoint and manual files. Use an explicit build after changing the cap. A zero-budget build clears managed expert files. File locks prevent replacement during use.
 4. Inference opens only available files from the chosen plan. Missing, stale or unreadable entries fall back to the original weights. A smaller runtime cap limits the active selection without pruning on disk. Set the runtime budget to zero for the dense control. Direct execution is limited to supported single-position GPU decode. This is a package benchmark experiment.
+
+## Flash expert RAM allocation
+
+Use `NemoChonkModel.streamingFlash(directory:cacheBytes:prefetch:)` for prompt-based allocation with MLX-owned banks. The budget is a ceiling for the persistent expert banks. Reserve additional memory for the model, KV cache, and transient prefill. This loader reads the original checkpoint directly. It never prepares packed files. The general `streaming` loader retains its existing behavior.
+
+### Benchmark controls
+
+`MLX_NEMO_FLASH_CACHE` is an opt-in NanoExpertBench setting for streamed Flash. The positional cache argument is the total RAM budget in MiB. It is independent of the disk budget. Leave the setting unset for the normal path.
+
+| Value | Allocation | Storage |
+|---|---|---|
+| `equal` | Equal shares | External |
+| `adaptive` | Prompt-based shares | External |
+| `equalMLX` | Equal shares | MLX-owned |
+| `adaptiveMLX` | Prompt-based shares | MLX-owned |
+
+All four paths use the same count of whole expert slots when capacity permits. They let a layer claim its share at the first decode when half the current MLX headroom above a 2 GiB reserve is sufficient. The existing memory-pressure reductions still apply. An MLX-owned bank is a private, evaluated UInt32 allocation. Its projection views share the underlying storage. Only the layer may refill it, after completing the previous projection. External buffers are counted by MLX but the current Metal allocator skips them when registering its residency sets. A process wired-memory ticket alone does not guarantee residency.
+
+Adaptive allocation samples up to 320 route IDs across batch rows in each layer's first prefill, accounting for page-rounded packed sizes. Every layer retains its share of the first 32 GiB or the size of its entire bank, whichever is smaller. Layers whose sample exceeds that share divide the surplus in proportion to the excess. A full layer returns spare rows to the pool. The first decode freezes the plan for the model's lifetime. Incomplete coverage falls back to equal shares. This is a workload heuristic. Prompt changes and long conversations may favor a different split.
+
+For a controlled experiment, freeze the packed layer list across sizes. A disk-selection profile is specific to the RAM budget used to calibrate it. The commands use a single greedy stream with no MTP. Use a private scratch directory and set a wired ticket only when the machine has headroom for it.
+
+```sh
+export MLX_NEMO_PACK_DIR="$(mktemp -d)"
+export MLX_NEMO_PACK_FLASH=3,4,7,8,9,11,12,13,15,16,17
+MLX_NEMO_PACK_BUILD=1 NanoExpertBench "$MODEL" "$PROMPTS" 768 1 early 32768 0 eos
+export MLX_NEMO_DIRECT=1
+MLX_NEMO_FLASH_CACHE=equalMLX NanoExpertBench "$MODEL" "$PROMPTS" 768 1 early 32768 0 eos
+MLX_NEMO_FLASH_CACHE=adaptiveMLX NanoExpertBench "$MODEL" "$PROMPTS" 768 1 early 49152 0 eos
+```
+
+Run both policies at 49152 and 65536 MiB only on suitable hardware. Compare the full token sequence, bank allocation per layer, logical staged bytes, physical reads, swap-outs, prompt latency and wall time. Keep packed-file preparation outside inference timing.

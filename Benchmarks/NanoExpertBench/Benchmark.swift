@@ -44,6 +44,13 @@ import MLXLMCommon
         Memory.cacheLimit = 512 << 20
         let start = Date()
         let env = ProcessInfo.processInfo.environment
+        let flashCachePolicy = try env["MLX_NEMO_FLASH_CACHE"].map { raw in
+            guard args[5] != "resident", let policy = NemoFlashCachePolicy(rawValue: raw) else {
+                throw ModelFactoryError.invalidConfiguration(
+                    "Expected equal, adaptive, equalMLX or adaptiveMLX for streaming Flash")
+            }
+            return policy
+        }
         let setting = env["MLX_NEMO_PACK_FLASH"] ?? ""
         let calibrate = env["MLX_NEMO_PACK_CALIBRATE"] == "1"
         let adaptive: NemoFlashPacking?
@@ -71,7 +78,7 @@ import MLXLMCommon
             }
             model = try NemoChonkModel.streaming(
                 directory: dir, cacheBytes: mib << 20, prefetch: args[5] == "early",
-                packLayers: Set(layers), adaptive: adaptive)
+                packLayers: Set(layers), adaptive: adaptive, flashCachePolicy: flashCachePolicy)
         } else {
             model = try await LLMTypeRegistry.shared.createModel(
                 configuration: data, modelType: base.modelType)
