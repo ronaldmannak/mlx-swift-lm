@@ -170,4 +170,4 @@ and includes allocator and process overhead. The two measurements overlap
 and must not be summed. Time to first answer is the first generated content
 ID after the public user header, measured from the same start as TTFT.
 
-The long-context results are not in this repository yet.
+See [the long-context results](../../docs/muse-prefill-long.md).
