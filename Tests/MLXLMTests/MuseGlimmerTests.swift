@@ -1510,6 +1510,32 @@ struct MuseGlimmerOnDemandVisionTests {
         return model
     }
 
+    @Test("a file-backed token table gives the same logits")
+    func fileBackedTokenTable() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MuseGlimmerTokenTable-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = try MuseGlimmerForwardTests.model()
+        quantize(
+            model: source, groupSize: 32, bits: 4,
+            filter: { path, _ in path.hasSuffix("embed_tokens") })
+        try save(
+            arrays: Dictionary(uniqueKeysWithValues: source.parameters().flattened()),
+            url: directory.appendingPathComponent("model.safetensors"))
+        func load(_ storage: EmbeddingStoragePolicy) throws -> MuseGlimmer {
+            let model = try MuseGlimmerForwardTests.model()
+            try loadWeights(
+                modelDirectory: directory, model: model, quantization: Self.quantization,
+                embeddingStorage: storage)
+            return model
+        }
+        let backed = try load(.backed)
+        #expect(backed.inputOnlyEmbeddings.first is FileBackedQuantizedEmbedding)
+        let expected = try Self.logits(load(.resident), Self.textInput())
+        #expect(all(try Self.logits(backed, Self.textInput()) .== expected).item())
+    }
+
     @Test(
         "vision loads on the first image and matches a full load", arguments: [false, true])
     func visionLoadsOnFirstImage(transformersLayout: Bool) throws {

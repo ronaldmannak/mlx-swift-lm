@@ -1449,6 +1449,10 @@ extension MuseGlimmer: LoRAModel {
     }
 }
 
+extension MuseGlimmer: InputOnlyEmbeddingsProviding {
+    public var inputOnlyEmbeddings: [Embedding] { [languageModel.model.embedTokens] }
+}
+
 extension MuseGlimmer: ModelComponentsProviding {
     // The bf16 vision stack is ~3.7 GB. With it, the 4-bit model exceeds the wired limit of a
     // 24 GB Mac.
