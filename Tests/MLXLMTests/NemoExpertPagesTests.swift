@@ -101,8 +101,10 @@ struct NemoExpertPagesTests {
             NemoExpertPages.Layer(
                 tensors: tensors, budget: slots * bytes, layerCount: 1, prefetch: true, limit: 16,
                 pressure: NemoExpertPages.Pressure(), pack: pack,
-                flashCache: NemoFlashCache(
-                    policy: .frequencyMLX, count: 1, budget: slots * bytes, stride: bytes))
+                flashCache: slots == 0
+                    ? nil
+                    : NemoFlashCache(
+                        policy: .frequencyMLX, count: 1, budget: slots * bytes, stride: bytes))
         }
         let layer = makeLayer(8, pack: packing)
         let expected = makeLayer(0).project(x, indices: routes, verifying: true)
@@ -282,8 +284,10 @@ extension NemoExpertPagesTests {
     }
 
     // Optional full-size comparison with a single local Flash oQ4e shard.
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["NEMO_FLASH_LAYER"] != nil))
-    func realFlashLayer() throws {
+    @Test(
+        .enabled(if: ProcessInfo.processInfo.environment["NEMO_FLASH_LAYER"] != nil),
+        arguments: [false, true])
+    func realFlashLayer(adaptive: Bool) throws {
         let path = try #require(ProcessInfo.processInfo.environment["NEMO_FLASH_LAYER"])
         let url = URL(fileURLWithPath: path)
         let layout = try NemoExpertPages.Layout(width: 7168, latent: 1536, layerCount: 36)
@@ -296,9 +300,16 @@ extension NemoExpertPagesTests {
             tensors.append(try .init(file, name + ".scales", [512, output, input / 32], .uint8))
         }
         let resident = try loadArrays(url: url)
+        let budget = 256 << 20
+        let cache =
+            adaptive
+            ? NemoFlashCache(
+                policy: .frequencyMLX, count: 1, budget: budget,
+                stride: tensors.reduce(0) { $0 + $1.stride })
+            : nil
         let layer = NemoExpertPages.Layer(
-            tensors: tensors, budget: 256 << 20, layerCount: layout.layerCount, prefetch: true,
-            limit: 16, pressure: NemoExpertPages.Pressure())
+            tensors: tensors, budget: budget, layerCount: layout.layerCount, prefetch: true,
+            limit: 16, pressure: NemoExpertPages.Pressure(), flashCache: cache)
         func check(_ ids: [Int32], rows: Int) {
             let routes = MLXArray(ids).reshaped(rows, -1, 10).asType(.uint32)
             let x = (MLXArray(0 ..< (ids.count / 10 * layout.latent)).asType(.float32) * 0.01)
@@ -555,6 +566,28 @@ extension NemoExpertPagesTests {
         }
     }
     #endif
+
+    @Test func flashTransientViewsRetainStorageThroughEvaluation() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (tensors, _, _, _) = try expertFixture(url: url, rows: 1, packing: false)
+        let bytes = tensors.reduce(0) { $0 + $1.stride }
+        weak var held: NemoExpertPages.Bank?
+        func view() -> MLXArray {
+            let storage = NemoExpertPages.Bank(2, bytes: bytes, temporary: true)
+            held = storage
+            storage.address.storeBytes(
+                of: UInt32(1021), toByteOffset: tensors[0].stride, as: UInt32.self)
+            return storage.views(tensors)[0]
+        }
+        do {
+            let weights = view()
+            #expect(held != nil)
+            #expect(weights[1, 0, 0].item(UInt32.self) == 1021)
+        }
+        #expect(held == nil)
+    }
 
     @Test func flashOwnedBankRemainsVisibleAfterRefill() throws {
         let bank = NemoExpertPages.Bank(2, bytes: 16384, owned: true)

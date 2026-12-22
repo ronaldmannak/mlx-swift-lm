@@ -100,7 +100,9 @@ final class NemoExpertPages {
         let count: Int
         let owner: MLXArray?
 
-        init(_ capacity: Int, bytes: Int, owned: Bool = false) {
+        private let mapped: Bool
+
+        init(_ capacity: Int, bytes: Int, owned: Bool = false, temporary: Bool = false) {
             self.capacity = capacity
             let page = Int(getpagesize())
             count = (capacity * bytes + page - 1) / page * page
@@ -114,8 +116,18 @@ final class NemoExpertPages {
                 array.eval()
                 precondition(mlx_array_strides(array.ctx)![0] == 1 && array.nbytes == count)
                 owner = array
+                mapped = false
                 address = UnsafeMutableRawPointer(mutating: mlx_array_data_uint32(array.ctx)!)
+            } else if temporary, count > 0,
+                let ptr = mmap(nil, count, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0),
+                ptr != MAP_FAILED
+            {
+                // Return multi-GiB staging pages as soon as the last view dies.
+                owner = nil
+                mapped = true
+                address = ptr
             } else {
+                mapped = false
                 owner = nil
                 address = .allocate(byteCount: count, alignment: page)
             }
@@ -137,7 +149,9 @@ final class NemoExpertPages {
                 ) { [self] in withExtendedLifetime(self) {} }
             }
         }
-        deinit { if owner == nil { address.deallocate() } }
+        deinit {
+            if mapped { munmap(address, count) } else if owner == nil { address.deallocate() }
+        }
     }
 
     struct Slots {
@@ -342,7 +356,8 @@ final class NemoExpertPages {
                 for (slot, id) in unique.enumerated() { offsets[id] = Int32(slot) }
                 let routes = MLXArray(ids.map { offsets[$0] }).asType(indices.dtype).reshaped(
                     indices.shape)
-                let storage = Bank(unique.count, bytes: bytes)
+                let storage = Bank(
+                    unique.count, bytes: bytes, temporary: flashCache?.policy.owned == true)
                 let parts = tensors
                 let file = self.file
                 Self.copyRows(unique.count, packed: file != nil) { row in

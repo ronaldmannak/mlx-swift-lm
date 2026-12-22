@@ -53,6 +53,8 @@ MLX_NEMO_PACK_BUDGET_MIB=0 NanoExpertBench "$MODEL" "$PROMPTS" 768 1 early 32768
 
 Use `NemoChonkModel.streamingFlash(directory:cacheBytes:prefetch:)` for prompt-based allocation with frequency-aware eviction and MLX-owned banks. The budget is a ceiling for the persistent expert banks. Reserve additional memory for the model, KV cache, and transient prefill. This loader reads the original checkpoint directly. It never prepares packed files. The general `streaming` loader retains its existing behavior.
 
+Temporary prefill and overflow buffers on this path use private anonymous mappings. MLX views retain each mapping until the last consumer releases it, then the mapping is unmapped. If mapping fails the loader falls back to the existing aligned allocator. The persistent decode banks remain MLX-owned.
+
 ### Benchmark controls
 
 `MLX_NEMO_FLASH_CACHE` is an opt-in NanoExpertBench setting for streamed Flash. The positional cache argument is the total RAM budget in MiB. It is independent of the disk budget. Leave the setting unset for the normal path.
