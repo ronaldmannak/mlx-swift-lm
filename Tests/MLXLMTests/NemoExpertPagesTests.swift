@@ -457,3 +457,104 @@ extension NemoExpertPagesTests {
         #expect(!FileManager.default.fileExists(atPath: part.path))
     }
 }
+
+extension NemoExpertPagesTests {
+    @Test func adaptiveFlashRecyclesSurplusAndKeepsFloor() {
+        typealias Demand = NemoFlashCache.Demand
+        let samples = [
+            3: Demand(workingRows: 10, maximumRows: 10),
+            5: Demand(workingRows: 6, maximumRows: 40),
+            7: Demand(workingRows: 1, maximumRows: 40),
+        ]
+        let grant = NemoFlashCache.allocate(samples, equal: 9, floor: 5)
+        #expect(grant == [3: 10, 5: 12, 7: 5])
+        #expect(NemoFlashCache.allocate(samples, equal: 0, floor: 5).values.allSatisfy { $0 == 0 })
+        #expect(NemoFlashCache.allocate(samples, equal: 3, floor: 5).values.allSatisfy { $0 == 3 })
+        #expect(NemoFlashCache.allocate(samples, equal: 40, floor: 5) == [3: 10, 5: 40, 7: 40])
+    }
+
+    @Test func adaptiveFlashFreezesAtFirstDecode() {
+        // Two layers with 64 MiB units reserve a floor of 256 rows apiece.
+        let unit = 64 << 20
+        let cache = NemoFlashCache(policy: .adaptive, count: 2, budget: 40 << 30, stride: unit)
+        cache.observe(3, ids: Array(0 ..< 320), file: nil)
+        cache.observe(3, ids: [1, 1, 1], file: nil)
+        cache.observe(6, ids: Array(repeating: 1, count: 320), file: nil)
+        #expect(cache.grant(3) == 384 * unit)
+        #expect(cache.grant(6) == 256 * unit)
+        cache.observe(6, ids: Array(0 ..< 320), file: nil)
+        #expect(cache.grant(6) == 256 * unit)
+        for policy in [NemoFlashCachePolicy.adaptive, .equal] {
+            let cold = NemoFlashCache(policy: policy, count: 2, budget: 40 << 30, stride: unit)
+            cold.observe(3, ids: Array(0 ..< 320), file: nil)
+            #expect(cold.grant(3) == 320 * unit)
+            cold.observe(6, ids: [2], file: nil)
+            #expect(cold.grant(6) == 320 * unit)
+        }
+    }
+
+    @Test func adaptiveFlashSamplesMultiplePrompts() {
+        let unit = 128 << 20
+        let cache = NemoFlashCache(policy: .adaptiveMLX, count: 2, budget: 40 << 30, stride: unit)
+        let hot = Array(0 ..< 320)
+        let cold = Array(repeating: 1, count: 320)
+        cache.observe(1, ids: cold + hot, rows: 2, file: nil)
+        cache.observe(2, ids: cold + cold, rows: 2, file: nil)
+        #expect(cache.grant(1) == 192 * unit)
+        #expect(cache.grant(2) == 128 * unit)
+    }
+
+    #if canImport(Darwin)
+    @Test func flashReleasesAndRebuildsBanksUnderPressure() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (tensors, _, x, routes) = try expertFixture(url: url, rows: 1, packing: false)
+        let bytes = tensors.reduce(0) { $0 + $1.stride }
+        let pressure = NemoExpertPages.Pressure()
+        let cache = NemoFlashCache(policy: .adaptiveMLX, count: 1, budget: 8 * bytes, stride: bytes)
+        let layer = NemoExpertPages.Layer(
+            tensors: tensors, budget: 8 * bytes, layerCount: 1, prefetch: false, limit: 16,
+            pressure: pressure, flashCache: cache)
+        func decode() -> MLXArray {
+            layer.project(x[0..., 0 ..< 1, 0...], indices: routes[0..., 0 ..< 1, 0...])
+        }
+        let first = decode()
+        #expect(layer.stats.2 == 8 * bytes)
+        pressure.update(.warning)
+        let reduced = decode()
+        #expect(layer.stats.2 == 4 * bytes)
+        pressure.update(.critical)
+        eval(layer.project(x, indices: routes))
+        #expect(layer.stats.2 == 0)
+        let uncached = decode()
+        #expect(layer.stats.2 == 0)
+        pressure.update(.normal)
+        let recovered = decode()
+        #expect(layer.stats.2 == 8 * bytes)
+        for value in [reduced, uncached, recovered] {
+            #expect(arrayEqual(value, first).item(Bool.self))
+        }
+    }
+    #endif
+
+    @Test func flashOwnedBankRemainsVisibleAfterRefill() throws {
+        let bank = NemoExpertPages.Bank(2, bytes: 16384, owned: true)
+        let owner = try #require(bank.owner)
+        let second = owner[4096 ..< 8192]
+        bank.address.storeBytes(of: UInt32(35), toByteOffset: 16384, as: UInt32.self)
+        #expect(second[0].item(UInt32.self) == 35)
+        bank.address.storeBytes(of: UInt32(67), toByteOffset: 16384, as: UInt32.self)
+        #expect(second[0].item(UInt32.self) == 67)
+        #expect(owner[0].item(UInt32.self) == 0)
+    }
+
+    @Test func flashBankDescriptorsAddressLastRecord() {
+        let stride = 7168 * 1536 * 17 / 16
+        for offset in [0, 2 << 30, (4 << 30) + 16384, 511 * stride] {
+            let word = NemoExpertPages.DirectBank.wordOffset(offset)
+            #expect(Int(word) * 4 == offset)
+            #expect(Int(word) < Int(Int32.max))
+        }
+    }
+}

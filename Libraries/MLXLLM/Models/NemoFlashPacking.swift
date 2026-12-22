@@ -68,7 +68,7 @@ package struct NemoFlashPacking: Sendable {
         page: Int
     ) -> Candidate {
         let capacity = min(512, cacheBytes / dense)
-        let compactCapacity = min(cacheBytes, Int(Int32.max)) / dense * dense
+        let compactCapacity = capacity * dense
         let spans = sizes.map { n in
             let bytes = n == 0 ? dense : n + 1792
             return (bytes + page - 1) / page * page

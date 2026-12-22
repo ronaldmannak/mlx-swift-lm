@@ -18,10 +18,21 @@ extension NemoChonkModel {
             directory: directory, cacheBytes: cacheBytes, prefetch: prefetch, packLayers: [])
     }
 
+    /// Stream Flash with a fixed total cache budget. The first prefill guides
+    /// the per-layer split. No additional on-disk expert files are required.
+    public static func streamingFlash(directory: URL, cacheBytes: Int, prefetch: Bool) throws
+        -> NemoChonkModel
+    {
+        try streaming(
+            directory: directory, cacheBytes: cacheBytes, prefetch: prefetch,
+            packLayers: [], flashCachePolicy: .adaptiveMLX)
+    }
+
     // Benchmark opt-in. Packing incurs a full scan and temporary disk space for each layer.
     package static func streaming(
         directory: URL, cacheBytes: Int, prefetch: Bool, packLayers: Set<Int>,
-        adaptive: NemoFlashPacking? = nil, nanoDecode: NanoDecode? = nil
+        adaptive: NemoFlashPacking? = nil, nanoDecode: NanoDecode? = nil,
+        flashCachePolicy: NemoFlashCachePolicy? = nil
     ) throws -> NemoChonkModel {
         let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
         let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
@@ -30,7 +41,7 @@ extension NemoChonkModel {
         let pages = try NemoExpertPages(
             directory: directory, args: args, budget: cacheBytes, prefetch: prefetch,
             quantization: base.perLayerQuantization, wrapped: base.modelType == "mistral_large5",
-            packLayers: packLayers, adaptive: adaptive)
+            packLayers: packLayers, adaptive: adaptive, flashCachePolicy: flashCachePolicy)
         let model = NemoChonkModel(args, pages: pages, decode: decode)
         try loadWeights(
             modelDirectory: directory, model: model, perLayerQuantization: base.perLayerQuantization
