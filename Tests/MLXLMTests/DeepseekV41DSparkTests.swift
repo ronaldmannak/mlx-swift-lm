@@ -326,6 +326,42 @@ final class DeepseekV41DSparkTests: XCTestCase {
         }
     }
 
+    func testConfidenceFloorOnlyShortensGreedyLearnedProposals() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let (target, draft) = try models()
+            try draft.update(
+                parameters: .unflattened(["confidence_head.weight": MLXArray.zeros([1, 64])]),
+                verify: [.noUnusedKeys])
+            let input = LMInput(tokens: MLXArray(Int32(1) ... Int32(11)))
+            var p = GenerateParameters(maxTokens: 12, temperature: 0, prefill: .init(stepSize: 3))
+            var baseline = try TokenIterator(input: input, model: target, parameters: p)
+            var expected = [Int]()
+            while let token = baseline.next() { expected.append(token) }
+
+            p.usePromptLookup = true
+            // A zero head yields a score of exactly 0.5. Test both sides of the cutoff.
+            for floor: Float in [0.5, 0.51] {
+                p.minimumDSparkConfidence = floor
+                var it = try MTPSpeculativeTokenIterator(
+                    input: input, mainModel: target, drafter: draft, parameters: p, blockSize: 6)
+                var actual = [Int]()
+                while let token = it.next() { actual.append(token) }
+                XCTAssertEqual(actual, expected)
+                XCTAssertNil(it.passthroughReason)
+                XCTAssertEqual(it.dsparkEditPlainSteps > 0, floor > 0.5)
+                if floor == 0.5 { XCTAssertGreaterThan(it.proposedCount, 0) }
+            }
+            p.temperature = 0.6
+            var sampled = try MTPSpeculativeTokenIterator(
+                input: input, mainModel: target, drafter: draft, parameters: p, blockSize: 6)
+            for _ in 0 ..< 12 { XCTAssertNotNil(sampled.next()) }
+            XCTAssertNil(sampled.passthroughReason)
+            XCTAssertGreaterThan(sampled.proposedCount, 0)
+            XCTAssertEqual(sampled.dsparkEditPlainSteps, 0)
+            XCTAssertEqual(sampled.dsparkEditShortenedRounds, 0)
+        }
+    }
+
     func testIteratorMatchesGreedyWithChunkedPrefillAndRejections() throws {
         try Device.withDefaultDevice(.cpu) {
             let (target, draft) = try models()
