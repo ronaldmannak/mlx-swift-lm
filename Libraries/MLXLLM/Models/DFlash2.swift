@@ -207,6 +207,8 @@ public struct DFlash2Configuration: Decodable, Sendable {
     /// Whether block positions attend causally; `nil` lets the variant and layer
     /// type decide.
     public var isCausal: Bool?
+    /// Liquid rotates adjacent pairs. Qwen rotates the two halves of each head.
+    var interleavedRoPE = false
 
     enum CodingKeys: String, CodingKey {
         case architectures
@@ -612,9 +614,10 @@ final class DFlash2CandidateSelector: Module {
     ///   - temperature: 0 walks greedily; above 0 samples each step from
     ///     `softmax(scores / temperature)` and returns those distributions.
     func select(
-        hidden: MLXArray, logits: MLXArray, anchor: MLXArray, temperature: Float
+        hidden: MLXArray, logits: MLXArray, anchor: MLXArray, temperature: Float,
+        compiled: Bool = true
     ) -> DFlash2Proposal {
-        guard temperature <= 0 else {
+        guard compiled, temperature <= 0 else {
             return walk(hidden: hidden, logits: logits, anchor: anchor, temperature: temperature)
         }
         let trace = compiledGreedy.trace(logits.dim(1)) {
@@ -702,7 +705,7 @@ public final class DFlash2DraftModel: Module, DFlash2DrafterModel {
 
     /// Test hook: run the segment bodies eagerly instead of through traces.
     var compiledTracesEnabled = true
-    /// Test hook, eager mode only: keep each layer's block output and the logits.
+    /// Test hook: keep each layer's block output and the logits.
     var recordsIntermediates = false
     private(set) var lastLayerOutputs: [MLXArray] = []
     private(set) var lastLogits: MLXArray?
@@ -722,7 +725,7 @@ public final class DFlash2DraftModel: Module, DFlash2DrafterModel {
         rope = initializeRope(
             dims: config.headDim,
             base: config.ropeTheta,
-            traditional: false,
+            traditional: config.interleavedRoPE,
             scalingConfig: config.ropeScaling,
             maxPositionEmbeddings: config.maxPositionEmbeddings)
         super.init()
@@ -757,7 +760,7 @@ public final class DFlash2DraftModel: Module, DFlash2DrafterModel {
         }
     }
 
-    func propose(
+    package func propose(
         _ request: DFlash2ProposalRequest, embedding: Embedding,
         state: inout DFlash2DrafterState, projection: (MLXArray) -> MLXArray
     ) -> DFlash2Proposal {
@@ -812,6 +815,9 @@ public final class DFlash2DraftModel: Module, DFlash2DrafterModel {
                 ? segmentTrace(index: index, width: width)(self, args)
                 : segmentBody(at: index, args)
             x = outputs[0]
+            if recordsIntermediates, index > 0 {
+                lastLayerOutputs.append(index == layers.count ? outputs[1] : x)
+            }
             guard index < layers.count else { break }
             kernel = config.isDFlash2 ? outputs[1] : nil
             let first = config.isDFlash2 ? 2 : 1
@@ -845,7 +851,7 @@ public final class DFlash2DraftModel: Module, DFlash2DrafterModel {
         }
         return candidateSelector.select(
             hidden: hidden, logits: logits, anchor: block[0..., 0],
-            temperature: request.temperature)
+            temperature: request.temperature, compiled: compiledTracesEnabled)
     }
 
     /// Bool mask `[width, cache.count + width]`. Committed context rows within the
@@ -884,6 +890,7 @@ public final class DFlash2DraftModel: Module, DFlash2DrafterModel {
     private struct SegmentKey: Hashable {
         var index: Int
         var width: Int
+        var returnPreNorm: Bool
     }
 
     private let segmentTraces = KeyedCompiledTraces<SegmentKey, DFlash2DraftModel>()
@@ -905,16 +912,20 @@ public final class DFlash2DraftModel: Module, DFlash2DrafterModel {
         if index > 0 {
             x = layers[index - 1].postAttention(
                 x: x, attention: args[1], kernel: config.isDFlash2 ? args[2] : nil)
-            if recordsIntermediates, !compiledTracesEnabled { lastLayerOutputs.append(x) }
         }
-        guard index < layers.count else { return [norm(x)] }
+        guard index < layers.count else {
+            return recordsIntermediates ? [norm(x), x] : [norm(x)]
+        }
         let (kernel, queries, keys, values) = layers[index].preAttention(
             x: x, rope: rope, position: args[args.count - 1])
         return [x] + (kernel.map { [$0] } ?? []) + [queries, keys, values]
     }
 
     private func segmentTrace(index: Int, width: Int) -> CompiledTrace<DFlash2DraftModel> {
-        segmentTraces.trace(SegmentKey(index: index, width: width)) {
+        let key = SegmentKey(
+            index: index, width: width, returnPreNorm: index == layers.count && recordsIntermediates
+        )
+        return segmentTraces.trace(key) {
             CompiledTrace<DFlash2DraftModel> { model, args in model.segmentBody(at: index, args) }
         }
     }

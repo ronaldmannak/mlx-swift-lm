@@ -757,6 +757,35 @@ final class LFM3Tests: XCTestCase {
         }
     }
 
+    func testConvolutionRollbackKeepsOnlyAcceptedRows() throws {
+        let conv = try XCTUnwrap(try tinyModel(tinyConfiguration()).model.layers[0].conv)
+        let width = conv.lCache - 1
+        let cache = ConvolutionStatesCache(slots: 1, stateLength: width, maximumRewind: 16)
+        let x = MLXArray((0 ..< 32 * 48).map { Float($0 % 29 - 14) / 16 }).reshaped(1, 48, 32)
+        _ = conv(x[0..., ..<32], cache: cache)
+        XCTAssertEqual(cache.maxTrimCount, 0)
+        let initial = try XCTUnwrap(cache[0])
+        let block = x[0..., 32...]
+        let parts = conv.inProj(block).split(parts: 3, axis: -1)
+        let history = concatenated([initial, parts[0] * parts[2]], axis: 1)
+        for kept in 1 ... 16 {
+            let current = cache.copy() as! ConvolutionStatesCache
+            _ = conv(block, cache: current)
+            XCTAssertEqual(current.maxTrimCount, 16)
+            XCTAssertEqual(current.trim(16 - kept), 16 - kept)
+            XCTAssertEqual(current.offset, 32 + kept)
+            let expected = history[0..., kept ..< kept + width]
+            let state = try XCTUnwrap(current[0])
+            XCTAssertEqual(abs(state - expected).max().item(Float.self), 0)
+            let clean = MambaCache()
+            clean[0] = expected
+            let token = x[0..., 1 ..< 2]
+            XCTAssertEqual(
+                abs(conv(token, cache: current) - conv(token, cache: clean)).max().item(Float.self),
+                0)
+        }
+    }
+
     func testConvolutionStateMatchesExplicitCausalSum() throws {
         for width in [1, 3, 7] {
             var json = try XCTUnwrap(
@@ -783,17 +812,23 @@ final class LFM3Tests: XCTestCase {
             for chunkSize in [1, 2, 5, 11] {
                 let cache = MambaCache()
                 var outputs = [MLXArray]()
+                var projectedInputs = [MLXArray]()
                 for start in stride(from: 0, to: 11, by: chunkSize) {
-                    outputs.append(
-                        conv(x[0..., start ..< min(start + chunkSize, 11)], cache: cache))
+                    let chunk = x[0..., start ..< min(start + chunkSize, 11)]
+                    // Check storage exactly. Full and chunked projections can round differently.
+                    let projected = conv.inProj(chunk).split(parts: 3, axis: -1)
+                    projectedInputs.append(projected[0] * projected[2])
+                    outputs.append(conv(chunk, cache: cache))
                     eval(outputs.last!)
                 }
                 assertClose(concatenated(outputs, axis: 1), expected, atol: 1e-5, reducedAtol: 5e-4)
                 let state = try XCTUnwrap(cache[0])
                 XCTAssertEqual(state.shape, [2, width - 1, 32])
                 if width > 1 {
+                    let chunkedBx = concatenated(projectedInputs, axis: 1)
                     XCTAssertEqual(
-                        abs(state - bx[0..., (11 - (width - 1))..., 0...]).max().item(Float.self), 0
+                        abs(state - chunkedBx[0..., (11 - (width - 1))..., 0...]).max().item(
+                            Float.self), 0
                     )
                 }
             }
