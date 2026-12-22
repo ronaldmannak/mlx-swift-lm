@@ -11,7 +11,8 @@ extension ModelCheckpoint {
     /// - `weight_packed`, `weight_scale`, `weight_min`: 4-bit, `q * scale + min`
     /// - `weight` (`int8`), `weight_scale`: 8-bit, `q * scale`
     ///
-    /// Call this after the names match the model's. Other tensors and settings are unchanged.
+    /// Scales and biases keep the type that the scales are stored in. Call this after the names
+    /// match the model's. Other tensors and settings are unchanged.
     package func convertingPackedQ4() -> ModelCheckpoint {
         var result = self
         for (key, scale) in weights where key.hasSuffix(".weight_scale") {
@@ -34,8 +35,7 @@ extension ModelCheckpoint {
                 bits = 8
                 // MLX codes are unsigned.
                 codes = signed.view(dtype: .uint8) ^ MLXArray(UInt8(0x80))
-                // Scale the rounded value, so that a zero weight stays exactly zero.
-                biases = scales.asType(.bfloat16).asType(.float32) * -128
+                biases = scales * -128
             } else {
                 continue
             }
@@ -51,8 +51,8 @@ extension ModelCheckpoint {
                 result.weights[name + "." + suffix] = nil
             }
             result.weights[name + ".weight"] = codes.view(dtype: .uint32)
-            result.weights[name + ".scales"] = scales.asType(.bfloat16)
-            result.weights[name + ".biases"] = biases.asType(.bfloat16)
+            result.weights[name + ".scales"] = scales.asType(scale.dtype)
+            result.weights[name + ".biases"] = biases.asType(scale.dtype)
             var settings = result.perLayerQuantization ?? .init(perLayerQuantization: [:])
             settings.perLayerQuantization[name] = .quantize(.init(groupSize: groupSize, bits: bits))
             result.perLayerQuantization = settings

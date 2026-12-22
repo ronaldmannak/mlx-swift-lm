@@ -306,7 +306,12 @@ public final class MuseGlimmerDFlashDraftModel: Module, GroupedWindowDraft, Wind
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
         var checkpoint = checkpoint
         checkpoint.weights = sanitize(weights: checkpoint.weights)
-        return checkpoint.convertingPackedQ4()
+        checkpoint = checkpoint.convertingPackedQ4()
+        // Match the target's float16, because a mix with bfloat16 computes in float32.
+        checkpoint.weights = checkpoint.weights.mapValues {
+            $0.dtype == .bfloat16 ? $0.asType(.float16) : $0
+        }
+        return checkpoint
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
