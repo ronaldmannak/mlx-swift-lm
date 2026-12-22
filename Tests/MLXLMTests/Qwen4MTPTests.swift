@@ -77,15 +77,15 @@ import Testing
         #expect(changed.reusedPromptTokens == 0)
     }
 
-    @Test func sharedVerificationPreservesQ8Projection() throws {
-        let layer = Linear(256, 128, bias: false)
+    @Test(arguments: [6, 8]) func sharedVerificationPreservesProjection(bits: Int) throws {
+        let layer = Linear(2048, 512, bias: false)
         layer.apply { $0.asType(.bfloat16) }
-        let quant = QuantizedLinear(layer, groupSize: 64, bits: 8)
+        let quant = QuantizedLinear(layer, groupSize: 64, bits: bits)
         for width in 2 ... 16 {
-            let x = MLXRandom.uniform(low: -1, high: 1, [1, width, 256]).asType(.bfloat16)
+            let x = MLXRandom.uniform(low: -1, high: 1, [1, width, 2048]).asType(.bfloat16)
             let control = decodeOrderProjection(quant, x, decodeOrder: true)
             let shared = Qwen4Verification.$shareWeights.withValue(true) {
-                qwen4Projection(quant, x, decodeOrder: true)
+                qwen4Projection(quant, x, decodeOrder: true, bits: bits)
             }
             #expect(arrayEqual(control, shared).item(Bool.self))
         }
