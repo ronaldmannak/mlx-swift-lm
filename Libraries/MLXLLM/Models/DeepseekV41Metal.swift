@@ -18,9 +18,10 @@ enum DeepseekV41Metal {
 
     // Each SIMD group owns one 32-value block. E4M3 has three fraction bits and
     // a subnormal step of 2^-9. Round to the nearest even multiple of the step.
+    // The integer scale matches deepseekV41BlockScale with a limit of 448.
     private static let roundBlock = """
         float peak = max(simd_max(abs(v)), 1e-4f);
-        float scale = exp2(ceil(log2(peak / 448.0f)));
+        float scale = as_type<float>(((as_type<uint>(peak) + 0x1fffffu) & 0x7f800000u) - (8u << 23));
         float bin = as_type<float>(as_type<uint>(v) & 0x7f800000u);
         float step = max(bin * 0.125f, scale * (1.0f / 512.0f));
         out[i] = bfloat(rint(v / step) * step);
