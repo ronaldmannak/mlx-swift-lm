@@ -102,7 +102,7 @@ private final class DeepseekV41DraftLayers: Module {
 
 /// Five parallel noise positions share the target's embedding and vocabulary projection.
 /// The iterator owns three sliding windows containing only verified target features.
-public final class DeepseekV41DSparkDraftModel: Module, WindowedEditDrafter {
+public final class DeepseekV41DSparkDraftModel: Module, WindowedEditDrafter, VariableMTPDrafter {
     package var maximumLookupWidth: Int { configuration.blockSize + 1 }
     public let configuration: DeepseekV41DSparkConfiguration
     public var maximumBlockSize: Int? { configuration.blockSize + 1 }
@@ -229,10 +229,12 @@ public final class DeepseekV41DSparkDraftModel: Module, WindowedEditDrafter {
         }
         precondition((2 ... configuration.blockSize + 1).contains(blockSize))
         precondition(state.nextPosition == queryOffset && state.cache.count == model.layers.count)
-        return propose(
+        let proposal = propose(
             target: target, lastToken: lastToken, length: blockSize - 1,
-            state: state, sampler: sampler
-        ).tokens
+            state: state, sampler: sampler)
+        guard state.minimumDSparkConfidence != nil else { return proposal.tokens }
+        // Use the head as a ranking signal. Its sigmoid is not a calibrated acceptance rate.
+        return state.confidentPrefix(proposal.tokens, scores: sigmoid(proposal.confidence))
     }
 
     func propose(
