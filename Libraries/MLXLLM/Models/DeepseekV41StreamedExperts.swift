@@ -312,7 +312,7 @@ final class DeepseekV41StreamedExperts {
                 gate: packed(weights.gate), up: packed(weights.up), down: packed(weights.down))
         }
 
-        func select(_ ids: [Int]) -> (rows: [Int32], loaded: Int) {
+        func select(_ ids: [Int], heat: ExpertHeat?) -> (rows: [Int32], loaded: Int) {
             let needed = Set(ids)
             precondition(ids.count <= capacity && ids.count == needed.count)
             var copies = [(Int, Int)]()
@@ -324,7 +324,8 @@ final class DeepseekV41StreamedExperts {
                 }
                 let slot: Int
                 if order.count == capacity {
-                    let index = order.firstIndex { !needed.contains($0) }!
+                    let index = ExpertHeat.victim(
+                        order, needed: needed, preferred: heat?.protectedIDs(capacity: capacity))!
                     slot = assigned.removeValue(forKey: order.remove(at: index))!
                 } else {
                     slot = order.count
@@ -389,6 +390,7 @@ final class DeepseekV41StreamedExperts {
     private final class ExpertCache: @unchecked Sendable {
         private let lock = NSLock()
         private var bank: Bank?
+        private let heat: ExpertHeat?
         private var maximum: Int
         private var pressure: Pressure = .normal
         private var capacity: Int
@@ -397,7 +399,8 @@ final class DeepseekV41StreamedExperts {
         private var hits = 0
         private var misses = 0
 
-        init(maximum: Int) {
+        init(maximum: Int, heat: ExpertHeat?) {
+            self.heat = heat
             self.maximum = maximum
             self.capacity = maximum
         }
@@ -424,12 +427,13 @@ final class DeepseekV41StreamedExperts {
             load: ([Int]) -> [Expert]
         ) -> MLXArray {
             lock.withLock {
+                if decode { heat?.record(ids) }
                 if let previous = bank?.previous { eval(previous) }
                 bank?.previous = nil
                 let output: MLXArray
                 if decode && capacity >= ids.count {
                     if bank == nil { bank = Bank(capacity: capacity, projections: projections) }
-                    let selection = bank!.select(ids)
+                    let selection = bank!.select(ids, heat: heat)
                     hits += ids.count - selection.loaded
                     misses += selection.loaded
                     output = direct(bank!.weights, selection.rows)
@@ -446,8 +450,12 @@ final class DeepseekV41StreamedExperts {
             }
         }
 
-        func experts(for ids: [Int], retain: Bool, load: ([Int]) -> [Expert]) -> [Expert] {
+        func experts(for ids: [Int], retain: Bool, decode: Bool, load: ([Int]) -> [Expert])
+            -> [Expert]
+        {
             lock.withLock {
+                if decode { heat?.record(ids) }
+                let needed = heat == nil ? Set<Int>() : Set(ids)
                 // Keep hits alive even when inserting an earlier miss evicts them.
                 let hits = ids.map { entries[$0] }
                 let misses = ids.indices.compactMap { hits[$0] == nil ? ids[$0] : nil }
@@ -460,7 +468,12 @@ final class DeepseekV41StreamedExperts {
                     if retain && capacity > 0 {
                         order.removeAll { $0 == id }
                         if order.count == capacity {
-                            entries.removeValue(forKey: order.removeFirst())
+                            // An oversize union is served from the snapshots above.
+                            let index =
+                                ExpertHeat.victim(
+                                    order, needed: needed,
+                                    preferred: heat?.protectedIDs(capacity: capacity)) ?? 0
+                            entries.removeValue(forKey: order.remove(at: index))
                         }
                         order.append(id)
                         entries[id] = value
@@ -528,7 +541,8 @@ final class DeepseekV41StreamedExperts {
     private init(
         reader: Reader, gate: Projection, up: Projection, down: Projection, limit: Float,
         maximum: Int, prefill: DeepseekV41Model.StreamingPrefill,
-        options: DeepseekV41Model.ExpertOptions, layer: Int, allocation: DeepseekV41Allocation?
+        options: DeepseekV41Model.ExpertOptions, expertCount: Int, layer: Int,
+        allocation: DeepseekV41Allocation?
     ) {
         self.allocation = allocation
         self.layer = layer
@@ -539,7 +553,9 @@ final class DeepseekV41StreamedExperts {
         self.up = up
         self.down = down
         self.limit = limit
-        self.cache = ExpertCache(maximum: allocation == nil ? maximum : 0)
+        self.cache = ExpertCache(
+            maximum: allocation == nil ? maximum : 0,
+            heat: options.frequency ? ExpertHeat(expertCount: expertCount) : nil)
     }
 
     static func load(
@@ -604,7 +620,8 @@ final class DeepseekV41StreamedExperts {
             }
             return DeepseekV41StreamedExperts(
                 reader: reader, gate: gate, up: up, down: down, limit: args.swigluLimit,
-                maximum: maximum, prefill: prefill, options: options, layer: layer,
+                maximum: maximum, prefill: prefill, options: options,
+                expertCount: args.nRoutedExperts, layer: layer,
                 allocation: allocation)
         }
         #if canImport(Darwin)
@@ -714,7 +731,7 @@ final class DeepseekV41StreamedExperts {
                     }
                 }, compact: compact, load: load)
         }
-        return compact(cache.experts(for: unique, retain: retain, load: load))
+        return compact(cache.experts(for: unique, retain: retain, decode: decode, load: load))
     }
 
     private func stackedProjection(

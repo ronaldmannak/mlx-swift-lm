@@ -220,6 +220,7 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
     package struct ExpertOptions: Sendable {
         package var persistent = false
         package var adaptive = false
+        package var frequency = false
 
         package init() {}
     }

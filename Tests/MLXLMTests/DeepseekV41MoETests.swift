@@ -274,6 +274,27 @@ final class DeepseekV41MoETests: XCTestCase {
             XCTAssertEqual(reader.statistics.cached, 4)
         }
 
+        // Make 0 and 1 the oldest, most frequent pair. A cold pair must
+        // evict 2 and 3 before them in either storage layout.
+        for persistent in [false, true] {
+            var policy = DeepseekV41Model.ExpertOptions()
+            policy.persistent = persistent
+            policy.frequency = true
+            let reader = try DeepseekV41StreamedExperts.load(
+                config, directory: directory, cacheBytes: 4 * 3840, options: policy)[0]
+            func request(_ start: Int) {
+                let routes = MLXArray([Int32(start), Int32(start + 1)], [1, 2])
+                eval(reader(x[..<1], routes, scores[..<1]))
+            }
+            for _ in 0 ..< 4 { request(0) }
+            request(2)
+            request(4)
+            let before = reader.statistics.hits
+            request(0)
+            XCTAssertEqual(reader.statistics.hits - before, 2)
+            XCTAssertEqual(reader.statistics.cached, 4)
+        }
+
         // Two decode rows share four slots. A warning keeps only the hotter row.
         let adaptive = try DeepseekV41StreamedExperts.load(
             config, directory: directory, cacheBytes: 4 * 3840, prefill: .fast)[0]

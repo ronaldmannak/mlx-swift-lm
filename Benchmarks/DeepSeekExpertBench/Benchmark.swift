@@ -16,6 +16,7 @@ private enum Reader: String {
         -> DeepseekV41Model
     {
         var options = DeepseekV41Model.ExpertOptions()
+        options.frequency = ProcessInfo.processInfo.environment["DEEPSEEK_FREQUENCY"] == "1"
         options.adaptive = ProcessInfo.processInfo.environment["DEEPSEEK_ADAPTIVE"] == "1"
         options.persistent = self == .bank || self == .mappedBank
         return try DeepseekV41Model(
@@ -101,6 +102,7 @@ private struct Trial {
         var record = fields
         record["workload"] = workload
         record["reader"] = reader.rawValue
+        record["frequency"] = ProcessInfo.processInfo.environment["DEEPSEEK_FREQUENCY"] == "1"
         record["adaptive"] = ProcessInfo.processInfo.environment["DEEPSEEK_ADAPTIVE"] == "1"
         record["cacheMiB"] = cacheMiB
         record["peakMLXBytes"] = Memory.peakMemory
