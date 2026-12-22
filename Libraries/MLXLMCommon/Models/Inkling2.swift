@@ -2050,15 +2050,21 @@ public final class Inkling2TextModel: Module {
     }
 }
 
+enum Inkling2Verification {
+    @TaskLocal static var shareHead = false
+}
+
 /// Vocabulary logits for final hidden states: a final softcap, then the unpadded vocabulary.
 package func inkling2Logits(
     _ hidden: MLXArray, lmHead: Linear, configuration: Inkling2TextConfiguration,
     decodeOrder: Bool = false
 ) -> MLXArray {
     let cap = configuration.finalLogitSoftcap
-    let logits =
-        tanh(decodeOrderProjection(lmHead, hidden, decodeOrder: decodeOrder).asType(.float32) / cap)
-        * cap
+    let shared =
+        decodeOrder && Inkling2Verification.shareHead
+        ? sharedVerificationProjection(lmHead, hidden, bits: 8) : nil
+    let scores = shared ?? decodeOrderProjection(lmHead, hidden, decodeOrder: decodeOrder)
+    let logits = tanh(scores.asType(.float32) / cap) * cap
     return logits[.ellipsis, ..<configuration.unpaddedVocabularySize]
 }
 

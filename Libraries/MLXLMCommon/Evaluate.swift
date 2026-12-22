@@ -325,6 +325,9 @@ public struct GenerateParameters: Sendable {
     /// The target verifies every position. Deterministic copies have unit proposal probability.
     public var usePromptLookup = false
 
+    /// Reuse affine Q8 weights across ordered Inkling 2 verification rows.
+    @_spi(Pico) public var shareInklingVerificationHead = false
+
     /// Request-level controls for block-diffusion generation.
     public var diffusion: BlockDiffusionParameters = .init()
 

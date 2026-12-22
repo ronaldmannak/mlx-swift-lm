@@ -102,6 +102,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     var kvCachePlan: KVCachePlan { mainCacheStorage.plan }
     var drafterState: MTPDrafterState?
     private var promptLookup: VerifiedPromptLookup?
+    private let shareInklingHead: Bool
     /// Target-only steps after a Qwen4 edit proposal fell below its confidence threshold.
     @_spi(Pico) public private(set) var qwen4EditPlainSteps = 0
 
@@ -364,6 +365,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             .makeState(parameters: parameters)
 
         self.sampler = parameters.sampler()
+        self.shareInklingHead =
+            parameters.shareInklingVerificationHead && drafter is Inkling2DSparkDraftModel
         self.logProbabilityTopK = parameters.logProbabilities.map { Swift.max($0, 0) }
         self.logProbabilitySource = parameters.logProbabilitySource
         try components.validate(parameters: parameters)
@@ -964,6 +967,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 _ = cache.update(keys: write.0, values: write.1)
             }
             mainResult = verified.output
+        } else if shareInklingHead {
+            mainResult = Inkling2Verification.$shareHead.withValue(true) {
+                mainModel(verifyInput[text: .newAxis], cache: verifyCache, state: verifyState)
+            }
         } else if drafterState?.qwen4Context != nil {
             mainResult = Qwen4Verification.$shareWeights.withValue(true) {
                 mainModel(verifyInput[text: .newAxis], cache: verifyCache, state: verifyState)

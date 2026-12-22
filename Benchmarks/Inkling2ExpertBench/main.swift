@@ -23,7 +23,7 @@ private func diskBytes() -> UInt64? { nil }
 #endif
 
 private enum Mode: String {
-    case resident, eager, sync, trace, stream
+    case resident, eager, sync, trace, stream, verify
 }
 private enum Failure: Error {
     case usage, invalidPrompt, unsupportedCheckpoint, incompleteGeneration
@@ -76,6 +76,11 @@ private func run() throws {
     let model = Inkling2Model(config, pages: pages)
     try loadWeights(modelDirectory: directory, model: model, perLayerQuantization: quantization)
     model.train(false)
+    if mode == .verify {
+        return try verifyInkling(
+            model, directory: directory, config: data, prompt: prompt, count: limit,
+            repeats: ceiling)
+    }
     var routes = [Routes]()
     if mode != .resident && mode != .stream {
         model.model.languageModel.observeExpertRoutes { layer, selected in

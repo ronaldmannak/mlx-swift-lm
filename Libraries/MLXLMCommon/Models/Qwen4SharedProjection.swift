@@ -5,8 +5,8 @@ import MLXNN
 
 // Keep the affine Q8 and Q6 decode reduction (eight values per lane, 32 lanes).
 // Verification rows reuse the same packed weights and quantization parameters.
-private let qwen4SharedHead = MLXFast.metalKernel(
-    name: "qwen4_verify_affine",
+private let sharedVerificationHead = MLXFast.metalKernel(
+    name: "shared_verify_affine",
     inputNames: ["x", "weight", "scales", "biases"],
     outputNames: ["output"],
     source: """
@@ -79,7 +79,7 @@ private func sharedProjection(_ q: QuantizedLinear, _ hidden: MLXArray, tile: In
         k <= Int(Int32.max) / v, q.weight.dim(1) == (k / 32) * q.bits,
         q.scales.shape == [v, k / 64], biases.shape == q.scales.shape
     else { return nil }
-    return qwen4SharedHead(
+    return sharedVerificationHead(
         [hidden, q.weight, q.scales, biases],
         template: [("Bits", q.bits), ("K", k), ("V", v), ("Rows", tile), ("T", hidden.dtype)],
         grid: (v / 8 * 64, (rows + tile - 1) / tile, 1), threadGroup: (64, 1, 1),
@@ -96,12 +96,17 @@ package func qwen4Projection(_ layer: Linear, _ x: MLXArray, decodeOrder: Bool, 
     -> MLXArray
 {
     if decodeOrder, Qwen4Verification.shareWeights,
-        x.ndim == 3, x.dim(0) == 1, (2 ... 16).contains(x.dim(1)), x.dtype == .bfloat16,
-        type(of: layer) == QuantizedLinear.self, let q = layer as? QuantizedLinear, q.bits == bits,
-        Device.defaultDevice().deviceType == .gpu,
-        let result = sharedProjection(q, x, tile: min(4, x.dim(1)))
+        let output = sharedVerificationProjection(layer, x, bits: bits)
     {
-        return result
+        return output
     }
     return decodeOrderProjection(layer, x, decodeOrder: decodeOrder)
+}
+
+func sharedVerificationProjection(_ layer: Linear, _ x: MLXArray, bits: Int) -> MLXArray? {
+    guard x.ndim == 3, x.dim(0) == 1, (2 ... 16).contains(x.dim(1)), x.dtype == .bfloat16,
+        type(of: layer) == QuantizedLinear.self, let q = layer as? QuantizedLinear, q.bits == bits,
+        Device.defaultDevice().deviceType == .gpu
+    else { return nil }
+    return sharedProjection(q, x, tile: min(4, x.dim(1)))
 }
