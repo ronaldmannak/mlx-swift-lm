@@ -301,6 +301,29 @@ final class DeepseekV41MoETests: XCTestCase {
             XCTAssertEqual(reader.statistics.cached, 4)
         }
 
+        // A warning halves eight slots. Without heat the four newest experts
+        // survive. With heat the oldest pair is hot and displaces 4 and 5.
+        for frequency in [false, true] {
+            var policy = DeepseekV41Model.ExpertOptions()
+            policy.frequency = frequency
+            let reader = try DeepseekV41StreamedExperts.load(
+                config, directory: directory, cacheBytes: 8 * 3840, options: policy)[0]
+            func hits(_ start: Int) -> Int {
+                let before = reader.statistics.hits
+                let routes = MLXArray([Int32(start), Int32(start + 1)], [1, 2])
+                eval(reader(x[..<1], routes, scores[..<1]))
+                return reader.statistics.hits - before
+            }
+            for start in [0, 0, 0, 2, 4, 6] { _ = hits(start) }
+            XCTAssertEqual(reader.statistics.cached, 8)
+            reader.adjustCache(to: .warning)
+            XCTAssertEqual(reader.statistics.cached, 4)
+            XCTAssertEqual(hits(6), 2)
+            XCTAssertEqual(hits(frequency ? 0 : 4), 2)
+            reader.adjustCache(to: .critical)
+            XCTAssertEqual(reader.statistics.cached, 0)
+        }
+
         // Two decode rows share four slots. A warning keeps only the hotter row.
         let adaptive = try DeepseekV41StreamedExperts.load(
             config, directory: directory, cacheBytes: 4 * 3840, prefill: .fast)[0]

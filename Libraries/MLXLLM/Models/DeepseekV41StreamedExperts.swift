@@ -502,9 +502,12 @@ final class DeepseekV41StreamedExperts {
             }
             // Pending GPU consumers retain the old views independently.
             if let bank, bank.capacity != capacity { self.bank = nil }
-            let count = max(0, order.count - capacity)
-            for id in order.prefix(count) { entries.removeValue(forKey: id) }
-            order.removeFirst(count)
+            // Rank for the new capacity so the trimmed cache keeps its hottest experts.
+            let preferred = heat?.protectedIDs(capacity: capacity)
+            while order.count > capacity {
+                let index = ExpertHeat.victim(order, needed: [], preferred: preferred)!
+                entries.removeValue(forKey: order.remove(at: index))
+            }
         }
     }
 
