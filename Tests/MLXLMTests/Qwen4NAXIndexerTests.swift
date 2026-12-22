@@ -12,6 +12,13 @@ private var canTestIndexer: Bool {
         && (ProcessInfo.processInfo.environment["MLX_ENABLE_TF32"] ?? "1") == "1"
 }
 
+/// MLX multiplies a single row with its gemv kernels, which add in another order than the
+/// indexer kernel. The scores then differ by rounding, ~1.5e-6 here; larger products match
+/// bit for bit. The selected blocks must be the same either way.
+private func expectSingleRowScores(_ actual: MLXArray, _ expected: MLXArray) {
+    expectClose(actual, expected, atol: 1e-5, reducedAtol: 1e-5)
+}
+
 @Suite(.serialized)
 struct Qwen4NAXIndexerTests {
     @Test func eligibility() {
@@ -158,9 +165,13 @@ struct Qwen4NAXIndexerTests {
                     MLXArray.arange(0, blocks, dtype: .int32)
                     .< expandedDimensions(floorDivide(positions + 1, 4), axis: 1)
                 let expected = MLX.where(visible, scores, MLXArray(-Float.infinity))
-                #expect(
-                    arrayEqual(actual.view(dtype: .uint32), expected.view(dtype: .uint32)).item(
-                        Bool.self))
+                if range.count == 1 {
+                    expectSingleRowScores(actual, expected)
+                } else {
+                    #expect(
+                        arrayEqual(actual.view(dtype: .uint32), expected.view(dtype: .uint32))
+                            .item(Bool.self))
+                }
                 #expect(
                     arrayEqual(Qwen4TopBlocks.select(actual), Qwen4TopBlocks.select(expected)).item(
                         Bool.self))
@@ -233,7 +244,7 @@ struct Qwen4NAXIndexerTests {
             return maximum(matmul(q.asType(.float32), keys), 0).sum(axis: 1)
         }
         let expected = concatenated(parts, axis: -1) / Float(128).squareRoot()
-        #expect(arrayEqual(scores, expected).item(Bool.self))
+        expectSingleRowScores(scores, expected)
         #expect(
             arrayEqual(Qwen4TopBlocks.select(scores), Qwen4TopBlocks.select(expected)).item(
                 Bool.self))

@@ -434,5 +434,5 @@ private func expectWarmMatchesCold(_ model: SSMStateRecordingModel, prompt: [Int
     let error = zip(last.ssmStates, cold).map { warm, cold in
         abs(warm - cold).max().item(Float.self) / abs(cold).max().item(Float.self)
     }.max()
-    #expect(try #require(error) < 1e-3)
+    #expect(try #require(error) < MatmulPrecision.splitTolerance)
 }

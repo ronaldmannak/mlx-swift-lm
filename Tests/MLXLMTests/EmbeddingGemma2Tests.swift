@@ -507,7 +507,7 @@ struct EmbeddingGemma2Tests {
             .attention(queries: queries, keys: keys, values: values)
         try MLX.checkedEval(dense, windowed)
         #expect(windowed.shape == [2, 4, length, 8])
-        #expect(allClose(windowed, dense, atol: 1e-5).item(Bool.self))
+        expectClose(windowed, dense, rtol: 1e-5, atol: 1e-5, reducedAtol: 1e-2)
     }
 
     /// Expected weights are `torch.nn.functional.interpolate(mode: "bicubic", antialias: true)`

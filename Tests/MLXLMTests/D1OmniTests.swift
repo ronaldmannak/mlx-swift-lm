@@ -1012,8 +1012,10 @@ struct D1OmniTests {
     }
 
     /// Checks that rows after `sharedPrefixCache` give the logits and probabilities of rows
-    /// that each carry the prefix, on the default device.
-    private func expectSharedPrefixMatchesPrefixedRows() async throws {
+    /// that each carry the prefix, on the default device. The logit tolerance is relative.
+    private func expectSharedPrefixMatchesPrefixedRows(
+        logitTolerance: Float = 1e-4, probabilityTolerance: Double = 1e-5
+    ) async throws {
         let model = try randomD1Omni()
         let perRequest = try await requestRows(model, Self.mediaRequests())
         for (rows, _) in perRequest {
@@ -1031,7 +1033,7 @@ struct D1OmniTests {
                 let scale = max(1, abs(expected[index, options]).max().item(Float.self))
                 #expect(
                     maxAbsDiff(logits[index, options], expected[index, options])
-                        <= 1e-4 * scale, "P=\(P) row \(index)")
+                        <= logitTolerance * scale, "P=\(P) row \(index)")
             }
             // The prefix reaches the text: without it the logits are others.
             let bare = rows.map { (row: D1OmniRow) -> D1OmniRow in
@@ -1048,7 +1050,8 @@ struct D1OmniTests {
             let longest = rows.map(\.length).max() ?? 0
             for budget in [65536, 2 * longest] {
                 let shared = try model.run(rows, tokenBudget: budget)
-                #expect(maxAbsDiff(shared, alone) <= 1e-5, "P=\(P) budget \(budget)")
+                #expect(
+                    maxAbsDiff(shared, alone) <= probabilityTolerance, "P=\(P) budget \(budget)")
             }
         }
 
@@ -1086,7 +1089,11 @@ struct D1OmniTests {
         "On the GPU, rows after a shared prefix match rows that each carry it",
         .enabled(if: Device.defaultDevice().deviceType == .gpu, "needs a GPU"))
     func sharedPrefixMatchesPrefixedRowsOnTheGPU() async throws {
-        try await expectSharedPrefixMatchesPrefixedRows()
+        // TF32 matmuls leave ~3e-3 in the logits and ~1.2e-3 in the probabilities; see
+        // MatmulPrecision. The CPU test above keeps the float32 bounds on every machine.
+        try await expectSharedPrefixMatchesPrefixedRows(
+            logitTolerance: MatmulPrecision.tolerance(float32: 1e-4, reduced: 1e-2),
+            probabilityTolerance: MatmulPrecision.tolerance(float32: 1e-5, reduced: 5e-3))
     }
 
     @Test("A trunk pass that waits for each layer gives the same logits after a shared prefix")
@@ -1110,9 +1117,11 @@ struct D1OmniTests {
         let longCache = try #require(model.sharedPrefixCache(long))
         let longExpected = model.logits(long)
         let longScale = max(1, abs(longExpected).max().item(Float.self))
+        // TF32 matmuls leave ~1e-3 here; see MatmulPrecision.
+        let tolerance: Float = MatmulPrecision.tolerance(float32: 1e-4, reduced: 1e-2)
         #expect(
             maxAbsDiff(model.logits(long, after: longCache), longExpected)
-                <= 1e-4 * longScale)
+                <= tolerance * longScale)
     }
 
     @Test("Media longer than the context is rejected")
