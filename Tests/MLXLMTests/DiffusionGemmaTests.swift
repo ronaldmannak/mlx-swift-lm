@@ -266,8 +266,9 @@ struct DiffusionGemmaTests {
         let onePass = try fullAttentionKeyValues(windowSize: nil)
         let chunked = try fullAttentionKeyValues(windowSize: windowSize)
 
-        #expect(allClose(chunked.0, onePass.0, atol: 1e-5).item(Bool.self))
-        #expect(allClose(chunked.1, onePass.1, atol: 1e-5).item(Bool.self))
+        // TF32 matmuls leave ~2e-3 here; see MatmulPrecision.
+        expectClose(chunked.0, onePass.0, rtol: 1e-5, atol: 1e-5, reducedAtol: 1e-2)
+        expectClose(chunked.1, onePass.1, rtol: 1e-5, atol: 1e-5, reducedAtol: 1e-2)
     }
 
     @Test("DiffusionGemma VLM processor leaves a text prompt without mask or token types")

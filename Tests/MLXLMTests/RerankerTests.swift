@@ -699,7 +699,10 @@ struct RerankerTests {
                     stacked(lengths.enumerated().map { row, length in hidden[row, length - 1] }))
 
                 #expect(actual.shape == [lengths.count, 128])
-                let tolerance: Float = dtype == .float16 ? 0.02 : 0.0001
+                // TF32 matmuls leave ~4e-3 here; see MatmulPrecision.
+                let tolerance: Float =
+                    dtype == .float16
+                    ? 0.02 : MatmulPrecision.tolerance(float32: 1e-4, reduced: 1e-2)
                 #expect(abs(actual - expected).max().item(Float.self) < tolerance)
             }
         }
@@ -1196,8 +1199,10 @@ struct RerankerTests {
         let singleton = try await reranker.scores(
             query: "query", documents: ["a", "bbbb"], options: .init(maxBatchSize: 1))
         #expect(response.results.count == 2)
+        // TF32 matmuls can move a bfloat16 logit by one step, ~8e-3 here; see MatmulPrecision.
+        let tolerance = MatmulPrecision.tolerance(float32: 1e-5, reduced: 2e-2)
         for (actual, sequential) in zip(response.results, singleton.results) {
-            #expect(abs(actual.score - sequential.score) < 1e-5)
+            #expect(abs(actual.score - sequential.score) < tolerance)
             let document = actual.index == 0 ? "a" : "bbbb"
             let prompt =
                 name == "zerank-2-reranker"
@@ -1206,7 +1211,7 @@ struct RerankerTests {
             let tokens = ByteRerankerTokenizer().encode(text: prompt, addSpecialTokens: false)
             let logit = model(MLXArray(tokens).reshaped(1, -1), cache: nil)[0, -1, classifierID]
             let expected = name == "zerank-2-reranker" ? logit : logit.asType(.bfloat16)
-            #expect(abs(actual.score - Double(expected.item(Float.self))) < 1e-5)
+            #expect(abs(actual.score - Double(expected.item(Float.self))) < tolerance)
         }
     }
 

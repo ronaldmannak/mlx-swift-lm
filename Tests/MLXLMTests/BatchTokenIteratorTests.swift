@@ -3178,18 +3178,14 @@ struct BatchGenerationTests {
             let (stream, task) = try batchGenerateTokensTask(
                 model: fixture.model, prompts: fixture.prompts, tokenizer: fixture.tokenizer,
                 modelConfiguration: .init(id: "batch-stream-test"), maxTokens: 32)
-            let entered = await withCheckedContinuation { continuation in
-                DispatchQueue.global().async {
-                    continuation.resume(
-                        returning: probe.entered.wait(timeout: .now() + 5) == .success)
-                }
-            }
+            let entered = await waitForBatchStreamSignal(probe.entered)
             task.cancel()
             probe.resume.signal()
             let result = try await collectBatchStreamTokens(stream)
             await task.value
 
             #expect(entered, "the shared decode reached the cancellation barrier")
+            #expect(!probe.barrierTimedOut)
             #expect(
                 probe.widths.filter { $0 == 2 }.count == 1, "no later batched step was submitted")
             #expect(result.info.count == 2)
@@ -3712,6 +3708,10 @@ private final class BatchStreamModel: Module, LanguageModel {
     }
 }
 
+/// Only a hang should reach this. When every suite runs at once, a test can wait minutes for a
+/// thread, and a barrier that gives up earlier lets the worker finish before it is cancelled.
+private let batchStreamTimeout: TimeInterval = 600
+
 private final class BatchStreamProbe: @unchecked Sendable {
     let entered = DispatchSemaphore(value: 0)
     let resume = DispatchSemaphore(value: 0)
@@ -3751,7 +3751,7 @@ private final class BatchStreamProbe: @unchecked Sendable {
         }
         if shouldBlock {
             entered.signal()
-            let resumed = resume.wait(timeout: .now() + 5) == .success
+            let resumed = resume.wait(timeout: .now() + batchStreamTimeout) == .success
             lock.withLock {
                 observedCancelledAtResume = Task.isCancelled
                 observedBarrierTimedOut = !resumed
@@ -3763,7 +3763,8 @@ private final class BatchStreamProbe: @unchecked Sendable {
 private func waitForBatchStreamSignal(_ semaphore: DispatchSemaphore) async -> Bool {
     await withCheckedContinuation { continuation in
         DispatchQueue.global().async {
-            continuation.resume(returning: semaphore.wait(timeout: .now() + 5) == .success)
+            continuation.resume(
+                returning: semaphore.wait(timeout: .now() + batchStreamTimeout) == .success)
         }
     }
 }

@@ -200,13 +200,19 @@ struct EmbeddingGemmaMaskTests {
     @Test("G5: a right-padded batch matches the texts run one at a time")
     func rightPadding() throws {
         // The short row has padded query rows whose window holds no real key.
-        expectBatchMatchesSingles(model(try config(bidirectional: true)), lengths: [20, 3])
+        // TF32 matmuls leave ~1.5e-3 here; see MatmulPrecision.
+        expectBatchMatchesSingles(
+            model(try config(bidirectional: true)), lengths: [20, 3],
+            tolerance: MatmulPrecision.tolerance(float32: 1e-5, reduced: 5e-3))
     }
 
     @Test(
         "G6: a mixed batch, one text longer than the window and one short, stays finite and exact")
     func mixedBatch() throws {
-        expectBatchMatchesSingles(model(try config(bidirectional: true)), lengths: [40, 6])
+        // TF32 matmuls leave ~1.5e-3 here; see MatmulPrecision.
+        expectBatchMatchesSingles(
+            model(try config(bidirectional: true)), lengths: [40, 6],
+            tolerance: MatmulPrecision.tolerance(float32: 1e-5, reduced: 5e-3))
     }
 
     @Test("G7: a left-padded batch matches the texts run one at a time")

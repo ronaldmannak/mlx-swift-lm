@@ -72,16 +72,19 @@ private func inkling2Configuration(
 
 /// Random weights at the reference's scale: norms, clip and layer scales near one, other
 /// weights normal over the square root of their fan-in.
+///
+/// The random state is local: other suites run at the same time and draw from the global one.
 private func randomize(_ model: Module, seed: UInt64) {
-    MLXRandom.seed(seed)
-    let weights = model.parameters().flattened().map { name, value -> (String, MLXArray) in
-        if name.hasSuffix("norm.weight") || name.hasSuffix("l2_clip.scale")
-            || name.hasSuffix("lambda_1") || name.hasSuffix("lambda_2")
-        {
-            return (name, 1 + 0.1 * MLXRandom.normal(value.shape))
+    let weights = withRandomState(MLXRandom.RandomState(seed: seed)) {
+        model.parameters().flattened().map { name, value -> (String, MLXArray) in
+            if name.hasSuffix("norm.weight") || name.hasSuffix("l2_clip.scale")
+                || name.hasSuffix("lambda_1") || name.hasSuffix("lambda_2")
+            {
+                return (name, 1 + 0.1 * MLXRandom.normal(value.shape))
+            }
+            let fanIn = value.ndim > 1 ? value.dim(-1) : 16
+            return (name, MLXRandom.normal(value.shape) * pow(Float(fanIn), -0.5))
         }
-        let fanIn = value.ndim > 1 ? value.dim(-1) : 16
-        return (name, MLXRandom.normal(value.shape) * pow(Float(fanIn), -0.5))
     }
     model.update(parameters: ModuleParameters.unflattened(weights))
     eval(model)
@@ -144,8 +147,9 @@ private func quantizeLikeOQ(_ model: Module, expertBits: Int) {
 }
 
 private func tokens(_ shape: [Int], seed: UInt64 = 1) -> MLXArray {
-    MLXRandom.seed(seed)
-    return MLXRandom.randInt(Int32(0) ..< Int32(unpaddedVocabulary), shape)
+    withRandomState(MLXRandom.RandomState(seed: seed)) {
+        MLXRandom.randInt(Int32(0) ..< Int32(unpaddedVocabulary), shape)
+    }
 }
 
 private func maxDifference(_ a: MLXArray, _ b: MLXArray) -> Float {
@@ -1365,10 +1369,11 @@ struct Inkling2VisionTests {
     private func imageInput(height: Int, width: Int, seed: UInt64, imageTokens: Int? = nil)
         -> LMInput
     {
-        MLXRandom.seed(seed)
         let count = imageTokens ?? (height / 4) * (width / 4)
         let tokens = [1, 2] + Array(repeating: 127, count: count) + [3, 4]
-        let pixels = MLXRandom.uniform(Float(-1) ..< 1, [3, height, width])
+        let pixels = withRandomState(MLXRandom.RandomState(seed: seed)) {
+            MLXRandom.uniform(Float(-1) ..< 1, [3, height, width])
+        }
         return LMInput(
             text: .init(tokens: MLXArray(tokens.map { Int32($0) }).reshaped(1, -1)),
             image: .init(pixels: pixels.reshaped(-1), frames: [THW(1, height, width)]))
