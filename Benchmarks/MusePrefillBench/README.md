@@ -70,3 +70,69 @@ For measurements and exact revisions, see [the M5 Max run](../../docs/muse-prefi
   general quality. Larger steps can increase memory requirements and
   cancellation latency. The PicoCore batched runner also sets its own
   prefill step, so deployment requires a separate serving and admission test.
+
+## Idle GPU study and quality check
+
+From the repository root, use the same Release build, model and Python
+tokenizer as above. The study runner needs macOS Apple GPU counters from
+`ioreg`. The output directory must be new. The script will wait as long
+as other work occupies the GPU. Stop it with Ctrl-C if needed.
+
+```sh
+S=scripts/muse-prefill
+python3 -B "$D/fixtures.py" "$MODEL" "$B/inputs"
+python3 -B "$S/render.py" "$MODEL" "$B/inputs"
+python3 -B "$S/idle.py" "$BENCH" "$MODEL" "$B/inputs" "$B/trials"
+python3 -B "$D/summarize.py" 4 "$B/trials/sizes.jsonl"
+python3 -B "$D/summarize.py" 4 "$B/trials/window.jsonl"
+python3 -B "$S/score.py" "$MODEL" "$B/inputs/manifest.json" "$B/trials"
+```
+
+The runner watches device utilization and per-client Metal GPU time for
+ten continuous seconds before loading the model, after loading it and
+after any rejected request. Each interval must show at most 5% device
+utilization and at most 1% client GPU time relative to wall time. It then
+feeds one request at a time to the resident `--worker` over stdin.
+
+During requests, the runner samples cumulative GPU times approximately
+twice per second. It excludes the worker and allows the other clients
+collectively at most 1% of wall time for both prefill and the full
+request, with a 10 ms limit per sample. It charges the whole interval
+crossing the first token to prefill. It requires positive GPU time for
+the worker, sampling gaps under 1.5 seconds and nominal or fair thermal
+states. The paired continuation check has one combined interval. Failed
+checks go to `rejected.jsonl` and the runner repeats the same setting.
+A short-lived client can escape observation between samples.
+
+The two answer tracks share 36 questions. For ordinary chat, Muse chooses
+when to switch to its final answer, up to 768 generated IDs. The direct
+track pre-fills the user-facing answer header and allows 48 output IDs.
+The renderer adjusts whitespace to keep input lengths matched across
+tracks. Each ceiling sees identical IDs within each track. A missing end
+token fails the task. The grader trims exterior whitespace and compares
+case-sensitive answers. JSON must parse to the requested object with
+unique keys and an integer quantity. The chat results retain only final
+answer IDs and counts. The score script flags unexpected frame markers.
+
+A separate continuation check evaluates two fresh caches against the same
+64 tokens of source code or documentation following each input excerpt.
+The first prediction comes from the prefill logits and the next 63 from
+one causal forward on the known preceding IDs. The worker computes log
+probabilities in float32. The summary compares average negative log
+likelihood, perplexity, top choices and KL divergence from 512 to 1,024
+in nats. These excerpts come from the checkout and may overlap. They
+measure local sensitivity to chunk size. General accuracy remains untested.
+
+For the separate exploratory length sweep, render a second manifest. It
+uses 20 fixed lengths sampled without replacement, with different offsets
+into two source files and two documents. Keep its outputs separate from
+the initial set.
+
+```sh
+python3 -B "$S/irregular.py" "$MODEL" "$B/extra-inputs"
+python3 -B "$S/idle.py" "$BENCH" "$MODEL" "$B/extra-inputs" "$B/extra"
+python3 -B "$S/score.py" "$MODEL" "$B/extra-inputs/manifest.json" "$B/extra"
+```
+
+See [the idle M5 Max measurements](../../docs/muse-prefill-idle.md)
+for the quality results and raw logs.

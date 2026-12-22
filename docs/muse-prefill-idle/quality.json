@@ -1,0 +1,392 @@
+{
+  "direct": {
+    "all": {
+      "n": 36,
+      "stock": 25,
+      "candidate": 25,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 36,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "arithmetic": {
+      "n": 6,
+      "stock": 2,
+      "candidate": 2,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "code": {
+      "n": 6,
+      "stock": 2,
+      "candidate": 2,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "instructions": {
+      "n": 6,
+      "stock": 3,
+      "candidate": 3,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "json": {
+      "n": 6,
+      "stock": 6,
+      "candidate": 6,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "lookup": {
+      "n": 6,
+      "stock": 6,
+      "candidate": 6,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "multihop": {
+      "n": 6,
+      "stock": 6,
+      "candidate": 6,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "621": {
+      "n": 6,
+      "stock": 3,
+      "candidate": 3,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "1025": {
+      "n": 6,
+      "stock": 6,
+      "candidate": 6,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "2049": {
+      "n": 6,
+      "stock": 3,
+      "candidate": 3,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "3001": {
+      "n": 6,
+      "stock": 4,
+      "candidate": 4,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "4097": {
+      "n": 6,
+      "stock": 6,
+      "candidate": 6,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "6145": {
+      "n": 6,
+      "stock": 3,
+      "candidate": 3,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    }
+  },
+  "continuation": {
+    "all": {
+      "passages": 32,
+      "tokens": 2048,
+      "nll": [
+        1.3023012110359176,
+        1.3018931124827633
+      ],
+      "deltaNLL": -0.000408098553154268,
+      "perplexity": [
+        3.677750216574368,
+        3.6762496382448697
+      ],
+      "relativePerplexity": -0.00040801529226632585,
+      "meanKL": 9.276698039441309e-05,
+      "maxKL": 0.019641874,
+      "differentTop": 3,
+      "hits": [
+        1455,
+        1455
+      ],
+      "lowerLoss": 3,
+      "minDelta": -0.006860378336968731,
+      "maxDelta": 0.0013691947445609864
+    },
+    "docs": {
+      "passages": 12,
+      "tokens": 768,
+      "nll": [
+        1.634636817972776,
+        1.634460007033109
+      ],
+      "deltaNLL": -0.00017681093966692707,
+      "perplexity": [
+        5.127595408323083,
+        5.126688873505705
+      ],
+      "relativePerplexity": -0.00017679530953394052,
+      "meanKL": 9.87635897650677e-05,
+      "maxKL": 0.019641874,
+      "differentTop": 3,
+      "hits": [
+        505,
+        505
+      ],
+      "lowerLoss": 1,
+      "minDelta": -0.0026907864364016376,
+      "maxDelta": 0.0005690551603985128
+    },
+    "swift": {
+      "passages": 20,
+      "tokens": 1280,
+      "nll": [
+        1.1028998468738025,
+        1.1023529757525559
+      ],
+      "deltaNLL": -0.0005468711212466282,
+      "perplexity": [
+        3.0128902888018323,
+        3.011243076558858
+      ],
+      "relativePerplexity": -0.000546721614489886,
+      "meanKL": 8.916901477202032e-05,
+      "maxKL": 0.015306523,
+      "differentTop": 0,
+      "hits": [
+        950,
+        950
+      ],
+      "lowerLoss": 2,
+      "minDelta": -0.006860378336968731,
+      "maxDelta": 0.0013691947445609864
+    }
+  },
+  "chat": {
+    "all": {
+      "n": 36,
+      "stock": 36,
+      "candidate": 36,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 36,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "arithmetic": {
+      "n": 6,
+      "stock": 6,
+      "candidate": 6,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "code": {
+      "n": 6,
+      "stock": 6,
+      "candidate": 6,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "instructions": {
+      "n": 6,
+      "stock": 6,
+      "candidate": 6,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "json": {
+      "n": 6,
+      "stock": 6,
+      "candidate": 6,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "lookup": {
+      "n": 6,
+      "stock": 6,
+      "candidate": 6,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "multihop": {
+      "n": 6,
+      "stock": 6,
+      "candidate": 6,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "621": {
+      "n": 6,
+      "stock": 6,
+      "candidate": 6,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "1025": {
+      "n": 6,
+      "stock": 6,
+      "candidate": 6,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "2049": {
+      "n": 6,
+      "stock": 6,
+      "candidate": 6,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "3001": {
+      "n": 6,
+      "stock": 6,
+      "candidate": 6,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "4097": {
+      "n": 6,
+      "stock": 6,
+      "candidate": 6,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    },
+    "6145": {
+      "n": 6,
+      "stock": 6,
+      "candidate": 6,
+      "improved": 0,
+      "regressed": 0,
+      "identical": 6,
+      "incomplete": [
+        0,
+        0
+      ]
+    }
+  }
+}

@@ -1,0 +1,722 @@
+[
+  {
+    "name": "direct-lookup-621.json",
+    "family": "lookup",
+    "length": 621,
+    "factStart": 160,
+    "expected": "VB42",
+    "512": {
+      "answer": "VB42",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "1024": {
+      "answer": "VB42",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-multihop-621.json",
+    "family": "multihop",
+    "length": 621,
+    "factStart": 215,
+    "expected": "Inez",
+    "512": {
+      "answer": "Inez",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "1024": {
+      "answer": "Inez",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-arithmetic-621.json",
+    "family": "arithmetic",
+    "length": 621,
+    "factStart": 303,
+    "expected": "58",
+    "512": {
+      "answer": "53",
+      "correct": false,
+      "completed": true,
+      "tokens": 2
+    },
+    "1024": {
+      "answer": "53",
+      "correct": false,
+      "completed": true,
+      "tokens": 2
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-code-621.json",
+    "family": "code",
+    "length": 621,
+    "factStart": 402,
+    "expected": "17",
+    "512": {
+      "answer": "14",
+      "correct": false,
+      "completed": true,
+      "tokens": 2
+    },
+    "1024": {
+      "answer": "14",
+      "correct": false,
+      "completed": true,
+      "tokens": 2
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-json-621.json",
+    "family": "json",
+    "length": 621,
+    "factStart": 435,
+    "expected": "{\"dock\":\"Birch\",\"units\":43}",
+    "512": {
+      "answer": "{\"dock\": \"Birch\", \"units\": 43}",
+      "correct": true,
+      "completed": true,
+      "tokens": 14
+    },
+    "1024": {
+      "answer": "{\"dock\": \"Birch\", \"units\": 43}",
+      "correct": true,
+      "completed": true,
+      "tokens": 14
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-instructions-621.json",
+    "family": "instructions",
+    "length": 621,
+    "factStart": 534,
+    "expected": "ORER",
+    "512": {
+      "answer": "ORPE",
+      "correct": false,
+      "completed": true,
+      "tokens": 3
+    },
+    "1024": {
+      "answer": "ORPE",
+      "correct": false,
+      "completed": true,
+      "tokens": 3
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-lookup-1025.json",
+    "family": "lookup",
+    "length": 1025,
+    "factStart": 314,
+    "expected": "FK75",
+    "512": {
+      "answer": "FK75",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "1024": {
+      "answer": "FK75",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-multihop-1025.json",
+    "family": "multihop",
+    "length": 1025,
+    "factStart": 435,
+    "expected": "Oscar",
+    "512": {
+      "answer": "Oscar",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "1024": {
+      "answer": "Oscar",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-arithmetic-1025.json",
+    "family": "arithmetic",
+    "length": 1025,
+    "factStart": 622,
+    "expected": "59",
+    "512": {
+      "answer": "59",
+      "correct": true,
+      "completed": true,
+      "tokens": 2
+    },
+    "1024": {
+      "answer": "59",
+      "correct": true,
+      "completed": true,
+      "tokens": 2
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-code-1025.json",
+    "family": "code",
+    "length": 1025,
+    "factStart": 787,
+    "expected": "35",
+    "512": {
+      "answer": "35",
+      "correct": true,
+      "completed": true,
+      "tokens": 2
+    },
+    "1024": {
+      "answer": "35",
+      "correct": true,
+      "completed": true,
+      "tokens": 2
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-json-1025.json",
+    "family": "json",
+    "length": 1025,
+    "factStart": 897,
+    "expected": "{\"dock\":\"Iris\",\"units\":27}",
+    "512": {
+      "answer": "{\"dock\": \"Iris\", \"units\": 27}",
+      "correct": true,
+      "completed": true,
+      "tokens": 14
+    },
+    "1024": {
+      "answer": "{\"dock\": \"Iris\", \"units\": 27}",
+      "correct": true,
+      "completed": true,
+      "tokens": 14
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-instructions-1025.json",
+    "family": "instructions",
+    "length": 1025,
+    "factStart": 171,
+    "expected": "VIER",
+    "512": {
+      "answer": "VIER",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "1024": {
+      "answer": "VIER",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-lookup-2049.json",
+    "family": "lookup",
+    "length": 2049,
+    "factStart": 853,
+    "expected": "HZ31",
+    "512": {
+      "answer": "HZ31",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "1024": {
+      "answer": "HZ31",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-multihop-2049.json",
+    "family": "multihop",
+    "length": 2049,
+    "factStart": 1227,
+    "expected": "Jules",
+    "512": {
+      "answer": "Jules",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "1024": {
+      "answer": "Jules",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-arithmetic-2049.json",
+    "family": "arithmetic",
+    "length": 2049,
+    "factStart": 1579,
+    "expected": "43",
+    "512": {
+      "answer": "41",
+      "correct": false,
+      "completed": true,
+      "tokens": 2
+    },
+    "1024": {
+      "answer": "41",
+      "correct": false,
+      "completed": true,
+      "tokens": 2
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-code-2049.json",
+    "family": "code",
+    "length": 2049,
+    "factStart": 1920,
+    "expected": "15",
+    "512": {
+      "answer": "10",
+      "correct": false,
+      "completed": true,
+      "tokens": 2
+    },
+    "1024": {
+      "answer": "10",
+      "correct": false,
+      "completed": true,
+      "tokens": 2
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-json-2049.json",
+    "family": "json",
+    "length": 2049,
+    "factStart": 204,
+    "expected": "{\"dock\":\"Maple\",\"units\":95}",
+    "512": {
+      "answer": "{\"dock\": \"Maple\", \"units\": 95}",
+      "correct": true,
+      "completed": true,
+      "tokens": 14
+    },
+    "1024": {
+      "answer": "{\"dock\": \"Maple\", \"units\": 95}",
+      "correct": true,
+      "completed": true,
+      "tokens": 14
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-instructions-2049.json",
+    "family": "instructions",
+    "length": 2049,
+    "factStart": 534,
+    "expected": "MAET",
+    "512": {
+      "answer": "MAPT",
+      "correct": false,
+      "completed": true,
+      "tokens": 3
+    },
+    "1024": {
+      "answer": "MAPT",
+      "correct": false,
+      "completed": true,
+      "tokens": 3
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-lookup-3001.json",
+    "family": "lookup",
+    "length": 3001,
+    "factStart": 1821,
+    "expected": "CL86",
+    "512": {
+      "answer": "CL86",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "1024": {
+      "answer": "CL86",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-multihop-3001.json",
+    "family": "multihop",
+    "length": 3001,
+    "factStart": 2294,
+    "expected": "Ari",
+    "512": {
+      "answer": "Ari",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "1024": {
+      "answer": "Ari",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-arithmetic-3001.json",
+    "family": "arithmetic",
+    "length": 3001,
+    "factStart": 2822,
+    "expected": "71",
+    "512": {
+      "answer": "63",
+      "correct": false,
+      "completed": true,
+      "tokens": 2
+    },
+    "1024": {
+      "answer": "63",
+      "correct": false,
+      "completed": true,
+      "tokens": 2
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-code-3001.json",
+    "family": "code",
+    "length": 3001,
+    "factStart": 237,
+    "expected": "10",
+    "512": {
+      "answer": "-1",
+      "correct": false,
+      "completed": true,
+      "tokens": 3
+    },
+    "1024": {
+      "answer": "-1",
+      "correct": false,
+      "completed": true,
+      "tokens": 3
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-json-3001.json",
+    "family": "json",
+    "length": 3001,
+    "factStart": 721,
+    "expected": "{\"dock\":\"Oak\",\"units\":18}",
+    "512": {
+      "answer": "{\"dock\": \"Oak\", \"units\": 18}",
+      "correct": true,
+      "completed": true,
+      "tokens": 13
+    },
+    "1024": {
+      "answer": "{\"dock\": \"Oak\", \"units\": 18}",
+      "correct": true,
+      "completed": true,
+      "tokens": 13
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-instructions-3001.json",
+    "family": "instructions",
+    "length": 3001,
+    "factStart": 1238,
+    "expected": "LEAS",
+    "512": {
+      "answer": "LEAS",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "1024": {
+      "answer": "LEAS",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-lookup-4097.json",
+    "family": "lookup",
+    "length": 4097,
+    "factStart": 3185,
+    "expected": "DM59",
+    "512": {
+      "answer": "DM59",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "1024": {
+      "answer": "DM59",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-multihop-4097.json",
+    "family": "multihop",
+    "length": 4097,
+    "factStart": 3845,
+    "expected": "Sofia",
+    "512": {
+      "answer": "Sofia",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "1024": {
+      "answer": "Sofia",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-arithmetic-4097.json",
+    "family": "arithmetic",
+    "length": 4097,
+    "factStart": 270,
+    "expected": "66",
+    "512": {
+      "answer": "66",
+      "correct": true,
+      "completed": true,
+      "tokens": 2
+    },
+    "1024": {
+      "answer": "66",
+      "correct": true,
+      "completed": true,
+      "tokens": 2
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-code-4097.json",
+    "family": "code",
+    "length": 4097,
+    "factStart": 963,
+    "expected": "12",
+    "512": {
+      "answer": "12",
+      "correct": true,
+      "completed": true,
+      "tokens": 2
+    },
+    "1024": {
+      "answer": "12",
+      "correct": true,
+      "completed": true,
+      "tokens": 2
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-json-4097.json",
+    "family": "json",
+    "length": 4097,
+    "factStart": 1645,
+    "expected": "{\"dock\":\"Willow\",\"units\":62}",
+    "512": {
+      "answer": "{\"dock\": \"Willow\", \"units\": 62}",
+      "correct": true,
+      "completed": true,
+      "tokens": 14
+    },
+    "1024": {
+      "answer": "{\"dock\": \"Willow\", \"units\": 62}",
+      "correct": true,
+      "completed": true,
+      "tokens": 14
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-instructions-4097.json",
+    "family": "instructions",
+    "length": 4097,
+    "factStart": 2514,
+    "expected": "PEIP",
+    "512": {
+      "answer": "PEIP",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "1024": {
+      "answer": "PEIP",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-lookup-6145.json",
+    "family": "lookup",
+    "length": 6145,
+    "factStart": 5869,
+    "expected": "PS24",
+    "512": {
+      "answer": "PS24",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "1024": {
+      "answer": "PS24",
+      "correct": true,
+      "completed": true,
+      "tokens": 3
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-multihop-6145.json",
+    "family": "multihop",
+    "length": 6145,
+    "factStart": 325,
+    "expected": "Leo",
+    "512": {
+      "answer": "Leo",
+      "correct": true,
+      "completed": true,
+      "tokens": 2
+    },
+    "1024": {
+      "answer": "Leo",
+      "correct": true,
+      "completed": true,
+      "tokens": 2
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-arithmetic-6145.json",
+    "family": "arithmetic",
+    "length": 6145,
+    "factStart": 1392,
+    "expected": "87",
+    "512": {
+      "answer": "89",
+      "correct": false,
+      "completed": true,
+      "tokens": 2
+    },
+    "1024": {
+      "answer": "89",
+      "correct": false,
+      "completed": true,
+      "tokens": 2
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-code-6145.json",
+    "family": "code",
+    "length": 6145,
+    "factStart": 2459,
+    "expected": "32",
+    "512": {
+      "answer": "31",
+      "correct": false,
+      "completed": true,
+      "tokens": 2
+    },
+    "1024": {
+      "answer": "31",
+      "correct": false,
+      "completed": true,
+      "tokens": 2
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-json-6145.json",
+    "family": "json",
+    "length": 6145,
+    "factStart": 3735,
+    "expected": "{\"dock\":\"Fern\",\"units\":74}",
+    "512": {
+      "answer": "{\"dock\": \"Fern\", \"units\": 74}",
+      "correct": true,
+      "completed": true,
+      "tokens": 13
+    },
+    "1024": {
+      "answer": "{\"dock\": \"Fern\", \"units\": 74}",
+      "correct": true,
+      "completed": true,
+      "tokens": 13
+    },
+    "identical": true
+  },
+  {
+    "name": "direct-instructions-6145.json",
+    "family": "instructions",
+    "length": 6145,
+    "factStart": 4824,
+    "expected": "BION",
+    "512": {
+      "answer": "ONIR",
+      "correct": false,
+      "completed": true,
+      "tokens": 3
+    },
+    "1024": {
+      "answer": "ONIR",
+      "correct": false,
+      "completed": true,
+      "tokens": 3
+    },
+    "identical": true
+  }
+]

@@ -31,13 +31,14 @@ struct MusePrefillBench {
 
     private static func measure(
         _ model: MuseGlimmer, prompt: String, tokens: [Int32],
-        step: Int?, nativeWindow: Bool, count: Int, repetition: Int, position: Int
+        step: Int?, nativeWindow: Bool, count: Int, repetition: Int, position: Int,
+        stopAtEOS: Bool = false, scores: Bool = false
     ) throws -> Result {
         model.benchmarkNativeWindow(nativeWindow)
         let input = LMInput(tokens: MLXArray(tokens))
         let progress = Mutex<[Int]>([])
         var parameters = GenerateParameters(maxTokens: count, temperature: 0)
-        if ProcessInfo.processInfo.environment["MUSE_PREFILL_SCORES"] == "1" {
+        if scores || ProcessInfo.processInfo.environment["MUSE_PREFILL_SCORES"] == "1" {
             parameters.logProbabilities = 5
         }
         parameters.prefill.stepSize = step
@@ -60,16 +61,20 @@ struct MusePrefillBench {
         }
         let first = clock.systemUptime
         ids.append(token)
-        while ids.count < count, let token = iterator.next() {
+        while ids.count < count, !(stopAtEOS && (ids.last == 200001 || ids.last == 200008)),
+            let token = iterator.next()
+        {
             ids.append(token)
         }
         let delivered = clock.systemUptime
         Stream.gpu.synchronize()
         let end = clock.systemUptime
+        if let failure = iterator.failure { throw failure }
         let peak = Memory.peakMemory
         let boundaries = progress.withLock { $0 }
         let expected = parameters.prefill.chunkRanges(total: tokens.count).map(\.upperBound)
-        guard boundaries == expected + [tokens.count], ids.count == count,
+        let stopped = stopAtEOS && (ids.last == 200001 || ids.last == 200008)
+        guard boundaries == expected + [tokens.count], stopped || ids.count == count,
             first > start, end > first
         else {
             throw ModelFactoryError.invalidConfiguration(
@@ -98,16 +103,120 @@ struct MusePrefillBench {
             finalLogProbabilities: scores)
     }
 
+    private struct Request: Decodable {
+        let prompt: String
+        let tokens: [Int32]
+        let step: Int
+        let nativeWindow: Bool
+        let count: Int
+        let repetition: Int
+        let position: Int
+        let stopAtEOS: Bool
+        let scores: Bool
+        let target: [Int32]?
+    }
+
+    private struct Comparison: Encodable {
+        let prompt: String
+        let inputs: Int
+        let started: Double
+        let thermalBefore: Int
+        let thermalAfter: Int
+        let stock: [Float]
+        let candidate: [Float]
+        let stockTop: [Int32]
+        let candidateTop: [Int32]
+        let kl: [Float]
+    }
+
+    // Predict the same continuation under each ceiling, even after the top choices differ.
+    private static func compare(
+        _ model: MuseGlimmer, request: Request, target: [Int32]
+    ) throws -> Comparison {
+        model.benchmarkNativeWindow(false)
+        Stream.gpu.synchronize()
+        Memory.clearCache()
+        let clock = ProcessInfo.processInfo
+        let thermal = clock.thermalState.rawValue
+        let started = Date().timeIntervalSince1970
+        func distribution(_ step: Int?) throws -> MLXArray {
+            let cache = try model.newCache(parameters: nil)
+            let prepared = try model.prepare(
+                LMInput(tokens: MLXArray(request.tokens)), cache: cache, state: nil,
+                prefill: PrefillParameters(stepSize: step))
+            guard case .logits(let output) = prepared else {
+                throw ModelFactoryError.invalidConfiguration("Expected prompt logits")
+            }
+            let first = output.logits[0, -1, 0...].expandedDimensions(axis: 0)
+            eval(first)
+            let tail = MLXArray(Array(target.dropLast())).expandedDimensions(axis: 0)
+            let rest = model(tail, cache: cache)[0]
+            let logits = concatenated([first, rest], axis: 0).asType(.float32)
+            let logProbs = logits - logSumExp(logits, axis: -1, keepDims: true)
+            eval(logProbs)
+            return logProbs
+        }
+        let stock = try distribution(nil)
+        let candidate = try distribution(1024)
+        let indices = MLXArray(target).expandedDimensions(axis: -1)
+        func selected(_ logProbs: MLXArray) -> [Float] {
+            takeAlong(logProbs, indices, axis: -1).asArray(Float.self)
+        }
+        func top(_ logProbs: MLXArray) -> [Int32] {
+            argMax(logProbs, axis: -1).asType(.int32).asArray(Int32.self)
+        }
+        let kl = sum(exp(stock) * (stock - candidate), axis: -1).asArray(Float.self)
+        return Comparison(
+            prompt: request.prompt, inputs: request.tokens.count, started: started,
+            thermalBefore: thermal, thermalAfter: clock.thermalState.rawValue,
+            stock: selected(stock), candidate: selected(candidate),
+            stockTop: top(stock), candidateTop: top(candidate), kl: kl)
+    }
+
+    // The controller waits for a quiet GPU before sending each JSON line.
+    private static func serve(
+        _ model: MuseGlimmer, decoder: JSONDecoder, encoder: JSONEncoder
+    ) throws {
+        try FileHandle.standardOutput.write(contentsOf: Data("ready\n".utf8))
+        while let line = readLine() {
+            var data = try autoreleasepool {
+                let r = try decoder.decode(Request.self, from: Data(line.utf8))
+                let config = model.config
+                guard r.tokens.count > 1, r.count >= 2, [512, 1024, 2048, 4096].contains(r.step),
+                    (r.tokens + (r.target ?? [])).allSatisfy({
+                        $0 >= 0 && Int($0) < config.vocabularySize && Int($0) != config.imageTokenId
+                            && Int($0) != config.videoTokenId
+                    })
+                else { throw ModelFactoryError.invalidConfiguration("Invalid benchmark input") }
+                if let target = r.target {
+                    guard target.count >= 2 else {
+                        throw ModelFactoryError.invalidConfiguration("Short continuation")
+                    }
+                    return try encoder.encode(try compare(model, request: r, target: target))
+                }
+                return try encoder.encode(
+                    try measure(
+                        model, prompt: r.prompt, tokens: r.tokens,
+                        step: r.step == 512 ? nil : r.step,
+                        nativeWindow: r.nativeWindow, count: r.count, repetition: r.repetition,
+                        position: r.position, stopAtEOS: r.stopAtEOS, scores: r.scores))
+            }
+            data.append(10)
+            try FileHandle.standardOutput.write(contentsOf: data)
+        }
+    }
+
     static func main() async throws {
         var args = CommandLine.arguments
         let window = args.dropFirst().first == "--window"
         if window { args.remove(at: 1) }
-        guard args.count >= 5, let repeats = Int(args[2]), repeats > 0,
-            let count = Int(args[3]), count >= 2, Device.defaultDevice().deviceType == .gpu,
+        let worker = args.count == 3 && args[1] == "--worker"
+        if worker { args.remove(at: 1) }
+        guard worker || args.count >= 5, Device.defaultDevice().deviceType == .gpu,
             PrefillParameters.defaultStepSize == 512
         else {
             throw ModelFactoryError.invalidConfiguration(
-                "MusePrefillBench [--window] MODEL REPEATS OUTPUT_TOKENS PROMPT.json ... requires GPU and a 512-token default"
+                "MusePrefillBench --worker MODEL or MusePrefillBench [--window] MODEL REPEATS OUTPUT_TOKENS PROMPT.json ... requires GPU and a 512-token default"
             )
         }
         let directory = URL(fileURLWithPath: args[1])
@@ -124,6 +233,13 @@ struct MusePrefillBench {
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
+        if worker {
+            try serve(model, decoder: decoder, encoder: encoder)
+            return
+        }
+        guard let repeats = Int(args[2]), repeats > 0, let count = Int(args[3]), count >= 2 else {
+            throw ModelFactoryError.invalidConfiguration("Invalid repetition or output count")
+        }
         // Across four runs every setting occupies each position and follows every other once.
         let steps: [Int?] = window ? [2048, 4096, 2048, 4096] : [nil, 1024, 2048, 4096]
         for path in args.dropFirst(4) {
