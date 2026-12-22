@@ -228,9 +228,8 @@ package struct Gemma4AudioConfiguration: Codable, Sendable {
             rmsNormEps.isFinite, rmsNormEps > 0, attentionLogitCap.isFinite, attentionLogitCap > 0,
             gradientClipping.isFinite, gradientClipping > 0, residualWeight.isFinite
         else {
-            throw DecodingError.dataCorruptedError(
-                forKey: .hiddenSize, in: c,
-                debugDescription: "Unsupported Gemma 4 audio encoder layout.")
+            throw ModelFactoryError.invalidConfiguration(
+                "Unsupported Gemma 4 audio encoder layout.")
         }
     }
 }
@@ -249,8 +248,8 @@ package final class Gemma4RMSNormNoScale: Module, UnaryLayer {
 }
 
 package final class Gemma4RMSNormZeroShift: Module, UnaryLayer {
-    let eps: Float
-    @ModuleInfo var weight: MLXArray
+    package let eps: Float
+    @ModuleInfo package var weight: MLXArray
 
     package init(dimensions: Int, eps: Float = 1e-6) {
         self.eps = eps
@@ -449,7 +448,7 @@ final class Gemma4VisionMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(geluApproximate(gateProj(x)) * upProj(x))
+        downProj(geGLU(gateProj(x), upProj(x)))
     }
 }
 
@@ -1096,4 +1095,15 @@ final class Gemma4AudioEncoderLayer: Module {
         hidden = feedForward2(hidden)
         return outputNorm(clip(hidden, min: -clippingLimit, max: clippingLimit))
     }
+}
+
+// MARK: - Checkpoint
+
+/// The encoders a Gemma 4 checkpoint can carry. `vision_embedder` is the encoder-free vision
+/// module of `gemma4_unified`.
+package enum Gemma4Checkpoint {
+    package static let components: [ModelComponent: [CheckpointComponent]] = [
+        .vision: .modules("vision_tower", "vision_embedder", "embed_vision"),
+        .audio: .modules("audio_tower", "embed_audio"),
+    ]
 }

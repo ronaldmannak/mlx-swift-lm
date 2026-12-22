@@ -29,6 +29,7 @@ private final class PreparedSidecarDeclaringModel: TwoLayerModel,
 {
     var additionalWeightFiles: [String] { ["projector.safetensors"] }
     let kvHeads: [Int] = []
+    var kvCacheStart: KVCacheStart { .deferred }
     private(set) var preparationCount = 0
     private(set) var projectorValuesAtPreparation: [Float] = []
 
@@ -54,6 +55,7 @@ private final class FailingInferenceStateModel: Module, LanguageModel,
     enum ExpectedFailure: Error { case preparation }
 
     let kvHeads: [Int] = []
+    var kvCacheStart: KVCacheStart { .deferred }
 
     func prepare() throws {
         throw ExpectedFailure.preparation
@@ -80,6 +82,36 @@ private final class MLXErrorSanitizingModel: Module, BaseLanguageModel {
         var weights = weights
         weights["layer.weight"] = weights["layer.weight"]?.transposed(0, 2, 1)
         return weights
+    }
+}
+
+/// Drops `unused` from its checkpoint and replaces its weight in `prepare()`, the way Qwen 3.5
+/// fuses its input projections.
+private final class ReplacingModel: Module, LanguageModel, KVCacheDimensionProvider {
+    static let size = 2048
+    @ModuleInfo(key: "layer") var layer = Linear(size, size, bias: false)
+    let kvHeads: [Int] = []
+    var kvCacheStart: KVCacheStart { .deferred }
+
+    func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        weights.filter { $0.key != "unused" }
+    }
+
+    func prepare() throws {
+        try layer.update(
+            parameters: ModuleParameters.unflattened([
+                "weight": MLXArray.zeros([Self.size, Self.size])
+            ]), verify: .none)
+    }
+
+    func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        .tokens(input.text)
+    }
+
+    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        layer(inputs)
     }
 }
 
@@ -329,6 +361,46 @@ final class LoadWeightsTests: XCTestCase {
             names, ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"])
     }
 
+    func testSymlinkedDirectoryLoadsUnindexedWeights() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let checkpoint = directory.appendingPathComponent("snapshot", isDirectory: true)
+        try FileManager.default.createDirectory(at: checkpoint, withIntermediateDirectories: true)
+        try save(
+            arrays: [
+                "layer.weight": MLXArray.zeros([2, 2]),
+                "projector.weight": MLXArray(converting: [1.0, 2.0, 3.0, 4.0]).reshaped(2, 2),
+            ], url: directory.appendingPathComponent("blob.safetensors"))
+        try FileManager.default.createSymbolicLink(
+            at: checkpoint.appendingPathComponent("model.safetensors"),
+            withDestinationURL: directory.appendingPathComponent("blob.safetensors"))
+        let link = directory.appendingPathComponent("link", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: checkpoint)
+
+        XCTAssertEqual(
+            try safetensorWeightURLs(in: link, additionalFiles: ["model.safetensors"]).count, 1)
+        for selection in [WeightFileSelection.automatic, .allFilesPresent] {
+            let model = TwoLayerModel()
+            try loadWeights(modelDirectory: link, model: model, weightFileSelection: selection)
+            XCTAssertEqual(model.projector.weight.asArray(Float.self), [1, 2, 3, 4])
+        }
+        try writeIndex(["layer.weight": "model.safetensors"], in: checkpoint)
+        let indexedModel = TwoLayerModel()
+        try loadWeights(modelDirectory: link, model: indexedModel)
+        XCTAssertEqual(indexedModel.projector.weight.asArray(Float.self), [1, 2, 3, 4])
+    }
+
+    func testMissingWeightDirectoryReportsListingError() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let missing = directory.appendingPathComponent("missing", isDirectory: true)
+
+        XCTAssertThrowsError(try safetensorWeightURLs(in: missing)) { error in
+            XCTAssertEqual((error as NSError).domain, NSCocoaErrorDomain)
+            XCTAssertEqual((error as NSError).code, NSFileReadNoSuchFileError)
+        }
+    }
+
     func testFallsBackToWeightNamesThenToEverythingPresent() throws {
         let weightPrefixed = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: weightPrefixed) }
@@ -503,6 +575,26 @@ final class LoadWeightsTests: XCTestCase {
         } catch {
             // expected
         }
+    }
+
+    // Tensors the model drops or replaces must not stay in the buffer cache after the load.
+    func testLoadWeightsReleasesTheTensorsTheModelDoesNotKeep() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let size = ReplacingModel.size
+        try save(
+            arrays: [
+                "layer.weight": MLXArray.ones([size, size]),
+                "unused": MLXArray.ones([size, size]),
+            ],
+            url: directory.appendingPathComponent("model.safetensors"))
+
+        let model = ReplacingModel()
+        try loadWeights(modelDirectory: directory, model: model)
+
+        XCTAssertLessThan(Memory.cacheMemory, size * size * 4 / 2)
+        XCTAssertEqual(model.layer.weight.sum().item(Float.self), 0)
     }
 
     /// Writes a checkpoint whose index names only `model.safetensors` while the head lives in

@@ -12,10 +12,6 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-private enum Qwen35VLError: Error {
-    case featureTokenMismatch(expected: Int, actual: Int)
-}
-
 private let precomputedPositionIdsKey = LMOutput.Key<MLXArray>(
     "qwen35.precomputedPositionIds")
 private let ropeDeltasKey = LMOutput.Key<MLXArray>(
@@ -565,7 +561,7 @@ public enum Qwen35Language {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            downProj(silu(gateProj(x)) * upProj(x))
+            downProj(swiGLU(gateProj(x), upProj(x)))
         }
     }
 
@@ -759,7 +755,7 @@ public enum Qwen35Language {
                 cache?[0] ?? zeroStates(batch: inputs.dim(0), dtype: inputs.dtype).conv
             let result = forward(
                 inputs, convState: convState, recState: cache?[1], mask: mask,
-                checkpointAfter: checkpointAfter)
+                lengths: cache?.currentLengths, checkpointAfter: checkpointAfter)
             if let cache {
                 if convKernelSize > 1 {
                     cache[0] = result.convState
@@ -786,11 +782,13 @@ public enum Qwen35Language {
         }
 
         /// The GDN body with cache state passed explicitly for compiled decode.
+        /// `lengths` keeps each right-padded row's conv state at its last real token.
         func forward(
             _ x: MLXArray,
             convState: MLXArray,
             recState: MLXArray?,
             mask: MLXArray?,
+            lengths: MLXArray? = nil,
             checkpointAfter: Int? = nil
         ) -> (
             output: MLXArray,
@@ -808,7 +806,13 @@ public enum Qwen35Language {
 
             let convInput = concatenated([convState, mixedQKV], axis: 1)
             let newConvState: MLXArray
-            if convKernelSize > 1 {
+            if convKernelSize > 1, let lengths {
+                let ends = clip(lengths, min: 0, max: S)
+                let positions =
+                    (ends[0..., .newAxis] + MLXArray(0 ..< (convKernelSize - 1)))[
+                        .ellipsis, .newAxis]
+                newConvState = takeAlong(convInput, positions, axis: 1)
+            } else if convKernelSize > 1 {
                 newConvState = contiguous(
                     convInput[0..., (-(convKernelSize - 1))..., 0...])
             } else {
@@ -1479,9 +1483,11 @@ public enum Qwen35Language {
             let cacheAnchorIndex = model.faIdx ?? model.ssmIdx
             var cacheOffset = 0
             var hasCacheAnchor = false
+            var anchorCache: KVCache?
             if let cache, let cacheAnchorIndex, cache.indices.contains(cacheAnchorIndex),
                 let cacheAnchor = cache[cacheAnchorIndex]
             {
+                anchorCache = cacheAnchor
                 cacheOffset = cacheAnchor.offset
                 hasCacheAnchor = true
             }
@@ -1517,28 +1523,9 @@ public enum Qwen35Language {
                         state[ropeDeltasKey] = deltas
                     }
                 } else {
-                    let batchSize = inputs.dim(0)
-                    let seqLength = inputs.dim(1)
-
-                    var delta = MLXArray(cacheOffset).asType(.int32)
-                    if let ropeDeltas {
-                        delta = delta + ropeDeltas.asType(.int32)
-                    }
-
-                    var base = MLXArray(0 ..< seqLength).asType(.int32)
-                    base = broadcast(base[.newAxis, 0...], to: [batchSize, seqLength])
-
-                    if delta.ndim == 0 {
-                        delta = broadcast(delta, to: [batchSize])
-                    } else if delta.dim(0) < batchSize {
-                        delta = repeated(delta, count: batchSize, axis: 0)
-                    } else if delta.dim(0) > batchSize {
-                        delta = delta[0 ..< batchSize]
-                    }
-
-                    base = base + delta[0..., .newAxis]
-                    positionIds = broadcast(
-                        base[.newAxis, 0..., 0...], to: [3, batchSize, seqLength])
+                    positionIds = QwenVL.decodePositionIds(
+                        cache: anchorCache, ropeDeltas: ropeDeltas ?? MLXArray(Int32(0)),
+                        batch: inputs.dim(0), length: inputs.dim(1))
                 }
             }
 
@@ -1585,7 +1572,7 @@ public enum Qwen35Language {
                 if layer.isLinear {
                     return MambaCache()
                 }
-                return try makeAttentionKVCache(parameters: parameters)
+                return try makeAttentionKVCache(parameters: parameters, start: .deferred)
             }
         }
 
@@ -1641,7 +1628,20 @@ private final class Qwen35Vision: Module {
     }
 }
 
-public class Qwen35: Module, VLMModel {
+public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+    private var lookupOnly = false
+
+    public var inputOnlyEmbeddings: [Embedding] {
+        lookupOnly || languageModel.lmHead != nil ? [languageModel.model.embedTokens] : []
+    }
+
+    /// Decision models read a few rows of the tied table and never project the vocabulary.
+    package convenience init(forDecisions config: Qwen35Configuration) {
+        self.init(config)
+        lookupOnly = true
+        languageModel.model.embedTokens.freeze()
+    }
+
     @ModuleInfo(key: "vision_tower") private var visionModel: Qwen3VLVision.VisionModel?
     @ModuleInfo(key: "language_model") var languageModel: Qwen35Language.LanguageModel
 
@@ -1676,58 +1676,6 @@ public class Qwen35: Module, VLMModel {
         return try onDemandVision.load().model
     }
 
-    private func mergeInputIdsWithImageFeatures(
-        imageFeatures: MLXArray,
-        inputEmbeds: MLXArray,
-        inputIds: MLXArray,
-        imageTokenIndex: Int,
-        videoTokenIndex: Int
-    ) throws -> (MLXArray, MLXArray) {
-        let imageMask = (inputIds .== MLXArray(imageTokenIndex))
-        let videoMask = (inputIds .== MLXArray(videoTokenIndex))
-        var specialMask = imageMask .|| videoMask
-
-        let nImageTokens = specialMask.sum().item(Int.self)
-
-        specialMask = expandedDimensions(specialMask, axis: -1)
-        let maskExpanded = broadcast(specialMask, to: inputEmbeds.shape)
-
-        let nImageFeatures = imageFeatures.dim(0)
-        let nImageMaskElements = maskExpanded.sum().item(Int.self)
-        let imageFeatureSize = imageFeatures.size
-
-        guard nImageMaskElements == imageFeatureSize else {
-            throw Qwen35VLError.featureTokenMismatch(expected: nImageTokens, actual: nImageFeatures)
-        }
-
-        let originalShape = inputEmbeds.shape
-        let flattenedEmbeds = inputEmbeds.flattened()
-        let flattenedFeatures = imageFeatures.flattened()
-        let flattenedMask = maskExpanded.flattened()
-
-        let indices = nonZero(flattenedMask.asType(.bool))
-
-        var result = flattenedEmbeds
-        if !indices.isEmpty && indices.count == flattenedFeatures.size {
-            let indexArray = MLXArray(indices.map { UInt32($0) })
-            result[indexArray] = flattenedFeatures
-        }
-
-        result = result.reshaped(originalShape)
-        let visualMask = specialMask.squeezed(axis: -1).asType(.bool)
-        return (result, visualMask)
-    }
-
-    private func nonZero(_ mask: MLXArray) -> [Int] {
-        let values = mask.asArray(Bool.self)
-        var indices: [Int] = []
-        indices.reserveCapacity(values.count)
-        for (idx, value) in values.enumerated() where value {
-            indices.append(idx)
-        }
-        return indices
-    }
-
     private func combinedFrames(imageFrames: [THW]?, videoFrames: [THW]?) -> [THW] {
         var frames: [THW] = []
         if let imageFrames { frames.append(contentsOf: imageFrames) }
@@ -1735,8 +1683,43 @@ public class Qwen35: Module, VLMModel {
         return frames
     }
 
-    /// Vision tower + image→token merge over the input, shared by `prepare`
-    /// and `prepareContinuation` (mirrors `Qwen25VL.inputEmbeddings`).
+    /// Compute the visual embeddings and M-RoPE positions once before windowing.
+    package func prefillInputs(
+        _ input: LMInput, inputIds: MLXArray, positionOffset: Int = 0
+    ) throws -> (embeddings: MLXArray?, positions: MLXArray, deltas: MLXArray) {
+        // Vision tower + image→token merge — once, over the whole remainder;
+        // chunks slice the merged embeddings below.
+        let (_, imageFrames, videoFrames, inputEmbeddings) =
+            try visionInputEmbeddings(input)
+
+        // Offset-aware M-RoPE positions for the whole remainder — once. The new
+        // image's t/h/w indices diverge from the anchor; the returned delta is
+        // in the same offset frame.
+        let (positionIds, ropeDeltas) = Qwen3VLLanguage.getRopeIndex(
+            inputIds: inputIds,
+            imageGridTHW: imageFrames,
+            videoGridTHW: videoFrames,
+            spatialMergeSize: config.visionConfiguration.spatialMergeSize,
+            imageTokenId: config.imageTokenId,
+            videoTokenId: config.videoTokenId,
+            visionStartTokenId: config.visionStartTokenId,
+            attentionMask: input.text.mask,
+            positionOffset: positionOffset
+        )
+
+        return (inputEmbeddings, positionIds, ropeDeltas)
+    }
+
+    package func hiddenStates(
+        tokens: MLXArray, embeddings: MLXArray?, positions: MLXArray, cache: [KVCache]?
+    ) -> MLXArray {
+        languageModel.model(tokens, inputsEmbeds: embeddings, cache: cache, positionIds: positions)
+    }
+
+    package func embeddingRows(_ ids: MLXArray) -> MLXArray {
+        languageModel.model.embedTokens(ids)
+    }
+
     private func visionInputEmbeddings(
         _ input: LMInput
     ) throws -> (
@@ -1767,12 +1750,13 @@ public class Qwen35: Module, VLMModel {
             let vision = try vision()
             let typedPixels = concatenated(pixelParts).asType(vision.patchEmbed.proj.weight.dtype)
             pixelValues = typedPixels
-            let inputIds = input.text.tokens
+            let tokens = input.text.tokens
+            let inputIds = tokens.ndim == 1 ? tokens[.newAxis, 0...] : tokens
             let textEmbeds = languageModel.model.embedTokens(inputIds)
             let (visionHidden, _) = vision(typedPixels, gridTHW: frames)
             let visionFeatures = visionHidden.asType(textEmbeds.dtype)
 
-            let (mergedEmbeds, _) = try mergeInputIdsWithImageFeatures(
+            let (mergedEmbeds, _) = try Qwen3VL.mergeInputIdsWithImageFeatures(
                 imageFeatures: visionFeatures,
                 inputEmbeds: textEmbeds,
                 inputIds: inputIds,
@@ -1884,25 +1868,8 @@ public class Qwen35: Module, VLMModel {
         let remainderLength = inputIds.dim(-1)
         precondition(remainderLength > 0, "prepareContinuation needs a non-empty remainder")
 
-        // Vision tower + image→token merge — once, over the whole remainder;
-        // chunks slice the merged embeddings below.
-        let (_, imageFrames, videoFrames, inputEmbeddings) =
-            try visionInputEmbeddings(input)
-
-        // Offset-aware M-RoPE positions for the whole remainder — once. The new
-        // image's t/h/w indices diverge from the anchor; the returned delta is
-        // in the same offset frame.
-        let (positionIds, ropeDeltas) = Qwen3VLLanguage.getRopeIndex(
-            inputIds: inputIds,
-            imageGridTHW: imageFrames,
-            videoGridTHW: videoFrames,
-            spatialMergeSize: config.visionConfiguration.spatialMergeSize,
-            imageTokenId: config.imageTokenId,
-            videoTokenId: config.videoTokenId,
-            visionStartTokenId: config.visionStartTokenId,
-            attentionMask: input.text.mask,
-            positionOffset: positionOffset
-        )
+        let (inputEmbeddings, positionIds, ropeDeltas) = try prefillInputs(
+            input, inputIds: inputIds, positionOffset: positionOffset)
 
         // Chunk the forward. Each window forwards `chunk` query tokens against
         // the growing cache, so the full-attention scratch stays `[heads,
@@ -1991,6 +1958,10 @@ public class Qwen35: Module, VLMModel {
         return result
     }
 
+    public var excludedCheckpointNamespaces: [String] {
+        Qwen35CheckpointPolicy.excludedTargetNamespaces
+    }
+
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
         var checkpoint = try Qwen35CheckpointPolicy.prepareTarget(
             checkpoint, layout: .vision,
@@ -2065,14 +2036,7 @@ public class Qwen35: Module, VLMModel {
 
 extension Qwen35: ModelComponentsProviding {
     public var modelComponents: [ModelComponent: [CheckpointComponent]] {
-        [
-            .vision: [
-                CheckpointComponent(
-                    name: "vision_tower",
-                    namespaces: ["vision_tower", "model.visual", "visual"],
-                    destination: "vision_tower")
-            ]
-        ]
+        Qwen35CheckpointPolicy.components
     }
 
     public var onDemandComponents: [AnyOnDemandComponent] { [onDemandVision] }
@@ -2080,6 +2044,22 @@ extension Qwen35: ModelComponentsProviding {
 
 extension Qwen35: SpeculativeCacheRewindModel {
     public var maximumNativeTargetCacheRewind: Int { 1 }
+}
+
+extension Qwen35: PreparedInputSplitting {
+
+    /// The vision tower is the Qwen3-VL one, which keeps each image to itself, so the
+    /// split is the Qwen VL one over the placeholders the feature merge replaces.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        QwenVL.splitPreparedInput(
+            input,
+            droppingFirst: prefixTokenCount,
+            imageTokenId: config.imageTokenIndex,
+            videoTokenId: config.videoTokenIndex,
+            mergeSize: config.visionConfiguration.spatialMergeSize)
+    }
 }
 
 extension Array where Element == THW {
@@ -2103,5 +2083,5 @@ extension Qwen35 {
 // `Qwen35MoE` subclasses `Qwen35` and inherits both declarations.
 extension Qwen35 {
     public var toolCallFormat: ToolCallFormat? { .qwen35 }
-    public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
+    public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.qwen35 }
 }

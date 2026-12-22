@@ -143,9 +143,13 @@ public struct ModelConfiguration: Sendable {
     ///
     /// Their weights are never read, and inputs that need them fail. You do not need this to
     /// save memory: on-demand components, such as the vision encoder of some VLMs, already load
-    /// the first time an input needs them. Models that cannot load
-    /// without a component load it anyway; see ``ModelComponentsProviding``.
+    /// the first time an input needs them. This applies only to on-demand components. A model
+    /// whose component is built in loads it anyway and logs a warning; see
+    /// ``ModelComponentsProviding``.
     public var excludedComponents: Set<ModelComponent> = []
+
+    /// Storage for supported frozen, lookup-only embedding tables.
+    public var embeddingStorage: EmbeddingStoragePolicy = .automatic
 
     /// Overrides the ``MessageGenerator`` the model would otherwise supply.
     ///
@@ -169,7 +173,8 @@ public struct ModelConfiguration: Sendable {
         toolCallFormat: ToolCallFormat? = nil,
         reasoningConfig: ReasoningConfig? = nil,
         messageGenerator: (any MessageGenerator)? = nil,
-        generationConfig: GenerationConfigFile? = nil
+        generationConfig: GenerationConfigFile? = nil,
+        embeddingStorage: EmbeddingStoragePolicy = .automatic
     ) {
         self.id = .id(id, revision: revision)
         self.modelSubdirectory = modelSubdirectory
@@ -182,6 +187,7 @@ public struct ModelConfiguration: Sendable {
         self.reasoningConfig = reasoningConfig
         self.messageGenerator = messageGenerator
         self.generationConfig = generationConfig
+        self.embeddingStorage = embeddingStorage
     }
 
     public init(
@@ -194,7 +200,8 @@ public struct ModelConfiguration: Sendable {
         toolCallFormat: ToolCallFormat? = nil,
         reasoningConfig: ReasoningConfig? = nil,
         messageGenerator: (any MessageGenerator)? = nil,
-        generationConfig: GenerationConfigFile? = nil
+        generationConfig: GenerationConfigFile? = nil,
+        embeddingStorage: EmbeddingStoragePolicy = .automatic
     ) {
         self.id = .directory(directory)
         self.modelSubdirectory = modelSubdirectory
@@ -207,6 +214,7 @@ public struct ModelConfiguration: Sendable {
         self.reasoningConfig = reasoningConfig
         self.messageGenerator = messageGenerator
         self.generationConfig = generationConfig
+        self.embeddingStorage = embeddingStorage
     }
 
     /// Maps this configuration's behavioral properties into a
@@ -230,7 +238,7 @@ public struct ModelConfiguration: Sendable {
             messageGenerator: messageGenerator,
             generationConfig: generationConfig,
             weightFileSelection: weightFileSelection,
-            excludedComponents: excludedComponents)
+            excludedComponents: excludedComponents, embeddingStorage: embeddingStorage)
     }
 
     /// Validated, canonical repository-relative model directory.
@@ -286,6 +294,7 @@ extension ModelConfiguration: Equatable {
             && lhs.weightFileSelection == rhs.weightFileSelection
             && lhs.excludedComponents == rhs.excludedComponents
             && lhs.generationConfig == rhs.generationConfig
+            && lhs.embeddingStorage == rhs.embeddingStorage
             && sameMessageGenerator(lhs.messageGenerator, rhs.messageGenerator)
     }
 

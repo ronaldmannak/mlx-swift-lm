@@ -81,7 +81,7 @@ struct EmbeddingGemma2Tests {
             (#""sliding_window":2"#, #""sliding_window":0"#),
             (#""sliding_attention","full_attention""#, #""unknown","full_attention""#),
         ] {
-            #expect(throws: DecodingError.self) {
+            #expect(throws: ModelFactoryError.self) {
                 try Self.decode(Self.tinyConfig.replacingOccurrences(of: old, with: new))
             }
         }
@@ -91,7 +91,7 @@ struct EmbeddingGemma2Tests {
     func rejectsMalformedAudioEncoderBeforeConstruction() {
         let invalid = Self.tinyAudioConfig(futureContext: 0).replacingOccurrences(
             of: "[8,4]", with: "[]")
-        #expect(throws: DecodingError.self) {
+        #expect(throws: ModelFactoryError.self) {
             try JSONDecoder().decode(Gemma4AudioConfiguration.self, from: Data(invalid.utf8))
         }
     }
@@ -242,6 +242,29 @@ struct EmbeddingGemma2Tests {
     }
 
     @Test
+    func publicActorMemoryCountsAMediaEncoderOnceItLoads() async throws {
+        let checkpoint = try Self.mediaCheckpoint()
+        defer { try? FileManager.default.removeItem(at: checkpoint.directory) }
+        try Data(
+            #"{"processor_class":"Gemma4Processor","do_normalize":false,"patch_size":4,"pooling_kernel_size":2,"max_soft_tokens":9}"#
+                .utf8
+        ).write(to: checkpoint.directory.appendingPathComponent("processor_config.json"))
+        let actor = try await EmbeddingGemma2Embedding(
+            modelDirectory: checkpoint.directory, tokenizerLoader: TestTokenizerLoader())
+        let image = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 32, height: 32))
+
+        let before = try await actor.memory()
+        _ = try await actor.embed(.init(images: [.ciImage(image)]), task: .none)
+        let after = try await actor.memory()
+
+        #expect(before.model > 0)
+        #expect(before.components.isEmpty)
+        #expect(after.model == before.model)
+        #expect(after.components.map(\.kind) == [.vision])
+        #expect(after.components.allSatisfy { $0.bytes > 0 })
+    }
+
+    @Test
     func checkpointConfigurationResolvesAttentionAndEncoders() throws {
         let config = try Self.decode(Self.checkpointConfig)
         let sliding = EmbeddingGemma2Configuration.Attention(
@@ -268,7 +291,7 @@ struct EmbeddingGemma2Tests {
     @Test
     func perLayerKeysMustBeLayerIndices() {
         let invalid = Self.tinyConfig.replacingOccurrences(of: #""03":"#, with: #""last":"#)
-        #expect(throws: DecodingError.self) { try Self.decode(invalid) }
+        #expect(throws: ModelFactoryError.self) { try Self.decode(invalid) }
     }
 
     @Test
@@ -276,7 +299,7 @@ struct EmbeddingGemma2Tests {
         for flag in ["use_clipped_linears", "standardize"] {
             let json = Self.tinyVisionConfig.replacingOccurrences(
                 of: #""\#(flag)":false"#, with: #""\#(flag)":true"#)
-            #expect(throws: DecodingError.self) { try Self.decode(json) }
+            #expect(throws: ModelFactoryError.self) { try Self.decode(json) }
         }
     }
 
@@ -879,7 +902,10 @@ struct EmbeddingGemma2Tests {
             prepared, height: Int(upright.height), width: Int(upright.width))
         let expected = EmbeddingGemma2ImageProcessor.pixels(
             decoded, height: Int(upright.height), width: Int(upright.width))
-        #expect(actual.asArray(Float.self) == expected.asArray(Float.self))
+        // The two paths orient the same JPEG at different stages, so decoders may round them a
+        // few 8-bit steps apart. A wrong orientation moves the blue square over red: about 1.
+        let difference = abs(actual - expected).max().item(Float.self)
+        #expect(difference <= 0.05, "max difference \(difference)")
         #expect(try EmbeddingGemma2ImageProcessor.prepared(image).extent.size == image.extent.size)
     }
 
@@ -983,6 +1009,7 @@ struct EmbeddingGemma2Tests {
         let embedding = try await factory.load(from: directory, using: TestTokenizerLoader())
         #expect(try await embedding.embed([.init(text: "Swift")], task: .document) == [[0, 1]])
         #expect(await embedding.supportedModalities == [.text])
+        #expect(await embedding.evict([.vision, .audio]).isEmpty)
     }
 
     private struct CheckpointDownloader: Downloader {
@@ -1118,6 +1145,10 @@ extension EmbeddingGemma2Tests {
         MLXArray((0 ..< 44 * 8).map { Float(sin(Double($0) * 0.17)) }, [44, 8])
     }
 
+    private static var audioSamples: MLXArray {
+        MLXArray((0 ..< 1760).map { Float(sin(Double($0) * 0.17)) })
+    }
+
     private static func textVector(_ model: EmbeddingGemma2) -> MLXArray {
         model.embed(inputIds: MLXArray([2, 15, 18, 20, 1] as [Int32], [1, 5]), attentionMask: nil)
     }
@@ -1174,6 +1205,91 @@ extension EmbeddingGemma2Tests {
         #expect(
             arrayEqual(try #require(try lazy.audioFeatures(Self.audioFrames)), audioReference).item(
                 Bool.self))
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func publicActorEvictsSelectedEncodersAndReloadsIdenticalVectors(scoped: Bool, quantized: Bool)
+        async throws
+    {
+        let checkpoint = try Self.mediaCheckpoint(scoped: scoped, quantized: quantized)
+        defer { try? FileManager.default.removeItem(at: checkpoint.directory) }
+        try Data(
+            #"{"processor_class":"Gemma4Processor","patch_size":4,"pooling_kernel_size":2,"max_soft_tokens":4,"feature_extractor":{"feature_size":8,"sampling_rate":4000,"frame_length":80,"hop_length":40,"fft_length":128,"min_frequency":0.0,"max_frequency":2000.0,"mel_floor":0.001}}"#
+                .utf8
+        ).write(to: checkpoint.directory.appendingPathComponent("processor_config.json"))
+        let embeddings = try await EmbeddingGemma2Embedding(
+            modelDirectory: checkpoint.directory, tokenizerLoader: TestTokenizerLoader())
+        #expect(await embeddings.evict([.vision, .audio]).isEmpty)
+        let text = try await embeddings.embed(.init(text: "Swift"), task: .searchQuery)
+        let image = try await embeddings.embed(
+            .init(images: [.array(Self.imagePixels[0])]), task: .document)
+        let audio = try await embeddings.embed(
+            .init([.audio(.array(Self.audioSamples))]), task: .document)
+
+        #expect(await embeddings.evict([.vision]) == [.vision])
+        #expect(await embeddings.evict([.vision]).isEmpty)
+        #expect(await embeddings.supportedModalities == [.text, .image, .video, .audio])
+        #expect(try await embeddings.embed(.init(text: "Swift"), task: .searchQuery) == text)
+        #expect(
+            try await embeddings.embed(
+                .init(images: [.array(Self.imagePixels[0])]), task: .document) == image)
+        #expect(await embeddings.evict([.vision, .audio]) == [.vision, .audio])
+        #expect(
+            try await embeddings.embed(
+                .init([.audio(.array(Self.audioSamples))]), task: .document) == audio)
+        let erased: any MultimodalEmbedding = embeddings
+        #expect(await erased.evict([.audio]) == [.audio])
+    }
+
+    @Test
+    func publicActorEvictionLeavesImmediateAndExcludedComponentsAlone() async throws {
+        let checkpoint = try Self.mediaCheckpoint()
+        defer { try? FileManager.default.removeItem(at: checkpoint.directory) }
+        let immediate = try await EmbeddingGemma2Embedding(
+            modelDirectory: checkpoint.directory, tokenizerLoader: TestTokenizerLoader(),
+            componentLoading: .immediate)
+        #expect(await immediate.evict([.vision, .audio]).isEmpty)
+        #expect(await immediate.supportedModalities == [.text, .image, .video, .audio])
+        let excluded = try await EmbeddingGemma2Embedding(
+            modelDirectory: checkpoint.directory, tokenizerLoader: TestTokenizerLoader(),
+            excludedComponents: [.vision, .audio])
+        #expect(await excluded.evict([.vision, .audio]).isEmpty)
+        #expect(await excluded.supportedModalities == [.text])
+        #expect(
+            try await immediate.embed(.init(text: "Swift"), task: .searchQuery)
+                == excluded.embed(.init(text: "Swift"), task: .searchQuery))
+    }
+
+    @Test(arguments: [false, true])
+    func embedderContainerEvictionPreservesTextAndReloadsBothEncoders(quantized: Bool) async throws
+    {
+        let checkpoint = try Self.mediaCheckpoint(quantized: quantized)
+        defer { try? FileManager.default.removeItem(at: checkpoint.directory) }
+        let container = try await EmbedderModelFactory.shared.loadContainer(
+            from: checkpoint.directory, using: TestTokenizerLoader())
+        #expect(await container.evict([.vision, .audio]).isEmpty)
+        let before = try await Self.mediaVectors(in: container)
+
+        #expect(await container.evict([.vision]) == [.vision])
+        let loaded = await container.perform { context in
+            (context.model as? any ModelComponentsProviding)?.onDemandComponents
+                .filter(\.isLoaded).map(\.component)
+        }
+        #expect(loaded == [.audio])
+        #expect(await container.evict([.vision, .audio]) == [.audio])
+        #expect(try await Self.mediaVectors(in: container) == before)
+    }
+
+    private static func mediaVectors(in container: EmbedderModelContainer) async throws -> [[Float]]
+    {
+        try await container.perform { context in
+            let model = try #require(context.model as? MLXLMCommon.EmbeddingGemma2)
+            return [
+                Self.textVector(model).asArray(Float.self),
+                try #require(try model.imageFeatures(Self.imagePixels)).asArray(Float.self),
+                try #require(try model.audioFeatures(Self.audioFrames)).asArray(Float.self),
+            ]
+        }
     }
 
     @Test(arguments: [[ModelComponent.vision], [.audio], [.vision, .audio]])

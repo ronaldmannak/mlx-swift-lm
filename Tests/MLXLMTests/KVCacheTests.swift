@@ -10,6 +10,7 @@ private let cacheCreators: [@Sendable () -> any KVCache] = [
     { QuantizedKVCache() },
     { VarianceNormalizedKVCache(tileSize: 32, keyBits: 4, valueBits: 4) },
     { ChunkedKVCache(chunkSize: 16) },
+    { DirectAttentionKVCache() },
     { ArraysCache(size: 2) },
     { MambaCache() },
 ]
@@ -385,6 +386,7 @@ private final class ProtocolDefaultTrimmabilityCache: KVCache {
 
         #expect(snapshot.cache.count == 1)
         #expect(snapshot.state == nil)
+        #expect(snapshot.tokens == nil)
         #expect(legacyCache.count == 1)
         #expect(legacyMetadata.isEmpty)
         #expect(arrays.keys.allSatisfy { Int($0.split(separator: ".")[0]) != nil })
@@ -432,6 +434,76 @@ private final class ProtocolDefaultTrimmabilityCache: KVCache {
         #expect(legacyCache.count == 1)
         #expect(Set(emptyStateArrays.keys) == Set(legacyArrays.keys))
         #expect(emptyStateMetadata == legacyMetadata)
+    }
+
+    @Test func testPromptCacheTokensRoundTrip() throws {
+        let cache = KVCacheSimple()
+        _ = cache.update(
+            keys: MLXArray.ones([1, 1, 4, 4]),
+            values: MLXArray.zeros([1, 1, 4, 4]))
+        let tokens = [5, 0, 7, 151_643, Int(Int32.max)]
+        let url = tempURL()
+        let emptyURL = tempURL()
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: emptyURL)
+        }
+
+        try savePromptCache(
+            url: url,
+            snapshot: PromptCacheSnapshot(
+                cache: [cache], metadata: ["source": "test"], tokens: tokens))
+        try savePromptCache(url: emptyURL, cache: [cache], tokens: [])
+        let snapshot = try loadPromptCacheSnapshot(url: url)
+        let (_, legacyMetadata) = try loadPromptCache(url: url)
+        let (arrays, _) = try loadArraysAndMetadata(url: url)
+
+        #expect(snapshot.tokens == tokens)
+        #expect(snapshot.metadata == ["source": "test"])
+        #expect(legacyMetadata == ["source": "test"])
+        #expect(try loadPromptCacheSnapshot(url: emptyURL).tokens == [])
+        // Tokens travel as metadata, so the tensors stay those of a cache without them.
+        #expect(arrays.keys.allSatisfy { Int($0.split(separator: ".")[0]) != nil })
+    }
+
+    @Test func testPromptCacheTokensRejectReservedUserMetadataAndWideTokens() throws {
+        let cache = KVCacheSimple()
+        _ = cache.update(
+            keys: MLXArray.ones([1, 1, 1, 4]),
+            values: MLXArray.zeros([1, 1, 1, 4]))
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        #expect(throws: KVCacheError.self) {
+            try savePromptCache(
+                url: url, cache: [cache], metadata: ["__mlx_lm_prompt_tokens": "AQAAAA=="])
+        }
+        #expect(throws: KVCacheError.self) {
+            try savePromptCache(url: url, cache: [cache], tokens: [Int(Int32.max) + 1])
+        }
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test func testPromptCacheRejectsMalformedTokens() throws {
+        let cache = KVCacheSimple()
+        _ = cache.update(
+            keys: MLXArray.ones([1, 1, 1, 4]),
+            values: MLXArray.zeros([1, 1, 1, 4]))
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        try savePromptCache(url: url, cache: [cache], tokens: [1])
+        let (arrays, storedMetadata) = try loadArraysAndMetadata(url: url)
+        eval(arrays)
+        for malformed in ["not base64!", "AQAA"] {
+            var malformedMetadata = storedMetadata
+            malformedMetadata["1.__mlx_lm_prompt_tokens"] = malformed
+            try save(arrays: arrays, metadata: malformedMetadata, url: url)
+
+            #expect(throws: KVCacheError.self) {
+                try loadPromptCacheSnapshot(url: url)
+            }
+        }
     }
 
     @Test func testPromptCacheStateRejectsReservedUserMetadata() throws {
@@ -781,6 +853,36 @@ private final class ProtocolDefaultTrimmabilityCache: KVCache {
         #expect(restored[3].state.isEmpty)
         #expect(restored[4] is ChunkedKVCache)
         #expect(restored[4].state.isEmpty)
+    }
+
+    @Test func testRotatingKVCacheStatePreservesRingStorageAfterWrap() {
+        let cache = RotatingKVCache(maxSize: 3)
+
+        for value in 0 ..< 5 {
+            let keys = MLXArray([Float(value)]).reshaped([1, 1, 1, 1])
+            let values = MLXArray([Float(value + 10)]).reshaped([1, 1, 1, 1])
+            _ = cache.update(keys: keys, values: values)
+        }
+
+        let state = cache.state
+        #expect(state.count == 2)
+        #expect(state[0].flattened().asArray(Float.self) == [3, 4, 2])
+        #expect(state[1].flattened().asArray(Float.self) == [13, 14, 12])
+    }
+
+    @Test func testRotatingKVCacheTemporalStatePreservesLogicalOrderAfterWrap() {
+        let cache = RotatingKVCache(maxSize: 3)
+
+        for value in 0 ..< 5 {
+            let keys = MLXArray([Float(value)]).reshaped([1, 1, 1, 1])
+            let values = MLXArray([Float(value + 10)]).reshaped([1, 1, 1, 1])
+            _ = cache.update(keys: keys, values: values)
+        }
+
+        let state = cache.temporalState
+        #expect(state.count == 2)
+        #expect(state[0].flattened().asArray(Float.self) == [2, 3, 4])
+        #expect(state[1].flattened().asArray(Float.self) == [12, 13, 14])
     }
 
     // MARK: - ArraysCache sparse slot round-trip
@@ -1737,6 +1839,30 @@ private final class ProtocolDefaultTrimmabilityCache: KVCache {
         #expect(relativeRMSError(cachedValues, values) < 0.5)
     }
 
+    @Test func testVarianceNormalizedKVCacheExposesLiveKeyValues() throws {
+        let cache = VarianceNormalizedKVCache(
+            tileSize: 32, keyBits: 4, valueBits: 4, sinkhornIterations: 2)
+        #expect(cache.currentKeyValues() == nil)
+
+        let keys = MLXRandom.normal([1, 1, 40, 32]).asType(.float16)
+        let values = MLXRandom.normal([1, 1, 40, 32]).asType(.float16)
+        let (cachedKeys, cachedValues) = cache.update(keys: keys, values: values)
+        let live = try #require(cache.currentKeyValues())
+        eval(cachedKeys, cachedValues, live.keys, live.values)
+
+        #expect(live.keys.shape == keys.shape)
+        #expect(live.values.shape == values.shape)
+        #expect(allClose(live.keys, cachedKeys, rtol: 0, atol: 0).item(Bool.self))
+        #expect(allClose(live.values, cachedValues, rtol: 0, atol: 0).item(Bool.self))
+        #expect(relativeRMSError(live.keys, keys) < 0.5)
+        #expect(relativeRMSError(live.values, values) < 0.5)
+
+        cache.trim(10)
+        let trimmed = try #require(cache.currentKeyValues())
+        #expect(trimmed.keys.dim(2) == 30)
+        #expect(trimmed.values.dim(2) == 30)
+    }
+
     @Test func testVarianceNormalizedKVCacheInnerStateHoldsTheStoredSlabs() throws {
         let cache = VarianceNormalizedKVCache(
             tileSize: 32, keyBits: 4, valueBits: 4, sinkhornIterations: 2)
@@ -2104,6 +2230,30 @@ private final class ProtocolDefaultTrimmabilityCache: KVCache {
             nativeCache.metaState == [
                 "32", "1056", "4", "4", "2", "33", "0", "1", "float16", "float16",
             ])
+    }
+
+    @Test func testVarianceNormalizedKVCachePrefillAttentionMatchesMaterializedAttention() {
+        let nativeCache = VarianceNormalizedKVCache(
+            tileSize: 32, keyBits: 4, valueBits: 2, sinkhornIterations: 2)
+        let materializedCache = VarianceNormalizedKVCache(
+            tileSize: 32, keyBits: 4, valueBits: 2, sinkhornIterations: 2)
+        // 64 causal queries take the fused route over a slab, pending tiles and a raw tail.
+        let queries = deterministicTensor(shape: [1, 4, 64, 64], salt: 7)
+        let keys = deterministicTensor(shape: [1, 2, 1_090, 64], salt: 8)
+        let values = deterministicTensor(shape: [1, 2, 1_090, 64], salt: 9)
+        let scale = 1 / sqrt(Float(64))
+
+        let native = attentionWithCacheUpdate(
+            queries: queries, keys: keys, values: values, cache: nativeCache,
+            scale: scale, mask: .causal)
+        let (cachedKeys, cachedValues) = materializedCache.update(keys: keys, values: values)
+        let materialized = attentionWithCacheUpdate(
+            queries: queries, keys: cachedKeys, values: cachedValues, cache: nil,
+            scale: scale, mask: .causal)
+        eval(native, materialized)
+
+        #expect(native.shape == [1, 4, 64, 64])
+        #expect(relativeRMSError(native, materialized) < 1e-3)
     }
 
     @Test func testApplyAttentionMaskSuppressesBoolMaskedLogits() {

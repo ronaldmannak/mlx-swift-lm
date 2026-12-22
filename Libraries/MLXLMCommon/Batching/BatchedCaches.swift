@@ -16,7 +16,7 @@ public protocol BatchableKVCache: KVCache {
     /// accepted.
     func extend(other: any KVCache)
 
-    /// Check that ``extend(other:)`` can append `other` without changing either cache.
+    /// Check that `extend(other:)` can append `other` without changing either cache.
     ///
     /// Admission validates every layer before extending any layer or sampling tokens.
     /// - Throws: An error when the types, settings, or storage layouts are incompatible.

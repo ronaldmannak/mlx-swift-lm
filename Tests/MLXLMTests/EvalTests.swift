@@ -225,9 +225,227 @@ public class EvalTests: XCTestCase {
             XCTAssertEqual(
                 values.topLogProbabilities.reduce(0) { $0 + exp(Double($1.logProbability)) },
                 1, accuracy: 2e-5)
+            let expectedEntropy = -expected.reduce(0) { $0 + exp(Double($1)) * Double($1) }
+            XCTAssertEqual(Double(try XCTUnwrap(values.entropy)), expectedEntropy, accuracy: 1e-4)
 
             previous = MLXArray([token])
             processor?.didSample(token: previous)
+        }
+    }
+
+    func testModelLogProbabilitiesIgnoreTheLogitProcessors() throws {
+        let model = makeQualityGateLlamaModel()
+        var parameters = GenerateParameters(
+            maxTokens: 3, temperature: 0.6, topK: 1, logProbabilities: 100,
+            repetitionPenalty: 1.3, presencePenalty: 1.2, seed: 42)
+        let prompt = MLXArray([1, 2, 3])
+        var processed = try TokenIterator(
+            input: LMInput(tokens: prompt), model: model, parameters: parameters)
+        parameters.logProbabilitySource = .model
+        var iterator = try TokenIterator(
+            input: LMInput(tokens: prompt), model: model, parameters: parameters)
+        let cache = try model.newCache(parameters: parameters)
+        var previous = prompt
+
+        for _ in 0 ..< 3 {
+            let logits = model(previous[.newAxis, .ellipsis], cache: cache)[0..., -1, 0...]
+            let expected = logSoftmax(logits).asArray(Float.self)
+            let token = try XCTUnwrap(iterator.next())
+            let values = try XCTUnwrap(iterator.lastLogProbabilities).materialize()
+
+            XCTAssertEqual(processed.next(), token)
+            XCTAssertNotEqual(processed.lastLogProbabilities?.materialize(), values)
+            XCTAssertEqual(values.chosen.token, token)
+            XCTAssertEqual(values.chosen.logProbability, expected[token], accuracy: 2e-5)
+            for candidate in values.topLogProbabilities {
+                XCTAssertEqual(candidate.logProbability, expected[candidate.token], accuracy: 2e-5)
+            }
+            let expectedEntropy = -expected.reduce(0) { $0 + exp(Double($1)) * Double($1) }
+            XCTAssertEqual(Double(try XCTUnwrap(values.entropy)), expectedEntropy, accuracy: 1e-4)
+
+            previous = MLXArray([token])
+        }
+    }
+
+    /// Masks the first 50 tokens, either in place or into a new array.
+    private struct MaskLowTokens: LogitProcessor {
+        let inPlace: Bool
+
+        func prompt(_ prompt: MLXArray) {}
+        func didSample(token: MLXArray) {}
+        func process(logits: MLXArray) -> MLXArray {
+            guard inPlace else {
+                let ids = MLXArray(Int32(0) ..< Int32(logits.dim(-1)))
+                return which(ids .< 50, MLXArray(-Float.infinity), logits)
+            }
+            logits[0..., ..<50] = MLXArray(-Float.infinity)
+            return logits
+        }
+    }
+
+    func testModelLogProbabilitiesIgnoreAProcessorThatEditsItsInput() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = makeQualityGateLlamaModel()
+            let prompt = LMInput(tokens: MLXArray([1, 2, 3]))
+            let parameters = GenerateParameters(
+                maxTokens: 6, temperature: 0, logProbabilities: 5, logProbabilitySource: .model)
+
+            func run(
+                inPlace: Bool, speculative: Bool, prefillLogits: Bool = false
+            ) throws -> [GenerateTokenLogProbabilities] {
+                let components = GenerationComponents(logitProcessorFactory: {
+                    MaskLowTokens(inPlace: inPlace)
+                })
+                var iterator: any TokenIteratorProtocol =
+                    speculative
+                    ? try SpeculativeTokenIterator(
+                        input: prompt,
+                        mainModel: prefillLogits ? LogitsPrefillModel(model) : model,
+                        draftModel: model,
+                        parameters: parameters, numDraftTokens: 3, components: components)
+                    : try TokenIterator(
+                        input: prompt, model: model, parameters: parameters,
+                        components: components)
+                var values = [GenerateTokenLogProbabilities]()
+                while let token = iterator.next() {
+                    let reported = try XCTUnwrap(iterator.lastLogProbabilities).materialize()
+                    XCTAssertEqual(reported.chosen.token, token)
+                    XCTAssertGreaterThanOrEqual(token, 50)
+                    values.append(reported)
+                }
+                return values
+            }
+
+            for (speculative, prefillLogits) in [(false, false), (true, false), (true, true)] {
+                let expected = try run(
+                    inPlace: false, speculative: speculative, prefillLogits: prefillLogits)
+                let actual = try run(
+                    inPlace: true, speculative: speculative, prefillLogits: prefillLogits)
+                XCTAssertEqual(actual.count, expected.count)
+                for (a, e) in zip(actual, expected) {
+                    XCTAssertEqual(a.chosen.token, e.chosen.token)
+                    XCTAssertEqual(a.chosen.logProbability, e.chosen.logProbability, accuracy: 1e-5)
+                    XCTAssertEqual(
+                        a.topLogProbabilities.map(\.token), e.topLogProbabilities.map(\.token))
+                }
+                // The model's distribution keeps the masked tokens.
+                XCTAssertTrue(
+                    expected.contains { $0.topLogProbabilities.contains { $0.token < 50 } })
+            }
+        }
+    }
+
+    /// Prefills the whole prompt and returns its logits, as a vision model does, so the first
+    /// token comes from `prepare`.
+    private final class LogitsPrefillModel: Module, LanguageModel {
+        let base: any LanguageModel
+
+        init(_ base: any LanguageModel) {
+            self.base = base
+            super.init()
+        }
+
+        func prepare(
+            _ input: LMInput, cache: [KVCache], state: LMOutput.State?,
+            prefill: PrefillParameters
+        ) throws -> PrepareResult {
+            .logits(base(input.text[text: .newAxis], cache: cache, state: state))
+        }
+
+        func callAsFunction(
+            _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+        ) -> LMOutput {
+            base(input, cache: cache, state: state)
+        }
+
+        func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+            try base.newCache(parameters: parameters)
+        }
+    }
+
+    func testEntropyCoversTheWholeVocabularyAndSkipsMaskedTokens() throws {
+        // Six candidates hold half the probability and 50 tokens share the rest. The other
+        // 44 tokens are masked, as a grammar would mask them.
+        struct FixedDistribution: LogitProcessor {
+            static let probabilities: [Float] =
+                [0.3] + Array(repeating: 0.04, count: 5) + Array(repeating: 0.01, count: 50)
+
+            func prompt(_ prompt: MLXArray) {}
+            func didSample(token: MLXArray) {}
+            func process(logits: MLXArray) -> MLXArray {
+                let masked = Array(
+                    repeating: -Float.infinity, count: 100 - Self.probabilities.count)
+                return MLXArray(Self.probabilities.map { log($0) } + masked)[.newAxis, 0...]
+            }
+        }
+        var iterator = try TokenIterator(
+            input: LMInput(tokens: MLXArray([1, 2, 3])), model: makeQualityGateLlamaModel(),
+            parameters: .init(maxTokens: 1, temperature: 0, logProbabilities: 6),
+            components: .init(logitProcessorFactory: { FixedDistribution() }))
+
+        XCTAssertEqual(iterator.next(), 0)
+        let values = try XCTUnwrap(iterator.lastLogProbabilities).materialize()
+
+        let expected = -FixedDistribution.probabilities.reduce(0) {
+            $0 + Double($1) * log(Double($1))
+        }
+        XCTAssertEqual(Double(try XCTUnwrap(values.entropy)), expected, accuracy: 1e-4)
+        XCTAssertEqual(values.topLogProbabilities.count, 6)
+    }
+
+    func testSpeculativeLogProbabilitiesMatchTheMainModelDecodingAlone() throws {
+        // Two decodes of the same model are compared value for value and by top-k order, which
+        // TF32 matmuls (neural accelerators) perturb by up to ~3e-3 and reorder near-ties. CPU
+        // pins IEEE FP32; see MatmulPrecision.
+        try Device.withDefaultDevice(.cpu) {
+            try speculativeLogProbabilitiesMatchTheMainModelDecodingAlone()
+        }
+    }
+
+    private func speculativeLogProbabilitiesMatchTheMainModelDecodingAlone() throws {
+        let main = makeQualityGateLlamaModel()
+        let stranger = makeQualityGateLlamaModel(seed: 19)
+        let prompt = LMInput(tokens: MLXArray([1, 2, 3]))
+
+        let runs: [(draft: LlamaModel, repetitionPenalty: Float?, source: LogProbabilitySource)] = [
+            (main, nil, .processed), (stranger, nil, .processed), (stranger, 1.3, .processed),
+            (stranger, 1.3, .model),
+        ]
+        for (draft, repetitionPenalty, source) in runs {
+            let parameters = GenerateParameters(
+                maxTokens: 12, temperature: 0, logProbabilities: 5,
+                logProbabilitySource: source, repetitionPenalty: repetitionPenalty)
+            var plain = try TokenIterator(input: prompt, model: main, parameters: parameters)
+            var speculative = try SpeculativeTokenIterator(
+                input: prompt, mainModel: main, draftModel: draft,
+                parameters: parameters, numDraftTokens: 3)
+
+            while let token = plain.next() {
+                let expected = try XCTUnwrap(plain.lastLogProbabilities).materialize()
+                XCTAssertEqual(speculative.next(), token)
+                let actual = try XCTUnwrap(speculative.lastLogProbabilities).materialize()
+
+                XCTAssertEqual(actual.chosen.token, token)
+                XCTAssertEqual(
+                    actual.chosen.logProbability, expected.chosen.logProbability, accuracy: 1e-4)
+                XCTAssertEqual(
+                    actual.topLogProbabilities.map(\.token),
+                    expected.topLogProbabilities.map(\.token))
+                for (a, e) in zip(actual.topLogProbabilities, expected.topLogProbabilities) {
+                    XCTAssertEqual(a.logProbability, e.logProbability, accuracy: 1e-4)
+                }
+                XCTAssertEqual(
+                    try XCTUnwrap(actual.entropy), try XCTUnwrap(expected.entropy), accuracy: 1e-4)
+            }
+            XCTAssertNil(speculative.next())
+
+            let telemetry = try XCTUnwrap(speculative.speculativeDecodingTelemetry)
+            if draft === main {
+                XCTAssertEqual(telemetry.acceptedDraftTokenCount, telemetry.draftTokenCount)
+            } else {
+                XCTAssertGreaterThan(telemetry.acceptedDraftTokenCount, 0)
+                XCTAssertLessThan(telemetry.acceptedDraftTokenCount, telemetry.draftTokenCount)
+            }
         }
     }
 
@@ -262,6 +480,57 @@ public class EvalTests: XCTestCase {
         }
     }
 
+    /// Adds the same value to every logit, which leaves the distribution unchanged.
+    private struct Shift: LogitProcessor {
+        let value: Float
+
+        func prompt(_ prompt: MLXArray) {}
+        func didSample(token: MLXArray) {}
+        func process(logits: MLXArray) -> MLXArray { logits + value }
+    }
+
+    /// float16 logits are normalized in float32: a uniform distribution over a large vocabulary
+    /// reports the largest possible entropy, whatever the common logit value.
+    func testFloat16LogProbabilitiesAreNormalizedInFloat32() throws {
+        let vocabulary = 151_936
+        let model = LlamaModel(
+            LlamaConfiguration(
+                hiddenSize: 16, hiddenLayers: 1, intermediateSize: 32, attentionHeads: 2,
+                rmsNormEps: 1e-5, vocabularySize: vocabulary, kvHeads: 1))
+        model.update(
+            parameters: model.parameters().mapValues { MLXArray.zeros($0.shape, dtype: .float16) })
+        eval(model)
+
+        for shift in [Float(0), 16, 128] {
+            var iterator = try TokenIterator(
+                input: LMInput(tokens: MLXArray([1, 2, 3])), model: model,
+                parameters: .init(maxTokens: 1, temperature: 0, logProbabilities: 1),
+                components: .init(logitProcessorFactory: { Shift(value: shift) }))
+            XCTAssertNotNil(iterator.next())
+            let values = try XCTUnwrap(iterator.lastLogProbabilities).materialize()
+            let uniform = -log(Double(vocabulary))
+            XCTAssertEqual(Double(values.chosen.logProbability), uniform, accuracy: 1e-4)
+            XCTAssertEqual(
+                Double(try XCTUnwrap(values.entropy)), -uniform, accuracy: 1e-3,
+                "shift \(shift)")
+        }
+
+        // Filtered sampling reads the same normalized values, so a seeded float16 run samples
+        // the same tokens with and without reported log probabilities.
+        let sampling = makeQualityGateLlamaModel()
+        sampling.update(parameters: sampling.parameters().mapValues { $0.asType(.float16) })
+        eval(sampling)
+        func tokens(logProbabilities: Int?) throws -> [Int] {
+            let iterator = try TokenIterator(
+                input: LMInput(tokens: MLXArray([1, 2, 3])), model: sampling,
+                parameters: .init(
+                    maxTokens: 16, temperature: 0.8, topP: 0.9,
+                    logProbabilities: logProbabilities, seed: 7))
+            return Array(iterator)
+        }
+        XCTAssertEqual(try tokens(logProbabilities: 5), try tokens(logProbabilities: nil))
+    }
+
     func testLlamaVarianceNormalizedKVCacheGenerationPath() throws {
         let config = LlamaConfiguration(
             hiddenSize: 64, hiddenLayers: 2, intermediateSize: 128, attentionHeads: 2,
@@ -275,7 +544,8 @@ public class EvalTests: XCTestCase {
             temperature: 0)
 
         var cache = try model.newCache(parameters: parameters)
-        XCTAssertTrue(cache.allSatisfy { $0 is KVCacheSimple })
+        // Llama declares its head dimension, so the cache starts variance-normalized.
+        XCTAssertTrue(cache.allSatisfy { $0 is VarianceNormalizedKVCache })
 
         let prompt = MLXArray([1, 2, 3, 4])[.newAxis, .ellipsis]
         let output = model.callAsFunction(prompt, cache: cache)
@@ -283,7 +553,9 @@ public class EvalTests: XCTestCase {
         XCTAssertEqual(output.shape, [1, 4, 100])
 
         let configuration = try XCTUnwrap(parameters.kvCache)
-        _ = try applyKVCacheConfiguration(cache: &cache, configuration: configuration)
+        let result = try applyKVCacheConfiguration(cache: &cache, configuration: configuration)
+        XCTAssertEqual(result.convertedLayerCount, 0)
+        XCTAssertEqual(result.alreadyCompatibleLayerCount, 2)
         XCTAssertTrue(cache.allSatisfy { $0 is VarianceNormalizedKVCache })
 
         let next = MLXArray([5])[.newAxis, .ellipsis]

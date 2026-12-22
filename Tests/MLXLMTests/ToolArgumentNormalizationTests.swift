@@ -127,6 +127,37 @@ struct ToolArgumentNormalizationTests {
         #expect(ToolArgumentNormalization.normalize(normalized, tools: tools(schema)) == normalized)
     }
 
+    @Test("Local $defs references are followed, as nested @Generable types write them")
+    func definitionReferences() {
+        typealias Schema = [String: any Sendable]
+        let traveler: Schema = [
+            "type": "object",
+            "properties": [
+                "age": ["type": "integer"] as Schema,
+                "passport": ["$ref": "#/$defs/Passport"] as Schema,
+            ] as Schema,
+        ]
+        let passport: Schema = [
+            "type": "object", "properties": ["number": ["type": "string"] as Schema] as Schema,
+        ]
+        let parameters: Schema = [
+            "type": "object",
+            "properties": ["traveler": ["$ref": "#/$defs/Traveler"] as Schema] as Schema,
+            "$defs": ["Traveler": traveler, "Passport": passport] as Schema,
+        ]
+        let tools: [[String: any Sendable]] = [
+            ["function": ["name": "book", "parameters": parameters] as [String: any Sendable]]
+        ]
+        let processor = ToolCallProcessor(format: .xmlFunction, tools: tools)
+        _ = processor.processChunk(
+            "<tool_call>\n<function=book>\n<parameter=traveler>\n{\"age\": \"30\", \"passport\": {\"number\": \"007\"}}\n</parameter>\n</function>\n</tool_call>"
+        )
+        processor.processEOS()
+        #expect(
+            processor.toolCalls.first?.function.arguments["traveler"]
+                == .object(["age": .int(30), "passport": .object(["number": .string("007")])]))
+    }
+
     @Test("Permissive schema validation never bypasses name authorization or syntax")
     func authorization() {
         for recovery in ToolCallRecoveryPolicy.allCases {
@@ -181,5 +212,39 @@ struct ToolArgumentNormalizationTests {
         }
         #expect(tryParsePythonLiteral(#"'\ud83d'"#) == nil)
         #expect(tryParsePythonLiteral(#"'\x4'"#) == nil)
+    }
+
+    @Test("Python triple-quoted strings span lines and end at three quotes")
+    func pythonTripleQuotedStrings() {
+        for (literal, value) in [
+            ("'''line 1\nline 2'''", "line 1\nline 2"),
+            ("\"\"\"It's \"quoted\" text\"\"\"", "It's \"quoted\" text"),
+            ("''''a'''", "'a"),
+            ("''''''", ""),
+        ] {
+            #expect(tryParsePythonLiteral(literal) as? String == value)
+        }
+        #expect(tryParsePythonLiteral("'''a''''") == nil)
+        #expect(tryParsePythonLiteral("'''a''") == nil)
+    }
+
+    @Test("Python string prefixes and adjacent strings read as Python does")
+    func pythonStringPrefixesAndAdjacentStrings() throws {
+        for (literal, value) in [
+            (#"r'\d+\.\d'"#, #"\d+\.\d"#),
+            (#"R"C:\new\table""#, #"C:\new\table"#),
+            (#"r'it\'s'"#, #"it\'s"#),
+            (#"u'caf\xe9'"#, "café"),
+            ("'Hello, ' 'world'", "Hello, world"),
+            (#"'tab\t' r'\t'"#, "tab\t\\t"),
+            ("(\"first line \"\n \"second line\")", "first line second line"),
+        ] {
+            #expect(tryParsePythonLiteral(literal) as? String == value)
+        }
+        let object = try #require(tryParsePythonLiteral(#"{'path': r'C:\tmp', 'a' 'b': 1}"#))
+        #expect(JSONValue.from(object) == .object(["path": .string(#"C:\tmp"#), "ab": .int(1)]))
+        for literal in [#"r'a\'"#, "b'bytes'", "f'{x}'", "r 'x'", "'a' b"] {
+            #expect(tryParsePythonLiteral(literal) == nil)
+        }
     }
 }

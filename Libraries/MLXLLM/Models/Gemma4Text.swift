@@ -9,37 +9,8 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-// MARK: - Compiled fusion fragments
-//
-// Gemma 4 ships with a single rms_norm_eps (1e-6) on every RMSNorm in the
-// model (see Gemma4TextConfiguration.rmsNormEps default — all upstream
-// Gemma 4 weights use this value). Hardcoding the constant lets one compiled
-// graph serve every layer without per-layer specialization. `Gemma4DecoderLayer.init`
-// asserts the config matches so a future checkpoint with a different eps fails
-// loudly instead of silently using the wrong value.
-//
-// Mirrors the upstream mlx-lm Python optimization
-// (https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/gemma4_text.py)
-// which fuses (residual + RMSNorm(x) * weight) and gelu(g) * other into a
-// single compiled graph. The Python equivalent measured ~+2.4% decode tps on
-// M4 Max for gemma-4-e2b-it-4bit at batch=1; the Swift gain is larger
-// (~+23.8% on the same model and hardware) because Swift's per-op MLX
-// dispatch has more overhead, so consolidating ops via compile() recovers
-// more of that overhead. See PR description for the per-trial numbers.
-
-private let kRMSEps: Float = 1e-6
-
-private let _addRMSNorm: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXArray = compile(
-    shapeless: true
-) { residual, x, weight in
-    residual + MLXFast.rmsNorm(x, weight: weight, eps: kRMSEps)
-}
-
-private let _geluMul: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
-    shapeless: true
-) { gate, other in
-    geluApproximate(gate) * other
-}
+// Gemma 4 fusion fragments live in MLXLMCommon's `Gemma4Fusions.swift`,
+// shared with the MLXVLM Gemma 4 stack and the assistant drafter.
 
 // MARK: - Configuration
 
@@ -423,7 +394,7 @@ private class Gemma4MLP: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(geluApproximate(gateProj(x)) * upProj(x))
+        downProj(geGLU(gateProj(x), upProj(x)))
     }
 }
 
@@ -460,11 +431,8 @@ private class Gemma4TextRouter: Module {
         let normed = MLXFast.rmsNorm(
             x, weight: (scale * rootSize).asType(x.dtype), eps: rmsNormEps)
         let scores = proj(normed)
-        let topKIndices = MLX.argPartition(scores, kth: -topKExperts, axis: -1)[
-            .ellipsis, (-topKExperts)...,
-        ]
-        var topKWeights = MLX.takeAlong(scores, topKIndices, axis: -1)
-        topKWeights = MLX.softmax(topKWeights, axis: -1)
+        let (topKIndices, topKScores) = moeRouterTopK(scores, k: topKExperts, normalize: false)
+        var topKWeights = MLX.softmax(topKScores, axis: -1)
         topKWeights = topKWeights * perExpertScale[topKIndices].asType(topKWeights.dtype)
         return (topKIndices, topKWeights)
     }
@@ -484,6 +452,7 @@ private class Gemma4TextExperts: Module {
             hiddenDims: moeIntermediateSize,
             numExperts: numExperts,
             activation: geluApproximate,
+            activationProduct: compiledGeluApproximateProduct,
             bias: false
         )
         super.init()
@@ -497,11 +466,17 @@ private class Gemma4TextExperts: Module {
         let hidden = x.dim(2)
         let topK = topKIndices.dim(-1)
 
-        let expertOutput = switchGLU(
-            x.reshaped(batch * length, hidden),
-            topKIndices.reshaped(batch * length, topK)
-        )
-        let weights = topKWeights.reshaped(batch * length, topK).asType(expertOutput.dtype)
+        let flatX = x.reshaped(batch * length, hidden)
+        let flatIndices = topKIndices.reshaped(batch * length, topK)
+        let flatWeights = topKWeights.reshaped(batch * length, topK)
+        let castWeights = flatWeights.asType(flatX.dtype)
+        if switchGLU.supportsDirectWeightedReduction(flatX, flatIndices, weights: castWeights) {
+            return switchGLU.callAndWeightedReduce(
+                flatX, flatIndices, weights: castWeights, fuseSortedReduction: true
+            ).reshaped(batch, length, hidden)
+        }
+        let expertOutput = switchGLU(flatX, flatIndices)
+        let weights = flatWeights.asType(expertOutput.dtype)
         return weightedExpertSum(expertOutput, weights).reshaped(batch, length, hidden)
     }
 }
@@ -543,14 +518,6 @@ private class Gemma4TextExperts: Module {
     @ModuleInfo(key: "layer_scalar") var layerScalar: MLXArray
 
     init(_ config: Gemma4TextConfiguration, layerIdx: Int) {
-        // _addRMSNorm bakes kRMSEps into its compiled graph. Catch a future
-        // checkpoint that ships a different rms_norm_eps before it reaches
-        // the fused path with the wrong constant.
-        precondition(
-            config.rmsNormEps == kRMSEps,
-            "Gemma4 fused decode path requires rmsNormEps == \(kRMSEps), got \(config.rmsNormEps)"
-        )
-
         self.config = config
         self.layerIdx = layerIdx
         self.layerType = config.layerTypes[layerIdx]
@@ -614,7 +581,8 @@ private class Gemma4TextExperts: Module {
         let (attnOut, kvPair, attnPositionOffset) = selfAttn(
             h, mask: mask, cache: cache, sharedKV: sharedKV, positionOffset: positionOffset)
         // Fused: residual + RMSNorm(attnOut) * weight
-        var out = _addRMSNorm(residual, attnOut, postAttentionLayernorm.weight)
+        var out = gemma4AddRMSNorm(
+            residual, attnOut, postAttentionLayernorm.weight, eps: postAttentionLayernorm.eps)
 
         let residual2 = out
 
@@ -637,12 +605,15 @@ private class Gemma4TextExperts: Module {
             sparse = pfln2(sparse)
 
             // Combine then apply shared post-ff norm
-            out = _addRMSNorm(residual2, dense + sparse, postFeedforwardLayernorm.weight)
+            out = gemma4AddRMSNorm(
+                residual2, dense + sparse, postFeedforwardLayernorm.weight,
+                eps: postFeedforwardLayernorm.eps)
         } else {
             out = preFeedforwardLayernorm(out)
             out = mlp(out)
             // Fused: residual + RMSNorm(out) * weight
-            out = _addRMSNorm(residual2, out, postFeedforwardLayernorm.weight)
+            out = gemma4AddRMSNorm(
+                residual2, out, postFeedforwardLayernorm.weight, eps: postFeedforwardLayernorm.eps)
         }
 
         // PLE gating
@@ -654,10 +625,10 @@ private class Gemma4TextExperts: Module {
             let residual3 = out
             var g = gate(out)
             // Fused: gelu_approx(g) * perLayerInput
-            g = _geluMul(g, perLayerInput)
+            g = compiledGeluApproximateProduct(g, perLayerInput)
             g = proj(g)
             // Fused: residual + RMSNorm(g) * weight
-            out = _addRMSNorm(residual3, g, norm.weight)
+            out = gemma4AddRMSNorm(residual3, g, norm.weight, eps: norm.eps)
         }
 
         out = out * layerScalar
@@ -840,9 +811,16 @@ private class Gemma4TextExperts: Module {
 
 // MARK: - Public Model
 
-public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
+public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider,
+    InputOnlyEmbeddingsProviding
+{
+    public var inputOnlyEmbeddings: [Embedding] {
+        [model.embedTokensPerLayer].compactMap { $0 } + (lmHead == nil ? [] : [model.embedTokens])
+    }
+
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     fileprivate let config: Gemma4TextConfiguration
     /// The text backbone, exposed at `@_spi(GemmaEncoder)` scope for client taps.
@@ -954,7 +932,7 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
             try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: config.slidingWindow,
-                usesSlidingWindow: config.layerTypes[i] != "full_attention")
+                usesSlidingWindow: config.layerTypes[i] != "full_attention", start: .deferred)
         }
     }
 }

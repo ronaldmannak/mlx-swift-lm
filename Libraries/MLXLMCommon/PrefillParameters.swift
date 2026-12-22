@@ -50,6 +50,11 @@ public struct PrefillParameters: Sendable {
     /// The closure is retained like ``progress``.
     public var prefix: (@Sendable (_ positions: Int) -> Void)?
 
+    /// Whether ``forEachChunk(total:reserving:defaultStepSize:maximumStepSize:_:)`` stops
+    /// between chunks when its task is cancelled. A caller that turns this off gets a prefill
+    /// that writes all of its input or none of it, and checks cancellation itself.
+    package var checksCancellation = true
+
     /// Strategy dividing the prompt into prefill forwards.
     public enum Chunking: Sendable {
         /// The fewest equal chunks that respect the step-size ceiling, so no
@@ -154,7 +159,7 @@ public struct PrefillParameters: Sendable {
         let slack = min(reserving, 1)
         var processed = 0
         while total - processed > reserving {
-            try Task.checkCancellation()
+            if checksCancellation { try Task.checkCancellation() }
             autoreleasepool {
                 let n = min(chunkLength, total - processed - slack)
                 body(processed ..< processed + n)
@@ -164,5 +169,20 @@ public struct PrefillParameters: Sendable {
             }
         }
         return processed
+    }
+}
+
+extension PrefillParameters {
+    /// These parameters for one pass of a prefill split in two, so the passes report as one.
+    ///
+    /// `offset` positions precede the pass in a prefill of `total`. The caller reports
+    /// ``prefix`` once, before the first pass, so the pass reports none.
+    package func pass(after offset: Int, of total: Int) -> PrefillParameters {
+        var pass = self
+        pass.prefix = nil
+        if let progress {
+            pass.progress = { processed, _ in progress(offset + processed, total) }
+        }
+        return pass
     }
 }

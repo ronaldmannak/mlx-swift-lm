@@ -18,6 +18,10 @@ final class Qwen35ContinuationTests: XCTestCase {
     // MARK: - Tiny model
 
     private func makeTinyModel() throws -> Qwen35 {
+        try Self.makeModel()
+    }
+
+    static func makeModel(tied: Bool = false) throws -> Qwen35 {
         let json = """
             {
                 "model_type": "qwen3_5_vl",
@@ -28,6 +32,7 @@ final class Qwen35ContinuationTests: XCTestCase {
                 "vocab_size": 512,
                 "text_config": {
                     "model_type": "qwen3_5",
+                    "tie_word_embeddings": \(tied),
                     "hidden_size": 64,
                     "num_hidden_layers": 4,
                     "intermediate_size": 128,
@@ -89,7 +94,7 @@ final class Qwen35ContinuationTests: XCTestCase {
     func testDeclaresDualDialectToolFormat() throws {
         let model = try makeTinyModel()
         XCTAssertEqual(model.toolCallFormat, .qwen35)
-        XCTAssertEqual(model.reasoningConfig, QwenReasoningProtocol.tagged)
+        XCTAssertEqual(model.reasoningConfig, QwenReasoningProtocol.qwen35)
     }
 
     /// A warm continuation (prefix already in the cache, remainder prefilled
@@ -173,6 +178,23 @@ final class Qwen35ContinuationTests: XCTestCase {
     /// threading): two-turn with threaded state ≡ one-shot full prefill.
     func testWarmImageContinuationMatchesFullPrefill() throws {
         try continuation.assertWarmImageContinuation(try makeTinyModel())
+    }
+
+    /// Through the `PreparedInputSplitting` conformance: the vision tower keeps each
+    /// image to itself, so dropping the cached image leaves the new one unchanged.
+    func testAppendOnlyMediaSplitMatchesFullPrefill() throws {
+        let model = try makeTinyModel()
+        try continuation.assertAppendOnlyMediaSplit(
+            model, split: { model.splitPreparedInput($0, droppingFirst: $1) },
+            expectsIsolation: true)
+    }
+
+    func testSplitMediaSuffixContinuationMatchesFullPrefill() throws {
+        try continuation.assertSplitMediaSuffixContinuation(try makeTinyModel())
+    }
+
+    func testSplitTextSuffixContinuationMatchesFullPrefill() throws {
+        try continuation.assertSplitTextSuffixContinuation(try makeTinyModel())
     }
 
     func testImageStateSurvivesPromptCacheRoundTrip() throws {

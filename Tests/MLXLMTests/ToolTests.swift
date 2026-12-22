@@ -794,6 +794,34 @@ struct ToolTests {
         #expect(toolCall.function.arguments["code"] == .string("print('hello')"))
     }
 
+    @Test("Test Pythonic Tool Call Parser - Raw and Adjacent String Arguments")
+    func testPythonicParserRawAndAdjacentStrings() throws {
+        let parser = PythonicToolCallParser(
+            startTag: "<|tool_call_start|>", endTag: "<|tool_call_end|>")
+        let content =
+            #"<|tool_call_start|>[grep(pattern=r"\d{3}-\d{4}", path=('notes/'"#
+            + "\n" + #" 'calls.txt'))]<|tool_call_end|>"#
+        let tools: [[String: any Sendable]] = [
+            [
+                "function": [
+                    "name": "grep",
+                    "parameters": [
+                        "properties": [
+                            "pattern": ["type": "string"],
+                            "path": ["type": "string"],
+                        ]
+                    ],
+                ] as [String: any Sendable]
+            ]
+        ]
+
+        for schemas in [nil, tools] {
+            let toolCall = try #require(parser.parse(content: content, tools: schemas))
+            #expect(toolCall.function.arguments["pattern"] == .string(#"\d{3}-\d{4}"#))
+            #expect(toolCall.function.arguments["path"] == .string("notes/calls.txt"))
+        }
+    }
+
     @Test("Test Pythonic Tool Call Parser - No Arguments")
     func testPythonicParserNoArguments() throws {
         let parser = PythonicToolCallParser(
@@ -898,6 +926,22 @@ struct ToolTests {
 
         #expect(toolCall.function.arguments["text"] == .string("Hi \u{1F600}"))
         #expect(toolCall.function.arguments["options"] == .object(["separator": .string(",")]))
+    }
+
+    @Test("Pythonic string values can be triple-quoted")
+    func testPythonicParserTripleQuotedStrings() throws {
+        let parser = PythonicToolCallParser(
+            startTag: "<|tool_call_start|>", endTag: "<|tool_call_end|>")
+        let content = ##"""
+            <|tool_call_start|>[write_file(path='notes.txt', content="""Line 1, "quoted"
+            Line 2""")]<|tool_call_end|>
+            """##
+
+        let toolCall = try #require(parser.parse(content: content, tools: nil))
+
+        #expect(toolCall.function.arguments["path"] == .string("notes.txt"))
+        #expect(
+            toolCall.function.arguments["content"] == .string("Line 1, \"quoted\"\nLine 2"))
     }
 
     @Test("Pythonic scalars are inferred without a schema")
@@ -1232,6 +1276,35 @@ struct ToolTests {
         #expect(parser.parse(content: content, tools: Self.qwen35Tools) == nil)
     }
 
+    @Test(
+        "A well-formed call to an undeclared tool is rejected as undeclared, with its name",
+        arguments: [
+            (
+                ToolCallFormat.qwen35,
+                "<tool_call>\n<function=erase_everything>\n<parameter=path>\n/\n</parameter>\n</function>\n</tool_call>"
+            ),
+            (
+                .qwen35,
+                #"<tool_call>{"name":"erase_everything","arguments":{"path":"/"}}</tool_call>"#
+            ),
+            (
+                .glm4,
+                "<tool_call>erase_everything<arg_key>path</arg_key><arg_value>/</arg_value></tool_call>"
+            ),
+        ])
+    func undeclaredToolIsReportedByName(format: ToolCallFormat, content: String) throws {
+        let processor = ToolCallProcessor(format: format, tools: Self.qwen35Tools)
+
+        _ = processor.processChunk(content)
+        processor.processEOS()
+
+        #expect(processor.toolCalls.isEmpty)
+        let rejection = try #require(processor.rejectedToolCalls.first)
+        #expect(processor.rejectedToolCalls.count == 1)
+        #expect(rejection.reason == .undeclaredTool)
+        #expect(rejection.toolName == "erase_everything")
+    }
+
     @Test("Qwen3.5 fallback rejects malformed and mixed-dialect payloads")
     func testQwen35JSONFallbackRejectsMalformedPayloads() {
         let parser = Qwen35ToolCallParser(startTag: "<tool_call>", endTag: "</tool_call>")
@@ -1285,6 +1358,72 @@ struct ToolTests {
         let toolCall = try #require(processor.toolCalls.first)
         #expect(toolCall.function.name == "search")
         #expect(toolCall.function.arguments["query"] == .string("machine learning"))
+    }
+
+    @Test("GLM4 string arguments keep their whitespace")
+    func testGLM4StringArgumentsKeepWhitespace() throws {
+        let parser = GLM4ToolCallParser()
+        let tools: [[String: any Sendable]] = [
+            [
+                "type": "function",
+                "function": [
+                    "name": "write",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "path": ["type": "string"] as [String: any Sendable],
+                            "content": ["type": "string"] as [String: any Sendable],
+                            "line": ["type": "integer"] as [String: any Sendable],
+                            "options": ["type": "object"] as [String: any Sendable],
+                        ] as [String: any Sendable],
+                    ] as [String: any Sendable],
+                ] as [String: any Sendable],
+            ]
+        ]
+        let body = "    return 1\n"
+        let content =
+            "<tool_call>write\n<arg_key>path</arg_key>\n<arg_value>a.py</arg_value>\n"
+            + "<arg_key>content</arg_key>\n<arg_value>\(body)</arg_value>\n"
+            + "<arg_key>line</arg_key>\n<arg_value> 3 </arg_value>\n"
+            + "<arg_key>options</arg_key>\n<arg_value>\n{\"mode\": \"a\"}\n</arg_value>\n</tool_call>"
+
+        let toolCall = try #require(parser.parse(content: content, tools: tools))
+
+        #expect(toolCall.function.name == "write")
+        #expect(toolCall.function.arguments["path"] == .string("a.py"))
+        #expect(toolCall.function.arguments["content"] == .string(body))
+        // Values of other types are read without the whitespace, as before.
+        #expect(toolCall.function.arguments["line"] == .string("3"))
+        #expect(toolCall.function.arguments["options"] == .object(["mode": .string("a")]))
+    }
+
+    @Test("GLM4 arguments of no declared type keep their text unless they are JSON")
+    func testGLM4ArgumentsWithoutSchema() throws {
+        let parser = GLM4ToolCallParser()
+        let content =
+            "<tool_call>edit<arg_key>old</arg_key><arg_value>  x = 1\n</arg_value>"
+            + "<arg_key>city</arg_key><arg_value>Paris</arg_value>"
+            + "<arg_key>ranges</arg_key><arg_value>\n[1, 2]\n</arg_value></tool_call>"
+
+        let toolCall = try #require(parser.parse(content: content, tools: nil))
+
+        #expect(toolCall.function.arguments["old"] == .string("  x = 1\n"))
+        #expect(toolCall.function.arguments["city"] == .string("Paris"))
+        #expect(toolCall.function.arguments["ranges"] == .array([.int(1), .int(2)]))
+    }
+
+    @Test("GLM4 streamed string arguments keep their whitespace")
+    func testGLM4StreamedArgumentsKeepWhitespace() throws {
+        let processor = ToolCallProcessor(format: .glm4)
+        for chunk in [
+            "<tool_call>", "write\n<arg_key>content</arg_key>\n<arg_value>", "    return 1", "\n",
+            "</arg_value>\n</tool_call>",
+        ] {
+            _ = processor.processChunk(chunk)
+        }
+
+        let toolCall = try #require(processor.toolCalls.first)
+        #expect(toolCall.function.arguments["content"] == .string("    return 1\n"))
     }
 
     // MARK: - Gemma Format Tests

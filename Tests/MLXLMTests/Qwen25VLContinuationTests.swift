@@ -154,8 +154,20 @@ final class Qwen25VLContinuationTests: XCTestCase {
         try continuation.assertSplitMediaSuffixContinuation(makeTinyQwen25VL())
     }
 
+    func testQwen25VLSplitTextSuffixContinuationMatchesFullPrefill() throws {
+        try continuation.assertSplitTextSuffixContinuation(makeTinyQwen25VL())
+    }
+
     func testQwen25VLImageMidContinuationResumeState() throws {
         try continuation.assertImageMidContinuationResumeState(makeTinyQwen25VL())
+    }
+
+    func testQwen25VLRewoundStateContinuationMatchesFullPrefill() throws {
+        try continuation.assertRewoundStateContinuation(makeTinyQwen25VL())
+    }
+
+    func testQwen25VLRewoundStateKeepsThePrefixMediaDelta() throws {
+        try continuation.assertRewoundStateKeepsThePrefixMediaDelta(makeTinyQwen25VL())
     }
 
     func testQwen25VLWindowedPrefillMatchesSingleShot() throws {
@@ -180,6 +192,10 @@ final class Qwen25VLContinuationTests: XCTestCase {
         try assertImagePromptKeepsCacheDtype(makeTinyQwen25VL())
     }
 
+    func testQwen25VLImageDecodeMatchesFullPrefill() throws {
+        try continuation.assertImageDecode(makeTinyQwen25VL())
+    }
+
     // MARK: - Qwen2-VL
 
     func testQwen2VLWarmTextContinuationMatchesFullPrefill() throws {
@@ -194,6 +210,14 @@ final class Qwen25VLContinuationTests: XCTestCase {
         try continuation.assertImageMidContinuationResumeState(makeTinyQwen2VL())
     }
 
+    func testQwen2VLRewoundStateContinuationMatchesFullPrefill() throws {
+        try continuation.assertRewoundStateContinuation(makeTinyQwen2VL())
+    }
+
+    func testQwen2VLRewoundStateKeepsThePrefixMediaDelta() throws {
+        try continuation.assertRewoundStateKeepsThePrefixMediaDelta(makeTinyQwen2VL())
+    }
+
     func testQwen2VLWindowedPrefillMatchesSingleShot() throws {
         try continuation.assertWindowedTextPrefill(makeTinyQwen2VL())
     }
@@ -206,21 +230,16 @@ final class Qwen25VLContinuationTests: XCTestCase {
         try assertImagePromptKeepsCacheDtype(makeTinyQwen2VL())
     }
 
-    /// The counterexample the conformance rests on. `Qwen2VL` does not conform, so
-    /// the split runs through `QwenVL` directly with this model's ids; the logits
-    /// must diverge because its vision attention is unmasked across images.
-    func testQwen2VLAppendOnlyMediaSplitDiverges() throws {
+    func testQwen2VLImageDecodeMatchesFullPrefill() throws {
+        try continuation.assertImageDecode(makeTinyQwen2VL())
+    }
+
+    /// `Qwen2VL` vision attention stays inside each image, so the split is exact.
+    func testQwen2VLAppendOnlyMediaSplitMatchesFullPrefill() throws {
         let model = try makeTinyQwen2VL()
         try continuation.assertAppendOnlyMediaSplit(
             model,
-            split: {
-                QwenVL.splitPreparedInput(
-                    $0,
-                    droppingFirst: $1,
-                    imageTokenId: model.config.baseConfiguration.imageTokenId,
-                    videoTokenId: model.config.baseConfiguration.videoTokenId,
-                    mergeSize: model.config.visionConfiguration.spatialMergeSize)
-            },
-            expectsIsolation: false)
+            split: { (model as PreparedInputSplitting).splitPreparedInput($0, droppingFirst: $1) },
+            expectsIsolation: true)
     }
 }

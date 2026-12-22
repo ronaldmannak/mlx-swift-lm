@@ -61,7 +61,7 @@ public struct SpeculativeDecodingConfig: Sendable {
 
     package enum Strategy: Sendable {
         case draftModel(DraftModelSource)
-        case mtp(MTPDrafterContainer, blockSize: Int)
+        case mtp(MTPDrafterContainer, blockSize: Int, sizing: MTPBlockSizing)
     }
 
     package let strategy: Strategy
@@ -130,18 +130,22 @@ public struct SpeculativeDecodingConfig: Sendable {
     ///
     /// - Parameters:
     ///   - mtpDrafter: drafter that proposes `blockSize - 1` tokens per verification cycle
-    ///   - blockSize: total number of tokens in each verification block
+    ///   - blockSize: total number of tokens in each verification block, or the largest block
+    ///     when `blockSizing` is ``MTPBlockSizing/adaptive``
+    ///   - blockSizing: whether every round verifies `blockSize` tokens, or the block expected
+    ///     to emit tokens fastest
     /// - Throws: ``SpeculativeDecodingConfigurationError/invalidMTPBlockSize(_:)``
     ///   when `blockSize` is smaller than 2.
     public init(
         mtpDrafter: MTPDrafterContainer,
-        blockSize: Int = 2
+        blockSize: Int = 2,
+        blockSizing: MTPBlockSizing = .fixed
     ) throws {
         guard blockSize >= 2 else {
             throw SpeculativeDecodingConfigurationError.invalidMTPBlockSize(blockSize)
         }
 
-        self.strategy = .mtp(mtpDrafter, blockSize: blockSize)
+        self.strategy = .mtp(mtpDrafter, blockSize: blockSize, sizing: blockSizing)
         self.numDraftTokens = blockSize - 1
         self.memoryPolicy = nil
     }
@@ -210,10 +214,84 @@ public final class ChatSession {
         /// leave its final verifier sample here.
         var uncommittedTokens: [Int] = []
 
-        /// `false` after ``ChatSession/fork(history:)`` pairs the cache with a
+        /// `false` after ``ChatSession/fork(history:)`` or
+        /// ``ChatSession/attachCache(_:)`` pairs the cache with a
         /// transcript it was not built from. Until the next prompt is reconciled,
         /// only an exact token match can reuse it.
         var transcriptBuiltCache = true
+
+        /// Prefixes of `cachedTokens` and the prefill state that represents them, kept for a
+        /// later prompt that rewrites what followed and diverges past where a trim reaches.
+        var checkpoints = Checkpoints()
+
+        struct Checkpoint {
+            let tokens: [Int]
+            let prefill: PrefillCheckpoint
+        }
+
+        /// The places a later prompt rewrites from.
+        struct Checkpoints {
+            /// After the instructions and the tools. Every prompt with the same instructions and
+            /// tools starts here, so a fork that starts another conversation resumes from it.
+            var preamble: Checkpoint?
+            /// Before the reply to the last user message. A template that drops past reasoning
+            /// rewrites from here on the next user turn.
+            var turn: Checkpoint?
+            /// Before the latest reply to tool results. A template can render that reply's call
+            /// differently from how the model wrote it, so the next tool step rewrites from here.
+            var step: Checkpoint?
+
+            var all: [Checkpoint] { [preamble, turn, step].compactMap { $0 } }
+
+            func copy(from source: KVCacheStorage, to destination: KVCacheStorage) -> Checkpoints {
+                func copy(_ checkpoint: Checkpoint) -> Checkpoint {
+                    Checkpoint(
+                        tokens: checkpoint.tokens,
+                        prefill: PrefillCheckpoint(
+                            cache: source.copyCheckpoint(checkpoint.prefill.cache, to: destination),
+                            state: checkpoint.prefill.state))
+                }
+                return Checkpoints(
+                    preamble: preamble.map(copy), turn: turn.map(copy), step: step.map(copy))
+            }
+
+            /// Move the turn checkpoint only when a later fork saves at least as many
+            /// tokens as an earlier fork would have to replay from the preamble.
+            func shouldCheckpointAppend(_ count: Int, promptLength: Int) -> Bool {
+                guard count >= PrefillParameters.defaultStepSize, let turn else { return false }
+                let replay = turn.tokens.count - (preamble?.tokens.count ?? 0)
+                return promptLength - turn.tokens.count >= replay
+            }
+
+            /// The longest checkpoint that `tokens` starts with and leaves a token to sample from.
+            func longest(prefixing tokens: [Int]) -> Checkpoint? {
+                all.filter { $0.tokens.count < tokens.count && tokens.starts(with: $0.tokens) }
+                    .max { $0.tokens.count < $1.tokens.count }
+            }
+
+            /// The checkpoint matching `length` that `tokens` starts with.
+            func checkpoint(prefixing tokens: [Int], length: Int) -> Checkpoint? {
+                all.first { $0.tokens.count == length && tokens.starts(with: $0.tokens) }
+            }
+
+            /// Drops each checkpoint that `tokens` no longer starts with.
+            mutating func keep(prefixing tokens: [Int]) {
+                if let preamble, !tokens.starts(with: preamble.tokens) { self.preamble = nil }
+                if let turn, !tokens.starts(with: turn.tokens) { self.turn = nil }
+                if let step, !tokens.starts(with: step.tokens) { self.step = nil }
+            }
+
+            /// Records `checkpoint` before the reply to a `role` message. A user turn starts
+            /// over, so it also drops the step checkpoint of the turn before it.
+            mutating func record(_ checkpoint: Checkpoint, answering role: Chat.Message.Role) {
+                if role == .tool {
+                    step = checkpoint
+                } else {
+                    turn = checkpoint
+                    step = nil
+                }
+            }
+        }
 
         @discardableResult
         mutating func record(
@@ -228,6 +306,7 @@ public final class ChatSession {
                 // the ledger and rebuild from the retained messages.
                 cachedTokens.removeAll()
                 uncommittedTokens.removeAll()
+                checkpoints = .init()
                 return false
             }
 
@@ -246,6 +325,7 @@ public final class ChatSession {
                 // un-emitted lookahead).
                 cachedTokens.removeAll()
                 uncommittedTokens.removeAll()
+                checkpoints = .init()
             }
 
             // A turn that produced only reasoning appends an empty assistant message.
@@ -259,6 +339,130 @@ public final class ChatSession {
                 assistant.finishedReasoning.isEmpty ? nil : assistant.finishedReasoning
             messages.append(message)
             return true
+        }
+
+        /// Prefills the tokens of a tool-result prompt that the next result cannot change.
+        ///
+        /// It renders the transcript with `results`, and again with a placeholder for
+        /// the result of the next call, and prefills the tokens both renders share. It
+        /// decides as a response does, so the response that follows only appends. Media
+        /// skips it, and so do results that answer every call.
+        ///
+        /// - Parameter render: renders messages that follow the leading messages.
+        /// - Returns: the number of tokens prefilled.
+        @discardableResult
+        mutating func prefill(
+            _ results: [Chat.Message],
+            into cache: KVCacheStorage, state: inout LMOutput.State?,
+            model: any LanguageModel, parameters: PrefillParameters,
+            policy: PromptCacheReusePolicy, format: ToolCallFormat?,
+            render: ([Chat.Message]) async throws -> LMInput
+        ) async throws -> Int {
+            let messages = self.messages + results
+            guard let calls = self.messages.last?.tool?.calls,
+                results.count < calls.count,
+                !messages.contains(where: {
+                    !$0.images.isEmpty || !$0.videos.isEmpty || !$0.audios.isEmpty
+                })
+            else { return 0 }
+
+            let next = calls[results.count]
+            let withResults = try await render(messages)
+            // Not empty: a template can skip an empty message.
+            let withNext = try await render(
+                messages + [.tool("pending", id: next.id, name: next.function.name)])
+            guard withResults.text.mask == nil, withNext.text.mask == nil else { return 0 }
+            let stable = zip(
+                withResults.text.tokens.asArray(Int.self), withNext.text.tokens.asArray(Int.self)
+            ).prefix { $0 == $1 }.map(\.0)
+
+            let pipelineStage = (model as? any PipelineParallelModel)?.pipelineStage
+            let localCheckpoint = checkpoints.longest(prefixing: stable)
+            let localMaxTrimCount = cache.cache.map(\.maxTrimCount).min() ?? 0
+            let (syncedMaxTrimCount, syncedCheckpointLength) = ChatSession.coordinatedCacheLimits(
+                stage: pipelineStage,
+                maxTrimCount: localMaxTrimCount,
+                checkpointLength: localCheckpoint?.tokens.count)
+            let decision = policy.decide(
+                turn: PromptCacheTurn(
+                    promptTokens: stable,
+                    carriesModelState: state != nil,
+                    isToolResultContinuation: transcriptBuiltCache,
+                    previousGenerationUncommittedTokens: uncommittedTokens,
+                    structuredToolCallCount: format?.promptCacheStructuredToolCallCount(
+                        in: messages)),
+                cache: PromptCacheState(
+                    cachedTokens: cachedTokens,
+                    processedTokenCount: cache.processedTokenCount,
+                    mainCacheIsAligned: cache.processedTokenCount == cachedTokens.count,
+                    maxTrimCount: syncedMaxTrimCount,
+                    checkpointLength: syncedCheckpointLength))
+
+            let start: Int
+            switch decision {
+            // A protocol rule keeps tokens the render cannot reproduce. The response
+            // could not extend a cache prefilled past them.
+            case .appendSuffix(let suffixStart, let represented) where represented == stable:
+                start = suffixStart
+            case .trimToCommonPrefix(let length, let trimCount):
+                let trimmed =
+                    cache.trim(trimCount) == trimCount && cache.processedTokenCount == length
+                guard pipelineStage?.allTrue(trimmed) ?? trimmed else {
+                    // A partial trim leaves no ledger; the response rebuilds.
+                    cachedTokens.removeAll()
+                    return 0
+                }
+                start = length
+            case .restoreCheckpoint(let length):
+                let checkpoint = checkpoints.checkpoint(prefixing: stable, length: length)
+                let restored =
+                    checkpoint.map {
+                        cachedTokens.starts(with: $0.tokens) && cache.restore($0.prefill.cache)
+                    } ?? false
+                guard pipelineStage?.allTrue(restored) ?? restored, let checkpoint else {
+                    cachedTokens.removeAll()
+                    return 0
+                }
+                state = checkpoint.prefill.state
+                start = length
+            default:
+                return 0
+            }
+            cachedTokens = Array(stable.prefix(start))
+            uncommittedTokens.removeAll()
+            checkpoints.keep(prefixing: cachedTokens)
+
+            // If the next result changes these tokens after all, the response must be
+            // able to return to `start`: to a checkpoint, or by a trim, which does not
+            // return carried model state.
+            let suffix = Array(stable[start...])
+            let canRewind =
+                checkpoints.longest(prefixing: stable) != nil
+                || (state == nil
+                    && cache.cache.allSatisfy { $0.isTrimmable(after: suffix.count) })
+            guard !suffix.isEmpty, pipelineStage?.allTrue(canRewind) ?? canRewind else {
+                return 0
+            }
+
+            // Each piece writes all of its tokens or none, and returns the state that follows
+            // them, so cancelling between pieces keeps exactly the pieces that finished.
+            var parameters = parameters
+            parameters.progress = nil
+            parameters.checksCancellation = false
+            let pieceLength = parameters.chunkLength(forChunking: suffix.count) ?? suffix.count
+            var end = start
+            while end < stable.count {
+                try Task.checkCancellation()
+                let piece = Array(stable[end ..< min(end + pieceLength, stable.count)])
+                cachedTokens.removeAll()
+                state = try model.prefill(
+                    LMInput(tokens: MLXArray(piece)), into: cache, state: state,
+                    parameters: parameters)
+                eval(cache.cache)
+                end += piece.count
+                cachedTokens = Array(stable.prefix(end))
+            }
+            return suffix.count
         }
     }
 
@@ -277,8 +481,9 @@ public final class ChatSession {
         /// for an empty generation and rolled back along with the user's message.
         var producedReasoning = false
 
-        /// Reasoning the model finished: an answer or a tool call followed it.
-        /// Recorded beside the message for templates that replay it.
+        /// Reasoning the model finished: an answer or a tool call followed it, or the
+        /// step ended at a safe point. Recorded beside the message for templates that
+        /// replay it.
         var finishedReasoning = ""
 
         /// Reasoning with nothing after it yet. A turn that ends here was cut off
@@ -293,7 +498,11 @@ public final class ChatSession {
         }
 
         mutating func consume(_ item: Generation) {
-            if item.chunk != nil || item.toolCall != nil {
+            // A step that ends at a safe point stops where its cache does, so its thought is
+            // complete as far as the cache goes. Recording it lets the next step continue.
+            if item.chunk != nil || item.toolCall != nil
+                || item.info?.stopReason.isSafePoint == true
+            {
                 finishedReasoning += openReasoning
                 openReasoning = ""
             }
@@ -375,10 +584,39 @@ public final class ChatSession {
                 copied.state.cache = continuation.state.cache.map { $0.copy() }
                 return copied
             }
+            let copiedMain = main.copy()
+            var conversation = conversation
+            if let checkpoints = conversation?.checkpoints {
+                conversation?.checkpoints = checkpoints.copy(from: main, to: copiedMain)
+            }
             return RealizedCache(
-                main: main.copy(), draft: draft?.copy(), state: state,
+                main: copiedMain, draft: draft?.copy(), state: state,
                 mtpDrafterContinuation: mtpContinuation, conversation: conversation)
         }
+
+        /// The tokens the main cache holds, or `nil` when the ledger cannot vouch for them.
+        ///
+        /// A cache restored without its transcript has no ledger, and an invalidated ledger is
+        /// empty while the cache still holds tokens.
+        var representedTokens: [Int]? {
+            guard let conversation,
+                conversation.cachedTokens.count == main.processedTokenCount
+            else { return nil }
+            return conversation.cachedTokens
+        }
+    }
+
+    /// What a step had when its prefill began, so a step that stops before it records can
+    /// return there: a cancelled prefill keeps neither its writes nor anything that tracks them.
+    private struct PrefillStart {
+        let main: KVCacheStorage
+        let mainCheckpoint: KVCacheStorage.Checkpoint
+        let draft: (storage: KVCacheStorage, checkpoint: KVCacheStorage.Checkpoint)?
+        let state: LMOutput.State?
+        let mtpDrafterContinuation: MTPDrafterContinuation?
+        /// The tokens the main cache holds, for a session with a transcript.
+        let cachedTokens: [Int]?
+        let allowsMTPRecovery: Bool?
     }
 
     private enum Cache {
@@ -389,6 +627,12 @@ public final class ChatSession {
         case empty
         case kvcache(RealizedCache)
         case history([Chat.Message])
+        /// A raw cache a stopped prefill left unusable, with no transcript to rebuild it from.
+        case invalidated
+
+        var isRealized: Bool {
+            if case .kvcache = self { true } else { false }
+        }
 
         /// A copy that shares no mutable state with this cache.
         func copy() -> Cache {
@@ -403,22 +647,83 @@ public final class ChatSession {
         /// transcript with media on either side therefore starts cold, and
         /// nothing is copied.
         func replacingTranscript(with history: [Chat.Message]) -> Cache {
-            let carriesMedia = { (messages: [Chat.Message]) in
-                messages.contains {
-                    !$0.images.isEmpty || !$0.videos.isEmpty || !$0.audios.isEmpty
-                }
-            }
             guard case .kvcache(let stored) = self,
-                var conversation = stored.conversation,
-                !carriesMedia(conversation.messages), !carriesMedia(history)
+                let conversation = stored.conversation,
+                !conversation.messages.carriesMedia, !history.carriesMedia
             else {
                 return .history(history)
             }
-            conversation.messages = history
-            conversation.transcriptBuiltCache = false
             var copied = stored.copy()
-            copied.conversation = conversation
+            copied.conversation?.messages = history
+            copied.conversation?.transcriptBuiltCache = false
             return .kvcache(copied)
+        }
+
+        /// The conversation this cache holds, or `nil` when it holds none or continues a fragment.
+        var transcript: [Chat.Message]? {
+            switch self {
+            case .empty, .invalidated: nil
+            case .history(let history): history
+            case .kvcache(let stored): stored.conversation?.messages
+            }
+        }
+
+        /// Moves the realized cache out and keeps its conversation.
+        mutating func detach() -> PromptCacheSnapshot? {
+            guard case .kvcache(let stored) = self else { return nil }
+            self = stored.conversation.map { .history($0.messages) } ?? .empty
+            return PromptCacheSnapshot(
+                cache: stored.main.cache, state: stored.state, tokens: stored.representedTokens)
+        }
+
+        /// A copy of the cache as it stood after the instructions and the tools, or `nil` when the
+        /// session kept no checkpoint there.
+        func preamble() -> PromptCacheSnapshot? {
+            guard case .kvcache(let stored) = self, stored.conversation?.checkpoints.preamble != nil
+            else { return nil }
+            let copy = stored.copy()
+            guard let checkpoint = copy.conversation?.checkpoints.preamble,
+                copy.main.restore(checkpoint.prefill.cache),
+                copy.main.processedTokenCount == checkpoint.tokens.count
+            else { return nil }
+            return PromptCacheSnapshot(
+                cache: copy.main.cache, state: checkpoint.prefill.state, tokens: checkpoint.tokens)
+        }
+
+        /// `promptCache` paired with `transcript`, a conversation it was not built from.
+        ///
+        /// The pairing follows ``replacingTranscript(with:)``: the cache is reused only as far as
+        /// the rendered prompt reproduces its tokens, and a transcript with media starts cold.
+        /// Without tokens there is nothing to match, so the cache continues as a fragment, which
+        /// only a session holding no transcript can do.
+        static func adopting(
+            _ promptCache: consuming PromptCacheSnapshot,
+            transcript: [Chat.Message]?,
+            plan: KVCachePlan
+        ) throws -> Cache {
+            let cache = try plan.validated(promptCache.cache)
+            // Each response uses the cache on another thread.
+            eval(cache)
+            guard let tokens = promptCache.tokens else {
+                guard transcript?.isEmpty ?? true else {
+                    throw KVCacheError(
+                        message: "A prompt cache without tokens cannot resume a transcript")
+                }
+                return .kvcache(.init(cache: cache, state: promptCache.state, plan: plan))
+            }
+
+            // Equal placeholder tokens cannot prove equal media; a text transcript renders none.
+            let transcript = transcript ?? []
+            guard !transcript.carriesMedia else { return .history(transcript) }
+
+            let main = KVCacheStorage(cache, plan: plan, processedTokenCount: tokens.count)
+            guard main.nativeAttentionOffsetsAreAligned else {
+                throw KVCacheError(
+                    message: "Prompt cache tokens do not match the positions its cache holds")
+            }
+            var conversation = Conversation(messages: transcript, cachedTokens: tokens)
+            conversation.transcriptBuiltCache = false
+            return .kvcache(.init(main: main, state: promptCache.state, conversation: conversation))
         }
     }
 
@@ -444,6 +749,9 @@ public final class ChatSession {
     /// Automatic dispatch is fail-closed: only calls naming a function declared
     /// in ``tools`` can reach this callback. If `tools` is `nil` or empty, every
     /// tool-call-shaped model output is rejected without invoking the callback.
+    ///
+    /// ``ToolCallPolicy/dispatch`` in ``generateParameters`` sets when and how
+    /// the calls run. See <doc:tool-dispatch>.
     public var toolDispatch: (@Sendable (ToolCall) async throws -> String)?
 
     /// Speculative decoding configuration, nil if disabled.
@@ -454,7 +762,7 @@ public final class ChatSession {
     /// If the session owns a realized cache, this reports its actual request,
     /// topology, strategy state, and progress. Otherwise it reports the cache
     /// planned by the current ``generateParameters``.
-    public func cacheStatus() async throws -> KVCacheStatus {
+    public nonisolated(nonsending) func cacheStatus() async throws -> KVCacheStatus {
         let parameters = generateParameters
         if let realized = await cache.read({ cache -> KVCacheStatus? in
             guard case .kvcache(let stored) = cache else { return nil }
@@ -462,7 +770,15 @@ public final class ChatSession {
                 cache: stored.main.cache,
                 plan: stored.main.plan,
                 phase: .realized,
-                processedTokenCount: stored.main.processedTokenCount)
+                processedTokenCount: stored.main.processedTokenCount,
+                checkpoint: stored.conversation.flatMap { conversation in
+                    let checkpoints = conversation.checkpoints.all
+                    return checkpoints.map(\.prefill.cache.processedTokenCount).max().map {
+                        .init(
+                            tokens: $0,
+                            memory: checkpoints.map(\.prefill.cache.retainedBytes).reduce(0, +))
+                    }
+                })
         }) {
             return realized
         }
@@ -559,7 +875,7 @@ public final class ChatSession {
     public init(
         _ model: ModelContainer,
         instructions: String? = nil,
-        history: consuming [Chat.Message],
+        history: [Chat.Message],
         speculativeDecoding: SpeculativeDecodingConfig? = nil,
         generateParameters: GenerateParameters = .init(),
         components: GenerationComponents = .init(),
@@ -764,7 +1080,7 @@ public final class ChatSession {
     /// This is the preferred way to start a session from a saved cache: the snapshot keeps the KV
     /// arrays and the model state together, so neither can be dropped. Read one from disk with
     /// ``loadPromptCacheSnapshot(url:)``, or build one in process with
-    /// ``PromptCacheSnapshot/init(cache:metadata:state:)``.
+    /// ``PromptCacheSnapshot/init(cache:metadata:state:tokens:)``.
     ///
     /// Models that do not carry model state simply ignore it, so this works for any model.
     ///
@@ -772,7 +1088,7 @@ public final class ChatSession {
     /// > transcript, so this initializer uses fragment-based continuation. A later
     /// > image-bearing turn continues warm from the cached prefix rather than rebuilding and
     /// > re-rendering earlier messages. Positions stay correct, but the prompt differs — and on
-    /// > vision encoders that attend across image boundaries (Qwen2-VL today) so do the new
+    /// > vision encoders that attend across image boundaries so do the new
     /// > image's features, since it is encoded alone rather than beside the cached one.
     /// > Use a history initializer when later turns must re-render the full conversation.
     public convenience init(
@@ -858,9 +1174,9 @@ public final class ChatSession {
     nonisolated(nonsending) public func respond(
         to prompt: String,
         role: Chat.Message.Role = .user,
-        images: consuming [UserInput.Image],
-        videos: consuming [UserInput.Video],
-        audios: consuming [UserInput.Audio]
+        images: [UserInput.Image],
+        videos: [UserInput.Video],
+        audios: [UserInput.Audio]
     ) async throws -> String {
         var output = ""
         for try await chunk in streamResponse(
@@ -883,9 +1199,9 @@ public final class ChatSession {
     nonisolated(nonsending) public func respond(
         to prompt: String,
         role: Chat.Message.Role = .user,
-        image: consuming UserInput.Image? = nil,
-        video: consuming UserInput.Video? = nil,
-        audio: consuming UserInput.Audio? = nil
+        image: UserInput.Image? = nil,
+        video: UserInput.Video? = nil,
+        audio: UserInput.Audio? = nil
     ) async throws -> String {
         try await respond(
             to: prompt,
@@ -909,7 +1225,7 @@ public final class ChatSession {
     /// - Parameter messages: chat messages to append before generation
     /// - Returns: the model's response
     nonisolated(nonsending) public func respond(
-        to messages: consuming [Chat.Message]
+        to messages: [Chat.Message]
     ) async throws -> String {
         var output = ""
         for try await chunk in streamResponse(to: messages) {
@@ -932,9 +1248,9 @@ public final class ChatSession {
     public func streamResponse(
         to prompt: String,
         role: Chat.Message.Role = .user,
-        images: consuming [UserInput.Image] = [],
-        videos: consuming [UserInput.Video] = [],
-        audios: consuming [UserInput.Audio] = []
+        images: [UserInput.Image] = [],
+        videos: [UserInput.Video] = [],
+        audios: [UserInput.Audio] = []
     ) -> AsyncThrowingStream<String, Error> {
         streamMap(
             to: prompt, role: role, images: images, videos: videos, audios: audios,
@@ -952,7 +1268,7 @@ public final class ChatSession {
     /// - Throws: ``RejectedToolCallError`` if the model emits a rejected tool
     ///   call, or an error produced during generation.
     public func streamResponse(
-        to messages: consuming [Chat.Message]
+        to messages: [Chat.Message]
     ) -> AsyncThrowingStream<String, Error> {
         streamMap(messages: messages, failOnRejectedToolCall: true) { $0.chunk }
     }
@@ -973,9 +1289,9 @@ public final class ChatSession {
     public func streamDetails(
         to prompt: String,
         role: Chat.Message.Role = .user,
-        images: consuming [UserInput.Image] = [],
-        videos: consuming [UserInput.Video] = [],
-        audios: consuming [UserInput.Audio] = [],
+        images: [UserInput.Image] = [],
+        videos: [UserInput.Video] = [],
+        audios: [UserInput.Audio] = [],
     ) -> AsyncThrowingStream<Generation, Error> {
         streamMap(to: prompt, role: role, images: images, videos: videos, audios: audios) {
             $0
@@ -994,23 +1310,10 @@ public final class ChatSession {
     /// automatic tool dispatch is configured, the stream instead throws
     /// ``RejectedToolCallError`` before dispatching any call from that turn.
     public func streamDetails(
-        to messages: consuming [Chat.Message]
+        to messages: [Chat.Message]
     ) -> AsyncThrowingStream<Generation, Error> {
         streamMap(messages: messages) {
             $0
-        }
-    }
-
-    /// Errors from a generation observation request.
-    public enum ObservationError: LocalizedError {
-        /// The selected speculative iterator cannot report token log probabilities.
-        case unsupportedSpeculativeDecoding
-
-        public var errorDescription: String? {
-            switch self {
-            case .unsupportedSpeculativeDecoding:
-                "Token log probabilities are unavailable with active speculative decoding. Use standard decoding for observation."
-            }
         }
     }
 
@@ -1019,21 +1322,19 @@ public final class ChatSession {
     /// The transformer configures a copy of the session's parameters for this
     /// request, including automatic tool restarts. Its output must forward all
     /// base generation events so the session can maintain its transcript and cache.
-    /// Log-probability reporting with active speculative decoding throws
-    /// ``ObservationError/unsupportedSpeculativeDecoding``.
     public func observe<T: GenerationTransformer>(
         to prompt: String,
         role: Chat.Message.Role = .user,
-        images: consuming [UserInput.Image] = [],
-        videos: consuming [UserInput.Video] = [],
-        audios: consuming [UserInput.Audio] = [],
+        images: [UserInput.Image] = [],
+        videos: [UserInput.Video] = [],
+        audios: [UserInput.Audio] = [],
         using transformer: T
     ) -> AsyncThrowingStream<T.Handler.Output, Error> {
         streamMap(
             messages: [
                 .init(role: role, content: prompt, images: images, videos: videos, audios: audios)
             ],
-            transformer: transformer, requiresLogProbabilitySupport: true
+            transformer: transformer
         ) { $0 }
     }
 
@@ -1042,12 +1343,10 @@ public final class ChatSession {
     /// The transformer applies only to this request. The session retains its
     /// transcript and KV cache, including across automatic tool restarts.
     public func observe<T: GenerationTransformer>(
-        to messages: consuming [Chat.Message],
+        to messages: [Chat.Message],
         using transformer: T
     ) -> AsyncThrowingStream<T.Handler.Output, Error> {
-        streamMap(
-            messages: messages, transformer: transformer, requiresLogProbabilitySupport: true
-        ) { $0 }
+        streamMap(messages: messages, transformer: transformer) { $0 }
     }
 
     /// Identifies one response created by this session.
@@ -1109,6 +1408,27 @@ public final class ChatSession {
         try steeringRequests.steer(text, policy: policy, response: response)
     }
 
+    /// End a running response at its next safe point and keep what it generated.
+    ///
+    /// Cancelling the stream's consumer rolls the turn back: the prompt and the
+    /// partial reply leave the transcript, and the next call prefills the whole
+    /// conversation again. An interrupted response instead records the reply up to
+    /// that point, so the next call continues the same cache. Its stream finishes
+    /// normally, and the step it ends reports ``GenerateStopReason/interrupted``.
+    ///
+    /// The response stops as a steered step does, inside a thought too. With
+    /// `toolDispatch`, calls the model already made run first, and the step that
+    /// answers their results stops at its first safe point. Instructions the
+    /// response has not applied are reported as ``SteeringEvent/failed(_:)``.
+    ///
+    /// - Parameter response: the response to interrupt. The default targets the
+    ///   response ``steer(_:policy:response:)`` would target.
+    /// - Throws: ``SteeringError/noActiveResponse`` or ``SteeringError/responseEnded``
+    ///   when no response is running.
+    public func interrupt(response: ResponseID? = nil) throws {
+        try steeringRequests.interrupt(response)
+    }
+
     /// Produces a streaming response to a prompt by transforming the
     /// raw `Generation` values.
     ///
@@ -1121,9 +1441,9 @@ public final class ChatSession {
     private func streamMap<R: Sendable>(
         to prompt: String,
         role: Chat.Message.Role,
-        images: consuming [UserInput.Image] = [],
-        videos: consuming [UserInput.Video] = [],
-        audios: consuming [UserInput.Audio] = [],
+        images: [UserInput.Image] = [],
+        videos: [UserInput.Video] = [],
+        audios: [UserInput.Audio] = [],
         failOnRejectedToolCall: Bool = false,
         transform: @Sendable @escaping (Generation) -> R?
     ) -> AsyncThrowingStream<R, Error> {
@@ -1137,7 +1457,7 @@ public final class ChatSession {
     }
 
     private func streamMap<R: Sendable>(
-        messages: consuming [Chat.Message],
+        messages: [Chat.Message],
         failOnRejectedToolCall: Bool = false,
         transform: @Sendable @escaping (Generation) -> R?
     ) -> AsyncThrowingStream<R, Error> {
@@ -1147,19 +1467,14 @@ public final class ChatSession {
     }
 
     private func streamMap<T: GenerationTransformer, R: Sendable>(
-        messages: consuming [Chat.Message],
+        messages: [Chat.Message],
         failOnRejectedToolCall: Bool = false,
         transformer: T,
-        requiresLogProbabilitySupport: Bool = false,
         transform: @Sendable @escaping (T.Handler.Output) -> R?
     ) -> AsyncThrowingStream<R, Error> {
         let (stream, continuation) = AsyncThrowingStream<R, Error>.makeStream()
         let steering = SteeringControl()
         steeringRequests.register(steering)
-
-        // images and videos are not Sendable (MLXArray) but they are consumed
-        // and are only being sent to the inner async
-        let inputMessages = SendableBox<[Chat.Message]>(messages)
 
         var parameters = generateParameters
         transformer.configure(&parameters)
@@ -1222,12 +1537,13 @@ public final class ChatSession {
                     var mtpDrafterContinuation: MTPDrafterContinuation?
                     var conversation: Conversation?
                     switch cache {
+                    case .invalidated:
+                        throw ChatSessionError.noHistoryAvailable
+
                     case .empty:
                         kvCache = KVCacheStorage(
                             try model.newCache(parameters: generateParameters), plan: kvCachePlan)
                         conversation = Conversation(messages: [], cachedTokens: [])
-                        cache = .kvcache(
-                            .init(main: kvCache, conversation: conversation))
 
                     case .kvcache(let stored):
                         let realizedStatus = KVCacheStatus(
@@ -1251,6 +1567,7 @@ public final class ChatSession {
                             // rather than silently continuing with the old cache policy.
                             restored.cachedTokens.removeAll()
                             restored.uncommittedTokens.removeAll()
+                            restored.checkpoints = .init()
                             kvCache = KVCacheStorage(
                                 try model.newCache(parameters: generateParameters),
                                 plan: kvCachePlan)
@@ -1275,8 +1592,6 @@ public final class ChatSession {
                         kvCache = KVCacheStorage(
                             try model.newCache(parameters: generateParameters), plan: kvCachePlan)
                         conversation = Conversation(messages: history, cachedTokens: [])
-                        cache = .kvcache(
-                            .init(main: kvCache, conversation: conversation))
                     }
 
                     let executionStream = StreamOrDevice.default.stream
@@ -1284,7 +1599,7 @@ public final class ChatSession {
                     defer {
                         if needsExecutionFence { executionStream.synchronize() }
                     }
-                    var pendingMessages = inputMessages.consume()
+                    var pendingMessages = messages
                     var applyingSteering: [SteeringControl.Request] = []
 
                     // Reports instructions this response accepted but will not apply.
@@ -1324,6 +1639,11 @@ public final class ChatSession {
                         var dispatchedResults: [Chat.Message] = []
                         var recordedStep = false
                         var finishedStep = false
+                        // Set once a prefill may write the cache. One that stops partway leaves
+                        // positions its timeline and the carried state do not account for.
+                        var prefillStarted = false
+                        // Where that prefill began, when the step can return there.
+                        var prefillStart: PrefillStart?
                         defer {
                             if !recordedStep, let messageCheckpoint {
                                 conversation?.messages.removeSubrange(messageCheckpoint...)
@@ -1335,11 +1655,49 @@ public final class ChatSession {
                             if recordedStep && !finishedStep {
                                 conversation?.messages.append(contentsOf: dispatchedResults)
                             }
-                            cache = .kvcache(
-                                .init(
-                                    main: kvCache, draft: draftKVCache,
-                                    state: lmState, mtpDrafterContinuation: mtpDrafterContinuation,
-                                    conversation: conversation))
+                            if !recordedStep, prefillStarted {
+                                let start = prefillStart
+                                // A drafter's state changes only after the main cache commits.
+                                let mainMoved =
+                                    start.map {
+                                        $0.main.processedTokenCount
+                                            != $0.mainCheckpoint.processedTokenCount
+                                    } ?? true
+                                if let start, start.main.restore(start.mainCheckpoint) {
+                                    kvCache = start.main
+                                    draftKVCache = start.draft.flatMap {
+                                        $0.storage.restore($0.checkpoint) ? $0.storage : nil
+                                    }
+                                    lmState = start.state
+                                    mtpDrafterContinuation =
+                                        mainMoved ? nil : start.mtpDrafterContinuation
+                                    if let tokens = start.cachedTokens {
+                                        conversation?.cachedTokens = tokens
+                                        conversation?.checkpoints.keep(prefixing: tokens)
+                                    }
+                                    if let allowsMTPRecovery = start.allowsMTPRecovery {
+                                        conversation?.allowsMTPRecovery = allowsMTPRecovery
+                                    }
+                                    cache = .kvcache(
+                                        .init(
+                                            main: kvCache, draft: draftKVCache,
+                                            state: lmState,
+                                            mtpDrafterContinuation: mtpDrafterContinuation,
+                                            conversation: conversation))
+                                } else if let conversation {
+                                    // The next response rebuilds from the transcript.
+                                    cache = .history(conversation.messages)
+                                } else {
+                                    cache = .invalidated
+                                }
+                            } else if recordedStep || cache.isRealized {
+                                cache = .kvcache(
+                                    .init(
+                                        main: kvCache, draft: draftKVCache,
+                                        state: lmState,
+                                        mtpDrafterContinuation: mtpDrafterContinuation,
+                                        conversation: conversation))
+                            }
                         }
                         let isToolResultContinuation =
                             pendingMessages.contains { $0.role == .tool }
@@ -1373,9 +1731,6 @@ public final class ChatSession {
                             tools: tools, additionalContext: additionalContext)
                         needsExecutionFence = true
                         let preparedInput = try await processor.prepare(input: userInput)
-                        try await loadOnDemandComponents(
-                            pendingOnDemandComponents(
-                                of: model, among: ModelComponent.needed(by: preparedInput)))
                         var input = preparedInput
                         // The whole prompt, not `input`: the cache may leave less than the
                         // prefill to prefill. Read before the prefill is queued.
@@ -1383,6 +1738,13 @@ public final class ChatSession {
                             input: preparedInput, modelConfiguration: modelConfiguration,
                             tokenizer: tokenizer)
                         var prefilledReasoningStartDelimiter: String?
+                        // Where this turn's prefill pauses to checkpoint the cache, in `input`, and
+                        // the role of the message whose reply follows that checkpoint.
+                        var checkpointPosition: Int?
+                        var checkpointAnswers = Chat.Message.Role.user
+                        var checkpointBeforeRemainder = false
+                        // Where it pauses after the instructions and the tools, in `input`.
+                        var preambleCheckpointPosition: Int?
                         pendingMessages.removeAll()
 
                         let speculativeMemoryEvaluation: SpeculativeDecodingMemoryEvaluation?
@@ -1404,7 +1766,7 @@ public final class ChatSession {
 
                         let mtpDrafter: (any MTPDrafterModel)?
                         if let speculativeDecoding,
-                            case .mtp(let drafterContainer, _) = speculativeDecoding.strategy
+                            case .mtp(let drafterContainer, _, _) = speculativeDecoding.strategy
                         {
                             mtpDrafter = await drafterContainer.perform { context in
                                 SendableBox(context.model)
@@ -1507,14 +1869,26 @@ public final class ChatSession {
                                     currentConversation.uncommittedTokens,
                                 structuredToolCallCount: structuredToolCallCount,
                                 usesSpeculativeDecoding: speculationIsEligibleForParameters,
-                                canSplitPreparedMedia: model is PreparedInputSplitting)
+                                canSplitPreparedMedia: model is PreparedInputSplitting,
+                                canRewindModelState: model is ModelStateRewinding)
+                            let pipelineStage = (model as? any PipelineParallelModel)?.pipelineStage
+                            let localCheckpoint = currentConversation.checkpoints.longest(
+                                prefixing: promptTokenIds)
+                            let localMaxTrimCount =
+                                (kvCache.cache + (draftKVCache?.cache ?? []))
+                                .map(\.maxTrimCount).min() ?? 0
+                            let (syncedMaxTrimCount, syncedCheckpointLength) =
+                                Self.coordinatedCacheLimits(
+                                    stage: pipelineStage,
+                                    maxTrimCount: localMaxTrimCount,
+                                    checkpointLength: localCheckpoint?.tokens.count)
                             let cacheState = PromptCacheState(
                                 cachedTokens: cachedTokenIds,
                                 processedTokenCount: kvCache.processedTokenCount,
                                 mainCacheIsAligned: mainCacheIsAligned,
                                 speculativeReuseCapability: speculativeReuseCapability,
-                                maxTrimCount: (kvCache.cache + (draftKVCache?.cache ?? []))
-                                    .map(\.maxTrimCount).min() ?? 0)
+                                maxTrimCount: syncedMaxTrimCount,
+                                checkpointLength: syncedCheckpointLength)
 
                             var decision = promptCachePolicy.decide(
                                 turn: turn, cache: cacheState)
@@ -1528,12 +1902,44 @@ public final class ChatSession {
                                 decision = .rebuild
                             }
 
-                            // Rewinding is the one decision that can fail while being
-                            // applied: a cache may trim fewer tokens than requested.
+                            // Splitting a prepared input can fail before anything is
+                            // applied: only the model can carve a media-carrying suffix,
+                            // and it declines any boundary it cannot prove equivalent to
+                            // a cold prefill. An append-media turn and a rewind whose
+                            // prompt carries media both feed through it, so a cache is
+                            // only trimmed behind a boundary that held.
+                            var mediaSuffixInput: LMInput?
+                            let splitBoundary: Int? =
+                                switch decision {
+                                case .appendMediaSuffix(let suffixStart, _):
+                                    suffixStart
+                                case .trimToCommonPrefix(let commonPrefixLength, _),
+                                    .trimToCommonPrefixMainOnly(let commonPrefixLength, _):
+                                    carriesPreparedMedia ? commonPrefixLength : nil
+                                default:
+                                    nil
+                                }
+                            if let splitBoundary {
+                                let splitInput = (model as? PreparedInputSplitting)?
+                                    .splitPreparedInput(
+                                        preparedInput, droppingFirst: splitBoundary)
+                                // Only the exact tokens the boundary names may be prefilled;
+                                // the ledger below advances on the strength of that boundary.
+                                if let splitInput,
+                                    splitInput.text.tokens.asArray(Int.self)
+                                        == Array(promptTokenIds[splitBoundary...])
+                                {
+                                    mediaSuffixInput = splitInput
+                                } else {
+                                    decision = .rebuild
+                                }
+                            }
+
+                            // Rewinding can fail while being applied: a cache may trim
+                            // fewer tokens than requested, or refuse a checkpoint.
                             // Verify and downgrade to a rebuild before prefilling.
-                            if case .trimToCommonPrefix(let commonPrefixLength, let trimCount) =
-                                decision
-                            {
+                            switch decision {
+                            case .trimToCommonPrefix(let commonPrefixLength, let trimCount):
                                 let mainTrimmed = kvCache.trim(trimCount)
                                 let draftTrimmed = draftKVCache.map { $0.trim(trimCount) }
                                 let mainTrimIsAligned =
@@ -1544,48 +1950,68 @@ public final class ChatSession {
                                         draftTrimmed == trimCount
                                             && draftCache.processedTokenCount == commonPrefixLength
                                     } ?? true
-
                                 if !(mainTrimIsAligned && draftTrimIsAligned) {
                                     decision = .rebuild
-                                } else if !currentConversation.transcriptBuiltCache {
-                                    // A fork shares its source's arrays. A copy keeps only
-                                    // the prefix, so the next write does not copy the rest.
-                                    kvCache = kvCache.copy()
-                                    draftKVCache = draftKVCache?.copy()
                                 }
-                            } else if case .trimToCommonPrefixMainOnly(
-                                let commonPrefixLength, let trimCount) = decision
-                            {
+                            case .trimToCommonPrefixMainOnly(let commonPrefixLength, let trimCount):
                                 let mainTrimmed = kvCache.trim(trimCount)
                                 if mainTrimmed != trimCount
                                     || kvCache.processedTokenCount != commonPrefixLength
                                 {
                                     decision = .rebuild
-                                } else if !currentConversation.transcriptBuiltCache {
-                                    kvCache = kvCache.copy()
                                 }
-                            }
-
-                            // Splitting a prepared input is the other decision that
-                            // can fail while being applied: only the model can carve
-                            // a media-carrying suffix, and it declines any boundary
-                            // it cannot prove equivalent to a cold prefill. Verify
-                            // and downgrade to a rebuild before prefilling.
-                            var mediaSuffixInput: LMInput?
-                            if case .appendMediaSuffix(let suffixStart, _) = decision {
-                                let splitInput = (model as? PreparedInputSplitting)?
-                                    .splitPreparedInput(
-                                        preparedInput, droppingFirst: suffixStart)
-                                // Only the exact tokens the boundary names may be prefilled;
-                                // the ledger below advances on the strength of that boundary.
-                                if let splitInput,
-                                    splitInput.text.tokens.asArray(Int.self)
-                                        == Array(promptTokenIds[suffixStart...])
+                            case .restoreCheckpoint(let prefixLength):
+                                if let checkpoint = currentConversation.checkpoints.checkpoint(
+                                    prefixing: promptTokenIds, length: prefixLength),
+                                    cachedTokenIds.starts(with: checkpoint.tokens),
+                                    kvCache.restore(checkpoint.prefill.cache)
                                 {
-                                    mediaSuffixInput = splitInput
+                                    lmState = checkpoint.prefill.state
                                 } else {
                                     decision = .rebuild
                                 }
+                            default:
+                                break
+                            }
+                            // Carried state must follow a trimmed cache back, which the
+                            // model may decline for what is kept and dropped.
+                            switch decision {
+                            case .trimToCommonPrefix(let commonPrefixLength, _),
+                                .trimToCommonPrefixMainOnly(let commonPrefixLength, _):
+                                if let carried = lmState {
+                                    if let rewound = (model as? ModelStateRewinding)?.rewoundState(
+                                        carried,
+                                        keeping: Array(promptTokenIds[..<commonPrefixLength]),
+                                        dropping: Array(cachedTokenIds[commonPrefixLength...]))
+                                    {
+                                        lmState = rewound
+                                    } else {
+                                        decision = .rebuild
+                                    }
+                                }
+                            default:
+                                break
+                            }
+                            if let pipelineStage, pipelineStage.size > 1,
+                                pipelineStage.allAny(decision == .rebuild)
+                            {
+                                decision = .rebuild
+                            }
+                            if decision.rewinds, !currentConversation.transcriptBuiltCache {
+                                // A fork shares its source's arrays. A copy keeps only
+                                // the prefix, so the next write does not copy the rest.
+                                let copied = kvCache.copy()
+                                currentConversation.checkpoints = currentConversation.checkpoints
+                                    .copy(
+                                        from: kvCache, to: copied)
+                                kvCache = copied
+                                draftKVCache = draftKVCache?.copy()
+                            }
+
+                            // Keep the processor's rank, so a warm turn feeds the model the
+                            // shape a cold turn does: [L] for LLMs, [1, L] for most VLMs.
+                            func promptSuffix(from start: Int) -> LMInput {
+                                LMInput(tokens: preparedInput.text.tokens[.ellipsis, start...])
                             }
 
                             switch decision {
@@ -1593,13 +2019,11 @@ public final class ChatSession {
                                 break
 
                             case .appendSuffix(let suffixStart, _):
-                                input = LMInput(
-                                    tokens: MLXArray(Array(promptTokenIds[suffixStart...])))
+                                input = promptSuffix(from: suffixStart)
                                 cachedPromptTokenCount = suffixStart
 
                             case .appendSuffixToMain(let suffixStart, _):
-                                input = LMInput(
-                                    tokens: MLXArray(Array(promptTokenIds[suffixStart...])))
+                                input = promptSuffix(from: suffixStart)
                                 cachedPromptTokenCount = suffixStart
                                 // The speculative state does not represent the
                                 // same continuation path. Preserve the authoritative
@@ -1616,22 +2040,22 @@ public final class ChatSession {
                                 }
                                 cachedPromptTokenCount = suffixStart
 
-                            case .trimToCommonPrefix(let commonPrefixLength, _):
-                                input = LMInput(
-                                    tokens: MLXArray(
-                                        Array(promptTokenIds.dropFirst(commonPrefixLength))))
-                                cachedPromptTokenCount = commonPrefixLength
+                            case .trimToCommonPrefix(let prefixLength, _),
+                                .restoreCheckpoint(let prefixLength):
+                                // A declined split was downgraded to `.rebuild` above, so a
+                                // media-carrying rewind always has its model-carved suffix.
+                                input = mediaSuffixInput ?? promptSuffix(from: prefixLength)
+                                cachedPromptTokenCount = prefixLength
 
                             case .trimToCommonPrefixMainOnly(let commonPrefixLength, _):
-                                input = LMInput(
-                                    tokens: MLXArray(
-                                        Array(promptTokenIds.dropFirst(commonPrefixLength))))
+                                input = mediaSuffixInput ?? promptSuffix(from: commonPrefixLength)
                                 cachedPromptTokenCount = commonPrefixLength
                                 draftKVCache = nil
                                 mtpDrafterContinuation = nil
                                 requiresMainOnlyContinuation = true
 
                             case .rebuild:
+                                currentConversation.checkpoints = .init()
                                 kvCache = KVCacheStorage(
                                     try model.newCache(parameters: generateParameters),
                                     plan: kvCachePlan)
@@ -1653,17 +2077,118 @@ public final class ChatSession {
                                 .appendSuffixToMain(_, let representedTokens),
                                 .appendMediaSuffix(_, let representedTokens):
                                 currentConversation.cachedTokens = representedTokens
-                            case .prefillAll, .trimToCommonPrefix,
-                                .trimToCommonPrefixMainOnly, .rebuild:
+                            case .prefillAll, .trimToCommonPrefix, .trimToCommonPrefixMainOnly,
+                                .restoreCheckpoint, .rebuild:
                                 currentConversation.cachedTokens = promptTokenIds
                             }
                             currentConversation.uncommittedTokens.removeAll()
                             currentConversation.transcriptBuiltCache = true
+                            currentConversation.checkpoints.keep(
+                                prefixing: currentConversation.cachedTokens)
                             conversation = currentConversation
+
+                            let supportsCheckpoint: Bool
+                            let needsCheckpoint: Bool
+                            if let pipelineStage, pipelineStage.size > 1 {
+                                let flags = pipelineStage.allMin([
+                                    kvCache.supportsCheckpoint ? 1 : 0,
+                                    kvCache.needsCheckpoint ? 0 : 1,
+                                ])
+                                supportsCheckpoint = flags[0] == 1
+                                needsCheckpoint = supportsCheckpoint && flags[1] == 0
+                            } else {
+                                supportsCheckpoint = kvCache.supportsCheckpoint
+                                needsCheckpoint = kvCache.needsCheckpoint
+                            }
+                            // A cache that trims back to any prefix needs no checkpoint to
+                            // rewrite a turn. It still records the preamble, for
+                            // `preambleCache()`: its checkpoint holds only where to trim.
+                            let canCheckpointPreamble =
+                                generateParameters.prefill.chunking == .balanced
+                                && !containsNewMedia && !carriesPreparedMedia
+                                && draftKVCache == nil && input.text.mask == nil
+                                && supportsCheckpoint
+                            let canCheckpoint = canCheckpointPreamble && needsCheckpoint
+
+                            // A fork past a long append, or one that sends it again, resumes
+                            // before its last token. The prefill already stops there.
+                            if canCheckpoint, templateMessages.last?.role == .user,
+                                decision.reusesCachedPrefix, !decision.rewinds,
+                                currentConversation.checkpoints.turn != nil
+                            {
+                                checkpointBeforeRemainder = currentConversation.checkpoints
+                                    .shouldCheckpointAppend(
+                                        input.text.cacheSequenceLength,
+                                        promptLength: currentConversation.cachedTokens.count)
+                            } else if canCheckpoint, let answering = templateMessages.last?.role,
+                                answering == .user || answering == .tool
+                            {
+                                // A rewrite can drop prefilled reasoning or change a tool call.
+                                // An attached cache has no turn checkpoint yet, so its first
+                                // user turn takes one here, as a cold turn does.
+                                let prefilledReasoning = modelConfiguration.reasoningConfig?
+                                    .prefilledBlock(
+                                        endingPrompt: promptTokenIds, tokenizer: tokenizer)
+                                let heldBack = max(1, prefilledReasoning?.tokenCount ?? 0)
+                                if input.text.cacheSequenceLength >= heldBack {
+                                    checkpointPosition = input.text.cacheSequenceLength - heldBack
+                                    checkpointAnswers = answering
+                                }
+                            }
+
+                            // As in mlx-lm's server, the system prompt ends where this prompt parts
+                            // from the instructions followed by an empty user message. Every
+                            // conversation with these instructions and tools starts there, so a fork
+                            // that starts another conversation resumes after it.
+                            if currentConversation.checkpoints.preamble == nil,
+                                canCheckpointPreamble,
+                                templateMessages.last?.role == .user, let instructions,
+                                let system = try? tokenizer.applyChatTemplate(
+                                    messages: [
+                                        ["role": "system", "content": instructions],
+                                        ["role": "user", "content": ""],
+                                    ],
+                                    tools: tools, additionalContext: additionalContext)
+                            {
+                                let shared = zip(system, promptTokenIds).prefix { $0 == $1 }.count
+                                // At 0 the cache already stops there, as one attached does.
+                                let position = shared - cachedPromptTokenCount
+                                if position >= 0,
+                                    position < checkpointPosition ?? input.text.cacheSequenceLength
+                                {
+                                    preambleCheckpointPosition = position
+                                }
+                            }
                         }
 
                         guard input.text.tokens.size > 0 else {
                             throw ChatSessionError.emptyPreparedInput
+                        }
+
+                        try await loadOnDemandComponents(
+                            pendingOnDemandComponents(
+                                of: model, among: ModelComponent.needed(by: input)))
+                        prefillStarted = true
+                        // A raw cache cannot rebuild, so it pays for any copy. A transcript
+                        // rebuilds instead, so it checkpoints only when that copies nothing.
+                        let heldTokens = conversation.map {
+                            Array($0.cachedTokens.prefix(kvCache.processedTokenCount))
+                        }
+                        if conversation == nil
+                            || !(kvCache.checkpointCopiesState
+                                || draftKVCache?.checkpointCopiesState == true),
+                            (heldTokens?.count ?? kvCache.processedTokenCount)
+                                == kvCache.processedTokenCount,
+                            let mainCheckpoint = kvCache.checkpoint()
+                        {
+                            prefillStart = PrefillStart(
+                                main: kvCache, mainCheckpoint: mainCheckpoint,
+                                draft: draftKVCache.flatMap { draft in
+                                    draft.checkpoint().map { (draft, $0) }
+                                },
+                                state: lmState, mtpDrafterContinuation: mtpDrafterContinuation,
+                                cachedTokens: heldTokens,
+                                allowsMTPRecovery: conversation?.allowsMTPRecovery)
                         }
 
                         // Select the token iterator based on speculative decoding configuration.
@@ -1675,6 +2200,8 @@ public final class ChatSession {
                         func startGeneration(_ iterator: consuming any TokenIteratorProtocol)
                             -> GenerationRun
                         {
+                            // The prefill is done, and a pending checkpoint would copy on eviction.
+                            prefillStart = nil
                             var base = TextToolTokenLoopHandler(
                                 tokenizer: tokenizer,
                                 stopStrings: modelConfiguration.effectiveStopStrings,
@@ -1692,18 +2219,40 @@ public final class ChatSession {
                                 modelConfiguration: modelConfiguration,
                                 tokenizer: tokenizer,
                                 iterator: iterator,
-                                steering: conversation == nil ? nil : steering,
+                                steering: steering,
                                 handler: transformer.makeHandler(wrapping: base))
                         }
 
                         func defaultGeneration() throws -> GenerationRun {
                             // Seed the carried state and read back the post-prefill state so the
                             // next turn, or the next tool restart, anchors correctly.
-                            let iterator = try TokenIterator(
+                            let (iterator, prefillCheckpoints) = try makeTokenIterator(
                                 input: input, model: model, cacheStorage: kvCache,
                                 state: lmState,
-                                parameters: generateParameters, components: components)
+                                parameters: generateParameters, components: components,
+                                history: generateParameters.promptLookup.map { _ in
+                                    preparedInput.text.tokens.asArray(Int.self)
+                                },
+                                checkpointsAt: [preambleCheckpointPosition, checkpointPosition]
+                                    .compactMap { $0 },
+                                checkpointsBeforeRemainder: checkpointBeforeRemainder)
                             lmState = iterator.state
+                            if let tokens = conversation?.cachedTokens {
+                                let preambleLength = preambleCheckpointPosition.map {
+                                    cachedPromptTokenCount + $0
+                                }
+                                for prefill in prefillCheckpoints {
+                                    let length = prefill.cache.processedTokenCount
+                                    let checkpoint = Conversation.Checkpoint(
+                                        tokens: Array(tokens.prefix(length)), prefill: prefill)
+                                    if length == preambleLength {
+                                        conversation?.checkpoints.preamble = checkpoint
+                                    } else {
+                                        conversation?.checkpoints.record(
+                                            checkpoint, answering: checkpointAnswers)
+                                    }
+                                }
+                            }
 
                             return startGeneration(iterator)
                         }
@@ -1734,7 +2283,18 @@ public final class ChatSession {
                             requiresMainOnlyContinuation = true
                         }
 
-                        if !speculationIsEligibleForParameters || requiresMainOnlyContinuation {
+                        if let diffusionModel = model as? any BlockDiffusionLanguageModel {
+                            guard speculativeDecoding == nil else {
+                                throw GenerateError.unsupportedSpeculativeDecoding(
+                                    String(describing: type(of: model)))
+                            }
+                            let iterator = try BlockDiffusionTokenIterator(
+                                input: input, model: diffusionModel, cacheStorage: kvCache,
+                                parameters: generateParameters, components: components)
+                            generation = startGeneration(iterator)
+                        } else if !speculationIsEligibleForParameters
+                            || requiresMainOnlyContinuation
+                        {
                             if speculativeDecoding != nil {
                                 if !speculationIsEligibleForParameters {
                                     speculativeDecodingFallbackReason = .unsupportedSampling
@@ -1746,7 +2306,7 @@ public final class ChatSession {
                             }
                             generation = try defaultGeneration()
                         } else if let speculativeDecoding,
-                            case .mtp(_, let blockSize) = speculativeDecoding.strategy,
+                            case .mtp(_, let blockSize, let sizing) = speculativeDecoding.strategy,
                             let drafter = mtpDrafter
                         {
                             conversation?.allowsMTPRecovery = false
@@ -1760,14 +2320,9 @@ public final class ChatSession {
                                     mtpContinuation: mtpDrafterContinuation,
                                     parameters: generateParameters,
                                     blockSize: blockSize,
+                                    blockSizing: sizing,
                                     components: components
                                 )
-
-                                if requiresLogProbabilitySupport,
-                                    generateParameters.logProbabilities != nil
-                                {
-                                    throw ObservationError.unsupportedSpeculativeDecoding
-                                }
 
                                 generation = startGeneration(iterator)
                             } catch MTPInitializationError.unsupportedSpeculativeCache {
@@ -1803,6 +2358,12 @@ public final class ChatSession {
                                 let draftModel = await draftContainer.perform { context in
                                     SendableBox(context.model)
                                 }.consume()
+
+                                guard !draftModel.capabilities.contains(.blockDiffusion) else {
+                                    throw GenerateError.unsupportedSpeculativeDecoding(
+                                        String(describing: type(of: draftModel)))
+                                }
+
                                 let memoryEvaluation = speculativeDecoding.memoryPolicy?.evaluate(
                                     mainModel: model,
                                     draftModel: draftModel)
@@ -1818,12 +2379,6 @@ public final class ChatSession {
                                     speculativeDecodingFallbackReason = .memoryBudgetExceeded
                                     generation = try defaultGeneration()
                                 } else {
-                                    if requiresLogProbabilitySupport,
-                                        generateParameters.logProbabilities != nil
-                                    {
-                                        throw ObservationError.unsupportedSpeculativeDecoding
-                                    }
-
                                     if cachedDraftContainer == nil {
                                         await loadedDraftModel.update { storedDraftModel in
                                             if storedDraftModel == nil {
@@ -1843,6 +2398,9 @@ public final class ChatSession {
                                         lmState = nil
                                         input = preparedInput
                                         cachedPromptTokenCount = 0
+                                        try await loadOnDemandComponents(
+                                            pendingOnDemandComponents(
+                                                of: model, among: ModelComponent.needed(by: input)))
                                     }
 
                                     // Allocate the draft KV cache once and reuse it across turns,
@@ -1852,13 +2410,6 @@ public final class ChatSession {
                                             try draftModel.newCache(
                                                 parameters: generateParameters),
                                             plan: kvCachePlan)
-                                        cache = .kvcache(
-                                            .init(
-                                                main: kvCache,
-                                                draft: draftKVCache,
-                                                state: lmState,
-                                                mtpDrafterContinuation: mtpDrafterContinuation,
-                                                conversation: conversation))
                                     }
 
                                     let iterator = try SpeculativeTokenIterator(
@@ -1884,7 +2435,10 @@ public final class ChatSession {
                             generation = try defaultGeneration()
                         }
 
-                        var pendingToolCalls: [ToolCall] = []
+                        var toolCalls = toolDispatch.map {
+                            ToolCallBatch(
+                                options: generateParameters.toolCallPolicy.dispatch, dispatch: $0)
+                        }
                         var assistant = AssistantGeneration(
                             prefilledReasoningStartDelimiter: prefilledReasoningStartDelimiter)
 
@@ -1907,10 +2461,12 @@ public final class ChatSession {
                             if let item = event.generation {
                                 assistant.consume(item)
 
-                                if let toolCall = item.toolCall, toolDispatch != nil {
-                                    pendingToolCalls.append(toolCall)
+                                if let toolCall = item.toolCall, toolCalls != nil {
+                                    toolCalls?.append(toolCall)
                                     continue
                                 }
+                                // The step will throw, so stop the calls it already started.
+                                if item.rejectedToolCall != nil { toolCalls?.cancel() }
                             }
                             if let value = transform(event), !emit(value) { break }
                         }
@@ -1983,25 +2539,40 @@ public final class ChatSession {
                         }
 
                         // dispatch all tool calls from this generation pass
-                        if let toolDispatch, !pendingToolCalls.isEmpty,
-                            !Task.isCancelled
-                        {
+                        if let batch = toolCalls.take(), !batch.isEmpty, !Task.isCancelled {
+                            let calls = batch.calls
                             if conversation == nil {
-                                pendingMessages.append(
-                                    .assistant("", toolCalls: pendingToolCalls))
+                                pendingMessages.append(.assistant("", toolCalls: calls))
                             }
-                            for toolCall in pendingToolCalls {
-                                try Task.checkCancellation()
-                                let toolResult = try await toolDispatch(toolCall)
-                                let result = Chat.Message.tool(
-                                    toolResult, id: toolCall.id, name: toolCall.function.name)
+                            try await batch.results { result in
                                 pendingMessages.append(result)
                                 dispatchedResults.append(result)
+                                if generateParameters.toolCallPolicy.dispatch.contains(
+                                    .prefillResult),
+                                    speculativeDecoding == nil, draftKVCache == nil
+                                {
+                                    needsExecutionFence = true
+                                    // Only a saving: if it fails, the next step prefills the results.
+                                    _ = try? await conversation?.prefill(
+                                        dispatchedResults, into: kvCache, state: &lmState,
+                                        model: model,
+                                        parameters: generateParameters.prefill,
+                                        policy: promptCachePolicy,
+                                        format: modelConfiguration.toolCallFormat
+                                    ) { messages in
+                                        try await processor.prepare(
+                                            input: UserInput(
+                                                chat: leadingMessages + messages,
+                                                processing: processing, tools: tools,
+                                                additionalContext: additionalContext))
+                                    }
+                                }
                             }
                         }
 
                         try Task.checkCancellation()
                         // Let the assistant answer tool results before adding a user turn.
+                        // An interrupted response takes no more instructions.
                         if !pendingMessages.contains(where: { $0.role == .tool }) {
                             applyingSteering = try steering.take(
                                 closeIfEmpty: pendingMessages.isEmpty)
@@ -2077,9 +2648,9 @@ public final class ChatSession {
     /// - Returns: a stream of string chunks from the model
     public func streamResponse(
         to prompt: String,
-        image: consuming UserInput.Image? = nil,
-        video: consuming UserInput.Video? = nil,
-        audio: consuming UserInput.Audio? = nil
+        image: UserInput.Image? = nil,
+        video: UserInput.Video? = nil,
+        audio: UserInput.Audio? = nil
     ) -> AsyncThrowingStream<String, Error> {
         streamResponse(
             to: prompt,
@@ -2093,6 +2664,82 @@ public final class ChatSession {
     public func clear() async {
         await cache.update { cache in
             cache = .empty
+        }
+    }
+
+    /// Evict inference caches while retaining the conversation and session configuration.
+    ///
+    /// Waits for current generation to finish. The next response rebuilds context from the
+    /// transcript, as a session initialized with that history would. This does not preserve
+    /// exact warm-cache continuation or clear the process-wide allocator cache. Retained media
+    /// and caches shared with forks may keep memory alive. To resume warm instead, move the
+    /// cache out with ``detachCache()`` and back with ``attachCache(_:)``.
+    ///
+    /// - Throws: ``ChatSessionError/noHistoryAvailable`` for a raw cache without a transcript.
+    public nonisolated(nonsending) func evict() async throws {
+        try await cache.update { cache in
+            guard case .kvcache(let stored) = cache else { return }
+            guard stored.conversation != nil else {
+                throw ChatSessionError.noHistoryAvailable
+            }
+            _ = cache.detach()
+        }
+    }
+
+    /// Prefill tool results while the calls after them still run.
+    ///
+    /// Use this when the application runs tools itself. After a response ends with
+    /// tool calls, pass the results that have returned, in call order, while the
+    /// calls after them still run. The session prefills the tokens a later result
+    /// cannot change, so the response that delivers every result prefills only the
+    /// rest. Send that response the same result messages.
+    ///
+    /// It prefills nothing when that is not safe: the conversation carries media, the
+    /// session uses speculative decoding, the response format keeps tokens the chat
+    /// template does not render, or the cache can neither trim the tokens nor return to
+    /// a checkpoint before them. It also prefills nothing when `results` answer every
+    /// call. A response in progress finishes first. See <doc:tool-dispatch>.
+    ///
+    /// Cancelling the task stops the prefill between pieces of at most the prefill step size
+    /// and throws `CancellationError`. The pieces it completed stay in the cache, so the next
+    /// response does not prefill them.
+    ///
+    /// - Returns: the number of tokens prefilled.
+    @discardableResult
+    public nonisolated(nonsending) func prefill(
+        toolResults results: [Chat.Message]
+    ) async throws -> Int {
+        guard speculativeDecoding == nil else { return 0 }
+        let results = SendableBox(results)
+        return try await cache.update {
+            [model, instructions, processing, tools, additionalContext, generateParameters]
+            cache in
+            guard case .kvcache(var stored) = cache, stored.draft == nil,
+                stored.main.plan == (try generateParameters.kvCachePlan())
+            else { return 0 }
+
+            let configuration = await model.configuration
+            let tokenizer = await model.tokenizer
+            let processor = await model.processor
+            let languageModel = await model.perform { SendableBox($0.model) }.consume()
+            let leadingMessages: [Chat.Message] = instructions.map { [.system($0)] } ?? []
+            // Wait for queued work on the cache before releasing it, as a response does.
+            let executionStream = StreamOrDevice.default.stream
+            defer { executionStream.synchronize() }
+            defer { cache = .kvcache(stored) }
+            return try await stored.conversation?.prefill(
+                results.consume(), into: stored.main, state: &stored.state,
+                model: languageModel, parameters: generateParameters.prefill,
+                policy: PromptCacheReusePolicy(
+                    protocolRules: configuration.toolCallFormat?
+                        .promptCacheReuseRules(tokenizer: tokenizer) ?? []),
+                format: configuration.toolCallFormat
+            ) { messages in
+                try await processor.prepare(
+                    input: UserInput(
+                        chat: leadingMessages + messages, processing: processing, tools: tools,
+                        additionalContext: additionalContext))
+            } ?? 0
         }
     }
 
@@ -2126,11 +2773,105 @@ public final class ChatSession {
     ///   this one
     /// - Returns: a session that owns a copy of this session's cache
     public nonisolated(nonsending) func fork(history: [Chat.Message]? = nil) async -> ChatSession {
-        let history = SendableBox(history)
         let forked = await cache.read { cache in
-            SendableBox(history.consume().map(cache.replacingTranscript) ?? cache.copy())
+            SendableBox(history.map(cache.replacingTranscript) ?? cache.copy())
         }.consume()
         return ChatSession(forking: self, cache: forked)
+    }
+
+    /// Move this session's cache out, keeping the conversation it holds.
+    ///
+    /// The session can still respond: without a cache, its next response prefills the whole
+    /// conversation, as after ``evict()``. Attaching the snapshot again with ``attachCache(_:)``
+    /// can avoid that, so an application can keep the caches of idle conversations outside their
+    /// sessions — on disk with ``savePromptCache(url:snapshot:)``, for example — and bring one
+    /// back when its conversation resumes. Moving copies nothing, and the snapshot can be
+    /// handed to another task to write.
+    ///
+    /// The snapshot carries the tokens its cache represents, or none when the session cannot
+    /// vouch for them, as for a session restored from a raw cache.
+    ///
+    /// The snapshot omits the draft cache and any MTP drafter continuation. After reattaching
+    /// it, the session may reuse a matching main cache prefix with or without speculation,
+    /// depending on the drafter. Some drafters require a full prefill to resume speculation.
+    ///
+    /// The snapshot also omits checkpoints. If the prompt diverges beyond where the cache
+    /// can trim, as when a template drops a past reply's reasoning, the session rebuilds
+    /// the cache after an attach. A response in progress finishes before the cache is moved.
+    ///
+    /// - Returns: the session's cache, or `nil` when it holds none
+    public nonisolated(nonsending) func detachCache() async -> sending PromptCacheSnapshot? {
+        await cache.update { cache in
+            SendableBox(cache.detach())
+        }.consume()
+    }
+
+    /// Copy this session's cache as it stood after the instructions and the tools.
+    ///
+    /// Every conversation with the same instructions and tools starts with these tokens, so a
+    /// new conversation can continue from the copy instead of prefilling them, also after a
+    /// relaunch:
+    ///
+    /// ```swift
+    /// if let preamble = await session.preambleCache() {
+    ///     try savePromptCache(url: url, snapshot: preamble)
+    /// }
+    ///
+    /// // Later, or after a relaunch:
+    /// let next = ChatSession(model, instructions: instructions, tools: tools)
+    /// try await next.attachCache(loadPromptCacheSnapshot(url: url))
+    /// _ = try await next.respond(to: "What is the weather like?")  // prefills only the message
+    /// ```
+    ///
+    /// A conversation with other instructions or tools reuses only the tokens it shares with the
+    /// copy. A session that continues from the copy takes the checkpoints of a session that
+    /// prefilled the preamble, so its next turns and its forks resume from the same places. The
+    /// session keeps its own cache. A response in progress finishes before the copy.
+    ///
+    /// - Returns: the copy, or `nil` when the session kept no checkpoint after the instructions,
+    ///   as before its first response to a user message
+    public nonisolated(nonsending) func preambleCache() async -> sending PromptCacheSnapshot? {
+        await cache.read { cache in
+            SendableBox(cache.preamble())
+        }.consume()
+    }
+
+    /// Continue from a cache built elsewhere, such as one taken with ``detachCache()``.
+    ///
+    /// The cache replaces the one the session holds, and its tokens are matched to the prompt
+    /// the session renders, as for ``fork(history:)``: the next response reuses the cache up to
+    /// the first token that differs and prefills the rest. A cache saved to disk therefore
+    /// resumes its conversation in a new session:
+    ///
+    /// ```swift
+    /// let promptCache = try loadPromptCacheSnapshot(url: url)
+    /// let session = ChatSession(model, instructions: instructions, history: history)
+    /// try await session.attachCache(promptCache)
+    /// ```
+    ///
+    /// A transcript with images, videos or audios starts from an empty cache instead: their
+    /// placeholder tokens are the same for different media, so they cannot prove the cache
+    /// matches. A snapshot without tokens has nothing to match, so it continues as a fragment,
+    /// like a session created with a `promptCache`, and only a session without a transcript
+    /// accepts it.
+    ///
+    /// The cache must come from this model. The next response rebuilds a cache whose plan or
+    /// layer kinds differ from the ones the session's ``generateParameters`` create, as it does
+    /// when a cached conversation's configuration changes. A response in progress finishes
+    /// before the cache is replaced.
+    ///
+    /// - Parameter promptCache: the cache to continue from
+    /// - Throws: if the cache does not fit the session's cache configuration, its tokens
+    ///   disagree with the positions it holds, or it has no tokens and the session holds a
+    ///   transcript
+    public nonisolated(nonsending) func attachCache(
+        _ promptCache: consuming PromptCacheSnapshot
+    ) async throws {
+        let plan = try generateParameters.kvCachePlan()
+        let promptCache = SendableBox(promptCache)
+        try await cache.update { cache in
+            cache = try .adopting(promptCache.consume(), transcript: cache.transcript, plan: plan)
+        }
     }
 
     /// Wait for registered response runners and exclusive access to the KVCache.
@@ -2183,16 +2924,33 @@ public final class ChatSession {
         }
     }
 
+    /// Synchronizes cache rewind limits across pipeline ranks so every rank makes the same
+    /// cache reuse decision.
+    private static func coordinatedCacheLimits(
+        stage: PipelineStage?,
+        maxTrimCount: Int,
+        checkpointLength: Int?
+    ) -> (maxTrimCount: Int, checkpointLength: Int?) {
+        guard let stage, stage.size > 1 else {
+            return (maxTrimCount, checkpointLength)
+        }
+        let clampedTrim = Int32(clamping: maxTrimCount)
+        let clampedCheckpoint = checkpointLength.map { Int32(clamping: $0) } ?? -1
+        let synced = stage.allMin([clampedTrim, clampedCheckpoint])
+        return (Int(synced[0]), synced[1] >= 0 ? Int(synced[1]) : nil)
+    }
+
     /// Saves the current KV cache to disk.
     ///
     /// Use ``loadPromptCacheSnapshot(url:)`` and an initializer that accepts a
     /// `promptCache` to restore the saved cache and model state in a future session.
     ///
-    /// > Important: This saves raw KV state only. It does not save the structured
-    /// > transcript retained by `ChatSession`. A restored raw cache therefore uses
-    /// > fragment-based continuation and is not suitable for conversation-aware
-    /// > structured tool continuations. Persist the messages separately and restore
-    /// > them with a history initializer when the transcript is required.
+    /// > Important: This saves the KV state and the tokens it represents, not the structured
+    /// > transcript retained by `ChatSession`. A session created with the loaded snapshot
+    /// > therefore uses fragment-based continuation and is not suitable for
+    /// > conversation-aware structured tool continuations. Persist the messages separately,
+    /// > restore them with a history initializer, and hand that session the snapshot with
+    /// > ``attachCache(_:)`` when the transcript is required.
     ///
     /// - Parameter url: the file URL to write the cache to
     /// - Throws: ``ChatSessionError/noCacheAvailable`` if no generation has occurred yet,
@@ -2201,7 +2959,9 @@ public final class ChatSession {
         try await cache.read { cache in
             switch cache {
             case .kvcache(let stored):
-                try savePromptCache(url: url, cache: stored.main.cache, state: stored.state)
+                try savePromptCache(
+                    url: url, cache: stored.main.cache, state: stored.state,
+                    tokens: stored.representedTokens)
             default:
                 throw ChatSessionError.noCacheAvailable
             }
@@ -2213,6 +2973,9 @@ public final class ChatSession {
 public enum ChatSessionError: LocalizedError {
     /// ``ChatSession/saveCache(to:)`` was called before any generation occurred.
     case noCacheAvailable
+    /// A raw cache has no transcript from which to rebuild after eviction, or after a
+    /// cancelled prefill left it unusable.
+    case noHistoryAvailable
     /// The processor produced no tokens for generation.
     case emptyPreparedInput
     /// The cache was realized under a different KV-cache configuration.
@@ -2225,10 +2988,22 @@ public enum ChatSessionError: LocalizedError {
         switch self {
         case .noCacheAvailable:
             "No KV cache is available. Call respond() or streamResponse() before saveCache(to:)."
+        case .noHistoryAvailable:
+            "Cannot rebuild a cache without its conversation history. Clear the session to start a new conversation, or restore the prompt cache in a new session."
         case .emptyPreparedInput:
             "The chat template produced no uncached tokens for generation."
         case .kvCacheConfigurationChanged:
             "KV-cache configuration changed after the session cache was realized. Clear the session or respond() to rebuild the cache from its retained transcript."
         }
+    }
+}
+
+extension [Chat.Message] {
+    /// Whether any message carries images, videos or audios.
+    ///
+    /// Their placeholder tokens are the same for different media, so a transcript that
+    /// carries any cannot be matched to a cache token by token.
+    fileprivate var carriesMedia: Bool {
+        contains { !$0.images.isEmpty || !$0.videos.isEmpty || !$0.audios.isEmpty }
     }
 }

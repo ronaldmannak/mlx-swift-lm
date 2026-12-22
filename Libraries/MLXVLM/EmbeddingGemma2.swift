@@ -37,10 +37,8 @@ package struct EmbeddingGemma2ImageProcessor: Sendable {
         guard !configuration.doNormalize, configuration.patchSize > 0,
             configuration.poolingKernelSize > 0, configuration.maxSoftTokens > 0
         else {
-            throw DecodingError.dataCorrupted(
-                .init(
-                    codingPath: [],
-                    debugDescription: "Unsupported image processor configuration."))
+            throw ModelFactoryError.invalidConfiguration(
+                "Unsupported image processor configuration.")
         }
     }
 
@@ -217,8 +215,7 @@ package struct EmbeddingGemma2VideoProcessor: Sendable {
         guard video.overflowStrategy == "uniform", !video.addTimestamps, video.fps > 0,
             video.maxFrames > 0, video.maxSoftTokens > 0, video.fps.isFinite
         else {
-            throw DecodingError.dataCorrupted(
-                .init(codingPath: [], debugDescription: "Unsupported video sampling."))
+            throw ModelFactoryError.invalidConfiguration("Unsupported video sampling.")
         }
         self.framesPerSecond = video.fps
         self.maximumFrames = video.maxFrames
@@ -373,8 +370,7 @@ package struct EmbeddingGemma2AudioProcessor: Sendable {
             extractor.minFrequency >= 0, extractor.maxFrequency > extractor.minFrequency,
             extractor.maxFrequency <= Double(extractor.samplingRate) / 2
         else {
-            throw DecodingError.dataCorrupted(
-                .init(codingPath: [], debugDescription: "Unsupported audio feature extractor."))
+            throw ModelFactoryError.invalidConfiguration("Unsupported audio feature extractor.")
         }
         self.sampleRate = extractor.samplingRate
         self.frameLength = extractor.frameLength
@@ -398,7 +394,7 @@ package struct EmbeddingGemma2AudioProcessor: Sendable {
     package nonisolated(nonsending) func features(for audio: UserInput.Audio) async throws
         -> MLXArray
     {
-        let samples: MLXArray
+        let samples: MaterializedArray
         switch audio.source {
         case .array(let array):
             samples = array
@@ -653,9 +649,11 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
             excludedComponents: configuration.excludedComponents, componentLoading: componentLoading
         )
         try Swift.Task.checkCancellation()
+        let tokenizer = try await tokenizerLoader.load(from: configuration.tokenizerDirectory)
+        try model.validate(tokenizer: tokenizer)
         self.model = model
         self.modelDirectory = modelDirectory
-        self.tokenizer = try await tokenizerLoader.load(from: configuration.tokenizerDirectory)
+        self.tokenizer = tokenizer
         var modalities: Set<Modality> = [.text]
         if model.supportedComponents.contains(.vision) {
             modalities.insert(.image)
@@ -663,6 +661,16 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
         }
         if model.supportedComponents.contains(.audio) { modalities.insert(.audio) }
         self.supportedModalities = modalities
+    }
+
+    /// Evict cached media encoders while keeping the text model and supported modalities.
+    ///
+    /// Uses `ModelComponentsProviding.evict(_:)` on the actor's model.
+    ///
+    /// - Returns: The components whose cached modules were evicted.
+    @discardableResult
+    public func evict(_ components: Set<ModelComponent>) async -> Set<ModelComponent> {
+        model.evict(components)
     }
 
     /// Embeds independent items in input order; returns unit-length float32 vectors.
@@ -891,6 +899,13 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
             }
             return "title: none | text: \(text)"
         }
+    }
+}
+
+extension EmbeddingGemma2Embedding: ModelMemoryReporting {
+    /// Measure the model's tensor buffers, including the media encoders that have loaded.
+    public func memory() throws -> ModelMemory {
+        try model.memory()
     }
 }
 

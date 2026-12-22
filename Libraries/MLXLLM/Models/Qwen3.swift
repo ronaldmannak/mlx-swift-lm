@@ -100,7 +100,7 @@ class Qwen3MLP: Module, UnaryLayer {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        down(silu(gate(x)) * up(x))
+        down(swiGLU(gate(x), up(x)))
     }
 }
 
@@ -136,47 +136,85 @@ public class Qwen3ModelInner: Module {
 
     fileprivate let layers: [Qwen3TransformerBlock]
     let norm: RMSNorm
+    private let layerTypes: [Qwen3AttentionType]
+    private let slidingWindow: Int?
+    let pipeline: PipelineStage?
 
-    public init(_ args: Qwen3Configuration) {
+    public init(_ args: Qwen3Configuration, pipeline: PipelineStage? = nil) {
         precondition(args.vocabularySize > 0)
+        if let pipeline {
+            precondition(
+                pipeline.layerCount == args.hiddenLayers,
+                "The stage splits \(pipeline.layerCount) layers; the model has \(args.hiddenLayers)."
+            )
+        }
 
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabularySize, dimensions: args.hiddenSize)
 
-        self.layers = (0 ..< args.hiddenLayers)
+        let layerTypes = pipeline.map { Array(args.layerTypes[$0.layers]) } ?? args.layerTypes
+        self.layers = (0 ..< layerTypes.count)
             .map { _ in
                 Qwen3TransformerBlock(args)
             }
         self.norm = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        self.layerTypes = layerTypes
+        self.slidingWindow = args.slidingWindow
+        self.pipeline = pipeline
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
+        forward(inputs, cache: cache, gather: true)
+    }
+
+    func forward(
+        _ inputs: MLXArray, cache: [KVCache]?, gather: Bool, communicate: Bool = true
+    ) -> MLXArray {
         var h = embedTokens(inputs)
 
-        let mask = createAttentionMask(h: h, cache: cache?.first)
+        let fullIndex = layerTypes.firstIndex(of: .fullAttention)
+        let slidingIndex = layerTypes.firstIndex(of: .slidingAttention)
+        let fullMask = createAttentionMask(h: h, cache: fullIndex.flatMap { cache?[$0] })
+        let slidingMask =
+            slidingIndex.map {
+                createAttentionMask(h: h, cache: cache?[$0], windowSize: slidingWindow)
+            } ?? fullMask
+
+        if communicate, let pipeline { h = pipeline.receive(like: h) }
 
         for (i, layer) in layers.enumerated() {
+            let mask = layerTypes[i] == .slidingAttention ? slidingMask : fullMask
             h = layer(h, mask: mask, cache: cache?[i])
         }
 
-        return norm(h)
+        if communicate, let pipeline { h = pipeline.send(h, gather: gather) }
+
+        return gather ? norm(h) : h
     }
 }
 
-public class Qwen3Model: Module, LLMModel, KVCacheDimensionProvider {
+public class Qwen3Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEmbeddingsProviding {
+    public var inputOnlyEmbeddings: [Embedding] { lmHead == nil ? [] : [model.embedTokens] }
+
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .compressed(headDim: configuration.headDim) }
 
     public let model: Qwen3ModelInner
     let configuration: Qwen3Configuration
 
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
-    public init(_ args: Qwen3Configuration) {
+    public convenience init(_ args: Qwen3Configuration) {
+        self.init(args, pipeline: nil)
+    }
+
+    public init(_ args: Qwen3Configuration, pipeline: PipelineStage?) {
+        let layerCount = pipeline?.layers.count ?? args.hiddenLayers
         self.configuration = args
         self.vocabularySize = args.vocabularySize
-        self.kvHeads = (0 ..< args.hiddenLayers).map { _ in args.kvHeads }
-        self.model = Qwen3ModelInner(args)
+        self.kvHeads = (0 ..< layerCount).map { _ in args.kvHeads }
+        self.model = Qwen3ModelInner(args, pipeline: pipeline)
 
         if !args.tieWordEmbeddings {
             _lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabularySize, bias: false)
@@ -190,6 +228,13 @@ public class Qwen3Model: Module, LLMModel, KVCacheDimensionProvider {
     public func nextTokenLogits(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
+        if let pipeline = model.pipeline {
+            let hidden = model.forward(input.tokens, cache: cache, gather: false)
+            return .init(
+                logits: pipelineNextTokenLogits(
+                    hidden, pipeline: pipeline, norm: model.norm, head: lmHead,
+                    embedding: model.embedTokens))
+        }
         var hidden = hiddenStates(input.tokens, cache: cache)
         if lmHead == nil {
             hidden = quantizedVocabularyProjectionInput(hidden, projection: model.embedTokens)
@@ -205,6 +250,11 @@ public class Qwen3Model: Module, LLMModel, KVCacheDimensionProvider {
 
         return weights
     }
+
+    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+        let cache = try configuration.makeCache(parameters: parameters)
+        return model.pipeline.map { Array(cache[$0.layers]) } ?? cache
+    }
 }
 
 extension Qwen3Model: HiddenStateLanguageModel {
@@ -215,6 +265,11 @@ extension Qwen3Model: HiddenStateLanguageModel {
     package func projectLogits(_ hiddenStates: MLXArray) -> MLXArray {
         lmHead?(hiddenStates) ?? model.embedTokens.asLinear(hiddenStates)
     }
+}
+
+package enum Qwen3AttentionType: String, Codable, Sendable {
+    case fullAttention = "full_attention"
+    case slidingAttention = "sliding_attention"
 }
 
 public struct Qwen3Configuration: Codable, Sendable {
@@ -230,6 +285,9 @@ public struct Qwen3Configuration: Codable, Sendable {
     var ropeScaling: [String: StringOrNumber]? = nil
     var tieWordEmbeddings = false
     var maxPositionEmbeddings: Int = 32768
+    package var layerTypes: [Qwen3AttentionType]
+    package var slidingWindow: Int?
+    package var useSlidingWindow = false
 
     enum CodingKeys: String, CodingKey {
         case hiddenSize = "hidden_size"
@@ -244,6 +302,13 @@ public struct Qwen3Configuration: Codable, Sendable {
         case ropeScaling = "rope_scaling"
         case tieWordEmbeddings = "tie_word_embeddings"
         case maxPositionEmbeddings = "max_position_embeddings"
+        case layerTypes = "layer_types"
+        case slidingWindow = "sliding_window"
+        case useSlidingWindow = "use_sliding_window"
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case maxWindowLayers = "max_window_layers"
     }
 
     public init(from decoder: Decoder) throws {
@@ -277,12 +342,78 @@ public struct Qwen3Configuration: Codable, Sendable {
             try container.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? false
         self.maxPositionEmbeddings =
             try container.decodeIfPresent(Int.self, forKey: .maxPositionEmbeddings) ?? 32768
+        let slidingWindow = try container.decodeIfPresent(Int.self, forKey: .slidingWindow)
+        self.slidingWindow = slidingWindow
+        self.useSlidingWindow =
+            try container.decodeIfPresent(Bool.self, forKey: .useSlidingWindow) ?? false
+        // Transformers semantics: `max_window_layers` counts the bottom full-attention layers,
+        // and `use_sliding_window: false` disables the window on every layer.
+        let declared: [Qwen3AttentionType]
+        if let layerTypes = try container.decodeIfPresent(
+            [Qwen3AttentionType].self, forKey: .layerTypes)
+        {
+            declared = layerTypes
+        } else {
+            let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+            let maxWindowLayers =
+                try legacy.decodeIfPresent(Int.self, forKey: .maxWindowLayers) ?? 28
+            declared = (0 ..< hiddenLayers).map {
+                slidingWindow != nil && $0 >= maxWindowLayers ? .slidingAttention : .fullAttention
+            }
+        }
+        self.layerTypes = useSlidingWindow ? declared : declared.map { _ in .fullAttention }
+        try validateModelConfiguration()
+    }
+
+    package func makeCache(parameters: GenerateParameters?) throws -> [KVCache] {
+        try layerTypes.map {
+            try makeHybridAttentionKVCache(
+                parameters: parameters, slidingWindow: slidingWindow,
+                usesSlidingWindow: $0 == .slidingAttention, start: .compressed(headDim: headDim))
+        }
     }
 }
 
 extension Qwen3Configuration: ModelConfigurationValidating {
     public func validateModelConfiguration() throws {
         try validateRoPEConfiguration(ropeScaling, context: "Qwen3Configuration.rope_scaling")
+        guard layerTypes.count == hiddenLayers else {
+            throw ModelFactoryError.invalidConfiguration(
+                "Qwen3 layer_types must contain one entry per hidden layer.")
+        }
+        if layerTypes.contains(.slidingAttention), slidingWindow.map({ $0 > 0 }) != true {
+            throw ModelFactoryError.invalidConfiguration(
+                "Qwen3 sliding_attention requires a positive sliding_window.")
+        }
+    }
+}
+
+// MARK: - Pipeline
+
+extension Qwen3Model: PipelineParallelModel {
+    public var pipelineStage: PipelineStage? { model.pipeline }
+
+    public func prefillStep(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput.State? {
+        _ = model.forward(input.tokens, cache: cache, gather: false)
+        return nil
+    }
+
+    public func probeCache(_ input: LMInput.Text, cache: [KVCache]?) {
+        _ = model.forward(input.tokens, cache: cache, gather: false, communicate: false)
+    }
+
+    public var excludedCheckpointNamespaces: [String] {
+        model.pipeline?.excludedNamespaces(layerNamespace: "model.layers") ?? []
+    }
+
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var checkpoint = checkpoint
+        checkpoint.weights = try sanitize(
+            weights: checkpoint.weights, metadata: checkpoint.metadata)
+        return try model.pipeline?.localLayers(checkpoint, layerNamespace: "model.layers")
+            ?? checkpoint
     }
 }
 
