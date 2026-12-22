@@ -3,7 +3,7 @@
 import Dispatch
 import Foundation
 import MLX
-import MLXLMCommon
+@_spi(Pico) import MLXLMCommon
 import MLXNN
 
 /// A separately loaded prediction head. The embedding table and vocabulary
@@ -344,10 +344,26 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     /// Prompt lookup requires one row, one rank and adaptive or fixed depth 2...4.
     /// Each copied block still passes through the same target and recurrent commit.
     /// For unseeded sampled edits, only the target samples. Drafts remain deterministic.
-    public init(
+    public convenience init(
         predictor: NemoChonkPredictor, prompts: [[Int]], policy: NemoChonkDraftPolicy,
         sharedVerification: Bool? = nil, promptChunkSize: Int? = nil, usePromptLookup: Bool = false,
         samplingParameters: GenerateParameters? = nil
+    ) throws {
+        try self.init(
+            predictor: predictor, prompts: prompts, policy: policy,
+            sharedVerification: sharedVerification, promptChunkSize: promptChunkSize,
+            usePromptLookup: usePromptLookup, samplingParameters: samplingParameters,
+            editPrefix: nil, captureEditPrompt: false)
+    }
+
+    @_spi(Pico) public private(set) var editPrompt: VerifiedEditPrompt?
+    @_spi(Pico) public private(set) var reusedPromptTokens = 0
+
+    @_spi(Pico) public init(
+        predictor: NemoChonkPredictor, prompts: [[Int]], policy: NemoChonkDraftPolicy,
+        sharedVerification: Bool? = nil, promptChunkSize: Int? = nil, usePromptLookup: Bool = false,
+        samplingParameters: GenerateParameters? = nil,
+        editPrefix: VerifiedEditPrompt?, captureEditPrompt: Bool
     ) throws {
         let target = predictor.target
         if let p = samplingParameters {
@@ -406,12 +422,24 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             && (sharedVerification ?? (environment["MLX_NEMO_SHARED_VERIFY_HEAD"] == "1"))
         shareGDPWeights =
             solo && (sharedVerification ?? (environment["MLX_NEMO_SHARED_VERIFY_GDP"] == "1"))
-        cache = try target.newCache(parameters: nil)
+        // Nano's predictor can be reloaded between turns. Only target state
+        // is reused, and the current head processes the shifted sequence anew.
+        let eligible = solo && usePromptLookup
+        let tokens = eligible ? first.map { Int32($0) } : []
+        let hit = editPrefix.flatMap {
+            eligible
+                && $0.matches(target: target, predictor: target, tokens: tokens, configuration: nil)
+                ? $0 : nil
+        }
+        let consumed = hit?.tokenCount ?? 0
+        reusedPromptTokens = consumed
+        cache = try hit?.cache.map { $0.copy() } ?? target.newCache(parameters: nil)
         history = predictor.head.layer.newCache()
-        let ids = MLXArray(prompts.flatMap { $0 }).reshaped(rows, -1)
+        let full = MLXArray(prompts.flatMap { $0 }).reshaped(rows, -1)
+        let ids = consumed == 0 ? full : full[0..., consumed...]
         // Preserve the target's prefill boundaries. In particular, projecting
         // the final single row as part of a long prompt can change its argmax.
-        var prefix = [MLXArray]()
+        var prefix = hit.map { [$0.features] } ?? []
         var offset = 0
         if solo, let promptChunkSize {
             let prompt = LMInput(tokens: ids[0]).text
@@ -438,8 +466,13 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         lookup?.append(first.map { Int32($0) } + [Int32(pending[0][0])])
         let shifted =
             first.count == 1
-            ? firstToken : concatenated([ids[0..., 1...].asType(.int32), firstToken], axis: 1)
+            ? firstToken : concatenated([full[0..., 1...].asType(.int32), firstToken], axis: 1)
         let h = prefix.isEmpty ? last : concatenated(prefix + [last], axis: 1)
+        if eligible && captureEditPrompt {
+            editPrompt = VerifiedEditPrompt(
+                target: target, predictor: target, tokens: tokens,
+                configuration: nil, cache: cache, history: [], features: h)
+        }
         seed = predictor.advance(shifted, previous: h, history: history)[0..., (-1)..., 0...]
     }
 

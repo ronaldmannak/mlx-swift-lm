@@ -883,6 +883,38 @@ struct MuseGlimmerForwardTests {
         #expect(lfm is LFM2DSparkDraftModel)
     }
 
+    @Test func verifiedEditResumesFeatureWindow() throws {
+        let (target, draft) = try withRandomState(MLXRandom.RandomState(seed: 123)) {
+            (
+                try Self.model(),
+                try MuseGlimmerDFlashDraftModel(configuration: Data(Self.tinyDFlashJSON.utf8))
+            )
+        }
+        var p = GenerateParameters(maxTokens: 10, temperature: 0, prefill: .init(stepSize: 3))
+        p.usePromptLookup = true
+        func start(_ ids: [Int32], _ prefix: VerifiedEditPrompt?) throws
+            -> MTPSpeculativeTokenIterator
+        {
+            try MTPSpeculativeTokenIterator(
+                input: LMInput(tokens: MLXArray(ids).reshaped(1, -1)), mainModel: target,
+                drafter: draft, parameters: p, blockSize: 4, editPrefix: prefix,
+                captureEditPrompt: true)
+        }
+        let ids = (0 ..< 15).map { Int32($0 % 7) }
+        var first = try start(ids, nil)
+        let checkpoint = try #require(first.editPrompt)
+        for _ in 0 ..< 4 { _ = first.next() }
+        #expect(checkpoint.features.dim(1) <= draft.promptWindowSize)
+        for more in [ids + [5], ids + ids] {
+            var warm = try start(more, checkpoint)
+            var cold = try start(more, nil)
+            #expect(warm.reusedPromptTokens == ids.count)
+            #expect(warm.editPrompt?.tokenCount == more.count)
+            for _ in 0 ..< 8 { #expect(warm.next() == cold.next()) }
+            #expect(warm.passthroughReason == nil)
+        }
+    }
+
     @Test(
         "DFlash resumes its sliding context after rejecting a prompt copy",
         arguments: [false, true])
