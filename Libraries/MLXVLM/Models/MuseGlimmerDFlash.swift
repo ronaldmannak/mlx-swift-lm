@@ -290,6 +290,12 @@ public final class MuseGlimmerDFlashDraftModel: Module, GroupedWindowDraft, Wind
         }
     }
 
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var checkpoint = checkpoint
+        checkpoint.weights = sanitize(weights: checkpoint.weights)
+        return checkpoint.convertingPackedQ4()
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var result = [String: MLXArray]()
         for (name, value) in weights {
