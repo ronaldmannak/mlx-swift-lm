@@ -4,10 +4,10 @@ import Foundation
 
 /// The benchmark can hold the total grant fixed and change only the split.
 package enum NemoFlashCachePolicy: String, Sendable {
-    case equal, adaptive, equalMLX, adaptiveMLX
+    case equal, adaptive, equalMLX, adaptiveMLX, frequencyMLX
 
-    var owned: Bool { self == .equalMLX || self == .adaptiveMLX }
-    var learns: Bool { self == .adaptive || self == .adaptiveMLX }
+    var owned: Bool { self == .equalMLX || self == .adaptiveMLX || self == .frequencyMLX }
+    var learns: Bool { self == .adaptive || self == .adaptiveMLX || self == .frequencyMLX }
 }
 
 /// The first prefill supplies one small sample per layer. Freeze the split at

@@ -19,13 +19,13 @@ extension NemoChonkModel {
     }
 
     /// Stream Flash with a fixed total cache budget. The first prefill guides
-    /// the per-layer split. No additional on-disk expert files are required.
+    /// the per-layer split. Decode reuse guides eviction. No additional on-disk expert files are required.
     public static func streamingFlash(directory: URL, cacheBytes: Int, prefetch: Bool) throws
         -> NemoChonkModel
     {
         try streaming(
             directory: directory, cacheBytes: cacheBytes, prefetch: prefetch,
-            packLayers: [], flashCachePolicy: .adaptiveMLX)
+            packLayers: [], flashCachePolicy: .frequencyMLX)
     }
 
     // Benchmark opt-in. Packing incurs a full scan and temporary disk space for each layer.

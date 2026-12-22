@@ -47,10 +47,12 @@ import MLXLMCommon
         let flashCachePolicy = try env["MLX_NEMO_FLASH_CACHE"].map { raw in
             guard args[5] != "resident", let policy = NemoFlashCachePolicy(rawValue: raw) else {
                 throw ModelFactoryError.invalidConfiguration(
-                    "Expected equal, adaptive, equalMLX or adaptiveMLX for streaming Flash")
+                    "Expected equal, adaptive, equalMLX, adaptiveMLX or frequencyMLX for streaming Flash"
+                )
             }
             return policy
         }
+        if let flashCachePolicy { print("flash_cache", flashCachePolicy.rawValue) }
         let setting = env["MLX_NEMO_PACK_FLASH"] ?? ""
         let calibrate = env["MLX_NEMO_PACK_CALIBRATE"] == "1"
         let adaptive: NemoFlashPacking?

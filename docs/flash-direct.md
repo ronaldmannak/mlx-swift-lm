@@ -51,7 +51,9 @@ MLX_NEMO_PACK_BUDGET_MIB=0 NanoExpertBench "$MODEL" "$PROMPTS" 768 1 early 32768
 
 ## Flash expert RAM allocation
 
-Use `NemoChonkModel.streamingFlash(directory:cacheBytes:prefetch:)` for prompt-based allocation with MLX-owned banks. The budget is a ceiling for the persistent expert banks. Reserve additional memory for the model, KV cache, and transient prefill. This loader reads the original checkpoint directly. It never prepares packed files. The general `streaming` loader retains its existing behavior.
+Use `NemoChonkModel.streamingFlash(directory:cacheBytes:prefetch:)` for prompt-based allocation with frequency-aware eviction and MLX-owned banks. The budget is a ceiling for the persistent expert banks. Reserve additional memory for the model, KV cache, and transient prefill. This loader reads the original checkpoint directly. It never prepares packed files. The general `streaming` loader retains its existing behavior.
+
+Temporary prefill and overflow buffers on this path use private anonymous mappings. MLX views retain each mapping until the last consumer releases it, then the mapping is unmapped. If mapping fails the loader falls back to the existing aligned allocator. The persistent decode banks remain MLX-owned.
 
 ### Benchmark controls
 
@@ -63,10 +65,13 @@ Use `NemoChonkModel.streamingFlash(directory:cacheBytes:prefetch:)` for prompt-b
 | `adaptive` | Prompt-based shares | External |
 | `equalMLX` | Equal shares | MLX-owned |
 | `adaptiveMLX` | Prompt-based shares | MLX-owned |
+| `frequencyMLX` | Prompt-based shares, frequency-aware eviction | MLX-owned |
 
-All four paths use the same count of whole expert slots when capacity permits. They let a layer claim its share at the first decode when half the current MLX headroom above a 2 GiB reserve is sufficient. The existing memory-pressure reductions still apply. An MLX-owned bank is a private, evaluated UInt32 allocation. Its projection views share the underlying storage. Only the layer may refill it, after completing the previous projection. External buffers are counted by MLX but the current Metal allocator skips them when registering its residency sets. A process wired-memory ticket alone does not guarantee residency.
+All five paths use the same count of whole expert slots when capacity permits. They let a layer claim its share at the first decode when half the current MLX headroom above a 2 GiB reserve is sufficient. The existing memory-pressure reductions still apply. An MLX-owned bank is a private, evaluated UInt32 allocation. Its projection views share the underlying storage. Only the layer may refill it, after completing the previous projection. External buffers are counted by MLX but the current Metal allocator skips them when registering its residency sets. A process wired-memory ticket alone does not guarantee residency.
 
 Adaptive allocation samples up to 320 route IDs across batch rows in each layer's first prefill, accounting for page-rounded packed sizes. Every layer retains its share of the first 32 GiB or the size of its entire bank, whichever is smaller. Layers whose sample exceeds that share divide the surplus in proportion to the excess. A full layer returns spare rows to the pool. The first decode freezes the plan for the model's lifetime. Incomplete coverage falls back to equal shares. This is a workload heuristic. Prompt changes and long conversations may favor a different split.
+
+With `frequencyMLX`, each layer counts an expert once per single-position decode call, even if several batch rows request it. Prefill and speculative verification do not train the counters. Every 32 calls the long and recent counts decay by factors of 0.875 and 0.5. Long-term preferences use up to half of a bank and recent preferences up to another quarter. Packed records are ranked by estimated avoided read cost per byte, using a 256 KiB fixed cost per read. These preferences affect eviction only. Current routes always win, and LRU breaks ties within each group. The policy never moves capacity between layers after the initial allocation.
 
 For a controlled experiment, freeze the packed layer list across sizes. A disk-selection profile is specific to the RAM budget used to calibrate it. The commands use a single greedy stream with no MTP. Use a private scratch directory and set a wired ticket only when the machine has headroom for it.
 
