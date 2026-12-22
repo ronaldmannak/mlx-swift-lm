@@ -218,6 +218,60 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     // emitted `.info` event.
     public private(set) var passthroughReason: String?
 
+    @_spi(Pico) public private(set) var editPrompt: VerifiedEditPrompt?
+    @_spi(Pico) public private(set) var reusedPromptTokens = 0
+
+    /// Start from the complete logical prompt. Only the unseen suffix is
+    /// forwarded through the target. Mismatched checkpoints are cold misses.
+    @_spi(Pico) public init(
+        input: LMInput, mainModel: any LanguageModel, drafter: any MTPDrafterModel,
+        parameters: GenerateParameters, blockSize: Int, editPrefix: VerifiedEditPrompt?,
+        captureEditPrompt: Bool
+    ) throws {
+        guard parameters.usePromptLookup, drafter is Qwen4MTPHead,
+            input.image == nil, input.video == nil, input.audio == nil, input.text.mask == nil,
+            input.text.tokens.ndim == 1, input.text.tokens.size > 1,
+            parameters.kvBits == nil, parameters.kvScheme == nil, parameters.maxKVSize == nil,
+            parameters.kvCache?.capacity == nil
+        else {
+            try self.init(
+                input: input, mainModel: mainModel, drafter: drafter,
+                parameters: parameters, blockSize: blockSize)
+            return
+        }
+        let prompt = input.text.tokens
+        let ids = prompt.asArray(Int32.self)
+        let hit = editPrefix.flatMap {
+            $0.matches(
+                target: mainModel, predictor: drafter, tokens: ids,
+                configuration: parameters.kvCache) ? $0 : nil
+        }
+        let offset = hit?.tokens.count ?? 0
+        let cache = try hit?.cache.map { $0.copy() } ?? mainModel.newCache(parameters: parameters)
+        try self.init(
+            input: offset == 0 ? input : LMInput(tokens: prompt[offset...]),
+            mainModel: mainModel, drafter: drafter,
+            mainCacheStorage: KVCacheStorage(
+                cache, plan: try parameters.kvCachePlan(), processedTokenCount: offset),
+            parameters: parameters, blockSize: blockSize, editPrefix: hit, fullPrompt: prompt)
+        self.reusedPromptTokens = offset
+        if captureEditPrompt, passthroughReason == nil,
+            mainCacheStorage.processedTokenCount == ids.count,
+            let state = drafterState, state.nextPosition == ids.count,
+            let history = state.cache.first?.copy() as? CacheList,
+            history.trim(1) == 1, history[0].offset == ids.count - 1,
+            history[1].offset == ids.count - 1,
+            let boundary = targetBoundaryHidden
+        {
+            // The head is shifted one token ahead. Remove its sampled bonus
+            // and keep the target row needed to pair with the next real token.
+            editPrompt = VerifiedEditPrompt(
+                target: mainModel, predictor: drafter, tokens: ids,
+                configuration: parameters.kvCache, cache: mainCache,
+                history: [history], features: boundary)
+        }
+    }
+
     public init(
         input: LMInput,
         mainModel: any LanguageModel,
@@ -253,7 +307,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         parameters: GenerateParameters,
         blockSize: Int,
         blockSizing: MTPBlockSizing = .fixed,
-        components: GenerationComponents = .init()
+        components: GenerationComponents = .init(),
+        editPrefix: VerifiedEditPrompt? = nil, fullPrompt: MLXArray? = nil
     ) throws {
         try drafter.validateCompatibility(with: mainModel)
 
@@ -370,12 +425,13 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             input.image == nil, input.video == nil, input.audio == nil, input.text.mask == nil,
             input.text.tokens.ndim == 1
                 || (input.text.tokens.ndim == 2 && input.text.tokens.dim(0) == 1),
-            mainCacheStorage.processedTokenCount == 0,
+            mainCacheStorage.processedTokenCount == 0 || editPrefix != nil,
             mtpContinuation == nil
         {
             promptLookup = VerifiedPromptLookup()
         }
-        try prepare(input: input, prefill: mtpPrefill)
+        try prepare(
+            input: input, prefill: mtpPrefill, editPrefix: editPrefix, fullPrompt: fullPrompt)
         self.promptPrefillTime = Date.timeIntervalSinceReferenceDate - prefillStart
 
         if drafter.requiresGreedySampling, parameters.temperature != 0 {
@@ -410,8 +466,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     /// Prefill the main model with the prompt. The drafter's own state starts
     /// empty; its first-round conditioning inputs come from the prefill's
     /// `LMOutput.state`.
-    mutating func prepare(input: LMInput, prefill: PrefillParameters = .init()) throws {
-        processor?.prompt(input.text.tokens)
+    mutating func prepare(
+        input: LMInput, prefill: PrefillParameters = .init(),
+        editPrefix: VerifiedEditPrompt? = nil, fullPrompt: MLXArray? = nil
+    ) throws {
+        let logicalPrompt = fullPrompt ?? input.text.tokens
+        processor?.prompt(logicalPrompt)
         prefill.prefix?(mainCacheStorage.processedTokenCount)
         let inputLength = input.text.cacheSequenceLength
         let cachePositionBeforePrefill = mainCacheStorage.processedTokenCount
@@ -613,7 +673,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             }
             drafterState = currentDrafterState
         } else if drafter.requiresPromptPrefill {
-            guard cachePositionBeforePrefill == 0,
+            guard cachePositionBeforePrefill == 0 || editPrefix != nil,
                 let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
                 var currentDrafterState = drafterState,
                 let targetHidden = mainState?[mtpLastHiddenStatesKey],
@@ -626,17 +686,26 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 return
             }
             proposalSampler?.discardProposals()
+            let conditioning: MLXArray
+            if let editPrefix {
+                currentDrafterState = MTPDrafterState(
+                    cache: editPrefix.history.map { $0.copy() },
+                    nextPosition: editPrefix.tokens.count - 1)
+                conditioning = concatenated([editPrefix.features, targetHidden], axis: 1)
+            } else {
+                conditioning = targetHidden
+            }
             statefulDrafter.prepareDrafterState(
                 target: mainModel,
-                promptTokens: input.text.tokens,
-                targetHidden: targetHidden,
+                promptTokens: logicalPrompt,
+                targetHidden: conditioning,
                 firstBonus: y.tokens,
                 positionDeltas: mainState?[mtpPositionDeltasKey],
                 state: &currentDrafterState,
                 sampler: drafterSampler)
             drafterState = currentDrafterState
             promptLookup?.append(
-                input.text.tokens.asArray(Int32.self) + [y.tokens.item(Int32.self)])
+                logicalPrompt.asArray(Int32.self) + [y.tokens.item(Int32.self)])
         } else if cachePositionBeforePrefill > 0,
             drafter is any StatefulMTPDrafterModel
         {

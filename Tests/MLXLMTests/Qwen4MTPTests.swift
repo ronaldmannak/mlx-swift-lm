@@ -6,7 +6,7 @@ import MLXLLM
 import MLXNN
 import Testing
 
-@testable import MLXLMCommon
+@_spi(Pico) @testable import MLXLMCommon
 
 @Suite(.serialized) struct Qwen4MTPTests {
     private func fixture() throws -> (Qwen4ExpModel, Qwen4MTPHead) {
@@ -28,6 +28,37 @@ import Testing
         params.prefill = .init(stepSize: 12)
         params.kvCache = KVCacheConfiguration(rewind: try .init(maxTokens: 8))
         return params
+    }
+
+    @Test func verifiedEditResumesOnlyThePrompt() throws {
+        let (model, head) = try fixture()
+        var params = try speculativeParameters()
+        params.usePromptLookup = true
+        func start(_ ids: [Int32], _ prefix: VerifiedEditPrompt?) throws
+            -> MTPSpeculativeTokenIterator
+        {
+            try MTPSpeculativeTokenIterator(
+                input: LMInput(tokens: MLXArray(ids)), mainModel: model,
+                drafter: head, parameters: params, blockSize: 4, editPrefix: prefix,
+                captureEditPrompt: true)
+        }
+        let ids = (0 ..< 17).map { Int32($0 % 7) }
+        var first = try start(ids, nil)
+        let prefix = try #require(first.editPrompt)
+        for _ in 0 ..< 7 { _ = first.next() }
+        for suffix: [Int32] in [[3], [1, 4, 3, 6]] {
+            var warm = try start(ids + suffix, prefix)
+            var cold = try start(ids + suffix, nil)
+            #expect(warm.reusedPromptTokens == ids.count)
+            #expect(warm.drafterState?.nextPosition == ids.count + suffix.count)
+            #expect(warm.editPrompt != nil)
+            for _ in 0 ..< 9 { #expect(warm.next() == cold.next()) }
+            #expect(warm.passthroughReason == nil)
+        }
+        let identical = try start(ids, prefix)
+        let changed = try start([4] + ids, prefix)
+        #expect(identical.reusedPromptTokens == 0)
+        #expect(changed.reusedPromptTokens == 0)
     }
 
     @Test func sharedVerificationPreservesQ8Projection() throws {
