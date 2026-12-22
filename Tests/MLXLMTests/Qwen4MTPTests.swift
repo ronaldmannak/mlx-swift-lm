@@ -30,6 +30,22 @@ import Testing
         return params
     }
 
+    @Test func shortEditChargesBackingBuffers() {
+        let cache = KVCacheSimple()
+        let row = MLXArray.ones([1, 1, 17, 64])
+        _ = cache.update(keys: row, values: row)
+        let target = NSObject()
+        let snapshot = VerifiedEditPrompt(
+            target: target, predictor: target,
+            tokens: Array(repeating: 1, count: 17), configuration: nil, cache: [cache],
+            history: [], features: row)
+        let views = snapshot.cache[0].state
+        eval(views)
+        let allocated = Memory.bufferSize(views + [snapshot.features])
+        #expect(allocated > views.reduce(row.nbytes) { $0 + $1.nbytes })
+        #expect(snapshot.memoryBytes == allocated + 17 * MemoryLayout<Int32>.stride)
+    }
+
     @Test func verifiedEditResumesOnlyThePrompt() throws {
         let (model, head) = try fixture()
         var params = try speculativeParameters()

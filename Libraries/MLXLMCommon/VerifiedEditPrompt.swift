@@ -15,10 +15,7 @@ import MLX
     package let features: MLXArray
 
     public var tokenCount: Int { tokens.count }
-    public var memoryBytes: Int {
-        KVCacheStatus(cache: cache + history).memoryBytes + features.nbytes
-            + tokens.count * MemoryLayout<Int32>.stride
-    }
+    public let memoryBytes: Int
 
     package init(
         target: AnyObject, predictor: AnyObject, tokens: [Int32],
@@ -32,7 +29,16 @@ import MLX
         self.cache = cache.map { $0.copy() }
         self.history = history
         self.features = materializedCacheState(features)
-        eval(self.cache, history, self.features)
+        // Used-row views can retain full allocation steps. Include auxiliary
+        // indexer banks and charge each actual backing buffer once.
+        let arrays =
+            KVCacheTree.leaves(in: self.cache + history, includingAuxiliary: true)
+            .flatMap { leaf in
+                (leaf.cache as? any KVCacheRetainedArrays)?.retainedArrays
+                    ?? leaf.cache.innerState()
+            } + [self.features]
+        eval(arrays)
+        self.memoryBytes = Memory.bufferSize(arrays) + tokens.count * MemoryLayout<Int32>.stride
     }
 
     package func matches(
