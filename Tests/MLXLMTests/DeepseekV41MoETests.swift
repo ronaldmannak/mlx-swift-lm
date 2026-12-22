@@ -211,6 +211,51 @@ final class DeepseekV41MoETests: XCTestCase {
                 XCTAssertLessThan(abs(expected[..<count] - actual).max().item(Float.self), 0.001)
             }
         }
+        var options = DeepseekV41Model.ExpertOptions()
+        options.persistent = true
+        #if os(macOS)
+        let readers = [false, true]
+        #else
+        let readers = [false]
+        #endif
+        for mapped in readers {
+            let bank = try DeepseekV41StreamedExperts.load(
+                config, directory: directory, cacheBytes: 4 * 3840, prefill: .fast,
+                mapped: mapped, options: options)[0]
+            func two(_ start: Int) -> MLXArray {
+                let range = start ..< start + 2
+                return bank(x[range], ids[range], scores[range], batchRows: 2)
+            }
+            let pending = two(0)
+            XCTAssertEqual(bank.statistics.cached, 4)
+            let repeated = two(0)
+            XCTAssertEqual(bank.statistics.hits, 4)
+            let replaced = two(2)
+            XCTAssertLessThan(abs(pending - expected[..<2]).max().item(Float.self), 0.001)
+            XCTAssertLessThan(abs(repeated - pending).max().item(Float.self), 0.001)
+            XCTAssertLessThan(abs(replaced - expected[2 ..< 4]).max().item(Float.self), 0.001)
+            // A prompt reads mixed resident and transient rows without polluting the bank.
+            let scan = bank(x, ids, scores)
+            XCTAssertLessThan(abs(scan - expected).max().item(Float.self), 0.001)
+            let before = bank.statistics.hits
+            let lazy = two(2)
+            XCTAssertEqual(bank.statistics.hits - before, 4)
+            bank.adjustCache(to: .warning)
+            XCTAssertEqual(bank.statistics.cached, 0)
+            let overflow = two(0)
+            XCTAssertEqual(bank.statistics.cached, 0)
+            XCTAssertLessThan(abs(overflow - pending).max().item(Float.self), 0.001)
+            let once = bank(x[..<1], ids[..<1], scores[..<1])
+            XCTAssertEqual(bank.statistics.cached, 2)
+            bank.adjustCache(to: .critical)
+            XCTAssertEqual(bank.statistics.cached, 0)
+            XCTAssertLessThan(abs(once - expected[..<1]).max().item(Float.self), 0.001)
+            bank.adjustCache(to: .normal)
+            _ = two(0)
+            XCTAssertEqual(bank.statistics.cached, 4)
+            XCTAssertLessThan(abs(lazy - replaced).max().item(Float.self), 0.001)
+        }
+
         // Two decode rows share four slots. A warning keeps only the hotter row.
         let adaptive = try DeepseekV41StreamedExperts.load(
             config, directory: directory, cacheBytes: 4 * 3840, prefill: .fast)[0]
@@ -284,6 +329,13 @@ final class DeepseekV41MoETests: XCTestCase {
             prefill: .tiled, mapExpertPages: true)
         try loadWeights(modelDirectory: directory, model: mappedModel)
         XCTAssertEqual(try greedy(mappedModel), serialIDs)
+        for mapped in [false, true] {
+            let bank = try DeepseekV41Model(
+                config, streamingExpertsAt: directory, expertCacheBytes: 4 * 3840, prefill: .tiled,
+                mapExpertPages: mapped, options: options)
+            try loadWeights(modelDirectory: directory, model: bank)
+            XCTAssertEqual(try greedy(bank), serialIDs)
+        }
         #endif
 
         // Repeated routes make the sorted quantized matrix kernel eligible.

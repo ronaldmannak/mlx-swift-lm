@@ -208,9 +208,24 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
         _ args: DeepseekV41Configuration, streamingExpertsAt directory: URL, expertCacheBytes: Int,
         prefill: StreamingPrefill, mapExpertPages: Bool = false
     ) throws {
+        try self.init(
+            args, streamingExpertsAt: directory, expertCacheBytes: expertCacheBytes,
+            prefill: prefill, mapExpertPages: mapExpertPages, options: .init())
+    }
+
+    package struct ExpertOptions: Sendable {
+        package var persistent = false
+
+        package init() {}
+    }
+
+    package convenience init(
+        _ args: DeepseekV41Configuration, streamingExpertsAt directory: URL, expertCacheBytes: Int,
+        prefill: StreamingPrefill, mapExpertPages: Bool, options: ExpertOptions
+    ) throws {
         let streamed = try DeepseekV41StreamedExperts.load(
             args, directory: directory, cacheBytes: expertCacheBytes, prefill: prefill,
-            mapped: mapExpertPages
+            mapped: mapExpertPages, options: options
         )
         self.init(args, directory: directory.standardizedFileURL, streamed: streamed)
     }

@@ -162,7 +162,7 @@ final class DeepseekV41MoE: Module {
         if let experts {
             routed = experts(projected, indices, weights)
         } else if let streamed {
-            routed = streamed(projected, indices, weights)
+            routed = streamed(projected, indices, weights, batchRows: input.dim(0))
         } else {
             preconditionFailure("Missing routed experts")
         }

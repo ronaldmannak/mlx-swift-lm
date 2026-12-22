@@ -10,14 +10,17 @@ import Darwin
 #endif
 
 private enum Reader: String {
-    case parallel, mapped
+    case parallel, mapped, bank, mappedBank
 
     func load(_ config: DeepseekV41Configuration, directory: URL, budget: Int) throws
         -> DeepseekV41Model
     {
-        try DeepseekV41Model(
+        var options = DeepseekV41Model.ExpertOptions()
+        options.persistent = self == .bank || self == .mappedBank
+        return try DeepseekV41Model(
             config, streamingExpertsAt: directory, expertCacheBytes: budget,
-            prefill: .fast, mapExpertPages: self == .mapped)
+            prefill: .fast, mapExpertPages: self == .mapped || self == .mappedBank, options: options
+        )
     }
 }
 
@@ -59,7 +62,7 @@ private struct Trial {
             let length = Int(args.count > 5 ? args[5] : "4096"), (1 ... 16384).contains(length)
         else {
             throw ModelFactoryError.invalidConfiguration(
-                "DeepSeekExpertBench MODEL parallel|mapped CACHE_MiB OUTPUT_TOKENS [PROMPT_TOKENS [PROMPTS.json]]"
+                "DeepSeekExpertBench MODEL parallel|mapped|bank|mappedBank CACHE_MiB OUTPUT_TOKENS [PROMPT_TOKENS [PROMPTS.json]]"
             )
         }
         directory = URL(fileURLWithPath: args[1], isDirectory: true)

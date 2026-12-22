@@ -15,3 +15,7 @@ Both readers use the same fast prefill with a 4,096 token step and speculation d
 The three JSON lines separate model load, single request and pair. The pair reports aggregate throughput during steps that emit tokens for both rows without admission work. Wall time includes prefill and synchronization. Lookups and disk reads after the first tokens can include lookahead. Compare all emitted IDs, first-token latency, wall time and memory pressure alongside throughput. Report OS file cache conditions and measure whole-system reads separately from process I/O.
 
 Run alternate orders when the GPU is idle. Repeat any trials contaminated by another workload. Reserve room for attention, KV state, prefill, filesystem cache and other applications. Stop a sweep on sustained memory pressure or swap growth.
+
+## Direct decode from MLX-owned banks
+
+`bank` fills private MLX storage with parallel positional reads. `mappedBank` copies missing rows directly from shared pages after advising their ranges. Decode uses slot indices into the packed weights, scales and biases of all three projections. The allocator protects every route required by the batch. The layer finishes the prior output before overwriting any of its rows. Prefill and oversized requests use compact projections, including any hits in the bank. A pressure change discards a mismatched bank. Later decode can recreate it under the new ceiling.
