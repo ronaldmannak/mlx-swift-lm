@@ -66,12 +66,22 @@ private struct DeepseekV41RoPE {
     }
 }
 
+/// The smallest power of two that scales a positive, normal peak to at most `limit`.
+/// Metal's pow and exp2 can miss negative powers by one ulp, which breaks rounding ties.
+func deepseekV41BlockScale(_ peak: MLXArray, limit: Float) -> MLXArray {
+    // Carry into the exponent when the peak's fraction exceeds the limit's.
+    let carry = MLXArray(0x7F_FFFF - limit.significandBitPattern)
+    let bias = MLXArray(UInt32(limit.exponent) << 23)
+    let bits = (peak.view(dtype: .uint32) + carry) & MLXArray(UInt32(0x7F80_0000))
+    return (bits - bias).view(dtype: .float32)
+}
+
 // Match training-time rounding of the cache and indexer without changing storage dtype.
 func deepseekV41RoundFP8(_ x: MLXArray) -> MLXArray {
     guard x.dim(-1) % 32 == 0 else { return x }
     let blocks = x.asType(.float32).reshaped(-1, 32)
     let peak = maximum(abs(blocks).max(axis: -1, keepDims: true), 1e-4)
-    let scale = pow(2, ceil(log2(peak / 448)))
+    let scale = deepseekV41BlockScale(peak, limit: 448)
     let bytes = toFP8(clip(blocks / scale, min: -448, max: 448))
     return (fromFP8(bytes, dtype: .float32) * scale).reshaped(x.shape).asType(x.dtype)
 }
@@ -82,7 +92,9 @@ private func roundFP4(_ x: MLXArray, e4m3Scale: Bool = false) -> MLXArray {
     let blocks = x.asType(.float32).reshaped(-1, blockSize)
     let floor: Float = e4m3Scale ? 6.0 / 512 : 6.0 * Float.leastNormalMagnitude
     let peak = maximum(abs(blocks).max(axis: -1, keepDims: true), floor)
-    let scale = e4m3Scale ? fromFP8(toFP8(peak / 6), dtype: .float32) : pow(2, ceil(log2(peak / 6)))
+    let scale =
+        e4m3Scale
+        ? fromFP8(toFP8(peak / 6), dtype: .float32) : deepseekV41BlockScale(peak, limit: 6)
     let magnitude = abs(blocks / scale)
     // E2M1 ties round to the even code.
     var code = MLXArray.zeros(magnitude.shape, dtype: .int32)

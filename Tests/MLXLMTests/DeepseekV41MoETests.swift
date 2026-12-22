@@ -422,6 +422,29 @@ final class DeepseekV41MoETests: XCTestCase {
             try DeepseekV41Model(config, streamingExpertsAt: directory, expertCacheBytes: 0))
     }
 
+    func testBlockScaleIsAnExactPowerOfTwo() {
+        for limit: Float in [6, 448] {
+            // Each scale covers its limit exactly and the next float needs twice as much.
+            let scales = (-100 ... 100).map { Float(sign: .plus, exponent: $0, significand: 1) }
+            let peaks = scales.map { $0 * limit }
+            XCTAssertEqual(
+                deepseekV41BlockScale(MLXArray(peaks), limit: limit).asArray(Float.self), scales)
+            XCTAssertEqual(
+                deepseekV41BlockScale(MLXArray(peaks.map(\.nextUp)), limit: limit)
+                    .asArray(Float.self), scales.map { $0 * 2 })
+        }
+        // Ties go to the even multiple at every block scale: 17 and 19 steps of 1/16.
+        for exponent in -12 ... 12 {
+            let unit = Float(sign: .plus, exponent: exponent, significand: 1)
+            var row = Array(repeating: Float(0), count: 32)
+            row[0] = 1.0625 * unit
+            row[1] = -1.1875 * unit
+            row[2] = 1.5 * unit
+            let rounded = deepseekV41RoundFP8(MLXArray(row, [1, 32])).asArray(Float.self)
+            XCTAssertEqual(Array(rounded[..<3]), [unit, -1.25 * unit, 1.5 * unit])
+        }
+    }
+
     func testMetalBlockRoundingAndExpertScores() throws {
         try XCTSkipUnless(DeepseekV41Metal.available)
         XCTAssertFalse(DeepseekV41Metal.canRound(MLXArray.zeros([8, 31], dtype: .bfloat16)))
