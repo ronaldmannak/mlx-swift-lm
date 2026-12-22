@@ -197,7 +197,8 @@ extension Qwen4ExpModel: MTPChunkedPromptPrefillModel {
             layers.isEmpty ? streams : concatenated(layers.map { taps[$0]! }, axis: -1)
         let h = model.mix(streams, decodeOrder: verify)
         if let lmHead, verify {
-            return .init(logits: decodeOrderProjection(lmHead, h, decodeOrder: true), state: state)
+            return .init(
+                logits: qwen4Projection(lmHead, h, decodeOrder: true, bits: 6), state: state)
         }
         return .init(logits: mtpProjection(h, lastOnly: !verify), state: state)
     }
