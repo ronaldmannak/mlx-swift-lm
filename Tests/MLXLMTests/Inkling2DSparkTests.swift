@@ -160,6 +160,26 @@ private final class ScriptedDrafter: Module, MTPDrafterModel {
 
 @Suite(.serialized)
 struct Inkling2DSparkTests {
+    @Test func sharedVocabularyKeepsOrderedLogits() throws {
+        let layer = Linear(2304, 512, bias: false)
+        layer.apply { $0.asType(.bfloat16) }
+        let q = QuantizedLinear(layer, groupSize: 64, bits: 8)
+        let config = try dsparkConfiguration().target.text
+        for width in 2 ... 4 {
+            let x = sin(MLXArray(0 ..< width * 2304).asType(.float32)).asType(.bfloat16).reshaped(
+                1, width, 2304)
+            let control = decodeOrderProjection(q, x, decodeOrder: true)
+            let shared = try #require(sharedVerificationProjection(q, x, bits: 8))
+            #expect(arrayEqual(control, shared).item(Bool.self))
+            let logits = inkling2Logits(x, lmHead: q, configuration: config, decodeOrder: true)
+            let candidate = Inkling2Verification.$shareHead.withValue(true) {
+                inkling2Logits(x, lmHead: q, configuration: config, decodeOrder: true)
+            }
+            #expect(arrayEqual(logits, candidate).item(Bool.self))
+            #expect(sharedVerificationProjection(q, x, bits: 6) == nil)
+            #expect(sharedVerificationProjection(q, x.asType(.float32), bits: 8) == nil)
+        }
+    }
 
     @Test(
         "Lookup verifies copied tokens and keeps the DSpark context on rejection",

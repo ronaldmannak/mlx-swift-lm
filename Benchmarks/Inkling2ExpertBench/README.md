@@ -255,3 +255,17 @@ uncached trial, shrinking to 3 GiB increased decode disk reads to 31.66 GiB
 and lowered decode to 15.45 tok/s. The 4K footprint remained 8.30 GiB
 because prefill dominated. Measure sustained swap and pressure on target
 hardware before deciding on a shipping policy.
+
+## Resident DSpark verification
+
+```sh
+MLX_INKLING2_DECODE_ORDER=1 INKLING_BENCH_MLX_CACHE_MIB=4096 \
+  Inkling2ExpertBench "$MODEL" verify 5 256 prompt.json
+```
+
+Use a bundled DSpark checkpoint with a BF16 activation and affine Q8 head.
+The two numbers are paired repetitions (1–100) and generated tokens (3–4096).
+Repetition zero warms both paths. Subsequent runs alternate order on one loaded
+target. The JSON lines include wall times, thermal state, token hash, target
+calls and rounds as [proposed, accepted, prompt copy flag]. A mismatch against
+ordered DSpark fails the run. Check ordinary decode separately with matched prefill.
