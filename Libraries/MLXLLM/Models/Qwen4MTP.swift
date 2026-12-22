@@ -243,7 +243,9 @@ extension Qwen4MTPHead: VariableMTPDrafter {
                 let (next, keepGoing) = proposals.propose(
                     mix(stream), context: context, checkDepth: i == 1 && limit > 2)
                 token = next
-                if !keepGoing { return token }
+                if !keepGoing {
+                    return context.adaptive ? MLXArray.zeros([1, 0], dtype: .int32) : token
+                }
             } else {
                 token = argMax(model.mtpProjection(mix(stream)), axis: -1).asType(.int32)
             }
