@@ -302,7 +302,7 @@ class LFM3ShortConv: Module {
         _outProj.wrappedValue = Linear(hiddenSize, hiddenSize, bias: args.convBias)
     }
 
-    func callAsFunction(_ x: MLXArray, cache: MambaCache?) -> MLXArray {
+    func callAsFunction(_ x: MLXArray, cache: ArraysCache?) -> MLXArray {
         let BCx = inProj(x).split(parts: 3, axis: -1)
         let (B, C) = (BCx[0], BCx[1])
         var Bx = B * BCx[2]
@@ -315,15 +315,22 @@ class LFM3ShortConv: Module {
             cache?[0] ?? MLXArray.zeros([Bx.dim(0), lCache - 1, hiddenSize], dtype: Bx.dtype)
         Bx = concatenated([state, Bx], axis: -2)
         if let cache {
+            let next: MLXArray
             if let lengths = cache.currentLengths {
                 let ends = clip(lengths, min: 0, max: x.dim(1))
                 let positions = (ends[0..., .newAxis] + MLXArray(0 ..< lCache - 1))[
                     .ellipsis, .newAxis]
-                cache[0] = contiguous(takeAlong(Bx, positions, axis: 1))
+                next = contiguous(takeAlong(Bx, positions, axis: 1))
             } else {
-                cache[0] = contiguous(Bx[0..., (Bx.dim(1) - (lCache - 1))..., 0...])
+                next = contiguous(Bx[0..., (Bx.dim(1) - (lCache - 1))..., 0...])
             }
-            cache.advance(x.dim(1))
+            if let rewindable = cache as? ConvolutionStatesCache {
+                precondition(rewindable.stateLength == lCache - 1)
+                rewindable.commit(states: [next], windows: [Bx], count: x.dim(1))
+            } else {
+                cache[0] = next
+                cache.advance(x.dim(1))
+            }
         }
 
         return outProj(C * conv(Bx))
@@ -384,8 +391,9 @@ package class LFM3DecoderLayer: Module {
             r = attention(operatorNorm(x), mask: mask, cache: cache)
         } else {
             precondition(
-                cache == nil || cache is MambaCache, "LFM3 convolution requires MambaCache")
-            r = conv!(operatorNorm(x), cache: cache as? MambaCache)
+                cache == nil || cache is MambaCache || cache is ConvolutionStatesCache,
+                "LFM3 convolution requires a convolution cache")
+            r = conv!(operatorNorm(x), cache: cache as? ArraysCache)
         }
         if let postOperatorNorm {
             r = postOperatorNorm(r)
@@ -465,7 +473,8 @@ public class LFM3ModelInner: Module {
 
     /// Final normed hidden states `[B, L, hidden]` for input embeddings `[B, L, hidden]`.
     package func callAsFunction(
-        embeddings: MLXArray, cache: [KVCache]? = nil, masks: LFM3AttentionMasks = .init()
+        embeddings: MLXArray, cache: [KVCache]? = nil, masks: LFM3AttentionMasks = .init(),
+        onLayer: (Int, MLXArray) -> Void = { _, _ in }
     ) -> MLXArray {
         precondition(
             cache == nil || cache?.count == layers.count, "LFM3 requires one cache per layer")
@@ -492,6 +501,7 @@ public class LFM3ModelInner: Module {
                 case .conv: .none
                 }
             h = layer(h, mask: mask, cache: cache?[i])
+            onLayer(i, h)
         }
 
         return embeddingNorm(h)
