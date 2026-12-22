@@ -187,7 +187,7 @@ extension Qwen4MTPHead: VariableMTPDrafter {
         sampler: any LogitSampler
     ) {
         let shifted = concatenated([
-            promptTokens.flattened()[1...].asType(.int32),
+            promptTokens.flattened()[(state.nextPosition + 1)...].asType(.int32),
             firstBonus.flattened().asType(.int32),
         ])
         if let proposals {
