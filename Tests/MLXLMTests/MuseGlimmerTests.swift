@@ -917,6 +917,43 @@ struct MuseGlimmerForwardTests {
     }
 
     @Test(
+        "A chat turn resumes the verified prompt without prompt lookup",
+        arguments: [Float(0), 0.8])
+    func chatResumesFeatureWindow(temperature: Float) throws {
+        let (target, draft) = try withRandomState(MLXRandom.RandomState(seed: 123)) {
+            (
+                try Self.model(),
+                try MuseGlimmerDFlashDraftModel(configuration: Data(Self.tinyDFlashJSON.utf8))
+            )
+        }
+        var p = GenerateParameters(
+            maxTokens: 10, temperature: temperature, prefill: .init(stepSize: 3))
+        p.seed = 7
+        func start(_ ids: [Int32], _ prefix: VerifiedEditPrompt?) throws
+            -> MTPSpeculativeTokenIterator
+        {
+            try MTPSpeculativeTokenIterator(
+                input: LMInput(tokens: MLXArray(ids).reshaped(1, -1)), mainModel: target,
+                drafter: draft, parameters: p, blockSize: 4, editPrefix: prefix,
+                captureEditPrompt: true)
+        }
+        let ids = (0 ..< 15).map { Int32($0 % 7) }
+        var first = try start(ids, nil)
+        let checkpoint = try #require(first.editPrompt)
+        for _ in 0 ..< 4 { _ = first.next() }
+        for more in [ids + [5], ids + ids] {
+            var warm = try start(more, checkpoint)
+            var cold = try start(more, nil)
+            #expect(warm.reusedPromptTokens == ids.count)
+            #expect(warm.editPrompt?.tokenCount == more.count)
+            for _ in 0 ..< 10 { #expect(warm.next() == cold.next()) }
+            #expect(warm.promptLookupRounds == 0)
+            #expect(warm.proposedCount > 0)
+            #expect(warm.passthroughReason == nil)
+        }
+    }
+
+    @Test(
         "DFlash resumes its sliding context after rejecting a prompt copy",
         arguments: [false, true])
     func verifiedCopies(singletonBatch: Bool) throws {
