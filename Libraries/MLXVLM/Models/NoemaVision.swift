@@ -7,7 +7,7 @@ import MLXLMCommon
 import MLXNN
 
 /// Normalize the two media kinds before entering the image batch and cluster transport.
-/// The grid still carries the temporal patch count and the original frame order.
+/// Each temporal group of a video has its own grid, in the original order.
 struct NoemaProcessor: UserInputProcessor {
     let text: any UserInputProcessor
     let visual: Qwen3VLProcessor
@@ -24,7 +24,8 @@ struct NoemaProcessor: UserInputProcessor {
         let ids = prepared.text.tokens.asArray(Int.self).map { $0 == 248057 ? 248056 : $0 }
         return LMInput(
             text: .init(tokens: MLXArray(ids)),
-            image: .init(pixels: video.pixels, frames: video.frames))
+            image: .init(
+                pixels: video.pixels, frames: video.frames.map(QwenVL.temporalGroups)))
     }
 }
 
