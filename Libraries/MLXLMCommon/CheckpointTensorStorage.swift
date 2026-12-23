@@ -54,7 +54,8 @@ package final class CheckpointTensorStorage {
             return !checkPath || (stat(url.path, &current) == 0 && matches(current))
         }
 
-        /// The tensor in file-backed storage, or nil if the file changed.
+        /// The tensor in file-backed storage with the shape and type of `array`, or nil if the
+        /// file changed.
         func array(for array: MLXArray, span: SafetensorSpan) throws -> MLXArray? {
             guard unchanged(checkPath: false) else { return nil }
             guard span.byteOffset >= 0, span.byteCount > 0,
@@ -154,7 +155,7 @@ package final class CheckpointTensorStorage {
             for parameter in Self.parameters(of: embedding, named: name, in: checkpoint) {
                 let path = "\(name).\(parameter)"
                 guard let value = checkpoint.weights[path] else { continue }
-                if let array = try? backedArray(for: value) {
+                if let array = try? backedArray(for: value, in: checkpoint) {
                     checkpoint.weights[path] = array
                 } else {
                     unread = false
@@ -183,12 +184,16 @@ package final class CheckpointTensorStorage {
         return backed
     }
 
-    /// `value` in file-backed storage, or nil if it is not an unread candidate.
-    private func backedArray(for value: MLXArray) throws -> MLXArray? {
-        guard let source = sources[ObjectIdentifier(value)],
+    /// `value` in file-backed storage, or nil if it is neither an unread candidate nor an
+    /// unchanged view of one.
+    private func backedArray(for value: MLXArray, in checkpoint: ModelCheckpoint) throws
+        -> MLXArray?
+    {
+        let viewed = checkpoint.views[ObjectIdentifier(value)]
+        guard viewed == nil || value.updateCount == 0,
+            let source = sources[ObjectIdentifier(viewed?.source ?? value)],
             source.array.updateCount == source.updateCount,
-            let array = try source.location.file.array(
-                for: source.array, span: source.location.span),
+            let array = try source.location.file.array(for: value, span: source.location.span),
             let address = address(of: array.asData(access: .noCopy))
         else { return nil }
         backed[address] = array
