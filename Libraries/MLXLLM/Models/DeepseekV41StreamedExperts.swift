@@ -49,14 +49,16 @@ final class DeepseekV41StreamedExperts {
         let start: Int
         let header: [String: Any]
 
-        init(_ url: URL, prefill: DeepseekV41Model.StreamingPrefill, mapped: Bool) throws {
+        init(
+            _ url: URL, prefill: DeepseekV41Model.StreamingPrefill, mapped: Bool, uncached: Bool
+        ) throws {
             let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             guard info.isRegularFile == true, info.isSymbolicLink != true else {
                 throw DeepseekV41Error("Invalid expert shard")
             }
             file = try FileHandle(forReadingFrom: url)
             #if canImport(Darwin)
-            if prefill != .serial || mapped {
+            if !uncached && (prefill != .serial || mapped) {
                 // Reuse routed pages across prefill and decode without reading adjacent experts.
                 _ = fcntl(file.fileDescriptor, F_RDAHEAD, 0)
             } else {
@@ -272,9 +274,14 @@ final class DeepseekV41StreamedExperts {
         var previous: MLXArray?
         var count: Int { order.count }
 
-        init(capacity: Int, projections: [Projection]) {
+        convenience init(capacity: Int, projections: [Projection]) {
+            self.init(
+                capacity: capacity,
+                planes: projections.flatMap { [$0.weight, $0.scales, $0.biases] })
+        }
+
+        private init(capacity: Int, planes: [Tensor]) {
             self.capacity = capacity
-            let planes = projections.flatMap { [$0.weight, $0.scales, $0.biases] }
             var bytes = 0
             offsets = planes.map { tensor in
                 defer { bytes += capacity * tensor.stride }
@@ -294,6 +301,35 @@ final class DeepseekV41StreamedExperts {
                 Packed(weight: views[i], scales: views[i + 1], biases: views[i + 2])
             }
             weights = Expert(gate: projection(0), up: projection(3), down: projection(6))
+        }
+
+        /// Copy the experts worth keeping into a bank of another size. This bank
+        /// stays untouched for GPU work that still reads it.
+        func resized(to capacity: Int, heat: ExpertHeat?) -> Bank {
+            let bank = Bank(capacity: capacity, planes: tensors)
+            var kept = order
+            let preferred = heat?.protectedIDs(capacity: capacity)
+            while kept.count > capacity {
+                kept.remove(at: ExpertHeat.victim(kept, needed: [], preferred: preferred)!)
+            }
+            let rows = kept.map { assigned[$0]! }
+            nonisolated(unsafe) let source = address
+            nonisolated(unsafe) let target = bank.address
+            let (planes, from, to) = (tensors, offsets, bank.offsets)
+            DispatchQueue.concurrentPerform(iterations: rows.count) { slot in
+                for i in planes.indices {
+                    let stride = planes[i].stride
+                    (target + to[i] + slot * stride).copyMemory(
+                        from: source + from[i] + rows[slot] * stride, byteCount: stride)
+                }
+            }
+            bank.order = kept
+            for (slot, id) in kept.enumerated() { bank.assigned[id] = slot }
+            return bank
+        }
+
+        private var address: UnsafeMutableRawPointer {
+            UnsafeMutableRawPointer(mutating: mlx_array_data_uint32(owner.ctx)!)
         }
 
         // Larger groups use the ordinary compact projection. Preserve the
@@ -341,8 +377,7 @@ final class DeepseekV41StreamedExperts {
         private func refill(_ copies: [(Int, Int)]) {
             let planes = tensors
             let offsets = offsets
-            nonisolated(unsafe) let base = UnsafeMutableRawPointer(
-                mutating: mlx_array_data_uint32(owner.ctx)!)
+            nonisolated(unsafe) let base = address
             if planes[0].mapping != nil {
                 let ids = copies.map { $0.0 }
                 DispatchQueue.concurrentPerform(iterations: planes.count) { i in
@@ -437,7 +472,12 @@ final class DeepseekV41StreamedExperts {
                 bank?.previous = nil
                 let output: MLXArray
                 if decode && capacity >= ids.count {
-                    if bank == nil { bank = Bank(capacity: capacity, projections: projections) }
+                    if bank == nil {
+                        bank = Bank(capacity: capacity, projections: projections)
+                    } else if bank!.capacity != capacity {
+                        // Grow only when a request needs the room again.
+                        bank = bank!.resized(to: capacity, heat: heat)
+                    }
                     let selection = bank!.select(ids, heat: heat)
                     hits += ids.count - selection.loaded
                     misses += selection.loaded
@@ -501,7 +541,11 @@ final class DeepseekV41StreamedExperts {
             case .critical: capacity = 0
             }
             // Pending GPU consumers retain the old views independently.
-            if let bank, bank.capacity != capacity { self.bank = nil }
+            if capacity == 0 {
+                bank = nil
+            } else if let bank, bank.capacity > capacity {
+                self.bank = bank.resized(to: capacity, heat: heat)
+            }
             // Rank for the new capacity so the trimmed cache keeps its hottest experts.
             let preferred = heat?.protectedIDs(capacity: capacity)
             while order.count > capacity {
@@ -592,7 +636,9 @@ final class DeepseekV41StreamedExperts {
             else { throw DeepseekV41Error("Missing or invalid shard for \(key)") }
             let shard =
                 try shards[file]
-                ?? Shard(directory.appendingPathComponent(file), prefill: prefill, mapped: mapped)
+                ?? Shard(
+                    directory.appendingPathComponent(file), prefill: prefill, mapped: mapped,
+                    uncached: options.uncached)
             shards[file] = shard
             return try Tensor(shard, key: key, shape: shape, dtype: dtype)
         }

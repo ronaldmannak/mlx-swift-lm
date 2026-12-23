@@ -221,6 +221,8 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
         package var persistent = false
         package var adaptive = false
         package var frequency = false
+        /// Skip the macOS file cache, so every miss reads the disk.
+        package var uncached = false
 
         package init() {}
     }

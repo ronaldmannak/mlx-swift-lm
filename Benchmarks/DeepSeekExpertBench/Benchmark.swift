@@ -10,7 +10,7 @@ import Darwin
 #endif
 
 private enum Reader: String {
-    case parallel, mapped, bank, mappedBank
+    case parallel, mapped, bank, mappedBank, bankUncached
 
     func load(_ config: DeepseekV41Configuration, directory: URL, budget: Int) throws
         -> DeepseekV41Model
@@ -18,7 +18,8 @@ private enum Reader: String {
         var options = DeepseekV41Model.ExpertOptions()
         options.frequency = ProcessInfo.processInfo.environment["DEEPSEEK_FREQUENCY"] == "1"
         options.adaptive = ProcessInfo.processInfo.environment["DEEPSEEK_ADAPTIVE"] == "1"
-        options.persistent = self == .bank || self == .mappedBank
+        options.persistent = self == .bank || self == .mappedBank || self == .bankUncached
+        options.uncached = self == .bankUncached
         return try DeepseekV41Model(
             config, streamingExpertsAt: directory, expertCacheBytes: budget,
             prefill: .fast, mapExpertPages: self == .mapped || self == .mappedBank, options: options
@@ -64,7 +65,7 @@ private struct Trial {
             let length = Int(args.count > 5 ? args[5] : "4096"), (1 ... 16384).contains(length)
         else {
             throw ModelFactoryError.invalidConfiguration(
-                "DeepSeekExpertBench MODEL parallel|mapped|bank|mappedBank CACHE_MiB OUTPUT_TOKENS [PROMPT_TOKENS [PROMPTS.json]]"
+                "DeepSeekExpertBench MODEL parallel|mapped|bank|mappedBank|bankUncached CACHE_MiB OUTPUT_TOKENS [PROMPT_TOKENS [PROMPTS.json]]"
             )
         }
         directory = URL(fileURLWithPath: args[1], isDirectory: true)
