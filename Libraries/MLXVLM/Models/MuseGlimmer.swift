@@ -148,6 +148,8 @@ public struct MuseGlimmerVisionConfiguration: Codable, Sendable {
     public let patchSize: Int
     public let patchTemporal: Int
     public let mergeSize: Int
+    /// Vision tokens that the tower averages into one for video. Images are not averaged.
+    public let videoCompressionRatio: Int
     public let positionEmbeddingHeight: Int
     public let positionEmbeddingWidth: Int
     public let layerNormEps: Float
@@ -167,6 +169,7 @@ public struct MuseGlimmerVisionConfiguration: Codable, Sendable {
         case patchSize = "patch_size"
         case patchTemporal = "patch_temporal"
         case mergeSize = "merge_size"
+        case videoCompressionRatio = "video_compression_ratio"
         case positionEmbeddingHeight = "pos_emb_height"
         case positionEmbeddingWidth = "pos_emb_width"
         case layerNormEps = "layer_norm_eps"
@@ -189,6 +192,8 @@ public struct MuseGlimmerVisionConfiguration: Codable, Sendable {
         self.patchSize = try container.decodeIfPresent(Int.self, forKey: .patchSize) ?? 14
         self.patchTemporal = try container.decodeIfPresent(Int.self, forKey: .patchTemporal) ?? 2
         self.mergeSize = try container.decodeIfPresent(Int.self, forKey: .mergeSize) ?? 2
+        self.videoCompressionRatio =
+            try container.decodeIfPresent(Int.self, forKey: .videoCompressionRatio) ?? 1
         self.positionEmbeddingHeight =
             try container.decodeIfPresent(Int.self, forKey: .positionEmbeddingHeight) ?? 32
         self.positionEmbeddingWidth =
@@ -898,6 +903,50 @@ func museGlimmerPatchify(
         gridH * gridW, temporalPatchSize * channels * patchSize * patchSize)
 }
 
+/// Splits `[1, C, H, W]` video frames of one size into flattened patch vectors.
+///
+/// Unlike an image, which repeats its only frame, each token holds consecutive frames in its
+/// temporal slots. The last frame is repeated to fill the final group.
+func museGlimmerPatchify(
+    frames: [MLXArray], gridH: Int, gridW: Int, patchSize: Int, temporalPatchSize: Int
+) -> MLXArray {
+    var frames = frames
+    while let last = frames.last, frames.count % temporalPatchSize != 0 { frames.append(last) }
+    let groups = frames.count / temporalPatchSize
+    let pixels = concatenated(frames, axis: 0)
+    let channels = pixels.dim(1)
+    return
+        pixels
+        .reshaped([groups, temporalPatchSize, channels, gridH, patchSize, gridW, patchSize])
+        .transposed(0, 3, 5, 1, 2, 4, 6)
+        .reshaped(groups * gridH * gridW, temporalPatchSize * channels * patchSize * patchSize)
+}
+
+/// Side of the square block of patches that video averages into one, or `nil` if the ratio is not
+/// a square number.
+func museVideoPoolSide(_ compressionRatio: Int) -> Int? {
+    let side = Int(Double(max(0, compressionRatio)).squareRoot().rounded())
+    return side > 0 && side * side == compressionRatio ? side : nil
+}
+
+/// Averages each `side` × `side` block of patches within a frame.
+func museAveragePool(_ hiddenStates: MLXArray, grid: [THW], side: Int) -> (MLXArray, [THW]) {
+    guard side > 1 else { return (hiddenStates, grid) }
+    let dim = hiddenStates.dim(-1)
+    var outputs = [MLXArray]()
+    var offset = 0
+    for frame in grid {
+        let (t, h, w) = (frame.t, frame.h / side, frame.w / side)
+        outputs.append(
+            hiddenStates[offset ..< (offset + frame.product)]
+                .reshaped([t, h, side, w, side, dim])
+                .mean(axes: [2, 4])
+                .reshaped(t * h * w, dim))
+        offset += frame.product
+    }
+    return (concatenated(outputs, axis: 0), grid.map { THW($0.t, $0.h / side, $0.w / side) })
+}
+
 private class MuseGlimmerPatchEmbedder: Module {
     /// A `Linear`, not a convolution — the processor pre-patchifies, so this
     /// consumes flattened `temporal * channels * patch * patch` vectors.
@@ -1080,7 +1129,7 @@ private class MuseGlimmerVisionModel: Module {
         return (cos(freqs), sin(freqs))
     }
 
-    func callAsFunction(_ pixelValues: MLXArray, grid: [THW]) -> MLXArray {
+    func callAsFunction(_ pixelValues: MLXArray, grid: [THW], poolSide: Int = 1) -> MLXArray {
         let fullBoundaries = museCuSeqlens(grid)
         let fullSplitPoints = Array(fullBoundaries.dropFirst().dropLast())
 
@@ -1111,7 +1160,8 @@ private class MuseGlimmerVisionModel: Module {
             hiddenStates = hiddenStates[argSort(windowIndex, axis: 0)]
         }
         hiddenStates = lnPost(hiddenStates)
-        return musePixelShuffle(hiddenStates, grid: grid, mergeSize: config.mergeSize)
+        let (pooled, pooledGrid) = museAveragePool(hiddenStates, grid: grid, side: poolSide)
+        return musePixelShuffle(pooled, grid: pooledGrid, mergeSize: config.mergeSize)
     }
 }
 
@@ -1245,14 +1295,45 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         return perceptionEmbNorm(features)
     }
 
-    /// Token embeddings with any image features spliced in, always shaped
+    /// Encodes video one temporal group at a time. The tower never attends across groups, so this
+    /// gives the same features as one pass and bounds memory for long clips.
+    private func encodeVideo(_ pixelValues: MLXArray, grid: [THW]) throws -> MLXArray {
+        let ratio = config.visionConfiguration.videoCompressionRatio
+        let block = config.visionConfiguration.mergeSize * (museVideoPoolSide(ratio) ?? 0)
+        guard let poolSide = museVideoPoolSide(ratio), !grid.isEmpty,
+            grid.allSatisfy({ $0.h % block == 0 && $0.w % block == 0 }),
+            grid.reduce(0, { $0 + $1.product }) == pixelValues.dim(0)
+        else {
+            throw VLMError.processing("The video does not fit Muse Glimmer's patch grid")
+        }
+        let (tower, adapter, projection) = try vision()
+        let dtype = tower.patchEmbedder.patchEmbedding.weight.dtype
+        var features = [MLXArray]()
+        var offset = 0
+        for frame in grid {
+            let group = THW(1, frame.h, frame.w)
+            for _ in 0 ..< frame.t {
+                try Task.checkCancellation()
+                let pixels = pixelValues[offset ..< (offset + group.product)].asType(dtype)
+                let encoded = perceptionEmbNorm(
+                    projection(adapter(tower(pixels, grid: [group], poolSide: poolSide))))
+                eval(encoded)
+                features.append(encoded)
+                offset += group.product
+            }
+        }
+        return concatenated(features, axis: 0)
+    }
+
+    /// Token embeddings with any image and video features spliced in, always shaped
     /// `[1, length, hidden]`.
     ///
     /// The rank is part of the contract: ``prepare(_:cache:state:prefill:)``
     /// chunks along axis 1, so a 2-D result would silently chunk along the hidden
     /// dimension instead of the sequence.
     private func inputEmbeddings(
-        inputIds: MLXArray, pixelValues: MLXArray?, grid: [THW], imageFeatures: MLXArray?
+        inputIds: MLXArray, pixelValues: MLXArray?, grid: [THW], imageFeatures: MLXArray?,
+        video: LMInput.ProcessedVideo?
     ) throws -> MLXArray {
         let ids = inputIds.ndim == 1 ? inputIds.expandedDimensions(axis: 0) : inputIds
         let textModel = languageModel.model
@@ -1261,12 +1342,19 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
             embeddings = embeddings.expandedDimensions(axis: 0)
         }
 
-        guard let pixelValues else { return embeddings }
-
-        let image = try projectedImage(
-            ids: ids, pixels: pixelValues, grid: grid, dtype: embeddings.dtype,
-            encoded: imageFeatures)
-        image.insert(into: embeddings)
+        if let pixelValues {
+            let image = try projectedImage(
+                ids: ids, pixels: pixelValues, grid: grid, dtype: embeddings.dtype,
+                encoded: imageFeatures)
+            image.insert(into: embeddings)
+        }
+        if let video {
+            let features = try encodeVideo(video.pixels, grid: video.frames ?? [])
+            try placed(
+                features.asType(embeddings.dtype), ids: ids, tokenId: config.videoTokenId,
+                kind: "Video"
+            ).insert(into: embeddings)
+        }
         return embeddings
     }
 
@@ -1278,24 +1366,25 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         // Image features are already normalized by `perception_emb_norm`; they
         // deliberately do not go through `embed_norm`.
         let imageFeatures = try (encoded ?? encodeImage(pixels, grid: grid)).asType(dtype)
+        return try placed(imageFeatures, ids: ids, tokenId: config.imageTokenId, kind: "Image")
+    }
 
-        let imageTokenId = config.imageTokenId
-        let videoTokenId = config.videoTokenId
-        var positions = [Int]()
-        for (index, id) in ids.asArray(Int.self).enumerated()
-        where id == imageTokenId || id == videoTokenId {
-            positions.append(index)
-        }
+    /// Pairs each feature with its placeholder token.
+    private func placed(_ features: MLXArray, ids: MLXArray, tokenId: Int, kind: String) throws
+        -> TensorParallelImageInput
+    {
+        let positions = ids.asArray(Int.self).enumerated().filter { $0.element == tokenId }
+            .map(\.offset)
 
         // Mirrors the reference's guard. This is the earliest signal that the
         // processor's token expansion and the vision grid disagree.
-        guard positions.count == imageFeatures.dim(0) else {
+        guard positions.count == features.dim(0) else {
             throw VLMError.processing(
-                "Image features and image tokens do not match: tokens=\(positions.count), "
-                    + "features=\(imageFeatures.dim(0))")
+                "\(kind) features and tokens do not match: tokens=\(positions.count), "
+                    + "features=\(features.dim(0))")
         }
 
-        return TensorParallelImageInput(features: imageFeatures, indices: positions, positions: nil)
+        return TensorParallelImageInput(features: features, indices: positions, positions: nil)
     }
 
     public func prepare(
@@ -1317,7 +1406,7 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         let embeddings = try inputEmbeddings(
             inputIds: tokens,
             pixelValues: input.image?.pixels,
-            grid: input.image?.frames ?? [], imageFeatures: imageFeatures
+            grid: input.image?.frames ?? [], imageFeatures: imageFeatures, video: input.video
         )
 
         // Chunked prefill is not optional here: a full-resolution image can add
@@ -1546,12 +1635,67 @@ public struct MuseGlimmerProcessorConfiguration: Codable, Sendable {
         }
     }
 
+    public struct VideoProcessor: Codable, Sendable {
+        public let fps: Double
+        /// The most frames taken from one clip.
+        public let numFrames: Int
+        /// The most tokens for one temporal group of frames.
+        public let maxVideoFrameTokens: Int
+        public let videoCompressionRatio: Int
+        public let imageMean: [CGFloat]
+        public let imageStd: [CGFloat]
+
+        enum CodingKeys: String, CodingKey {
+            case fps
+            case numFrames = "num_frames"
+            case maxVideoFrameTokens = "max_video_frame_tokens"
+            case videoCompressionRatio = "video_compression_ratio"
+            case imageMean = "image_mean"
+            case imageStd = "image_std"
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.fps = try container.decodeIfPresent(Double.self, forKey: .fps) ?? 2
+            self.numFrames = try container.decodeIfPresent(Int.self, forKey: .numFrames) ?? 96
+            self.maxVideoFrameTokens =
+                try container.decodeIfPresent(Int.self, forKey: .maxVideoFrameTokens) ?? 144
+            self.videoCompressionRatio =
+                try container.decodeIfPresent(Int.self, forKey: .videoCompressionRatio) ?? 1
+            self.imageMean =
+                try container.decodeIfPresent([CGFloat].self, forKey: .imageMean) ?? [
+                    0.5, 0.5, 0.5,
+                ]
+            self.imageStd =
+                try container.decodeIfPresent([CGFloat].self, forKey: .imageStd) ?? [0.5, 0.5, 0.5]
+        }
+
+        /// The defaults are Muse Glimmer 1.5's.
+        public init(
+            fps: Double = 2, numFrames: Int = 600, maxVideoFrameTokens: Int = 256,
+            videoCompressionRatio: Int = 4,
+            imageMean: [CGFloat] = [0.5, 0.5, 0.5], imageStd: [CGFloat] = [0.5, 0.5, 0.5]
+        ) {
+            self.fps = fps
+            self.numFrames = numFrames
+            self.maxVideoFrameTokens = maxVideoFrameTokens
+            self.videoCompressionRatio = videoCompressionRatio
+            self.imageMean = imageMean
+            self.imageStd = imageStd
+        }
+    }
+
     /// `processor_config.json` nests the image-processor fields under
     /// `image_processor` with `processor_class` at the root.
     public let imageProcessor: ImageProcessor
 
+    /// `nil` for a checkpoint that takes no video, such as Muse Glimmer 1.0 or a conversion that
+    /// kept only the image processor.
+    public let videoProcessor: VideoProcessor?
+
     enum CodingKeys: String, CodingKey {
         case imageProcessor = "image_processor"
+        case videoProcessor = "video_processor"
     }
 
     public init(from decoder: Decoder) throws {
@@ -1559,10 +1703,15 @@ public struct MuseGlimmerProcessorConfiguration: Codable, Sendable {
         self.imageProcessor =
             try container.decodeIfPresent(ImageProcessor.self, forKey: .imageProcessor)
             ?? ImageProcessor()
+        self.videoProcessor = try container.decodeIfPresent(
+            VideoProcessor.self, forKey: .videoProcessor)
     }
 
-    public init(imageProcessor: ImageProcessor = ImageProcessor()) {
+    public init(
+        imageProcessor: ImageProcessor = ImageProcessor(), videoProcessor: VideoProcessor? = nil
+    ) {
         self.imageProcessor = imageProcessor
+        self.videoProcessor = videoProcessor
     }
 }
 
@@ -1619,6 +1768,10 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
     private static let defaultImageTokenId = 200092
     private static let defaultImageStartTokenId = 200080
     private static let defaultImageEndTokenId = 200081
+    private static let defaultVideoTokenId = 200091
+    private static let defaultVideoStartTokenId = 200082
+    private static let defaultVideoEndTokenId = 200083
+    private static let defaultVideoSeparatorTokenId = 200087
 
     public init(_ config: MuseGlimmerProcessorConfiguration, tokenizer: any Tokenizer) {
         self.config = config
@@ -1635,18 +1788,35 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
         MLXArray, THW
     ) {
         let imageConfig = config.imageProcessor
-        let factor = imageConfig.patchSize * imageConfig.mergeSize
+        let processing = processing ?? UserInput.Processing()
+        let size = targetSize(
+            image, factor: imageConfig.patchSize * imageConfig.mergeSize,
+            tokenLimit: imageConfig.maxImageTokens, processing: processing)
+        let pixels = MediaProcessing.asMLXArray(
+            normalizedImage(
+                image, size: size, mean: imageConfig.imageMeanTuple,
+                std: imageConfig.imageStdTuple, processing: processing))
+        let gridH = pixels.dim(2) / imageConfig.patchSize
+        let gridW = pixels.dim(3) / imageConfig.patchSize
+        let patches = museGlimmerPatchify(
+            pixels, gridH: gridH, gridW: gridW, patchSize: imageConfig.patchSize,
+            temporalPatchSize: imageConfig.temporalPatchSize)
 
-        var userProcessing = processing ?? UserInput.Processing()
+        return (patches, THW(1, gridH, gridW))
+    }
 
+    /// The grid-aligned size for a source image, under the token budget.
+    private func targetSize(
+        _ image: CIImage, factor: Int, tokenLimit: Int, processing: UserInput.Processing
+    ) -> CGSize {
         // The token budget dominates latency, because each merged token becomes a
         // prompt token that has to be prefilled through the full text stack — an
         // image at the default 4096 can cost tens of seconds before the first
         // output token. `maxPixels` is the documented per-call hook for exactly
         // this, and one merged token covers `factor * factor` pixels, so the two
         // budgets convert directly.
-        var maxTokens = imageConfig.maxImageTokens
-        if let maxPixels = userProcessing.maxPixels {
+        var maxTokens = tokenLimit
+        if let maxPixels = processing.maxPixels {
             maxTokens = min(maxTokens, max(1, maxPixels / (factor * factor)))
         }
 
@@ -1656,7 +1826,7 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
         // trade resolution for latency.
         var sourceHeight = Int(image.extent.height.rounded())
         var sourceWidth = Int(image.extent.width.rounded())
-        if let resize = userProcessing.resize, resize.width > 0, resize.height > 0 {
+        if let resize = processing.resize, resize.width > 0, resize.height > 0 {
             sourceHeight = min(sourceHeight, Int(resize.height.rounded()))
             sourceWidth = min(sourceWidth, Int(resize.width.rounded()))
         }
@@ -1667,7 +1837,14 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
             factor: factor,
             maxTokens: maxTokens
         )
-        let targetSize = CGSize(width: targetWidth, height: targetHeight)
+        return CGSize(width: targetWidth, height: targetHeight)
+    }
+
+    private func normalizedImage(
+        _ image: CIImage, size targetSize: CGSize, mean: (CGFloat, CGFloat, CGFloat),
+        std: (CGFloat, CGFloat, CGFloat), processing: UserInput.Processing
+    ) -> CIImage {
+        var userProcessing = processing
 
         // Hand `MediaProcessing.apply` the grid-aligned size, so any resize it
         // performs matches what the patchifier below assumes.
@@ -1677,18 +1854,65 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
         let srgb = MediaProcessing.inSRGBToneCurveSpace(processed)
         // The reference resamples with PIL's LANCZOS.
         let resized = MediaProcessing.resampleLanczos(srgb, to: targetSize)
-        let normalized = MediaProcessing.normalize(
-            resized, mean: imageConfig.imageMeanTuple, std: imageConfig.imageStdTuple)
-        let pixels = MediaProcessing.asMLXArray(normalized)
+        return MediaProcessing.normalize(resized, mean: mean, std: std)
+    }
 
-        let patchSize = imageConfig.patchSize
-        let gridH = targetHeight / patchSize
-        let gridW = targetWidth / patchSize
+    /// Samples, resizes and patchifies one clip. Returns the start time of each temporal group.
+    private func preprocess(
+        video: UserInput.Video,
+        config videoConfig: MuseGlimmerProcessorConfiguration.VideoProcessor,
+        processing: UserInput.Processing
+    ) async throws -> (MLXArray, THW, [Double]) {
+        // The patch sizes belong to the tower, so the image processor's values apply here too.
+        let (patchSize, temporal) = (
+            config.imageProcessor.patchSize, config.imageProcessor.temporalPatchSize
+        )
+        guard let poolSide = museVideoPoolSide(videoConfig.videoCompressionRatio),
+            videoConfig.fps > 0, videoConfig.numFrames > 0,
+            processing.video.targetFramesPerSecond.map({ $0.isFinite && $0 > 0 }) ?? true
+        else { throw VLMError.processing("Invalid Muse Glimmer video sampling") }
+
+        let mean = videoConfig.imageMean
+        let std = videoConfig.imageStd
+        var size: CGSize?
+        let sampled = try await MediaProcessing.asProcessedSequence(
+            video, processing: processing.video,
+            targetFPS: { duration in
+                // Whole groups of frames, as in the reference.
+                let seconds = max(duration.seconds, 0.001)
+                let groups = max(1, Int(seconds * videoConfig.fps) / temporal)
+                return Double(groups * temporal) / seconds
+            },
+            maxFrames: videoConfig.numFrames,
+            frameProcessing: { frame in
+                let image = try frame.image.asCIImage()
+                // Every frame of a clip uses the first frame's grid.
+                let factor = patchSize * config.imageProcessor.mergeSize * poolSide
+                let target =
+                    size
+                    ?? targetSize(
+                        image, factor: factor, tokenLimit: videoConfig.maxVideoFrameTokens,
+                        processing: processing)
+                size = target
+                return VideoFrame(
+                    image: .ciImage(
+                        normalizedImage(
+                            image, size: target, mean: (mean[0], mean[1], mean[2]),
+                            std: (std[0], std[1], std[2]), processing: processing)),
+                    timeStamp: frame.timeStamp)
+            })
+        guard let first = sampled.frames.first else {
+            throw VLMError.processing("The video has no readable frames")
+        }
+        let gridH = first.dim(2) / patchSize
+        let gridW = first.dim(3) / patchSize
         let patches = museGlimmerPatchify(
-            pixels, gridH: gridH, gridW: gridW, patchSize: patchSize,
-            temporalPatchSize: imageConfig.temporalPatchSize)
-
-        return (patches, THW(1, gridH, gridW))
+            frames: sampled.frames, gridH: gridH, gridW: gridW, patchSize: patchSize,
+            temporalPatchSize: temporal)
+        let times = stride(from: 0, to: sampled.timestamps.count, by: temporal).map {
+            sampled.timestamps[$0].seconds
+        }
+        return (patches, THW(times.count, gridH, gridW), times)
     }
 
     private func tokenId(_ token: String, default fallback: Int) -> Int {
@@ -1696,17 +1920,18 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
     }
 
     public func prepare(input: UserInput) async throws -> LMInput {
-        // The released processor has no video patchification path. Reject it
-        // explicitly so a rendered `<|video|>` placeholder cannot reach the
-        // model without corresponding features.
-        guard input.videos.isEmpty else { throw VLMError.singleMediaTypeAllowed }
+        // Reject video for a checkpoint without a video processor, so that a rendered
+        // `<|video|>` placeholder cannot reach the model without features.
+        guard input.videos.isEmpty || config.videoProcessor != nil else {
+            throw VLMError.processing("This Muse Glimmer model does not support video")
+        }
 
         let messages = Qwen2VLMessageGenerator().generate(
             from: input.removingSpecialTokenLabels(using: tokenizer))
         var promptTokens = try tokenizer.applyChatTemplate(
             messages: messages, tools: input.tools, additionalContext: input.additionalContext)
 
-        guard !input.images.isEmpty else {
+        guard !input.images.isEmpty || !input.videos.isEmpty else {
             // No attention mask: a batch of one has nothing to pad, the language model never
             // reads `LMInput.text.mask` (its layer masks come from the KV caches), and a
             // non-nil mask makes `ChatSession` treat the turn as non-resumable, vetoing
@@ -1718,8 +1943,15 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
         let processed = try input.images.map {
             try preprocess(image: $0.asCIImage(), processing: input.processing)
         }
-        let pixels = concatenated(processed.map { $0.0 })
         let frames = processed.map { $0.1 }
+        var videos = [(MLXArray, THW, [Double])]()
+        if let videoConfig = config.videoProcessor {
+            for video in input.videos {
+                videos.append(
+                    try await preprocess(
+                        video: video, config: videoConfig, processing: input.processing))
+            }
+        }
 
         // The template emits one `<|patch|>` per image; expand each into
         // `<|image_start|>`, one `<|patch|>` per merged token, `<|image_end|>`.
@@ -1729,9 +1961,22 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
         let imageEndTokenId = tokenId("<|image_end|>", default: Self.defaultImageEndTokenId)
         let mergeLength = config.imageProcessor.mergeSize * config.imageProcessor.mergeSize
 
+        let videoTokenId = tokenId("<|video|>", default: Self.defaultVideoTokenId)
+
         var expanded = [Int]()
         var imageIndex = 0
+        var videoIndex = 0
         for token in promptTokens {
+            if token == videoTokenId, !videos.isEmpty {
+                guard videoIndex < videos.count else {
+                    throw VLMError.processing(
+                        "More video placeholders in the prompt than videos supplied")
+                }
+                let (_, grid, times) = videos[videoIndex]
+                expanded += videoTokens(grid: grid, times: times, videoTokenId: videoTokenId)
+                videoIndex += 1
+                continue
+            }
             guard token == imageTokenId else {
                 expanded.append(token)
                 continue
@@ -1751,13 +1996,42 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
                 "Prompt has \(imageIndex) image placeholders but \(frames.count) images were "
                     + "supplied")
         }
+        guard videoIndex == videos.count else {
+            throw VLMError.processing(
+                "Prompt has \(videoIndex) video placeholders but \(videos.count) videos were "
+                    + "supplied")
+        }
         promptTokens = expanded
 
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
         return LMInput(
             text: .init(tokens: promptArray),
-            image: .init(pixels: pixels, frames: frames)
-        )
+            image: processed.isEmpty
+                ? nil : .init(pixels: concatenated(processed.map { $0.0 }), frames: frames),
+            video: videos.isEmpty
+                ? nil
+                : .init(pixels: concatenated(videos.map { $0.0 }), frames: videos.map { $0.1 }))
+    }
+
+    /// `<|vid_start|>`, then a time label and the tokens of each group, with a separator between
+    /// groups and `<|vid_end|>` after the last.
+    private func videoTokens(grid: THW, times: [Double], videoTokenId: Int) -> [Int] {
+        let side =
+            config.videoProcessor.flatMap { museVideoPoolSide($0.videoCompressionRatio) } ?? 1
+        let block = config.imageProcessor.mergeSize * side
+        let count = (grid.h / block) * (grid.w / block)
+        let separator = tokenId(
+            "<|vid_frame_separator|>", default: Self.defaultVideoSeparatorTokenId)
+        var tokens = [tokenId("<|vid_start|>", default: Self.defaultVideoStartTokenId)]
+        for (index, time) in times.enumerated() {
+            if index > 0 { tokens.append(separator) }
+            let label = String(
+                format: "Time: %.1fs", locale: Locale(identifier: "en_US_POSIX"), time)
+            tokens += tokenizer.encode(text: label, addSpecialTokens: false)
+            tokens += Array(repeating: videoTokenId, count: count)
+        }
+        tokens.append(tokenId("<|vid_end|>", default: Self.defaultVideoEndTokenId))
+        return tokens
     }
 }
 
