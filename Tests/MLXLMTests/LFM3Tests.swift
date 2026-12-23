@@ -631,6 +631,36 @@ final class LFM3Tests: XCTestCase {
         XCTAssertFalse(any(isNaN(logits)).item(Bool.self))
     }
 
+    // MARK: - Precision
+
+    /// Released LFM3 weights are bfloat16. The model must run in float16, dense or quantized,
+    /// or scoring a token alone and in a block round differently far more often.
+    func testBFloat16CheckpointRunsInFloat16() throws {
+        let configuration = try tinyConfiguration(intermediateSize: 64)
+        for bits in [nil, 4] as [Int?] {
+            let source = try tinyModel(configuration)
+            let model = LFM3Model(configuration)
+            if let bits {
+                quantize(model: source, groupSize: 32, bits: bits)
+                quantize(model: model, groupSize: 32, bits: bits)
+            }
+            let checkpoint = Dictionary(
+                uniqueKeysWithValues: source.parameters().flattened().map { key, value in
+                    (key, value.dtype == .uint32 ? value : value.asType(.bfloat16))
+                })
+            try model.update(
+                parameters: ModuleParameters.unflattened(model.sanitize(weights: checkpoint)),
+                verify: .all)
+
+            let result = model.replayHidden(
+                MLXArray([Int32(1), 2, 3]).reshaped(1, 3), cache: nil, layers: [0])
+            let logits = model.projectLogits(result.hidden)
+            XCTAssertEqual(result.features.dtype, .float16)
+            XCTAssertEqual(logits.dtype, .float16)
+            XCTAssertTrue(all(isFinite(logits)).item(Bool.self))
+        }
+    }
+
     // MARK: - Additional validation and cache regressions
 
     func testInvalidDimensionsFailDuringDecoding() throws {

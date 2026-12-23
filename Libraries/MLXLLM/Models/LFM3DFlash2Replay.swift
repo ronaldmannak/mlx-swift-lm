@@ -131,11 +131,13 @@ package enum LFM3DFlash2Replay {
         else {
             throw ModelFactoryError.invalidConfiguration("Expected tied LFM3-1.7B text target")
         }
-        let weights = try remap(
+        var weights = try remap(
             MLX.loadArrays(url: directory.appendingPathComponent("model.safetensors")))
         guard weights.count == 81, weights.values.allSatisfy({ $0.dtype == .bfloat16 }) else {
             throw ModelFactoryError.invalidConfiguration("Expected 81 BF16 Liquid draft tensors")
         }
+        // Match the target, which runs in float16. Mixing the two types computes in float32.
+        weights = weights.mapValues { $0.asType(.float16) }
         let draft = DFlash2DraftModel(config)
         try draft.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
         if let bits {
