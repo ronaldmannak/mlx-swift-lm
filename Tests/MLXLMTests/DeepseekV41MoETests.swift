@@ -214,11 +214,12 @@ final class DeepseekV41MoETests: XCTestCase {
         var options = DeepseekV41Model.ExpertOptions()
         options.persistent = true
         #if os(macOS)
-        let readers = [false, true]
+        let readers = [(false, false), (true, false), (false, true)]
         #else
-        let readers = [false]
+        let readers = [(false, false), (false, true)]
         #endif
-        for mapped in readers {
+        for (mapped, uncached) in readers {
+            options.uncached = uncached
             let bank = try DeepseekV41StreamedExperts.load(
                 config, directory: directory, cacheBytes: 4 * 3840, prefill: .fast,
                 mapped: mapped, options: options)[0]
@@ -241,9 +242,9 @@ final class DeepseekV41MoETests: XCTestCase {
             let lazy = two(2)
             XCTAssertEqual(bank.statistics.hits - before, 4)
             bank.adjustCache(to: .warning)
-            XCTAssertEqual(bank.statistics.cached, 0)
+            XCTAssertEqual(bank.statistics.cached, 2)
             let overflow = two(0)
-            XCTAssertEqual(bank.statistics.cached, 0)
+            XCTAssertEqual(bank.statistics.cached, 2)
             XCTAssertLessThan(abs(overflow - pending).max().item(Float.self), 0.001)
             let once = bank(x[..<1], ids[..<1], scores[..<1])
             XCTAssertEqual(bank.statistics.cached, 2)
@@ -303,8 +304,11 @@ final class DeepseekV41MoETests: XCTestCase {
 
         // A warning halves eight slots. Without heat the four newest experts
         // survive. With heat the oldest pair is hot and displaces 4 and 5.
-        for frequency in [false, true] {
+        for (persistent, frequency) in [
+            (false, false), (false, true), (true, false), (true, true),
+        ] {
             var policy = DeepseekV41Model.ExpertOptions()
+            policy.persistent = persistent
             policy.frequency = frequency
             let reader = try DeepseekV41StreamedExperts.load(
                 config, directory: directory, cacheBytes: 8 * 3840, options: policy)[0]
@@ -320,6 +324,12 @@ final class DeepseekV41MoETests: XCTestCase {
             XCTAssertEqual(reader.statistics.cached, 4)
             XCTAssertEqual(hits(6), 2)
             XCTAssertEqual(hits(frequency ? 0 : 4), 2)
+            // Room returned after the warning keeps the survivors.
+            reader.adjustCache(to: .normal)
+            XCTAssertEqual(hits(6), 2)
+            XCTAssertEqual(hits(frequency ? 0 : 4), 2)
+            XCTAssertEqual(hits(2), 0)
+            XCTAssertEqual(reader.statistics.cached, 6)
             reader.adjustCache(to: .critical)
             XCTAssertEqual(reader.statistics.cached, 0)
         }

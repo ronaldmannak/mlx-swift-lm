@@ -47,7 +47,7 @@ func loadFlash(
 
 For single-device text inference with the 1214 oQ2e checkpoint, construct the
 model before loading its weights. The regular factory continues to use resident
-experts. This example assigns 16 GiB to recently used packed experts.
+experts. This example assigns 16 GiB to the most used packed experts.
 
 ```swift
 let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
@@ -98,17 +98,19 @@ depends on the available file cache and SSD throughput. Sample `model.streamedEx
 measure hits and misses after grouping. These counters measure the expert cache
 independently of the operating system's file cache.
 
-All rows share each layer's least-recently-used cache. Long batched prefill
-scans reuse cached tensors without promoting entries or filling the cache
-with the last expert IDs visited. On Apple platforms, memory warnings halve
-the retention ceiling. Critical pressure drops the cache and suspends
-retention. Returning to normal restores the ceiling and later requests
-repopulate it on demand. Pending GPU work can keep evicted tensors alive.
+Each layer keeps its cached experts in fixed MLX slots, shared by all rows.
+A miss replaces the least recently used expert outside a protected group of
+the most used ones, with older use counting less.
+Long batched prefill scans reuse cached experts without filling the slots
+with the last expert IDs visited. On Apple platforms, a memory warning halves
+the slots at once and keeps the most used experts. Critical pressure drops
+the cache. Returning to normal restores the ceiling and later requests fill
+it on demand. Pending GPU work can keep replaced slots alive.
 
 ### Experimental shared expert pages on macOS
 
 Pass `mapExpertPages: true` with `prefill: .fast` to try read-only file-backed
-Metal inputs. The default keeps the parallel reader. The experiment advises
+Metal inputs. The default copies experts into MLX slots. The experiment advises
 the kernel about routed ranges, wraps aligned page windows as bytes and
 assembles a dense batch before interpreting the packed weights. It still
 copies the selected bytes into the batch. Keep files intact through all
