@@ -50,7 +50,9 @@ extension ModelCheckpoint {
             for suffix in ["weight_packed", "weight_scale", "weight_offset", "weight_min"] {
                 result.weights[name + "." + suffix] = nil
             }
-            result.weights[name + ".weight"] = codes.view(dtype: .uint32)
+            let weight = codes.view(dtype: .uint32)
+            result.views[ObjectIdentifier(weight)] = (weight, codes)
+            result.weights[name + ".weight"] = weight
             result.weights[name + ".scales"] = scales.asType(scale.dtype)
             result.weights[name + ".biases"] = biases.asType(scale.dtype)
             var settings = result.perLayerQuantization ?? .init(perLayerQuantization: [:])

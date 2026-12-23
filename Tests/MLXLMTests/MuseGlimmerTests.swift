@@ -1766,6 +1766,36 @@ struct MuseGlimmerOnDemandVisionTests {
         }
     }
 
+    @Test("Meta's packed token table maps from the checkpoint file")
+    func packedTokenTableStaysMapped() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MuseGlimmerPackedTable-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try MuseGlimmerForwardTests.model()
+        let packed = MLXArray((0 ..< 64 * 16).map { UInt8(truncatingIfNeeded: $0 * 7) }, [64, 16])
+        let url = directory.appendingPathComponent("model.safetensors")
+        let name = "model.language_model.embed_tokens"
+        try save(
+            arrays: [
+                "\(name).weight_packed": packed,
+                "\(name).weight_scale": MLXArray.ones([64, 1], dtype: .float16),
+                "\(name).weight_offset": MLXArray.zeros([64, 1], dtype: .float16),
+            ], url: url)
+
+        // The same steps as `loadWeights`.
+        let storage = try #require(
+            CheckpointTensorStorage(
+                model: model, policy: .backed, urls: [url], directory: directory))
+        var checkpoint = try loadModelCheckpoint(urls: [url], leavesUnread: storage.isCandidate)
+        storage.record(checkpoint.weights)
+        checkpoint = storage.backTables(in: try model.prepareCheckpoint(checkpoint), of: model)
+        let weight = try #require(
+            checkpoint.weights["language_model.model.embed_tokens.weight"])
+        #expect(storage.array(matching: weight) != nil, "The table was read into memory")
+        #expect(arrayEqual(weight, packed.view(dtype: .uint32)).item(Bool.self))
+    }
+
     @Test(
         "vision loads on the first image and matches a full load", arguments: [false, true])
     func visionLoadsOnFirstImage(transformersLayout: Bool) throws {
