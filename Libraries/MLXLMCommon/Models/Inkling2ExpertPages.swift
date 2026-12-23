@@ -53,8 +53,8 @@ package struct Inkling2ExpertPages {
         guard configuration.modelType == "inkling2_loop", text.loop != nil,
             text.hiddenLayers == 24, text.routedExperts == 128, text.expertsPerToken == 8,
             text.hiddenSize == 2304, text.intermediateSize == 1152,
-            ((27 << 20) ... (4 << 30)).contains(cacheBytes)
-        else { throw Self.invalid("expected Mini with 27 to 4096 MiB of decode storage") }
+            ((27 << 20) ... Inkling2ExpertPlan.maximumCacheBytes).contains(cacheBytes)
+        else { throw Self.invalid("expected Mini with 27 to 10206 MiB of decode storage") }
 
         var tensors = [String: Tensor]()
         for url in try safetensorWeightURLs(in: directory) {
@@ -81,6 +81,7 @@ package struct Inkling2ExpertPages {
         }
         guard tensors.isEmpty else { throw Self.invalid("unexpected routed weights") }
         let pool = Pool(layout: weights[0], cacheBytes: cacheBytes, readMode: readMode)
+        pool.monitorPressure()
         self.pool = pool
         decodeBudget = cacheBytes
         namespaces = names
@@ -200,8 +201,16 @@ package struct Inkling2ExpertPages {
         }
     }
 
-    final class Pool {
+    final class Pool: @unchecked Sendable {
+        typealias Pressure = Qwen4ExpertPages.AdaptiveCache.Pressure
+
         private let lock = NSLock()
+        private let maximum: Int
+        private var pressure = Pressure.normal
+        private var trims = 0
+        #if canImport(Darwin)
+        private var source: DispatchSourceMemoryPressure?
+        #endif
         private let readMode: ReadMode
         private let experts: Int
         private let stride: Int
@@ -217,7 +226,47 @@ package struct Inkling2ExpertPages {
             self.readMode = readMode
             experts = layout[0].spec.shape[0]
             stride = layout.reduce(0) { $0 + $1.stride }
-            slots = .init(max(8, cacheBytes / stride))
+            maximum = max(8, cacheBytes / stride)
+            slots = .init(maximum)
+        }
+
+        #if canImport(Darwin)
+        deinit { source?.cancel() }
+        #endif
+
+        func monitorPressure() {
+            #if canImport(Darwin)
+            let source = DispatchSource.makeMemoryPressureSource(
+                eventMask: [.normal, .warning, .critical], queue: .global(qos: .utility))
+            self.source = source
+            source.setEventHandler { [weak self] in
+                guard let events = self?.source?.data else { return }
+                self?.adjust(
+                    to: events.contains(.critical)
+                        ? .critical : events.contains(.warning) ? .warning : .normal)
+            }
+            source.activate()
+            #endif
+        }
+
+        /// Free the bank at once. Copying its experts would need more memory first.
+        func adjust(to level: Pressure) {
+            lock.withLock {
+                guard level != pressure else { return }
+                pressure = level
+                switch level {
+                case .normal: break  // The next prompt restores the full size.
+                case .warning: resize(max(8, slots.capacity / 2))
+                case .critical: resize(8)
+                }
+            }
+        }
+
+        private func resize(_ rows: Int) {
+            guard rows != slots.capacity else { return }
+            if rows < slots.capacity { trims += 1 }
+            slots = .init(rows)
+            decode = nil
         }
 
         var statistics: [String: Int] {
@@ -226,6 +275,7 @@ package struct Inkling2ExpertPages {
                     "capacityBytes": slots.capacity * stride, "decodeRequests": requests,
                     "decodeMisses": misses, "decodeBytes": misses * stride,
                     "groupedBytes": grouped * stride, "scratchBytes": experts * stride,
+                    "trims": trims,
                 ]
             }
         }
@@ -254,6 +304,7 @@ package struct Inkling2ExpertPages {
                         .asType(indices.dtype).reshaped(indices.shape)
                     result = project(bank, rows)
                 } else {
+                    if pressure == .normal { resize(maximum) }
                     // Preserve the full expert axis for MLX's sorted kernel selection.
                     let bank = prompt ?? Bank(tensors, rows: experts)
                     prompt = bank

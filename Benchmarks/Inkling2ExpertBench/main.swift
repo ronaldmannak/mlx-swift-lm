@@ -65,7 +65,8 @@ private func run() throws {
     let io = ProcessInfo.processInfo.environment["INKLING_BENCH_IO"] ?? "mapped"
     if mode == .stream {
         guard let readMode = Inkling2ExpertPages.ReadMode(rawValue: io) else { throw Failure.usage }
-        guard let mib = Int(args[6]), (27 ... 4096).contains(mib)
+        guard let mib = Int(args[6]),
+            (27 ... Inkling2ExpertPlan.maximumCacheBytes >> 20).contains(mib)
         else { throw Failure.usage }
         pages = try Inkling2ExpertPages(
             directory: directory, configuration: config,
