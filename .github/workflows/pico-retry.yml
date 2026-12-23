@@ -41,13 +41,21 @@ jobs:
           BRANCH: ${{ github.ref_name }}
           MAX_ATTEMPTS: 6
           POLL_SECONDS: 120
+          MAX_RERUN_ERRORS: 5
         run: |
           api="repos/$REPO/actions"
           retried=""
+          errors=0
           while sleep "$POLL_SECONDS"; do
-            # A failed lookup is retried at the next poll.
-            run=$(gh api "$api/workflows/pico-validation.yml/runs?head_sha=$SHA&event=$EVENT&per_page=1" \
-              --jq '.workflow_runs[] | [.id, .run_attempt, .status, .conclusion // "none"] | @tsv') || continue
+            # GitHub can start two runs for one event and cancel either. Follow the
+            # one that survives. A failed lookup is retried at the next poll.
+            run=$(gh api "$api/workflows/pico-validation.yml/runs?head_sha=$SHA&event=$EVENT" --jq '
+              [.workflow_runs[] | select(env.PR == "" or .pull_requests == []
+                or any(.pull_requests[]; "\(.number)" == env.PR))]
+              | (.[0].created_at // empty | fromdateiso8601) as $newest
+              | map(select(.conclusion != "cancelled"
+                and $newest - (.created_at | fromdateiso8601) < 60))[0] // .[0]
+              | [.id, .run_attempt, .status, .conclusion // "none"] | @tsv') || continue
             read -r id attempt status conclusion <<< "$run"
             [[ "$status" == completed && "$id/$attempt" != "$retried" ]] || continue
 
@@ -74,6 +82,11 @@ jobs:
               exit 0
             fi
             echo "Attempt $attempt got no runner. Rerunning."
-            gh api --silent -X POST "$api/runs/$id/rerun"
-            retried="$id/$attempt"
+            if gh api --silent -X POST "$api/runs/$id/rerun"; then
+              retried="$id/$attempt"
+              errors=0
+            elif (( ++errors >= MAX_RERUN_ERRORS )); then
+              echo "::error::GitHub refused $errors rerun requests in a row."
+              exit 1
+            fi
           done
