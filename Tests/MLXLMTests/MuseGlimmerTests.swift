@@ -1049,6 +1049,43 @@ struct MuseGlimmerForwardTests {
         }
     }
 
+    @Test("A shorter round keeps the proposals of the whole trained block", arguments: [2, 3])
+    func shorterRoundsKeepTheTrainedBlock(blockSize: Int) throws {
+        try withRandomState(MLXRandom.RandomState(seed: 123)) {
+            let target = try Self.model()
+            let draft = try MuseGlimmerDFlashDraftModel(
+                configuration: Data(Self.tinyDFlashJSON.utf8))
+            let anchors = MLXArray(Int32(0) ..< Int32(32)).reshaped(-1, 1)
+            let hidden = MLXRandom.normal([32, 6, 64])
+            let states = (0 ..< 32).map { row in
+                var state = draft.makeState(parameters: nil)
+                draft.prepareDrafterState(
+                    target: target, promptTokens: MLXArray.zeros([1, 6], type: Int32.self),
+                    targetHidden: hidden[row ..< row + 1], firstBonus: anchors[row],
+                    positionDeltas: nil, state: &state, sampler: ArgMaxSampler())
+                return state
+            }
+            func solo(_ size: Int) -> [Int32] {
+                states.indices.flatMap { row in
+                    var state = states[row]
+                    return draft.draftBlock(
+                        target: target, lastToken: anchors[row],
+                        lastHidden: hidden[row ..< row + 1], sharedKV: [:], positionDeltas: nil,
+                        queryOffset: 6, blockSize: size, state: &state, sampler: ArgMaxSampler()
+                    )[0..., ..<(blockSize - 1)].asArray(Int32.self)
+                }
+            }
+            func grouped(_ size: Int) -> [Int32] {
+                draft.draftRows(
+                    target: target, anchors: anchors, states: states, blockSize: size,
+                    samplers: states.map { _ in ArgMaxSampler() }
+                )[0..., ..<(blockSize - 1)].asArray(Int32.self)
+            }
+            #expect(solo(blockSize) == solo(4))
+            #expect(grouped(blockSize) == grouped(4))
+        }
+    }
+
     @Test("Adaptive rows never consume an independently sized verification block")
     func adaptiveGroupFallback() throws {
         try withRandomState(MLXRandom.RandomState(seed: 123)) {

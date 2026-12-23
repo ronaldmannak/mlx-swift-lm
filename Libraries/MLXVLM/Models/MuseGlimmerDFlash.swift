@@ -371,6 +371,15 @@ public final class MuseGlimmerDFlashDraftModel: Module, GroupedWindowDraft, Wind
             state: &state)
     }
 
+    /// The anchor followed by the masks of the whole trained block. Its positions see one another,
+    /// so a narrower block would change every proposal. A shorter round scores fewer positions.
+    private func maskedBlock(_ anchor: MLXArray) -> MLXArray {
+        let masks = MLXArray.full(
+            [anchor.dim(0), config.dflashConfig.blockSize - 1],
+            values: MLXArray(config.dflashConfig.maskTokenId).asType(anchor.dtype))
+        return concatenated([anchor, masks], axis: 1)
+    }
+
     public func draftBlock(
         target: any LanguageModel, lastToken: MLXArray, lastHidden: MLXArray,
         sharedKV: [String: (MLXArray, MLXArray)], positionDeltas: MLXArray?, queryOffset: Int,
@@ -393,14 +402,11 @@ public final class MuseGlimmerDFlashDraftModel: Module, GroupedWindowDraft, Wind
             preconditionFailure("Expected Muse-Glimmer")
         }
         let anchor = lastToken.reshaped(-1, 1)
-        let masks = MLXArray.full(
-            [anchor.dim(0), blockSize - 1],
-            values: MLXArray(config.dflashConfig.maskTokenId).asType(anchor.dtype))
-        var x = muse.draftEmbedding(concatenated([anchor, masks], axis: 1))
+        var x = muse.draftEmbedding(maskedBlock(anchor))
         for (layer, cache) in zip(layers, state.cache) {
             x = layer(x, position: state.nextPosition, cache: cache)
         }
-        let hidden = norm(x)[0..., 1..., 0...]
+        let hidden = norm(x)[0..., 1 ..< blockSize, 0...]
         return selector(
             hidden, logits: muse.draftLogits(hidden), anchor: anchor, samplers: [sampler])
     }
@@ -417,11 +423,8 @@ public final class MuseGlimmerDFlashDraftModel: Module, GroupedWindowDraft, Wind
         guard let muse = target as? MuseGlimmer else {
             preconditionFailure("Expected Muse-Glimmer")
         }
-        let masks = MLXArray.full(
-            [states.count, blockSize - 1],
-            values: MLXArray(config.dflashConfig.maskTokenId).asType(anchors.dtype))
         let positions = MLXArray(states.map { Int32($0.nextPosition) })
-        var x = muse.draftEmbedding(concatenated([anchors, masks], axis: 1))
+        var x = muse.draftEmbedding(maskedBlock(anchors))
         for (i, layer) in layers.enumerated() {
             let caches = states.map { $0.cache[i] }
             let h =
@@ -431,7 +434,7 @@ public final class MuseGlimmerDFlashDraftModel: Module, GroupedWindowDraft, Wind
                 }
             x = h + layer.mlpConv(layer.postNorm(h)) { layer.mlp($0) }
         }
-        let hidden = norm(x)[0..., 1..., 0...]
+        let hidden = norm(x)[0..., 1 ..< blockSize, 0...]
         return selector(
             hidden, logits: muse.draftLogits(hidden), anchor: anchors, samplers: samplers)
     }
