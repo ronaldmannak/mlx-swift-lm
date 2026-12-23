@@ -343,7 +343,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     /// to reproduce its cache and first-token projection. Nil keeps a single pass.
     /// Prompt lookup requires one row, one rank and adaptive or fixed depth 2...4.
     /// Each copied block still passes through the same target and recurrent commit.
-    /// For unseeded sampled edits, only the target samples. Drafts remain deterministic.
+    /// For unseeded sampling, only the target samples. Drafts remain deterministic.
     public convenience init(
         predictor: NemoChonkPredictor, prompts: [[Int]], policy: NemoChonkDraftPolicy,
         sharedVerification: Bool? = nil, promptChunkSize: Int? = nil, usePromptLookup: Bool = false,
@@ -367,11 +367,11 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     ) throws {
         let target = predictor.target
         if let p = samplingParameters {
-            guard usePromptLookup, p.temperature.isFinite, p.temperature > 0,
+            guard p.temperature.isFinite, p.temperature > 0,
                 p.seed == nil, p.processor() == nil, p.logProbabilities == nil
             else {
                 throw ModelFactoryError.invalidConfiguration(
-                    "Expected an unseeded sampled Nemo edit")
+                    "Expected unseeded sampling without penalties")
             }
             targetSampler = p.sampler()
         } else {
@@ -424,10 +424,9 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             solo && (sharedVerification ?? (environment["MLX_NEMO_SHARED_VERIFY_GDP"] == "1"))
         // Nano's predictor can be reloaded between turns. Only target state
         // is reused, and the current head processes the shifted sequence anew.
-        let eligible = solo && usePromptLookup
-        let tokens = eligible ? first.map { Int32($0) } : []
+        let tokens = solo ? first.map { Int32($0) } : []
         let hit = editPrefix.flatMap {
-            eligible
+            solo
                 && $0.matches(target: target, predictor: target, tokens: tokens, configuration: nil)
                 ? $0 : nil
         }
@@ -468,7 +467,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             first.count == 1
             ? firstToken : concatenated([full[0..., 1...].asType(.int32), firstToken], axis: 1)
         let h = prefix.isEmpty ? last : concatenated(prefix + [last], axis: 1)
-        if eligible && captureEditPrompt {
+        if solo && captureEditPrompt {
             editPrompt = VerifiedEditPrompt(
                 target: target, predictor: target, tokens: tokens,
                 configuration: nil, cache: cache, history: [], features: h)

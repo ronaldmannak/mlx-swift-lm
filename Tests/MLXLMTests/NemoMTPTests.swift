@@ -84,6 +84,35 @@ struct NemoMTPTests {
         }
     }
 
+    @Test("A chat turn without prompt lookup resumes the previous prompt")
+    func chatReusesTargetPrompt() throws {
+        let target = try NemoChonkTests.makeModel()
+        target.train(false)
+        let cfg = target.configuration
+        let head = NemoPredictionHead(cfg, dsa: cfg.dsa, shortcut: true, quantization: nil)
+        head.train(false)
+        let predictor = NemoChonkPredictor(target: target, head: head)
+        // A sampler this cold always picks the greedy token.
+        let sampling = GenerateParameters(maxTokens: 12, temperature: 1e-6)
+        func start(_ ids: [Int], sampled: Bool, _ prefix: VerifiedEditPrompt? = nil) throws
+            -> NemoChonkMTPGreedyIterator
+        {
+            try NemoChonkMTPGreedyIterator(
+                predictor: predictor, prompts: [ids], policy: .fixed(2), promptChunkSize: 4,
+                samplingParameters: sampled ? sampling : nil, editPrefix: prefix,
+                captureEditPrompt: true)
+        }
+        let ids = [1, 2, 3, 4, 5, 0, 7]
+        let checkpoint = try #require(start(ids, sampled: true).editPrompt)
+        let more = ids + [6, 5]
+        let warm = try start(more, sampled: true, checkpoint)
+        let cold = try start(more, sampled: false)
+        #expect(warm.reusedPromptTokens == ids.count)
+        for _ in 0 ..< 12 { #expect(warm.next() == cold.next()) }
+        #expect(warm.promptLookupRounds == 0)
+        #expect(warm.proposed > 0)
+    }
+
     @Test(
         "Nemo verifies copied spans and resumes ordinary drafting after a rejection",
         arguments: [0, 1, 2, 3, 4])
