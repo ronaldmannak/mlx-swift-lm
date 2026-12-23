@@ -317,21 +317,45 @@ public struct QwenVL {
         tokenizer: any Tokenizer
     ) throws -> [Int] {
         // Replace single padding token with correct number for each image or video frame
+        let mergeLength = mergeSize * mergeSize
+        return try replacePaddingTokens(
+            in: promptTokens, paddingToken: paddingToken,
+            replacements: frames.map {
+                paddingSpan(paddingToken, count: $0.product / mergeLength)
+            },
+            tokenizer: tokenizer)
+    }
+
+    private static func paddingSpan(_ paddingToken: String, count: Int) -> String {
+        "<|vision_start|>\(String(repeating: paddingToken, count: count))<|vision_end|>"
+    }
+
+    /// Qwen3-VL and later wrap each temporal group of a video on its own, after the time it shows.
+    static func timedVideoSpans(frames: THW, times: [Double], paddingToken: String, mergeSize: Int)
+        -> String
+    {
+        let span = paddingSpan(paddingToken, count: frames.h * frames.w / (mergeSize * mergeSize))
+        return times.map { String(format: "<%.1f seconds>", $0) + span }.joined()
+    }
+
+    /// One grid per temporal group, for the models that place each group separately.
+    static func temporalGroups(_ frames: [THW]) -> [THW] {
+        frames.flatMap { Array(repeating: THW(1, $0.h, $0.w), count: $0.t) }
+    }
+
+    static func replacePaddingTokens(
+        in promptTokens: [Int], paddingToken: String, replacements: [String],
+        tokenizer: any Tokenizer
+    ) throws -> [Int] {
         let placeholderTokens = tokenizer.encode(
             text: "<|vision_start|>\(paddingToken)<|vision_end|>", addSpecialTokens: false)
         let placeholderRanges = promptTokens.ranges(of: placeholderTokens)
-        guard placeholderRanges.count == frames.count else {
+        guard placeholderRanges.count == replacements.count else {
             throw VLMError.processing(
                 "Number of placeholder tokens does not match number of frames")
         }
-        let mergeLength = mergeSize * mergeSize
-        let replacementSequences = frames.map { frame in
-            let paddingCount = frame.product / mergeLength
-            return tokenizer.encode(
-                text:
-                    "<|vision_start|>\(Array(repeating: paddingToken, count: paddingCount).joined())<|vision_end|>",
-                addSpecialTokens: false
-            )
+        let replacementSequences = replacements.map {
+            tokenizer.encode(text: $0, addSpecialTokens: false)
         }
         // Build the final array
         var result: [Int] = []
