@@ -1,5 +1,6 @@
 // Copyright © 2026 PicoMLX
 import Foundation
+import MLXLMCommon
 
 #if canImport(Darwin)
 import Darwin
@@ -73,7 +74,7 @@ package struct NemoFlashPacking: Sendable {
             let bytes = n == 0 ? dense : n + 1792
             return (bytes + page - 1) / page * page
         }
-        var original = NemoExpertPages.Slots(capacity)
+        var original = ExpertSlots(capacity)
         var compact = NemoExpertPages.Spans(compactCapacity)
         var before = 0
         var after = 0

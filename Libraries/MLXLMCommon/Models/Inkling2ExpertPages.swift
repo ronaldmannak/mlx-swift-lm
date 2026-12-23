@@ -15,21 +15,9 @@ package struct Inkling2ExpertPages {
         case mapped, positional, uncached
 
         func read(_ tensor: Tensor, id: Int, into destination: UnsafeMutableRawPointer) {
-            let offset = tensor.spec.offset + id * tensor.stride
-            if self != .mapped {
-                let fd = tensor.shard.file.fileDescriptor
-                var done = 0
-                while done < tensor.stride {
-                    let n = pread(
-                        fd, destination + done, tensor.stride - done, off_t(offset + done))
-                    if n < 0 && errno == EINTR { continue }
-                    guard n > 0 else { break }
-                    done += n
-                }
-                if done == tensor.stride { return }
-            }
-            // Keep the validated mapping as a fallback for unavailable positional I/O.
-            tensor.shard.copy(at: offset, count: tensor.stride, to: destination)
+            guard self == .mapped else { return tensor.read(id, to: destination) }
+            tensor.shard.copy(
+                at: tensor.spec.offset + id * tensor.stride, count: tensor.stride, to: destination)
         }
     }
 
@@ -135,88 +123,38 @@ package struct Inkling2ExpertPages {
         let gateCap: Float
         let upCap: Float
 
+        private static func project(
+            _ weights: ArraySlice<MLXArray>, _ input: MLXArray, _ routes: MLXArray, _ sorted: Bool
+        ) -> MLXArray {
+            let part = Array(weights)
+            return MLX.gatherQuantizedMM(
+                input, part[0], scales: part[1], biases: part[2], rhsIndices: routes,
+                transpose: true, groupSize: 64, bits: 3, sortedIndices: sorted)
+        }
+
         func callAsFunction(_ x: MLXArray, indices: MLXArray) -> MLXArray {
             pool.withWeights(layer: index, tensors: tensors, indices: indices) { bank, routes in
                 Inkling2Experts.project(
                     x, indices: routes, quantized: true,
                     gateCap: gateCap, upCap: upCap,
-                    gateUp: { bank.project(0, $0, $1, $2) },
-                    down: { bank.project(3, $0, $1, $2) })
+                    gateUp: { Self.project(bank.weights[0 ..< 3], $0, $1, $2) },
+                    down: { Self.project(bank.weights[3 ..< 6], $0, $1, $2) })
             }
-        }
-    }
-
-    // Buffer lifetime follows the last MLX view, even if it outlives the model.
-    private final class Buffer: @unchecked Sendable {
-        let address: UnsafeMutableRawPointer
-        let bytes: Int
-
-        init(_ count: Int) {
-            let page = Int(getpagesize())
-            bytes = (count + page - 1) / page * page
-            address = .allocate(byteCount: bytes, alignment: page)
-        }
-
-        deinit { address.deallocate() }
-    }
-
-    final class Bank {
-        private let buffers: [Buffer]
-        private let weights: [MLXArray]
-
-        init(_ layout: [Tensor], rows: Int) {
-            buffers = layout.map { Buffer(rows * $0.stride) }
-            weights = zip(layout, buffers).map { t, buffer in
-                let words = MLXArray(rawPointer: buffer.address, [buffer.bytes / 4], dtype: .uint32)
-                {
-                    [buffer] in withExtendedLifetime(buffer) {}
-                }
-                return words[..<(rows * t.stride / 4)]
-                    .view(dtype: t.spec.dtype == "U32" ? .uint32 : .bfloat16)
-                    .reshaped([rows, t.spec.shape[1], t.spec.shape[2]])
-            }
-            eval(weights)
-        }
-
-        func fill(_ tensors: [Tensor], using mode: ReadMode, copies: [(id: Int, row: Int)]) {
-            let buffers = self.buffers
-            // Each worker owns a distinct projection and destination row.
-            DispatchQueue.concurrentPerform(iterations: copies.count * 2) { i in
-                let (id, row) = copies[i / 2]
-                let start = (i % 2) * 3
-                for j in start ..< start + 3 {
-                    let t = tensors[j]
-                    mode.read(t, id: id, into: buffers[j].address + row * t.stride)
-                }
-            }
-        }
-
-        func project(_ offset: Int, _ input: MLXArray, _ routes: MLXArray, _ sorted: Bool)
-            -> MLXArray
-        {
-            MLX.gatherQuantizedMM(
-                input, weights[offset], scales: weights[offset + 1],
-                biases: weights[offset + 2], rhsIndices: routes, transpose: true,
-                groupSize: 64, bits: 3, sortedIndices: sorted)
         }
     }
 
     final class Pool: @unchecked Sendable {
-        typealias Pressure = Qwen4ExpertPages.AdaptiveCache.Pressure
-
         private let lock = NSLock()
         private let maximum: Int
-        private var pressure = Pressure.normal
+        private var pressure = ExpertPressure.normal
         private var trims = 0
-        #if canImport(Darwin)
-        private var source: DispatchSourceMemoryPressure?
-        #endif
+        private var monitor: ExpertPressureMonitor?
         private let readMode: ReadMode
         private let experts: Int
         private let stride: Int
-        private var slots: Qwen4ExpertPages.ExpertSlots
-        private var decode: Bank?
-        private var prompt: Bank?
+        private var rows: Int
+        private var decode: ExpertBank?
+        private var prompt: ExpertBank?
         private var lastOutput: MLXArray?
         private var requests = 0
         private var misses = 0
@@ -227,52 +165,37 @@ package struct Inkling2ExpertPages {
             experts = layout[0].spec.shape[0]
             stride = layout.reduce(0) { $0 + $1.stride }
             maximum = max(8, cacheBytes / stride)
-            slots = .init(maximum)
+            rows = maximum
         }
 
-        #if canImport(Darwin)
-        deinit { source?.cancel() }
-        #endif
-
         func monitorPressure() {
-            #if canImport(Darwin)
-            let source = DispatchSource.makeMemoryPressureSource(
-                eventMask: [.normal, .warning, .critical], queue: .global(qos: .utility))
-            self.source = source
-            source.setEventHandler { [weak self] in
-                guard let events = self?.source?.data else { return }
-                self?.adjust(
-                    to: events.contains(.critical)
-                        ? .critical : events.contains(.warning) ? .warning : .normal)
-            }
-            source.activate()
-            #endif
+            monitor = ExpertPressureMonitor { [weak self] in self?.adjust(to: $0) }
         }
 
         /// Free the bank at once. Copying its experts would need more memory first.
-        func adjust(to level: Pressure) {
+        func adjust(to level: ExpertPressure) {
             lock.withLock {
                 guard level != pressure else { return }
                 pressure = level
                 switch level {
                 case .normal: break  // The next prompt restores the full size.
-                case .warning: resize(max(8, slots.capacity / 2))
+                case .warning: resize(max(8, rows / 2))
                 case .critical: resize(8)
                 }
             }
         }
 
-        private func resize(_ rows: Int) {
-            guard rows != slots.capacity else { return }
-            if rows < slots.capacity { trims += 1 }
-            slots = .init(rows)
+        private func resize(_ count: Int) {
+            guard count != rows else { return }
+            if count < rows { trims += 1 }
+            rows = count
             decode = nil
         }
 
         var statistics: [String: Int] {
             lock.withLock {
                 [
-                    "capacityBytes": slots.capacity * stride, "decodeRequests": requests,
+                    "capacityBytes": rows * stride, "decodeRequests": requests,
                     "decodeMisses": misses, "decodeBytes": misses * stride,
                     "groupedBytes": grouped * stride, "scratchBytes": experts * stride,
                     "trims": trims,
@@ -282,34 +205,42 @@ package struct Inkling2ExpertPages {
 
         func withWeights(
             layer: Int, tensors: [Tensor], indices: MLXArray,
-            project: (Bank, MLXArray) -> MLXArray
+            project: (ExpertBank, MLXArray) -> MLXArray
         ) -> MLXArray {
             let ids = indices.asArray(Int32.self).map(Int.init)
             precondition(ids.allSatisfy { (0 ..< experts).contains($0) })
+            let planes = tensors.map(\.plane)
+            let experts = experts
+            let mode = readMode
+            // Decode keys combine the layer and the expert.
+            let read: @Sendable (Int, Int, [UnsafeMutableRawBufferPointer]) -> Void = {
+                key, first, rows in
+                for (i, row) in rows.enumerated() {
+                    mode.read(tensors[first + i], id: key % experts, into: row.baseAddress!)
+                }
+            }
             return lock.withLock {
                 // A lazy down projection may still read any of the six arrays.
                 if let lastOutput { eval(lastOutput) }
                 let result: MLXArray
                 if ids.count == 8 {
                     prompt = nil
-                    let bank = decode ?? Bank(tensors, rows: slots.capacity)
+                    let bank = decode ?? ExpertBank(capacity: rows, planes: planes)
                     decode = bank
-                    let selected = slots.select(ids.map { layer * experts + $0 })
-                    bank.fill(
-                        tensors, using: readMode,
-                        copies: selected.copies.map { ($0.id % experts, $0.row) })
+                    let selected = bank.select(
+                        ids.map { layer * experts + $0 }, group: 3, read: read)
                     requests += ids.count
-                    misses += selected.copies.count
-                    let rows = MLXArray(selected.rows.map(Int32.init))
+                    misses += selected.loaded
+                    let routes = MLXArray(selected.rows.map(Int32.init))
                         .asType(indices.dtype).reshaped(indices.shape)
-                    result = project(bank, rows)
+                    result = project(bank, routes)
                 } else {
                     if pressure == .normal { resize(maximum) }
                     // Preserve the full expert axis for MLX's sorted kernel selection.
-                    let bank = prompt ?? Bank(tensors, rows: experts)
+                    let bank = prompt ?? ExpertBank(capacity: experts, planes: planes)
                     prompt = bank
                     let unique = Set(ids).sorted()
-                    bank.fill(tensors, using: readMode, copies: unique.map { ($0, $0) })
+                    bank.fill(unique.map { ($0, $0) }, group: 3, read: read)
                     grouped += unique.count
                     result = project(bank, indices)
                 }

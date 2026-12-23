@@ -229,7 +229,7 @@ struct NemoExpertPagesTests {
     }
 
     @Test func protectEntireBatch() {
-        var cache = NemoExpertPages.Slots(3)
+        var cache = ExpertSlots(3)
         #expect(cache.select([1, 2, 3]).rows == [0, 1, 2])
         let batch = cache.select([4, 1, 4, 3])
         #expect(batch.rows == [1, 0, 1, 2])
@@ -475,7 +475,7 @@ extension NemoExpertPagesTests {
     @Test func flashProtectionIsSoftAndNeverEvictsARoutedExpert() {
         let preference = ExpertHeat(expertCount: 512)
         for _ in 0 ..< 32 { preference.record([0, 1]) }
-        var dense = NemoExpertPages.Slots(4)
+        var dense = ExpertSlots(4)
         var spans = NemoExpertPages.Spans(64)
         let sizes = Array(repeating: 16, count: 6)
         _ = dense.select([0, 1, 2, 3])

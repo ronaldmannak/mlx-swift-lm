@@ -15,7 +15,8 @@ extension NemoChonkModel {
         -> NemoChonkModel
     {
         try streaming(
-            directory: directory, cacheBytes: cacheBytes, prefetch: prefetch, packLayers: [])
+            directory: directory, cacheBytes: cacheBytes, prefetch: prefetch, packLayers: [],
+            flashCachePolicy: .frequencyMLX)
     }
 
     /// Stream Flash with a fixed total cache budget. The first prefill guides

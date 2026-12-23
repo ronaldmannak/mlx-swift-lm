@@ -6,8 +6,6 @@ import MLX
 extension Qwen4ExpertPages {
     /// One budget for all 40 layers. Pressure events replace banks without mutating live views.
     final class AdaptiveCache: @unchecked Sendable {
-        enum Pressure { case normal, warning, critical }
-
         static let bytesPerSlot = 40 * 3 * (512 + 32 + 32) * 1024
         /// Slots per layer. The largest step holds every expert.
         static let steps = [256, 192, 128, 96, 64, 48, 32, 16, 8]
@@ -24,16 +22,14 @@ extension Qwen4ExpertPages {
         private let budget: Int
         private let limits: @Sendable (Int) -> (physical: Int, available: Int)
         private let lock = NSLock()
-        private var pressure = Pressure.normal
+        private var pressure = ExpertPressure.normal
         private var pools = [Int: DecodePool]()
         private var slots = 0
         private var countdown = 0
         private var requests = 0
         private var hits = 0
         private var trims = 0
-        #if os(macOS)
-        private var source: DispatchSourceMemoryPressure?
-        #endif
+        private var monitor: ExpertPressureMonitor?
 
         init(
             budget: Int, monitor: Bool = true,
@@ -42,33 +38,12 @@ extension Qwen4ExpertPages {
         ) {
             self.budget = budget
             self.limits = limits
-            #if os(macOS)
             if monitor {
-                let source = DispatchSource.makeMemoryPressureSource(
-                    eventMask: [.normal, .warning, .critical], queue: .global(qos: .utility))
-                self.source = source
-                source.setEventHandler { [weak self] in
-                    guard let events = self?.source?.data else { return }
-                    if events.contains(.critical) {
-                        self?.adjust(to: .critical)
-                    } else if events.contains(.warning) {
-                        self?.adjust(to: .warning)
-                    } else if events.contains(.normal) {
-                        self?.adjust(to: .normal)
-                    }
-                }
-                source.activate()
+                self.monitor = ExpertPressureMonitor { [weak self] in self?.adjust(to: $0) }
             }
-            #endif
         }
 
-        deinit {
-            #if os(macOS)
-            source?.cancel()
-            #endif
-        }
-
-        func adjust(to newPressure: Pressure) {
+        func adjust(to newPressure: ExpertPressure) {
             lock.withLock {
                 guard newPressure != pressure else { return }
                 pressure = newPressure
@@ -146,50 +121,6 @@ extension Qwen4ExpertPages {
                     "hits": hits, "trims": trims,
                 ]
             }
-        }
-    }
-
-    /// Select all current hits before reusing old slots. The order of the returned
-    /// indices is the original router order, including duplicates.
-    struct ExpertSlots {
-        let capacity: Int
-        private var assigned = [Int: Int]()
-        private var order = [Int]()
-
-        init(_ capacity: Int) { self.capacity = capacity }
-
-        /// Keep the most recent experts. `rows` lists their old rows in the new order.
-        func resized(to capacity: Int) -> (slots: ExpertSlots, rows: [Int]) {
-            var slots = ExpertSlots(capacity)
-            slots.order = Array(order.suffix(capacity))
-            for (row, id) in slots.order.enumerated() { slots.assigned[id] = row }
-            return (slots, slots.order.map { assigned[$0]! })
-        }
-
-        mutating func select(_ ids: [Int]) -> (rows: [Int], copies: [(id: Int, row: Int)]) {
-            let needed = Set(ids)
-            precondition(needed.count <= capacity)
-            var rows = [Int]()
-            var copies = [(id: Int, row: Int)]()
-            for id in ids {
-                let row: Int
-                if let existing = assigned[id] {
-                    row = existing
-                    order.removeAll { $0 == id }
-                } else {
-                    if assigned.count < capacity {
-                        row = assigned.count
-                    } else {
-                        let victim = order.firstIndex { !needed.contains($0) }!
-                        row = assigned.removeValue(forKey: order.remove(at: victim))!
-                    }
-                    assigned[id] = row
-                    copies.append((id, row))
-                }
-                rows.append(row)
-                order.append(id)
-            }
-            return (rows, copies)
         }
     }
 }

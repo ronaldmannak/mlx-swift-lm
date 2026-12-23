@@ -2,7 +2,7 @@
 
 /// Each layer records decode demand under its own lock. Preferences
 /// survive request boundaries and never require loading an unseen expert.
-final class ExpertHeat {
+package final class ExpertHeat {
     private struct Counter {
         var lastStep = 0
         var long = 0.0
@@ -17,14 +17,14 @@ final class ExpertHeat {
     private var cachedSizes: [Int]?
     private var preferred = Set<Int>()
 
-    init(expertCount: Int, longShare: Double = 0.5, recentShare: Double = 0.25) {
+    package init(expertCount: Int, longShare: Double = 0.5, recentShare: Double = 0.25) {
         precondition(longShare >= 0 && recentShare >= 0 && longShare + recentShare <= 0.75)
         counters = Array(repeating: Counter(), count: expertCount)
         self.longShare = longShare
         self.recentShare = recentShare
     }
 
-    func record(_ ids: [Int]) {
+    package func record(_ ids: [Int]) {
         // Age demand every 32 calls. During warm-up recompute on misses,
         // then invalidate periodically or when capacity or record sizes change.
         if step > 0 && step.isMultiple(of: 32) {
@@ -43,7 +43,7 @@ final class ExpertHeat {
     }
 
     /// Prefer the oldest unprotected ID. Current routes are never victims.
-    static func victim(_ order: [Int], needed: Set<Int>, preferred: Set<Int>?) -> Int? {
+    package static func victim(_ order: [Int], needed: Set<Int>, preferred: Set<Int>?) -> Int? {
         if let preferred, !preferred.isEmpty,
             let index = order.firstIndex(where: {
                 !needed.contains($0) && !preferred.contains($0)
@@ -56,7 +56,7 @@ final class ExpertHeat {
 
     /// Dense banks count rows. Packed banks count page-rounded bytes.
     /// The caller can still evict a preferred ID if the route union requires it.
-    func protectedIDs(capacity: Int, sizes: [Int]? = nil) -> Set<Int> {
+    package func protectedIDs(capacity: Int, sizes: [Int]? = nil) -> Set<Int> {
         guard capacity > 0 else { return [] }
         if cachedCapacity == capacity && cachedSizes == sizes { return preferred }
 

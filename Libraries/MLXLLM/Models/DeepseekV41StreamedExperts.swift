@@ -1,8 +1,8 @@
 // Copyright © 2026 Apple Inc.
 
-import Cmlx
 import Foundation
 import MLX
+import MLXLMCommon
 
 #if canImport(Darwin)
 import Darwin
@@ -109,20 +109,19 @@ final class DeepseekV41StreamedExperts {
 
         func read(_ id: Int, into buffer: UnsafeMutableRawPointer) {
             let offset = start + id * stride
-            var done = 0
-            while done < stride {
-                let count = pread(
-                    file.fileDescriptor, buffer + done, stride - done, off_t(offset + done))
-                if count < 0 && errno == EINTR { continue }
-                guard count > 0 else {
-                    // Keep the original mapped path available if positional I/O is unavailable.
-                    data.copyBytes(
-                        to: UnsafeMutableRawBufferPointer(start: buffer, count: stride),
-                        from: offset ..< offset + stride)
-                    return
-                }
-                done += count
+            if !readExpert(file.fileDescriptor, at: offset, count: stride, to: buffer) {
+                // Keep the original mapped path available if positional I/O is unavailable.
+                data.copyBytes(
+                    to: UnsafeMutableRawBufferPointer(start: buffer, count: stride),
+                    from: offset ..< offset + stride)
             }
+        }
+
+        /// Fill one cache row from the mapping or the file.
+        func fill(_ id: Int, into row: UnsafeMutableRawBufferPointer) {
+            guard let mapping else { return read(id, into: row.baseAddress!) }
+            row.baseAddress!.copyMemory(
+                from: mapping.base + start + id * stride, byteCount: stride)
         }
 
         func advise(_ ids: [Int]) {
@@ -185,9 +184,7 @@ final class DeepseekV41StreamedExperts {
     private final class Reader {
         private let lock = NSLock()
         private var staging = Data()
-        #if canImport(Darwin)
-        var monitor: PressureMonitor?
-        #endif
+        var monitor: ExpertPressureMonitor?
 
         func load(_ ids: [Int], projections: [Projection]) -> [Expert] {
             guard !ids.isEmpty else { return [] }
@@ -261,149 +258,6 @@ final class DeepseekV41StreamedExperts {
         let down: Packed
     }
 
-    // Keep the nine tensor planes contiguous across cache rows. The projection
-    // views and any pending outputs retain the MLX allocation.
-    private final class Bank {
-        let capacity: Int
-        let weights: Expert
-        private let owner: MLXArray
-        private let tensors: [Tensor]
-        private let offsets: [Int]
-        private var assigned = [Int: Int]()
-        private var order = [Int]()
-        var previous: MLXArray?
-        var count: Int { order.count }
-
-        convenience init(capacity: Int, projections: [Projection]) {
-            self.init(
-                capacity: capacity,
-                planes: projections.flatMap { [$0.weight, $0.scales, $0.biases] })
-        }
-
-        private init(capacity: Int, planes: [Tensor]) {
-            self.capacity = capacity
-            var bytes = 0
-            offsets = planes.map { tensor in
-                defer { bytes += capacity * tensor.stride }
-                return bytes
-            }
-            tensors = planes
-            let storage = MLXArray.zeros([bytes / 4], dtype: .uint32)
-            storage.eval()
-            precondition(mlx_array_strides(storage.ctx)![0] == 1 && storage.nbytes == bytes)
-            owner = storage
-            let views = zip(planes, offsets).map { tensor, offset in
-                let start = offset / 4
-                return storage[start ..< start + capacity * (tensor.stride / 4)]
-                    .view(dtype: tensor.dtype).reshaped([capacity] + tensor.shape)
-            }
-            func projection(_ i: Int) -> Packed {
-                Packed(weight: views[i], scales: views[i + 1], biases: views[i + 2])
-            }
-            weights = Expert(gate: projection(0), up: projection(3), down: projection(6))
-        }
-
-        /// Copy the experts worth keeping into a bank of another size. This bank
-        /// stays untouched for GPU work that still reads it.
-        func resized(to capacity: Int, heat: ExpertHeat?) -> Bank {
-            let bank = Bank(capacity: capacity, planes: tensors)
-            var kept = order
-            let preferred = heat?.protectedIDs(capacity: capacity)
-            while kept.count > capacity {
-                kept.remove(at: ExpertHeat.victim(kept, needed: [], preferred: preferred)!)
-            }
-            let rows = kept.map { assigned[$0]! }
-            nonisolated(unsafe) let source = address
-            nonisolated(unsafe) let target = bank.address
-            let (planes, from, to) = (tensors, offsets, bank.offsets)
-            DispatchQueue.concurrentPerform(iterations: rows.count) { slot in
-                for i in planes.indices {
-                    let stride = planes[i].stride
-                    (target + to[i] + slot * stride).copyMemory(
-                        from: source + from[i] + rows[slot] * stride, byteCount: stride)
-                }
-            }
-            bank.order = kept
-            for (slot, id) in kept.enumerated() { bank.assigned[id] = slot }
-            return bank
-        }
-
-        private var address: UnsafeMutableRawPointer {
-            UnsafeMutableRawPointer(mutating: mlx_array_data_uint32(owner.ctx)!)
-        }
-
-        // Larger groups use the ordinary compact projection. Preserve the
-        // decoder's rows and match the reader's mapped or typed representation.
-        func lookup(_ id: Int) -> Expert? {
-            guard let slot = assigned[id] else { return nil }
-            let mapped = tensors[0].mapping != nil
-            func row(_ x: MLXArray) -> MLXArray {
-                let value = x[slot]
-                return mapped ? value.view(dtype: .uint8).flattened() : value
-            }
-            func packed(_ x: Packed) -> Packed {
-                Packed(weight: row(x.weight), scales: row(x.scales), biases: row(x.biases))
-            }
-            return Expert(
-                gate: packed(weights.gate), up: packed(weights.up), down: packed(weights.down))
-        }
-
-        func select(_ ids: [Int], heat: ExpertHeat?) -> (rows: [Int32], loaded: Int) {
-            let needed = Set(ids)
-            precondition(ids.count <= capacity && ids.count == needed.count)
-            var copies = [(Int, Int)]()
-            let rows = ids.map { id -> Int32 in
-                defer { order.append(id) }
-                if let slot = assigned[id] {
-                    order.removeAll { $0 == id }
-                    return Int32(slot)
-                }
-                let slot: Int
-                if order.count == capacity {
-                    let index = ExpertHeat.victim(
-                        order, needed: needed, preferred: heat?.protectedIDs(capacity: capacity))!
-                    slot = assigned.removeValue(forKey: order.remove(at: index))!
-                } else {
-                    slot = order.count
-                }
-                assigned[id] = slot
-                copies.append((id, slot))
-                return Int32(slot)
-            }
-            if !copies.isEmpty { refill(copies) }
-            return (rows, copies.count)
-        }
-
-        private func refill(_ copies: [(Int, Int)]) {
-            let planes = tensors
-            let offsets = offsets
-            nonisolated(unsafe) let base = address
-            if planes[0].mapping != nil {
-                let ids = copies.map { $0.0 }
-                DispatchQueue.concurrentPerform(iterations: planes.count) { i in
-                    planes[i].advise(ids)
-                }
-            }
-            // Each worker owns one projection of one row. Finish all writes
-            // before submitting the indexed products.
-            DispatchQueue.concurrentPerform(iterations: copies.count * 3) { job in
-                let (id, slot) = copies[job / 3]
-                let start = (job % 3) * 3
-                for i in start ..< start + 3 {
-                    let plane = planes[i]
-                    let destination = base + offsets[i] + slot * plane.stride
-                    if let mapping = plane.mapping {
-                        destination.copyMemory(
-                            from: mapping.base + plane.start + id * plane.stride,
-                            byteCount: plane.stride)
-                    } else {
-                        plane.read(id, into: destination)
-                    }
-                }
-            }
-        }
-    }
-
     private let allocation: DeepseekV41Allocation?
     private let layer: Int
     private let persistent: Bool
@@ -416,18 +270,14 @@ final class DeepseekV41StreamedExperts {
     private let limit: Float
     private let cache: ExpertCache
 
-    enum Pressure {
-        case normal, warning, critical
-    }
-
     // Entries are immutable. All ownership changes, including trims from the
     // pressure queue, take the same lock as lookups.
     private final class ExpertCache: @unchecked Sendable {
         private let lock = NSLock()
-        private var bank: Bank?
+        private var bank: ExpertBank?
         private let heat: ExpertHeat?
         private var maximum: Int
-        private var pressure: Pressure = .normal
+        private var pressure = ExpertPressure.normal
         private var capacity: Int
         private var entries = [Int: Expert]()
         private var order = [Int]()
@@ -441,7 +291,7 @@ final class DeepseekV41StreamedExperts {
         }
 
         var statistics: (hits: Int, misses: Int, cached: Int) {
-            lock.withLock { (hits, misses, bank?.count ?? entries.count) }
+            lock.withLock { (hits, misses, bank?.slots.count ?? entries.count) }
         }
 
         var limit: Int { lock.withLock { maximum } }
@@ -462,6 +312,21 @@ final class DeepseekV41StreamedExperts {
             lock.withLock { heat.record(routes.map(Int.init)) }
         }
 
+        private static func expert(_ weights: [MLXArray]) -> Expert {
+            func packed(_ i: Int) -> Packed {
+                Packed(weight: weights[i], scales: weights[i + 1], biases: weights[i + 2])
+            }
+            return Expert(gate: packed(0), up: packed(3), down: packed(6))
+        }
+
+        // Larger groups use the ordinary compact projection. Preserve the
+        // decoder's rows and match the reader's mapped or typed representation.
+        private func lookup(_ id: Int, mapped: Bool) -> Expert? {
+            guard let bank, let row = bank.slots[id] else { return nil }
+            return Self.expert(
+                bank.weights.map { mapped ? $0[row].view(dtype: .uint8).flattened() : $0[row] })
+        }
+
         func projectBank(
             _ ids: [Int], decode: Bool, projections: [Projection],
             direct: (Expert, [Int32]) -> MLXArray, compact: ([Expert]) -> MLXArray,
@@ -472,18 +337,31 @@ final class DeepseekV41StreamedExperts {
                 bank?.previous = nil
                 let output: MLXArray
                 if decode && capacity >= ids.count {
+                    let tensors = projections.flatMap { [$0.weight, $0.scales, $0.biases] }
                     if bank == nil {
-                        bank = Bank(capacity: capacity, projections: projections)
+                        bank = ExpertBank(
+                            capacity: capacity,
+                            planes: tensors.map { .init(shape: $0.shape, dtype: $0.dtype) })
                     } else if bank!.capacity != capacity {
                         // Grow only when a request needs the room again.
                         bank = bank!.resized(to: capacity, heat: heat)
                     }
-                    let selection = bank!.select(ids, heat: heat)
+                    let bank = bank!
+                    if tensors[0].mapping != nil {
+                        let cold = ids.filter { bank.slots[$0] == nil }
+                        DispatchQueue.concurrentPerform(iterations: tensors.count) { i in
+                            tensors[i].advise(cold)
+                        }
+                    }
+                    let selection = bank.select(ids, heat: heat, group: 3) { id, first, rows in
+                        for (i, row) in rows.enumerated() { tensors[first + i].fill(id, into: row) }
+                    }
                     hits += ids.count - selection.loaded
                     misses += selection.loaded
-                    output = direct(bank!.weights, selection.rows)
+                    output = direct(Self.expert(bank.weights), selection.rows.map(Int32.init))
                 } else {
-                    let resident = ids.map { bank?.lookup($0) }
+                    let mapped = projections[0].weight.mapping != nil
+                    let resident = ids.map { lookup($0, mapped: mapped) }
                     let cold = ids.indices.compactMap { resident[$0] == nil ? ids[$0] : nil }
                     hits += ids.count - cold.count
                     misses += cold.count
@@ -527,7 +405,7 @@ final class DeepseekV41StreamedExperts {
             }
         }
 
-        func adjust(to pressure: Pressure) {
+        func adjust(to pressure: ExpertPressure) {
             lock.withLock {
                 self.pressure = pressure
                 applyPressure()
@@ -555,37 +433,10 @@ final class DeepseekV41StreamedExperts {
         }
     }
 
-    #if canImport(Darwin)
-    // One source per model. The handler owns only the caches, never the reader.
-    private final class PressureMonitor: Sendable {
-        let source = DispatchSource.makeMemoryPressureSource(
-            eventMask: [.normal, .warning, .critical], queue: .global(qos: .utility))
-
-        init(_ caches: [ExpertCache]) {
-            source.setEventHandler { [weak self] in
-                guard let events = self?.source.data else { return }
-                let level: Pressure
-                if events.contains(.critical) {
-                    level = .critical
-                } else if events.contains(.warning) {
-                    level = .warning
-                } else {
-                    level = .normal
-                }
-                for cache in caches { cache.adjust(to: level) }
-                if level != .normal { Memory.clearCache() }
-            }
-            source.activate()
-        }
-
-        deinit { source.cancel() }
-    }
-    #endif
-
     var slotLimit: Int { cache.limit }
     var statistics: (hits: Int, misses: Int, cached: Int) { cache.statistics }
 
-    func adjustCache(to pressure: Pressure) {
+    func adjustCache(to pressure: ExpertPressure) {
         cache.adjust(to: pressure)
     }
 
@@ -677,9 +528,13 @@ final class DeepseekV41StreamedExperts {
                 expertCount: args.nRoutedExperts, layer: layer,
                 allocation: allocation)
         }
-        #if canImport(Darwin)
-        if cacheBytes > 0 { reader.monitor = PressureMonitor(layers.map { $0.cache }) }
-        #endif
+        if cacheBytes > 0 {
+            // The handler owns only the caches, never the reader.
+            let caches = layers.map { $0.cache }
+            reader.monitor = ExpertPressureMonitor { level in
+                for cache in caches { cache.adjust(to: level) }
+            }
+        }
         return layers
     }
 

@@ -98,7 +98,7 @@ final class Inkling2ExpertPagesTests: XCTestCase {
         let pending = run(ids)
         XCTAssertEqual(rows(), 32)
 
-        for (level, count) in [(Pages.Pool.Pressure.warning, 16), (.critical, 8), (.normal, 8)] {
+        for (level, count) in [(ExpertPressure.warning, 16), (.critical, 8), (.normal, 8)] {
             pool.adjust(to: level)
             XCTAssertEqual(rows(), count)
             XCTAssertEqual(run(ids).asData().data, expected)

@@ -213,7 +213,7 @@ final class Qwen4ExpertPagesTests: XCTestCase {
     }
 
     func testEvictionProtectsLaterRoutesAndPreservesDuplicates() {
-        var slots = Pages.ExpertSlots(3)
+        var slots = ExpertSlots(3)
         XCTAssertEqual(slots.select([0, 1, 2]).rows, [0, 1, 2])
         let mixed = slots.select([3, 0, 3])
         XCTAssertEqual(mixed.rows, [1, 0, 1])
