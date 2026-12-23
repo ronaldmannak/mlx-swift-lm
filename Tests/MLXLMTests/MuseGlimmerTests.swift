@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import CoreImage
+import CoreMedia
 import Foundation
 import MLX
 import MLXNN
@@ -2477,4 +2478,226 @@ private final class OnyxTestTokenizer: Tokenizer, @unchecked Sendable {
         messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
         additionalContext: [String: any Sendable]?
     ) throws -> [Int] { [] }
+}
+
+@Suite("MuseGlimmer video")
+struct MuseGlimmerVideoTests {
+
+    /// The `video_processor` fields of Meta's Muse Glimmer 1.5 `processor_config.json`.
+    private static let processorJSON = """
+        {
+          "image_processor": { "patch_size": 14, "merge_size": 2, "temporal_patch_size": 2 },
+          "video_processor": {
+            "fps": 2.0, "num_frames": 600, "max_video_frame_tokens": 256,
+            "video_compression_ratio": 4,
+            "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]
+          }
+        }
+        """
+
+    private static func processor(_ json: String = processorJSON) throws -> MuseGlimmerProcessor {
+        MuseGlimmerProcessor(
+            try JSONDecoder().decode(
+                MuseGlimmerProcessorConfiguration.self, from: Data(json.utf8)),
+            tokenizer: MuseGlimmerVideoTokenizer())
+    }
+
+    private static func clip(
+        frames: Int, every seconds: Double, width: Int = 448, height: Int = 336
+    ) -> UserInput.Video {
+        .frames(
+            (0 ..< frames).map { index in
+                let shade = CGFloat(index) / CGFloat(max(1, frames - 1))
+                return UserInput.VideoFrame(
+                    image: .ciImage(
+                        CIImage(color: CIColor(red: shade, green: shade, blue: shade)).cropped(
+                            to: CGRect(x: 0, y: 0, width: width, height: height))),
+                    timeStamp: CMTime(seconds: Double(index) * seconds, preferredTimescale: 600))
+            })
+    }
+
+    private static func model(compressionRatio: Int) throws -> MuseGlimmer {
+        let json = MuseGlimmerForwardTests.tinyJSON.replacingOccurrences(
+            of: #""merge_size": 2,"#,
+            with: #""merge_size": 2, "video_compression_ratio": \#(compressionRatio),"#)
+        return try withRandomState(MLXRandom.RandomState(seed: 7)) {
+            MuseGlimmer(
+                try JSONDecoder().decode(MuseGlimmerConfiguration.self, from: Data(json.utf8)))
+        }
+    }
+
+    private static func logits(_ model: MuseGlimmer, _ input: LMInput) throws -> MLXArray {
+        let result = try model.prepare(
+            input, cache: try model.newCache(parameters: nil), state: nil,
+            prefill: PrefillParameters())
+        guard case .logits(let output) = result else {
+            throw VLMError.processing("expected logits")
+        }
+        return output.logits
+    }
+
+    private static func tokens(_ ids: [Int32]) -> LMInput.Text {
+        .init(tokens: MLXArray(ids).expandedDimensions(axis: 0))
+    }
+
+    @Test("Each temporal slot holds its own frame, and an odd last frame repeats")
+    func patchify() {
+        let first = MLXArray(0 ..< Int32(72)).reshaped(1, 3, 4, 6)
+        let second = first + 100
+        let pair = museGlimmerPatchify(
+            frames: [first, second], gridH: 2, gridW: 3, patchSize: 2, temporalPatchSize: 2)
+        #expect(pair.shape == [6, 24])
+        let still = museGlimmerPatchify(
+            first, gridH: 2, gridW: 3, patchSize: 2, temporalPatchSize: 2)
+        #expect(arrayEqual(pair[0..., ..<12], still[0..., ..<12]).item(Bool.self))
+        #expect(arrayEqual(pair[0..., 12...], still[0..., 12...] + 100).item(Bool.self))
+
+        let odd = museGlimmerPatchify(
+            frames: [first, second, first], gridH: 2, gridW: 3, patchSize: 2,
+            temporalPatchSize: 2)
+        #expect(odd.shape == [12, 24])
+        #expect(arrayEqual(odd[..<6], pair).item(Bool.self))
+        #expect(arrayEqual(odd[6...], still).item(Bool.self))
+    }
+
+    @Test("Video averages 2x2 patches inside each frame")
+    func averagePool() {
+        let ramp = MLXArray(0 ..< Int32(32)).reshaped(32, 1).asType(.float32)
+        let (pooled, grid) = museAveragePool(ramp, grid: [THW(2, 4, 4)], side: 2)
+        #expect(grid.map { [$0.t, $0.h, $0.w] } == [[2, 2, 2]])
+        #expect(
+            pooled.reshaped(-1).asArray(Float.self) == [
+                2.5, 4.5, 10.5, 12.5, 18.5, 20.5, 26.5, 28.5,
+            ])
+        #expect([1, 4, 9].map(museVideoPoolSide) == [1, 2, 3])
+        #expect([-1, 0, 2, 5].allSatisfy { museVideoPoolSide($0) == nil })
+    }
+
+    @Test("Without compression, a still clip gives the same logits as the image")
+    func stillClipMatchesImage() throws {
+        let model = try Self.model(compressionRatio: 1)
+        let pixels = withRandomState(MLXRandom.RandomState(seed: 1)) {
+            MLXRandom.normal([4, 2 * 3 * 14 * 14])
+        }
+        let image = try Self.logits(
+            model,
+            LMInput(
+                text: Self.tokens([1, 2, 7, 3, 4]),
+                image: .init(pixels: pixels, frames: [THW(1, 2, 2)])))
+        let video = try Self.logits(
+            model,
+            LMInput(
+                text: Self.tokens([1, 2, 8, 3, 4]),
+                video: .init(pixels: pixels, frames: [THW(1, 2, 2)])))
+        #expect(allClose(image, video, atol: 1e-5).item(Bool.self))
+    }
+
+    @Test("Compressed video uses one token per 4x4 patches, in frame order")
+    func compressedClip() throws {
+        let model = try Self.model(compressionRatio: 4)
+        let pixels = withRandomState(MLXRandom.RandomState(seed: 1)) {
+            MLXRandom.normal([32, 2 * 3 * 14 * 14])
+        }
+        func run(_ ids: [Int32], _ pixels: MLXArray, _ grid: THW) throws -> MLXArray {
+            try Self.logits(
+                model,
+                LMInput(text: Self.tokens(ids), video: .init(pixels: pixels, frames: [grid])))
+        }
+        let forward = try run([1, 8, 2, 8, 3], pixels, THW(2, 4, 4))
+        let swapped = concatenated([pixels[16...], pixels[..<16]], axis: 0)
+        let backward = try run([1, 8, 2, 8, 3], swapped, THW(2, 4, 4))
+        #expect(!allClose(forward, backward, atol: 1e-5).item(Bool.self))
+
+        #expect(throws: (any Error).self) { try run([1, 8, 3], pixels, THW(2, 4, 4)) }
+        // An image placeholder does not stand in for a video one.
+        #expect(throws: (any Error).self) { try run([1, 7, 2, 8, 3], pixels, THW(2, 4, 4)) }
+        // The grid does not divide into 4x4 blocks.
+        #expect(throws: (any Error).self) { try run([1, 8, 3], pixels, THW(1, 2, 16)) }
+    }
+
+    @Test("An image and a video in one prompt keep their own features")
+    func imageAndVideo() throws {
+        let model = try Self.model(compressionRatio: 4)
+        let image = MLXArray.ones([4, 2 * 3 * 14 * 14]) * 0.5
+        let video = MLXArray.ones([16, 2 * 3 * 14 * 14]) * -0.5
+        func run(_ image: MLXArray, _ video: MLXArray) throws -> MLXArray {
+            try Self.logits(
+                model,
+                LMInput(
+                    text: Self.tokens([1, 8, 2, 7, 3]),
+                    image: .init(pixels: image, frames: [THW(1, 2, 2)]),
+                    video: .init(pixels: video, frames: [THW(1, 4, 4)])))
+        }
+        let base = try run(image, video)
+        #expect(!allClose(base, try run(image * -1, video), atol: 1e-5).item(Bool.self))
+        #expect(!allClose(base, try run(image, video * -1), atol: 1e-5).item(Bool.self))
+    }
+
+    @Test("A clip is sampled at 2 fps into labeled pairs of frames")
+    func prompt() async throws {
+        // 61 frames over 6 seconds: 12 samples, so 6 groups.
+        let input = UserInput(
+            chat: [.user("Describe", videos: [Self.clip(frames: 61, every: 0.1)])])
+        let prepared = try await Self.processor().prepare(input: input)
+        #expect(prepared.image == nil)
+        let video = try #require(prepared.video)
+        let grid = try #require(video.frames?.first)
+        // 448x336 is 8x6 cells of 56 pixels.
+        #expect((grid.t, grid.h, grid.w) == (6, 24, 32))
+        #expect(video.pixels.shape == [6 * 24 * 32, 2 * 3 * 14 * 14])
+
+        let ids = prepared.text.tokens.reshaped(-1).asArray(Int.self)
+        #expect(Array(ids.prefix(2)) == [1, 200082])
+        #expect(Array(ids.suffix(2)) == [200083, 2])
+        let groups = ids.dropFirst(2).dropLast(2).split(separator: 200087)
+        #expect(groups.count == 6)
+        #expect(groups.allSatisfy { $0.count { $0 == 200091 } == 48 })
+        let labels = groups.map { group in
+            String(
+                String.UnicodeScalarView(
+                    group.prefix { $0 != 200091 }.compactMap(UnicodeScalar.init)))
+        }
+        // Samples are 6/11 s apart and take the frame at or before each time.
+        #expect(labels.first == "Time: 0.0s")
+        #expect(labels[1] == "Time: 1.0s")
+        #expect(labels.allSatisfy { $0.hasPrefix("Time: ") && $0.hasSuffix("s") })
+    }
+
+    @Test("Large frames stay within the token budget on 56-pixel cells")
+    func budget() async throws {
+        let clip = Self.clip(frames: 2, every: 0.5, width: 1920, height: 1080)
+        let prepared = try await Self.processor().prepare(
+            input: UserInput(chat: [.user("Describe", videos: [clip])]))
+        let grid = try #require(prepared.video?.frames?.first)
+        #expect((grid.t, grid.h, grid.w) == (1, 48, 84))
+        #expect(grid.product / 16 <= 256)
+    }
+
+    @Test("A checkpoint without a video processor refuses video")
+    func imageOnlyCheckpoint() async throws {
+        let processor = try Self.processor(#"{ "image_processor": {} }"#)
+        await #expect(throws: (any Error).self) {
+            try await processor.prepare(
+                input: UserInput(
+                    chat: [.user("Describe", videos: [Self.clip(frames: 2, every: 0.5)])]))
+        }
+    }
+}
+
+/// Renders `[1, <|video|>, 2]` and encodes text as its Unicode scalars.
+private struct MuseGlimmerVideoTokenizer: Tokenizer {
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        text.unicodeScalars.map { Int($0.value) }
+    }
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
+    func convertTokenToId(_ token: String) -> Int? { nil }
+    func convertIdToToken(_ id: Int) -> String? { nil }
+    var bosToken: String? { nil }
+    var eosToken: String? { nil }
+    var unknownToken: String? { nil }
+    func applyChatTemplate(
+        messages: [[String: any Sendable]],
+        tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] { [1, 200091, 2] }
 }
