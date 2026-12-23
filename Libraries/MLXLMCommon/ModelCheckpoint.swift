@@ -15,6 +15,9 @@ public struct ModelCheckpoint {
     /// The first nonempty file metadata, for compatibility with existing sanitizers.
     public let metadata: [String: String]
     private var weightMetadata: [String: [String: String]]
+    /// Loaded tensors that ``convertingPackedQ4()`` only viewed as another type, by the identity
+    /// of the view. Each entry keeps its view, so no identity is reused.
+    var views: [ObjectIdentifier: (view: MLXArray, source: MLXArray)] = [:]
 
     public init(
         weights: [String: MLXArray], metadata: [String: String] = [:],

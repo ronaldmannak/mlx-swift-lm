@@ -917,6 +917,43 @@ struct MuseGlimmerForwardTests {
     }
 
     @Test(
+        "A chat turn resumes the verified prompt without prompt lookup",
+        arguments: [Float(0), 0.8])
+    func chatResumesFeatureWindow(temperature: Float) throws {
+        let (target, draft) = try withRandomState(MLXRandom.RandomState(seed: 123)) {
+            (
+                try Self.model(),
+                try MuseGlimmerDFlashDraftModel(configuration: Data(Self.tinyDFlashJSON.utf8))
+            )
+        }
+        var p = GenerateParameters(
+            maxTokens: 10, temperature: temperature, prefill: .init(stepSize: 3))
+        p.seed = 7
+        func start(_ ids: [Int32], _ prefix: VerifiedEditPrompt?) throws
+            -> MTPSpeculativeTokenIterator
+        {
+            try MTPSpeculativeTokenIterator(
+                input: LMInput(tokens: MLXArray(ids).reshaped(1, -1)), mainModel: target,
+                drafter: draft, parameters: p, blockSize: 4, editPrefix: prefix,
+                captureEditPrompt: true)
+        }
+        let ids = (0 ..< 15).map { Int32($0 % 7) }
+        var first = try start(ids, nil)
+        let checkpoint = try #require(first.editPrompt)
+        for _ in 0 ..< 4 { _ = first.next() }
+        for more in [ids + [5], ids + ids] {
+            var warm = try start(more, checkpoint)
+            var cold = try start(more, nil)
+            #expect(warm.reusedPromptTokens == ids.count)
+            #expect(warm.editPrompt?.tokenCount == more.count)
+            for _ in 0 ..< 10 { #expect(warm.next() == cold.next()) }
+            #expect(warm.promptLookupRounds == 0)
+            #expect(warm.proposedCount > 0)
+            #expect(warm.passthroughReason == nil)
+        }
+    }
+
+    @Test(
         "DFlash resumes its sliding context after rejecting a prompt copy",
         arguments: [false, true])
     func verifiedCopies(singletonBatch: Bool) throws {
@@ -1727,6 +1764,36 @@ struct MuseGlimmerOnDemandVisionTests {
                 checkpoint.weights["language_model.model.embed_tokens.\(name)"])
             #expect(storage.array(matching: array) != nil, "\(name) was read into memory")
         }
+    }
+
+    @Test("Meta's packed token table maps from the checkpoint file")
+    func packedTokenTableStaysMapped() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MuseGlimmerPackedTable-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try MuseGlimmerForwardTests.model()
+        let packed = MLXArray((0 ..< 64 * 16).map { UInt8(truncatingIfNeeded: $0 * 7) }, [64, 16])
+        let url = directory.appendingPathComponent("model.safetensors")
+        let name = "model.language_model.embed_tokens"
+        try save(
+            arrays: [
+                "\(name).weight_packed": packed,
+                "\(name).weight_scale": MLXArray.ones([64, 1], dtype: .float16),
+                "\(name).weight_offset": MLXArray.zeros([64, 1], dtype: .float16),
+            ], url: url)
+
+        // The same steps as `loadWeights`.
+        let storage = try #require(
+            CheckpointTensorStorage(
+                model: model, policy: .backed, urls: [url], directory: directory))
+        var checkpoint = try loadModelCheckpoint(urls: [url], leavesUnread: storage.isCandidate)
+        storage.record(checkpoint.weights)
+        checkpoint = storage.backTables(in: try model.prepareCheckpoint(checkpoint), of: model)
+        let weight = try #require(
+            checkpoint.weights["language_model.model.embed_tokens.weight"])
+        #expect(storage.array(matching: weight) != nil, "The table was read into memory")
+        #expect(arrayEqual(weight, packed.view(dtype: .uint32)).item(Bool.self))
     }
 
     @Test(

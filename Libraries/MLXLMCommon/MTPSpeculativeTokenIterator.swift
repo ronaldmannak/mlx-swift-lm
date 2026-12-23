@@ -238,7 +238,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         blockSizing: MTPBlockSizing = .fixed
     ) throws {
         let window = (drafter as? any WindowedEditDrafter)?.promptWindowSize
-        guard parameters.usePromptLookup, drafter is Qwen4MTPHead || (window ?? 0) > 0,
+        guard (window ?? 0) > 0 || (parameters.usePromptLookup && drafter is Qwen4MTPHead),
             input.image == nil, input.video == nil, input.audio == nil, input.text.mask == nil,
             input.text.tokens.ndim == 1
                 || (window != nil && input.text.tokens.ndim == 2 && input.text.tokens.dim(0) == 1),

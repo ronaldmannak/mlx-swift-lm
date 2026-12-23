@@ -34,17 +34,29 @@ public struct Qwen3VLProcessor: UserInputProcessor {
             .normalized(mean: config.imageMeanTuple, std: config.imageStdTuple)
     }
 
-    /// Pixels for the default 1,280 vision-token budget (`1280 * factor²`),
+    /// Pixels for a vision-token budget (`tokens * factor²`),
     /// clamped to `ceiling`. Overflow-safe: a pathological config (an absurd
     /// `patch_size`/`merge_size`) yields `ceiling` instead of trapping on the
     /// unchecked multiply, so bad model metadata degrades to the config ceiling
     /// rather than crashing preprocess.
-    private static func defaultVisionTokenBudgetPixels(factor: Int, ceiling: Int) -> Int {
+    private static func visionTokenBudgetPixels(_ tokens: Int = 1280, factor: Int, ceiling: Int)
+        -> Int
+    {
         let (squared, squaredOverflow) = factor.multipliedReportingOverflow(by: factor)
         guard !squaredOverflow else { return ceiling }
-        let (budget, budgetOverflow) = squared.multipliedReportingOverflow(by: 1280)
+        let (budget, budgetOverflow) = squared.multipliedReportingOverflow(by: tokens)
         guard !budgetOverflow else { return ceiling }
         return min(ceiling, budget)
+    }
+
+    /// Pixels per frame of a clip, as in Qwen's reference: at most 768 vision tokens for a
+    /// frame, and 24,576 for all frames together (`longest_edge` of the checkpoints'
+    /// `video_preprocessor_config.json`). An odd last frame counts twice, as it is repeated.
+    static func videoFramePixels(frames: Int, factor: Int, temporalPatchSize: Int) -> Int {
+        let frame = visionTokenBudgetPixels(768, factor: factor, ceiling: .max / 2)
+        let clip = visionTokenBudgetPixels(24_576, factor: factor, ceiling: .max / 2)
+        let padded = (frames + temporalPatchSize - 1) / temporalPatchSize * temporalPatchSize
+        return Int(Double(min(frame, clip / frames)) * Double(frames) / Double(padded))
     }
 
     public func preprocess(images: [CIImage], processing: UserInput.Processing?) throws -> (
@@ -68,7 +80,7 @@ public struct Qwen3VLProcessor: UserInputProcessor {
         let factor = config.patchSize * config.mergeSize
         let maxPixels =
             processing?.maxPixels
-            ?? Self.defaultVisionTokenBudgetPixels(factor: factor, ceiling: config.maxPixels)
+            ?? Self.visionTokenBudgetPixels(factor: factor, ceiling: config.maxPixels)
         let (resizedHeight, resizedWidth) = try QwenVL.targetSize(
             height: Int(extent.height),
             width: Int(extent.width),
@@ -142,45 +154,45 @@ public struct Qwen3VLProcessor: UserInputProcessor {
 
         var processedVideo: LMInput.ProcessedVideo?
         if !input.videos.isEmpty {
-            var accumulatedFrames: [[MLXArray]] = []
+            var accumulatedFrames: [ProcessedFrames] = []
 
             for video in input.videos {
                 var resizedSize: CGSize = .zero
                 let sequence = try await MediaProcessing.asProcessedSequence(
                     video,
                     processing: input.processing.video,
-                    targetFPS: { _ in Double(2) }
-                ) { frame in
+                    // Two frames per second, and at least four frames, as in the reference.
+                    targetFPS: { max(2, 4 / max($0.seconds, 0.001)) },
+                    maxFrames: 768
+                ) { frame, count in
                     let processed = MediaProcessing.apply(
                         try frame.image.asCIImage(), processing: input.processing)
                     if resizedSize == .zero {
                         let size = processed.extent.size
-                        // Same per-frame vision-token budget cap as the image
-                        // path: the global ViT is just as O(patches²) on a
-                        // video frame. Override-able via
-                        // `processing.maxPixels`.
+                        // Override-able via `processing.maxPixels`.
                         let factor = config.patchSize * config.mergeSize
                         let maxPixels =
                             input.processing.maxPixels
-                            ?? Self.defaultVisionTokenBudgetPixels(
-                                factor: factor, ceiling: config.maxPixels)
+                            ?? Self.videoFramePixels(
+                                frames: count, factor: factor,
+                                temporalPatchSize: config.temporalPatchSize)
                         let (height, width) = try QwenVL.targetSize(
                             height: Int(size.height),
                             width: Int(size.width),
                             factor: factor,
-                            minPixels: input.processing.minPixels ?? config.minPixels,
-                            maxPixels: maxPixels)
+                            minPixels: input.processing.minPixels ?? 1,
+                            maxPixels: maxPixels, scaleUpSmallSides: true)
                         resizedSize = CGSize(width: width, height: height)
                     }
                     let finalImage = preprocess(image: processed, resizedSize: resizedSize)
                     return VideoFrame(image: .ciImage(finalImage), timeStamp: frame.timeStamp)
                 }
-                accumulatedFrames.append(sequence.frames)
+                accumulatedFrames.append(sequence)
             }
 
             let videoFrames = try accumulatedFrames.map {
                 try QwenVL.patchify(
-                    images: $0,
+                    images: $0.frames,
                     mergeSize: config.mergeSize,
                     patchSize: config.patchSize,
                     temporalPatchSize: config.temporalPatchSize)
@@ -189,14 +201,20 @@ public struct Qwen3VLProcessor: UserInputProcessor {
             let concatenated = concatenated(videoFrames.map { $0.0 })
             processedVideo = .init(pixels: concatenated, frames: videoFrames.map { $0.1 })
 
-            if let frames = processedVideo?.frames {
-                promptTokens = try QwenVL.replacePaddingTokens(
-                    in: promptTokens,
-                    frames: frames,
-                    paddingToken: "<|video_pad|>",
-                    mergeSize: config.mergeSize,
-                    tokenizer: tokenizer)
+            let spans = zip(videoFrames, accumulatedFrames).map { video, sampled in
+                // A group shows the time halfway between its first and last frame.
+                let seconds = sampled.timestamps.map(\.seconds)
+                let times = stride(from: 0, to: seconds.count, by: config.temporalPatchSize).map {
+                    (seconds[$0]
+                        + seconds[min($0 + config.temporalPatchSize, seconds.count) - 1]) / 2
+                }
+                return QwenVL.timedVideoSpans(
+                    frames: video.1, times: times, paddingToken: "<|video_pad|>",
+                    mergeSize: config.mergeSize)
             }
+            promptTokens = try QwenVL.replacePaddingTokens(
+                in: promptTokens, paddingToken: "<|video_pad|>", replacements: spans,
+                tokenizer: tokenizer)
         }
 
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
@@ -1520,6 +1538,8 @@ extension Qwen3VLLanguage {
         positionIds = ones(like: inputIds).asType(.int32)
         positionIds = broadcast(positionIds[.newAxis, 0..., 0...], to: [3, batchSize, seqLength])
 
+        // Text with the time separates the groups of a video, so each has its own grid.
+        let videoGridTHW = videoGridTHW.map(QwenVL.temporalGroups)
         var mropePositionDeltas: [Int] = []
         let mask = attentionMask ?? ones(like: inputIds)
         var imageIndex = 0
