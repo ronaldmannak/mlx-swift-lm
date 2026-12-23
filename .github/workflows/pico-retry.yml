@@ -1,0 +1,92 @@
+name: Pico validation retry
+
+# GitHub sometimes finds no xcode-27 runner and fails a validation run before any
+# step starts. Rerun only those. A run that reached a runner keeps its result.
+#
+# A workflow_run trigger would need this file on main, which mirrors upstream.
+# Instead, this job starts with each validation run and polls it.
+
+on:
+  pull_request:
+  push:
+    branches: [pico/integration]
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pico-retry-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  retry-unassigned:
+    # A pull request from another repository gets a read-only token.
+    if: >-
+      (github.repository == 'ronaldmannak/mlx-swift-lm' || github.repository == 'PicoMLX/mlx-swift-lm')
+      && (github.event_name == 'push'
+      || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Rerun validation when no runner was assigned
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.ref_name }}
+          MAX_ATTEMPTS: 6
+          POLL_SECONDS: 120
+          MAX_RERUN_ERRORS: 5
+        run: |
+          api="repos/$REPO/actions"
+          retried=""
+          errors=0
+          while sleep "$POLL_SECONDS"; do
+            # GitHub can start two runs for one event and cancel either. Follow the
+            # one that survives. A failed lookup is retried at the next poll.
+            run=$(gh api "$api/workflows/pico-validation.yml/runs?head_sha=$SHA&event=$EVENT" --jq '
+              [.workflow_runs[] | select(env.PR == "" or .pull_requests == []
+                or any(.pull_requests[]; "\(.number)" == env.PR))]
+              | (.[0].created_at // empty | fromdateiso8601) as $newest
+              | map(select(.conclusion != "cancelled"
+                and $newest - (.created_at | fromdateiso8601) < 60))[0] // .[0]
+              | [.id, .run_attempt, .status, .conclusion // "none"] | @tsv') || continue
+            read -r id attempt status conclusion <<< "$run"
+            [[ "$status" == completed && "$id/$attempt" != "$retried" ]] || continue
+
+            # A superseded or manually cancelled run concludes as cancelled, not failure.
+            unassigned=$(gh api "$api/runs/$id/attempts/$attempt/jobs" \
+              --jq '[.jobs[] | select(.conclusion == "cancelled" and (.runner_id // 0) == 0)] | length') || continue
+            if [[ "$conclusion" != failure || "$unassigned" == 0 ]]; then
+              echo "Attempt $attempt ended with $conclusion. Nothing to retry."
+              exit 0
+            fi
+            if (( attempt >= MAX_ATTEMPTS )); then
+              echo "::warning::No runner was assigned in $attempt attempts."
+              exit 0
+            fi
+
+            # Rerunning an outdated commit would cancel the newer commit's run.
+            if [[ "$EVENT" == pull_request ]]; then
+              head=$(gh api "repos/$REPO/pulls/$PR" --jq 'select(.state == "open") | .head.sha') || continue
+            else
+              head=$(gh api "repos/$REPO/git/ref/heads/$BRANCH" --jq .object.sha) || continue
+            fi
+            if [[ "$head" != "$SHA" ]]; then
+              echo "$SHA is no longer current. Nothing to retry."
+              exit 0
+            fi
+            echo "Attempt $attempt got no runner. Rerunning."
+            if gh api --silent -X POST "$api/runs/$id/rerun"; then
+              retried="$id/$attempt"
+              errors=0
+            elif (( ++errors >= MAX_RERUN_ERRORS )); then
+              echo "::error::GitHub refused $errors rerun requests in a row."
+              exit 1
+            fi
+          done
