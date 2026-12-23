@@ -214,7 +214,8 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
     ) throws {
         try self.init(
             args, streamingExpertsAt: directory, expertCacheBytes: expertCacheBytes,
-            prefill: prefill, mapExpertPages: mapExpertPages, options: .init())
+            prefill: prefill, mapExpertPages: mapExpertPages,
+            options: mapExpertPages ? .init() : .slots)
     }
 
     package struct ExpertOptions: Sendable {
@@ -223,6 +224,14 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
         package var frequency = false
         /// Skip the macOS file cache, so every miss reads the disk.
         package var uncached = false
+
+        /// Fixed MLX slots that protect the most used experts from eviction.
+        package static var slots: Self {
+            var options = Self()
+            options.persistent = true
+            options.frequency = true
+            return options
+        }
 
         package init() {}
     }
