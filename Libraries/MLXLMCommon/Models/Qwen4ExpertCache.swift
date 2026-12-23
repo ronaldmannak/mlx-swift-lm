@@ -4,19 +4,21 @@ import Foundation
 import MLX
 
 extension Qwen4ExpertPages {
-    /// One budget for all 40 layers. Pressure events discard banks without mutating live views.
+    /// One budget for all 40 layers. Pressure events replace banks without mutating live views.
     final class AdaptiveCache: @unchecked Sendable {
         enum Pressure { case normal, warning, critical }
 
         static let bytesPerSlot = 40 * 3 * (512 + 32 + 32) * 1024
+        /// Slots per layer. The largest step holds every expert.
+        static let steps = [256, 192, 128, 96, 64, 48, 32, 16, 8]
 
         static func capacity(physical: Int, available: Int, budget: Int) -> Int {
             let gib = 1 << 30
             // Retain no experts on 16 GiB. Use at most a quarter of spare MLX headroom.
-            let tier = physical >= 32 * gib ? 32 : physical >= 24 * gib ? 16 : 0
+            let tier = physical >= 32 * gib ? 256 : physical >= 24 * gib ? 16 : 0
             let headroom = max(0, available - 2 * gib) / 4
             let limit = min(budget, headroom) / bytesPerSlot
-            return [32, 16, 8].first { $0 <= min(limit, tier) } ?? 0
+            return steps.first { $0 <= min(limit, tier) } ?? 0
         }
 
         private let budget: Int
@@ -70,7 +72,11 @@ extension Qwen4ExpertPages {
             lock.withLock {
                 guard newPressure != pressure else { return }
                 pressure = newPressure
-                if newPressure != .normal { resize(0) }
+                switch newPressure {
+                case .normal: break
+                case .warning: resize(Self.steps.first { $0 <= slots / 2 } ?? 0)
+                case .critical: resize(0)
+                }
                 countdown = 64
             }
         }
@@ -78,18 +84,24 @@ extension Qwen4ExpertPages {
         private func resize(_ target: Int) {
             guard target != slots else { return }
             if target < slots { trims += 1 }
+            // Release memory now. Larger banks are built when a layer next decodes.
+            if target == 0 {
+                pools.removeAll()
+            } else if target < slots {
+                pools = pools.mapValues { $0.resized(to: target) }
+            }
             slots = target
-            pools.removeAll()
         }
 
         // The caller holds a strong reference through projection. Trimming never
         // changes the contents of a bank that still has work in flight.
         func pool(for layer: Int) -> DecodePool? {
             lock.withLock {
-                guard pressure == .normal else { return nil }
-                if layer == 0 {
+                guard pressure != .critical else { return nil }
+                if layer == 0 && pressure == .normal {
                     if countdown == 0 {
-                        let allocated = pools.count * slots * (Self.bytesPerSlot / 40)
+                        let allocated =
+                            pools.values.reduce(0) { $0 + $1.capacity } * (Self.bytesPerSlot / 40)
                         let memory = limits(allocated)
                         resize(
                             Self.capacity(
@@ -101,8 +113,10 @@ extension Qwen4ExpertPages {
                     }
                 }
                 guard slots > 0 else { return nil }
-                if let pool = pools[layer] { return pool }
-                let pool = DecodePool(persistent: true, slots: slots)
+                if let pool = pools[layer], pool.capacity == slots { return pool }
+                let pool =
+                    pools[layer]?.resized(to: slots)
+                    ?? DecodePool(persistent: true, slots: slots)
                 pools[layer] = pool
                 return pool
             }
@@ -143,6 +157,14 @@ extension Qwen4ExpertPages {
         private var order = [Int]()
 
         init(_ capacity: Int) { self.capacity = capacity }
+
+        /// Keep the most recent experts. `rows` lists their old rows in the new order.
+        func resized(to capacity: Int) -> (slots: ExpertSlots, rows: [Int]) {
+            var slots = ExpertSlots(capacity)
+            slots.order = Array(order.suffix(capacity))
+            for (row, id) in slots.order.enumerated() { slots.assigned[id] = row }
+            return (slots, slots.order.map { assigned[$0]! })
+        }
 
         mutating func select(_ ids: [Int]) -> (rows: [Int], copies: [(id: Int, row: Int)]) {
             let needed = Set(ids)

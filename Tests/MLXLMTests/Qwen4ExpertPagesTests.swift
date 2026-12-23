@@ -261,6 +261,37 @@ final class Qwen4ExpertPagesTests: XCTestCase {
         XCTAssertEqual(cache.statistics["trims"], 2)
     }
 
+    func testResizingKeepsRecentExpertsAndPendingOutputs() throws {
+        let cache = Pages.AdaptiveCache(budget: 1080 << 20, monitor: false) { _ in
+            (32 << 30, 16 << 30)
+        }
+        let p = try projection(file())
+        let mapped = Pages.Layer(gate: p, up: p, down: p)
+        let layer = Pages.Layer(
+            gate: p, up: p, down: p, pool: Pages.DecodePool(persistent: true), cache: cache)
+        let x = MLXArray.ones([1, 1, width], dtype: .bfloat16)
+        let a = MLXArray((0 ..< 8).map(Int32.init)).reshaped(1, 1, 8)
+        let b = MLXArray((8 ..< 16).map(Int32.init)).reshaped(1, 1, 8)
+        let expected = mapped.project(x, indices: b).output.asData().data
+        _ = layer.project(x, indices: a).output
+        let pending = layer.project(x, indices: b).output
+        XCTAssertEqual(cache.statistics["slotsPerLayer"], 16)
+
+        cache.adjust(to: .warning)
+        XCTAssertEqual(cache.statistics["slotsPerLayer"], 8)
+        let shrunk = layer.project(x, indices: b).output
+        XCTAssertEqual(cache.statistics["hits"], 8)
+        XCTAssertEqual(shrunk.asData().data, expected)
+        XCTAssertEqual(pending.asData().data, expected)
+
+        cache.adjust(to: .normal)
+        for _ in 0 ..< 64 { XCTAssertNotNil(cache.pool(for: 0)) }
+        let grown = layer.project(x, indices: b).output
+        XCTAssertEqual(cache.statistics["slotsPerLayer"], 16)
+        XCTAssertEqual(cache.statistics["hits"], 16)
+        XCTAssertEqual(grown.asData().data, expected)
+    }
+
     func testRejectsOverlappingAndTruncatedSpans() throws {
         let overlap = try file(overlap: true)
         let short = try file(truncated: true)

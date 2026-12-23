@@ -16,10 +16,13 @@ public struct Qwen4ExpertPlan: Sendable, Equatable {
     public var bufferBytes: Int { cacheBytes + (14 << 20) }
     private let cacheBytes: Int
 
+    /// Enough for every routed expert.
+    public static let maximumCacheBytes = 256 * Qwen4ExpertPages.AdaptiveCache.bytesPerSlot
+
     /// Validate all projections before reducing the weight reservation. The cache
     /// adapts to live headroom within this caller-supplied ceiling.
     public static func prepare(in directory: URL, cacheBytes: Int) throws -> Self {
-        guard (0 ... (2160 << 20)).contains(cacheBytes),
+        guard (0 ... maximumCacheBytes).contains(cacheBytes),
             let ngrams = try Qwen4NGramPlan.prepare(in: directory)
         else { throw Qwen4ExpertPages.invalid("unsupported checkpoint or cache budget") }
         let config = try Data(contentsOf: directory.appendingPathComponent("config.json"))

@@ -51,7 +51,9 @@ private func run() throws {
     case .persistent: decode = .persistent
     case .adaptive:
         let value = ProcessInfo.processInfo.environment["QWEN4_BENCH_EXPERT_CACHE_MIB"] ?? "2160"
-        guard let mib = Int(value), (0 ... 2160).contains(mib) else { throw Failure.usage }
+        guard let mib = Int(value), mib >= 0, mib << 20 <= Qwen4ExpertPlan.maximumCacheBytes else {
+            throw Failure.usage
+        }
         decode = .adaptive(budget: mib << 20)
     default: decode = nil
     }

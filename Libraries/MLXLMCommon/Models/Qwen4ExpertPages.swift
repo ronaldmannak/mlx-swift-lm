@@ -249,10 +249,44 @@ package struct Qwen4ExpertPages {
         private var lastOutput: MLXArray?
 
         private var slots: ExpertSlots?
+        private var strides = [Int]()
+        let capacity: Int
 
         init(persistent: Bool = false, slots: Int = 0) {
             self.persistent = persistent
             self.slots = slots > 0 ? ExpertSlots(slots) : nil
+            capacity = slots
+        }
+
+        /// Copy the most recent experts into a new pool. GPU work can keep reading this one.
+        func resized(to count: Int) -> DecodePool {
+            let pool = DecodePool(persistent: true, slots: count)
+            decodeLock.withLock {
+                guard let slots, let source = storage?.buffer else { return }
+                let kept = slots.resized(to: count)
+                let target = Buffer(bytes: strides.reduce(0, +) * count)
+                let (strides, old) = (strides, capacity)
+                DispatchQueue.concurrentPerform(iterations: kept.rows.count) { row in
+                    var offset = 0
+                    for stride in strides {
+                        (target.base + offset * count + row * stride).copyMemory(
+                            from: source.base + offset * old + kept.rows[row] * stride,
+                            byteCount: stride)
+                        offset += stride
+                    }
+                }
+                pool.slots = kept.slots
+                pool.strides = strides
+                pool.storage = (target, Self.view(of: target))
+            }
+            return pool
+        }
+
+        // The last view may outlive the model. Capture the allocation only.
+        private static func view(of buffer: Buffer) -> MLXArray {
+            MLXArray(rawPointer: buffer.base, [buffer.capacity], dtype: .uint8) {
+                [buffer] in withExtendedLifetime(buffer) {}
+            }
         }
 
         private final class Buffer: @unchecked Sendable {
@@ -278,6 +312,7 @@ package struct Qwen4ExpertPages {
         {
             let rows = slots?.capacity ?? ids.count
             precondition(tensors.count == 9 && !ids.isEmpty)
+            if persistent { strides = tensors.map(\.stride) }
             var size = 0
             let starts = tensors.map { tensor in
                 let offset = size
@@ -305,10 +340,7 @@ package struct Qwen4ExpertPages {
                 if let storage, storage.buffer === buffer {
                     bytes = storage.array
                 } else {
-                    // The last view may outlive the model. Capture the allocation only.
-                    bytes = MLXArray(rawPointer: buffer.base, [buffer.capacity], dtype: .uint8) {
-                        [buffer] in withExtendedLifetime(buffer) {}
-                    }
+                    bytes = Self.view(of: buffer)
                     storage = (buffer, bytes)
                 }
             } else {
@@ -333,19 +365,20 @@ package struct Qwen4ExpertPages {
             guard persistent else {
                 return project(expanded, indices: indices, weights: stage(tensors, ids: ids))
             }
-            return decodeLock.withLock {
+            let (result, hits) = decodeLock.withLock {
                 // The down projection depends on all three weight groups. Finish it
                 // before overwriting any bytes, including for an unevaluated caller.
                 if let lastOutput { eval(lastOutput) }
                 let selection = slots?.select(ids)
                 let weights = prepare(tensors, ids: ids, copies: selection?.copies)
-                cache?.record(
-                    requests: ids.count, hits: ids.count - (selection?.copies.count ?? ids.count))
                 let result = project(
                     expanded, indices: indices, weights: weights, rows: selection?.rows)
                 lastOutput = result
-                return result
+                return (result, ids.count - (selection?.copies.count ?? ids.count))
             }
+            // The cache takes this pool's lock while resizing, so never call it with the lock held.
+            cache?.record(requests: ids.count, hits: hits)
+            return result
         }
 
         private func project(
