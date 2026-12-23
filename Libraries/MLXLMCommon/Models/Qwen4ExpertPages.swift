@@ -178,6 +178,19 @@ package struct Qwen4ExpertPages {
             destination.copyMemory(from: base + offset, byteCount: count)
         }
 
+        /// Read through the file cache. Copying from the mapping faults in one page at a time.
+        func read(at offset: Int, count: Int, to destination: UnsafeMutableRawPointer) {
+            precondition(offset >= 0 && count > 0 && count <= size - offset)
+            var done = 0
+            while done < count {
+                let n = pread(
+                    file.fileDescriptor, destination + done, count - done, off_t(offset + done))
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { return copy(at: offset, count: count, to: destination) }
+                done += n
+            }
+        }
+
         func bytes(at offset: Int, count: Int) -> MLXArray {
             precondition(offset >= 0 && count > 0 && count <= size - offset)
             let skip = offset % page
@@ -330,7 +343,7 @@ package struct Qwen4ExpertPages {
                 for j in first ..< first + 3 {
                     let t = tensors[j]
                     precondition((0 ..< t.spec.shape[0]).contains(id))
-                    t.shard.copy(
+                    t.shard.read(
                         at: t.spec.offset + id * t.stride, count: t.stride,
                         to: buffer.base + starts[j] + row * t.stride)
                 }

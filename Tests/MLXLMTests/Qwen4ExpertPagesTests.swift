@@ -292,6 +292,25 @@ final class Qwen4ExpertPagesTests: XCTestCase {
         XCTAssertEqual(grown.asData().data, expected)
     }
 
+    func testPlainReadsMatchTheMapping() throws {
+        let shard = try XCTUnwrap(Pages.Shard.open(file()))
+        let spec = try XCTUnwrap(shard.header[prefix + "weight"])
+        let bytes = spec.count / count
+        // The fixture starts its tensors on an odd byte.
+        for id in [0, 3, count - 1] {
+            var mapped = [UInt8](repeating: 0, count: bytes)
+            var plain = [UInt8](repeating: 255, count: bytes)
+            mapped.withUnsafeMutableBytes {
+                shard.copy(at: spec.offset + id * bytes, count: bytes, to: $0.baseAddress!)
+            }
+            plain.withUnsafeMutableBytes {
+                shard.read(at: spec.offset + id * bytes, count: bytes, to: $0.baseAddress!)
+            }
+            XCTAssertEqual(plain, mapped)
+            XCTAssertEqual(plain, [UInt8](repeating: UInt8(id), count: bytes))
+        }
+    }
+
     func testRejectsOverlappingAndTruncatedSpans() throws {
         let overlap = try file(overlap: true)
         let short = try file(truncated: true)
