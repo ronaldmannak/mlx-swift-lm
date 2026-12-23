@@ -122,6 +122,7 @@ private func run() throws {
     _ = batch.insert(prompt: prompt)
     var first = 0.0
     var tokens = [Int]()
+    var marks = [Double]()
     while let events = try batch.next() {
         for event in events {
             switch event {
@@ -131,6 +132,7 @@ private func run() throws {
                     firstDisk = diskBytes()
                 }
                 tokens.append(token)
+                if tokens.count % 128 == 0 { marks.append(now()) }
             case .failed(_, let error): throw error
             default: break
             }
@@ -148,6 +150,10 @@ private func run() throws {
         "topK": config.text.expertsPerToken,
         "loadSeconds": loaded - start, "ttft": first - request,
         "decodeTPS": Double(limit - 1) / (end - first),
+        // Speed of each full block of 128 tokens. The first blocks include filling the cache.
+        "blockTPS": zip([first] + marks, marks).enumerated().map { i, t in
+            Double(i == 0 ? 127 : 128) / (t.1 - t.0)
+        },
         "peakMLXBytes": Memory.peakMemory, "endCacheBytes": Memory.cacheMemory,
         "tokenSHA256": hash.map { String(format: "%02x", $0) }.joined(),
     ]
