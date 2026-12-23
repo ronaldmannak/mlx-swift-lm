@@ -13,7 +13,7 @@ extension Qwen4ExpertPages {
         static func capacity(physical: Int, available: Int, budget: Int) -> Int {
             let gib = 1 << 30
             // Retain no experts on 16 GiB. Use at most a quarter of spare MLX headroom.
-            let tier = physical >= 32 * gib ? 256 : physical >= 24 * gib ? 16 : 0
+            let tier = physical >= 24 * gib ? 256 : 0
             let headroom = max(0, available - 2 * gib) / 4
             let limit = min(budget, headroom) / bytesPerSlot
             return steps.first { $0 <= min(limit, tier) } ?? 0

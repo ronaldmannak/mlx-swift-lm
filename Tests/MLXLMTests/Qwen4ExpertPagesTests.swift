@@ -188,7 +188,7 @@ final class Qwen4ExpertPagesTests: XCTestCase {
         }
         XCTAssertEqual(32 * unit, 2160 << 20)
         XCTAssertEqual(slots(16, 16, 32 * unit), 0)
-        XCTAssertEqual(slots(24, 16, 32 * unit), 16)
+        XCTAssertEqual(slots(24, 16, 32 * unit), 32)
         XCTAssertEqual(slots(32, 16, 32 * unit), 32)
         XCTAssertEqual(slots(64, 16, 0), 0)
         XCTAssertEqual(slots(64, 16, 8 * unit - 1), 0)
