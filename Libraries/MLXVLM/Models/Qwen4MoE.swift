@@ -74,17 +74,23 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider, Qwen4Ch
 
     let config: Qwen4MoEConfiguration
     private let onDemandVision: OnDemandComponent<Qwen4MoEVision>
+    private let expertNamespaces: [String]
 
     public let vocabularySize: Int
     public let kvHeads: [Int]
 
-    public init(_ config: Qwen4MoEConfiguration) {
+    public convenience init(_ config: Qwen4MoEConfiguration) {
+        self.init(config, pages: nil)
+    }
+
+    package init(_ config: Qwen4MoEConfiguration, pages: Qwen4ExpertPages?) {
         self.config = config
+        expertNamespaces = pages?.namespaces ?? []
         let text = config.text.text
         vocabularySize = text.vocabularySize
         kvHeads = Array(repeating: text.kvHeads, count: text.hiddenLayers)
         _visionModel.wrappedValue = Qwen3VLVision.VisionModel(config.vision)
-        _model.wrappedValue = Qwen4ExpModelInner(text)
+        _model.wrappedValue = Qwen4ExpModelInner(text, pages: pages)
         if !text.tieWordEmbeddings {
             _lmHead.wrappedValue = Linear(text.hiddenSize, text.vocabularySize, bias: false)
         }
@@ -277,7 +283,7 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider, Qwen4Ch
         return .tokens(text[processed...])
     }
 
-    public var excludedCheckpointNamespaces: [String] { ["mtp", "model.mtp"] }
+    public var excludedCheckpointNamespaces: [String] { ["mtp", "model.mtp"] + expertNamespaces }
 
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
         var checkpoint = try model.prepareCheckpoint(checkpoint, vision: true)
