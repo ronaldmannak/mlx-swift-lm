@@ -271,11 +271,15 @@ class LFM3Attention: Module {
             scale: scale,
             mask: mask
         )
-        .transposed(0, 2, 1, 3)
+        return gated(output, input: x)
+    }
 
+    /// Gate each head of `[B, heads, L, headDim]` attention output, then project it.
+    func gated(_ output: MLXArray, input x: MLXArray) -> MLXArray {
         // One sigmoid gate per head, computed from the block input.
         let gate = sigmoid(gateProj(x)).expandedDimensions(axis: -1)
-        return oProj((output * gate).reshaped(B, L, -1))
+        return oProj(
+            (output.transposed(0, 2, 1, 3) * gate).reshaped(x.dim(0), x.dim(1), -1))
     }
 }
 
@@ -385,16 +389,22 @@ package class LFM3DecoderLayer: Module {
     func callAsFunction(
         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
     ) -> MLXArray {
-        var r: MLXArray
+        let mixed: MLXArray
         if let attention {
             precondition(!(cache is ArraysCache), "LFM3 attention requires an attention cache")
-            r = attention(operatorNorm(x), mask: mask, cache: cache)
+            mixed = attention(operatorNorm(x), mask: mask, cache: cache)
         } else {
             precondition(
                 cache == nil || cache is MambaCache || cache is ConvolutionStatesCache,
                 "LFM3 convolution requires a convolution cache")
-            r = conv!(operatorNorm(x), cache: cache as? ArraysCache)
+            mixed = conv!(operatorNorm(x), cache: cache as? ArraysCache)
         }
+        return addSublayers(x, mixed: mixed)
+    }
+
+    /// Add the attention or convolution output `mixed` to `x`, then the MLP's output.
+    func addSublayers(_ x: MLXArray, mixed: MLXArray) -> MLXArray {
+        var r = mixed
         if let postOperatorNorm {
             r = postOperatorNorm(r)
         }

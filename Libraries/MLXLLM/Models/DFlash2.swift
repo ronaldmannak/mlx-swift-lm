@@ -631,9 +631,19 @@ final class DFlash2CandidateSelector: Module {
         return DFlash2Proposal(tokens: outputs[0], candidates: outputs[1])
     }
 
-    private func walk(
-        hidden: MLXArray, logits: MLXArray, anchor: MLXArray, temperature: Float
-    ) -> DFlash2Proposal {
+    /// The top-K candidates and the parts of their pairwise scores.
+    private struct Scores {
+        /// `[B, L, K]` target token ids.
+        var candidates: MLXArray
+        /// `[B, L, K]` draft logits of the candidates.
+        var unary: MLXArray
+        /// `[B, K]` match of the anchor with each first candidate.
+        var anchorEdges: MLXArray
+        /// `[B, L - 1, K, K]` match of each candidate with each one a position later.
+        var edges: MLXArray
+    }
+
+    private func score(hidden: MLXArray, logits: MLXArray, anchor: MLXArray) -> Scores {
         let length = logits.dim(1)
         let kth = logits.dim(-1) - topK
         let candidates = argPartition(logits, kth: kth, axis: -1)[.ellipsis, kth...]
@@ -650,6 +660,41 @@ final class DFlash2CandidateSelector: Module {
             predecessors[0..., 0 ..< (length - 1), 0..., 0...]
             * projected[0..., 1..., .newAxis, 0...]
         let edges = matmul(gated, successors[0..., 1..., 0..., 0...].transposed(0, 1, 3, 2))
+        return Scores(
+            candidates: candidates, unary: unary, anchorEdges: anchorEdges, edges: edges)
+    }
+
+    /// Log probabilities `[L, K, K]` of each candidate after each candidate a position
+    /// earlier, with their `[L, K]` token ids. The anchor stands in for every predecessor
+    /// of the first position. A position whose top K hold little of the drafter's
+    /// probability scores low, so a tree spends fewer rows below it.
+    func lattice(
+        hidden: MLXArray, logits: MLXArray, anchor: MLXArray
+    ) -> (logProbabilities: MLXArray, candidates: MLXArray) {
+        precondition(logits.dim(0) == 1, "a tree drafts one stream at a time")
+        let scores = score(hidden: hidden, logits: logits, anchor: anchor)
+        let unary = scores.unary[0].asType(.float32)
+        let edges = concatenated(
+            [
+                broadcast(scores.anchorEdges.expandedDimensions(axis: 1), to: [1, topK, topK]),
+                scores.edges[0],
+            ], axis: 0)
+        let covered =
+            logSumExp(unary, axis: -1) - logSumExp(logits[0].asType(.float32), axis: -1)
+        return (
+            logSoftmax(unary.expandedDimensions(axis: 1) + edges, axis: -1)
+                + covered.reshaped(-1, 1, 1),
+            scores.candidates[0]
+        )
+    }
+
+    private func walk(
+        hidden: MLXArray, logits: MLXArray, anchor: MLXArray, temperature: Float
+    ) -> DFlash2Proposal {
+        let length = logits.dim(1)
+        let scores = score(hidden: hidden, logits: logits, anchor: anchor)
+        let (candidates, unary) = (scores.candidates, scores.unary)
+        let (anchorEdges, edges) = (scores.anchorEdges, scores.edges)
 
         var path: [MLXArray] = []
         var distributions: [MLXArray] = []
@@ -764,6 +809,29 @@ public final class DFlash2DraftModel: Module, DFlash2DrafterModel {
         _ request: DFlash2ProposalRequest, embedding: Embedding,
         state: inout DFlash2DrafterState, projection: (MLXArray) -> MLXArray
     ) -> DFlash2Proposal {
+        let (hidden, logits) = draftLogits(
+            request, embedding: embedding, state: &state, projection: projection)
+        guard let candidateSelector else {
+            // v1: the argmax at every masked position. A sampled round sees a
+            // point mass on each draft, which rejection sampling accepts with
+            // the target's probability of it.
+            let tokens = argMax(logits, axis: -1).asType(.int32)
+            return DFlash2Proposal(
+                tokens: tokens, candidates: tokens.expandedDimensions(axis: -1),
+                probabilities: request.temperature > 0
+                    ? MLXArray.ones(tokens.shape + [1]) : nil)
+        }
+        return candidateSelector.select(
+            hidden: hidden, logits: logits, anchor: request.block[0..., 0],
+            temperature: request.temperature, compiled: compiledTracesEnabled)
+    }
+
+    /// The block's hidden states and draft logits past the anchor, `[1, width - 1, ...]`.
+    /// The new context rows enter `state` as placeholders.
+    func draftLogits(
+        _ request: DFlash2ProposalRequest, embedding: Embedding,
+        state: inout DFlash2DrafterState, projection: (MLXArray) -> MLXArray
+    ) -> (hidden: MLXArray, logits: MLXArray) {
         let block = request.block
         precondition(block.dim(0) == 1, "DFlash2 drafts one stream at a time")
         precondition(
@@ -839,19 +907,7 @@ public final class DFlash2DraftModel: Module, DFlash2DrafterModel {
             logits = suppressor.process(logits: logits[0]).expandedDimensions(axis: 0)
         }
         if recordsIntermediates { lastLogits = logits }
-        guard let candidateSelector else {
-            // v1: the argmax at every masked position. A sampled round sees a
-            // point mass on each draft, which rejection sampling accepts with
-            // the target's probability of it.
-            let tokens = argMax(logits, axis: -1).asType(.int32)
-            return DFlash2Proposal(
-                tokens: tokens, candidates: tokens.expandedDimensions(axis: -1),
-                probabilities: request.temperature > 0
-                    ? MLXArray.ones(tokens.shape + [1]) : nil)
-        }
-        return candidateSelector.select(
-            hidden: hidden, logits: logits, anchor: block[0..., 0],
-            temperature: request.temperature, compiled: compiledTracesEnabled)
+        return (hidden, logits)
     }
 
     /// Bool mask `[width, cache.count + width]`. Committed context rows within the
