@@ -1,0 +1,339 @@
+// Copyright © 2026 Apple Inc.
+//
+// Text decoder of Tencent's Hy4-flash and Hy4.1-flash.
+// Port of omlx/patches/hy_v4 (jundot/omlx, Apache-2.0).
+
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+
+/// Identity hyper-connections: a gated sum of the streams feeds each sublayer, whose output is
+/// added back to every stream with its own gate. The gates are computed in float32.
+final class HyV4FlashHyperConnection: Module {
+    @ParameterInfo(key: "fn") var fn: MLXArray
+    @ParameterInfo(key: "base") var base: MLXArray
+    @ParameterInfo(key: "scale") var scale: MLXArray
+
+    private let count: Int
+    private let eps: Float
+    private let normEps: Float
+    private let magnitude: Float
+
+    /// - Parameter head: the final connection only sums the streams.
+    init(_ args: HyV4FlashConfiguration, head: Bool = false) {
+        count = args.hcMult
+        eps = args.hcEps
+        normEps = args.rmsNormEps
+        magnitude = args.hcMagnitude
+        let sides = head ? 1 : 2
+        _fn.wrappedValue = MLXArray.zeros([sides * count, count * args.hiddenSize])
+        _base.wrappedValue = MLXArray.zeros([sides * count])
+        _scale.wrappedValue = MLXArray.ones([sides])
+        super.init()
+    }
+
+    private func mixes(_ streams: MLXArray) -> MLXArray {
+        let flat = streams.flattened(start: -2).asType(.float32)
+        return matmul(MLXFast.rmsNorm(flat, weight: .mlxNone, eps: normEps), fn.T)
+    }
+
+    private func sum(_ streams: MLXArray, _ mixes: MLXArray) -> MLXArray {
+        let gate = sigmoid(mixes[.ellipsis, ..<count] * scale[0] + base[..<count]) + eps
+        return (gate.expandedDimensions(axis: -1) * streams.asType(.float32)).sum(axis: -2)
+            .asType(streams.dtype)
+    }
+
+    /// The final sum of the streams.
+    func collapse(_ streams: MLXArray) -> MLXArray { sum(streams, mixes(streams)) }
+
+    func callAsFunction(_ streams: MLXArray, sublayer: (MLXArray) -> MLXArray) -> MLXArray {
+        let mixes = mixes(streams)
+        let gate = magnitude * sigmoid(mixes[.ellipsis, count...] * scale[1] + base[count...]) + eps
+        let update = sublayer(sum(streams, mixes)).asType(.float32).expandedDimensions(axis: -2)
+        return (streams.asType(.float32) + gate.expandedDimensions(axis: -1) * update)
+            .asType(streams.dtype)
+    }
+}
+
+private final class HyV4FlashMLP: Module, UnaryLayer {
+    @ModuleInfo(key: "gate_proj") var gateProj: Linear
+    @ModuleInfo(key: "up_proj") var upProj: Linear
+    @ModuleInfo(key: "down_proj") var downProj: Linear
+    @ModuleInfo(key: "post_fc2_norm") var postNorm: RMSNorm?
+
+    init(_ args: HyV4FlashConfiguration, width: Int, postNorm: Bool = false) {
+        _gateProj.wrappedValue = Linear(args.hiddenSize, width, bias: false)
+        _upProj.wrappedValue = Linear(args.hiddenSize, width, bias: false)
+        _downProj.wrappedValue = Linear(width, args.hiddenSize, bias: false)
+        _postNorm.wrappedValue =
+            postNorm ? RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps) : nil
+        super.init()
+    }
+
+    func callAsFunction(_ x: MLXArray) -> MLXArray {
+        let y = downProj(silu(gateProj(x)) * upProj(x))
+        return postNorm?(y) ?? y
+    }
+}
+
+private final class HyV4FlashRouter: Module {
+    @ParameterInfo(key: "weight") var weight: MLXArray
+    @ParameterInfo(key: "e_score_correction_bias") var correctionBias: MLXArray
+
+    private let topK: Int
+    private let normalize: Bool
+    private let routeScale: Float
+
+    init(_ args: HyV4FlashConfiguration) {
+        topK = args.numExpertsPerTok
+        normalize = args.normTopkProb
+        routeScale = args.routedScalingFactor
+        _weight.wrappedValue = MLXArray.zeros([args.nRoutedExperts, args.hiddenSize])
+        _correctionBias.wrappedValue = MLXArray.zeros([args.nRoutedExperts])
+        super.init()
+    }
+
+    func callAsFunction(_ x: MLXArray) -> (MLXArray, MLXArray) {
+        let scores = sigmoid(matmul(x.asType(.float32), weight.asType(.float32).T))
+        // The bias affects the selection only.
+        let selected = argPartition(-(scores + correctionBias), kth: topK - 1, axis: -1)[
+            .ellipsis, ..<topK]
+        var weights = takeAlong(scores, selected, axis: -1)
+        if normalize { weights = weights / (weights.sum(axis: -1, keepDims: true) + 1e-20) }
+        return (selected, weights * routeScale)
+    }
+}
+
+/// Routed experts that work in a narrower latent width, plus a shared expert.
+private final class HyV4FlashMoE: Module, UnaryLayer {
+    @ModuleInfo(key: "gate") var gate: HyV4FlashRouter
+    @ModuleInfo(key: "routed_expert_down_proj") var latentDown: Linear
+    @ModuleInfo(key: "routed_expert_up_proj") var latentUp: Linear
+    @ModuleInfo(key: "experts") var experts: FusedGateUpSwitchGLU
+    @ModuleInfo(key: "shared_experts") var sharedExperts: HyV4FlashMLP
+    @ModuleInfo(key: "combine_output_norm") var outputNorm: RMSNorm
+
+    init(_ args: HyV4FlashConfiguration) {
+        let latent = args.routedExpertHiddenSize
+        let limit = args.swigluLimit
+        _gate.wrappedValue = HyV4FlashRouter(args)
+        _latentDown.wrappedValue = Linear(args.hiddenSize, latent, bias: false)
+        _latentUp.wrappedValue = Linear(latent, args.hiddenSize, bias: false)
+        _experts.wrappedValue = FusedGateUpSwitchGLU(
+            inputDims: latent, hiddenDims: args.moeIntermediateSize,
+            numExperts: args.nRoutedExperts, activation: silu,
+            activationProduct: { clampedSwiGLU($0, $1, limit: limit).asType($1.dtype) })
+        _sharedExperts.wrappedValue = HyV4FlashMLP(
+            args, width: args.moeIntermediateSize * args.nSharedExperts)
+        _outputNorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        super.init()
+    }
+
+    func callAsFunction(_ x: MLXArray) -> MLXArray {
+        let flat = x.reshaped(-1, x.dim(-1))
+        let (indices, weights) = gate(flat)
+        let outputs = experts(latentDown(flat), indices)
+        let routed = weightedExpertSum(outputs, weights.asType(outputs.dtype))
+        return outputNorm(latentUp(routed) + sharedExperts(flat)).reshaped(x.shape)
+    }
+}
+
+/// Per-token inputs of the Engram layers.
+private struct HyV4FlashMemory {
+    /// Table rows by layer index.
+    let rows: [Int: MLXArray]
+    let keep: MLXArray
+}
+
+private final class HyV4FlashLayer: Module {
+    @ModuleInfo(key: "self_attn") var attention: HyV4FlashAttention
+    @ModuleInfo(key: "mlp") var mlp: Module & UnaryLayer
+    @ModuleInfo(key: "input_layernorm") var inputNorm: RMSNorm
+    @ModuleInfo(key: "post_attention_layernorm") var postNorm: RMSNorm
+    @ModuleInfo(key: "hc_attn_layer") var attentionHC: HyV4FlashHyperConnection
+    @ModuleInfo(key: "hc_mlp_layer") var mlpHC: HyV4FlashHyperConnection
+    @ModuleInfo(key: "engram_layer") var engram: HyV4FlashEngram?
+
+    init(_ args: HyV4FlashConfiguration, layer: Int) {
+        _attention.wrappedValue = HyV4FlashAttention(args, layer: layer)
+        _mlp.wrappedValue =
+            layer < args.firstKDenseReplace
+            ? HyV4FlashMLP(args, width: args.intermediateSize, postNorm: true)
+            : HyV4FlashMoE(args)
+        _inputNorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        _postNorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        _attentionHC.wrappedValue = HyV4FlashHyperConnection(args)
+        _mlpHC.wrappedValue = HyV4FlashHyperConnection(args)
+        _engram.wrappedValue = args.engramLayer(at: layer).map { _ in HyV4FlashEngram(args) }
+        super.init()
+    }
+
+    func callAsFunction(_ x: MLXArray, mask: MLXArray?, cache: KVCache) -> MLXArray {
+        let list = cache as? CacheList
+        let streams = attentionHC(x) {
+            attention(inputNorm($0), mask: mask, cache: list?[0] ?? cache, indexCache: list?[1])
+        }
+        return mlpHC(streams) { mlp(postNorm($0)) }
+    }
+}
+
+private final class HyV4FlashBackbone: Module {
+    @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
+    @ModuleInfo(key: "layers") var layers: [HyV4FlashLayer]
+    @ModuleInfo(key: "hc_head") var head: HyV4FlashHyperConnection
+    @ModuleInfo(key: "norm") var norm: RMSNorm
+
+    let args: HyV4FlashConfiguration
+    /// Engram tables by layer index.
+    var tables = [Int: HyV4FlashNgramTable]()
+
+    init(_ args: HyV4FlashConfiguration) {
+        self.args = args
+        _embedTokens.wrappedValue = Embedding(
+            embeddingCount: args.vocabSize, dimensions: args.hiddenSize)
+        _layers.wrappedValue = (0 ..< args.numHiddenLayers).map { HyV4FlashLayer(args, layer: $0) }
+        _head.wrappedValue = HyV4FlashHyperConnection(args, head: true)
+        _norm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        super.init()
+    }
+
+    /// The first layer's cache also keeps the token ids, so n-grams continue across calls.
+    func newCache() -> [KVCache] {
+        args.layerTypes.enumerated().map { layer, kind in
+            switch kind {
+            case .sliding: RotatingKVCache(maxSize: args.slidingWindow)
+            case .sparse where layer == 0 && !args.engramLayerIds.isEmpty:
+                CacheList(KVCacheSimple(), KVCacheSimple(), KVCacheSimple())
+            case .sparse: CacheList(KVCacheSimple(), KVCacheSimple())
+            }
+        }
+    }
+
+    private func memory(_ tokens: MLXArray, history: KVCache) -> HyV4FlashMemory {
+        guard tables.count == args.engramLayerIds.count else {
+            preconditionFailure("Load the Hy4 Engram tables first")
+        }
+        let (batch, length) = tokens.shape2
+        let ids = tokens.asType(.int32)[0..., .newAxis, 0..., .newAxis]
+        let (seen, _) = history.update(keys: ids, values: ids)
+        let total = seen.dim(2)
+        let known = min(HyV4FlashNgrams.history, total - length)
+        let recent = seen[0..., 0, (total - length - known)..., 0].asArray(Int32.self)
+        let padding = (history as? BatchKVCache)?.leftPadding.asArray(Int32.self)
+
+        let pad = Int32(args.engramPadId)
+        let missing = [Int32](repeating: pad, count: HyV4FlashNgrams.history - known)
+        var windows = [[Int32]]()
+        for row in 0 ..< batch {
+            var window =
+                missing + recent[row * (known + length) ..< (row + 1) * (known + length)]
+            // Slots before a row's first token.
+            let unused = (padding.map { Int($0[row]) } ?? 0) - (total - window.count)
+            for i in 0 ..< max(0, min(unused, window.count)) { window[i] = pad }
+            windows.append(window)
+        }
+        let order = tables.keys.sorted()
+        let rows = HyV4FlashNgramTable.lookup(
+            order.map { layer in
+                let table = tables[layer]!
+                return (table, windows.flatMap { table.ngrams.rows($0[...]) })
+            })
+        let special = [args.imageTokenId, args.videoTokenId, args.engramPadId]
+        let keep = special.map { tokens .!= $0 }.reduce(MLXArray(true)) { $0 & $1 }
+        return HyV4FlashMemory(rows: Dictionary(uniqueKeysWithValues: zip(order, rows)), keep: keep)
+    }
+
+    func callAsFunction(_ tokens: MLXArray, cache: [KVCache]?) -> MLXArray {
+        let caches = cache.flatMap { $0.isEmpty ? nil : $0 } ?? newCache()
+        precondition(caches.count == layers.count, "Hy4 Flash needs one cache per layer")
+        let (batch, length) = tokens.shape2
+
+        func mask(_ kind: HyV4FlashConfiguration.AttentionKind) -> MLXArray? {
+            guard let layer = args.layerTypes.firstIndex(of: kind) else { return nil }
+            let cache = (caches[layer] as? CacheList)?[0] ?? caches[layer]
+            let mode = cache.makeMask(
+                n: length, windowSize: kind == .sliding ? args.slidingWindow : nil,
+                returnArray: true)
+            guard case .array(let mask) = mode else { return nil }
+            return mask
+        }
+        let masks = [
+            HyV4FlashConfiguration.AttentionKind.sparse: mask(.sparse), .sliding: mask(.sliding),
+        ]
+        let memory =
+            args.engramLayerIds.isEmpty
+            ? nil : memory(tokens, history: (caches[0] as! CacheList)[2])
+
+        var streams = broadcast(
+            embedTokens(tokens).expandedDimensions(axis: 2),
+            to: [batch, length, args.hcMult, args.hiddenSize])
+        for (i, layer) in layers.enumerated() {
+            if let engram = layer.engram, let memory {
+                streams = engram(streams, rows: memory.rows[i]!, keep: memory.keep)
+            }
+            streams = layer(streams, mask: masks[args.layerTypes[i]] ?? nil, cache: caches[i])
+        }
+        return norm(head.collapse(streams))
+    }
+}
+
+/// Tencent's Hy4-flash and Hy4.1-flash for text.
+///
+/// The Engram tables stay in the checkpoint files, which must not change while the model is in
+/// use.
+public final class HyV4FlashModel: Module, LLMModel, KVCacheDimensionProvider,
+    BatchDecodableModel, ResumablePrefillModel, CheckpointSidecarLoading
+{
+    public let vocabularySize: Int
+    public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
+    let configuration: HyV4FlashConfiguration
+    @ModuleInfo(key: "model") private var model: HyV4FlashBackbone
+    @ModuleInfo(key: "lm_head") private var lmHead: Linear
+
+    public var loraLayers: [Module] { model.layers }
+
+    public init(_ args: HyV4FlashConfiguration) {
+        configuration = args
+        vocabularySize = args.vocabSize
+        kvHeads = Array(repeating: 1, count: args.numHiddenLayers)
+        _model.wrappedValue = HyV4FlashBackbone(args)
+        _lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabSize, bias: false)
+        super.init()
+    }
+
+    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        let hidden = model(inputs, cache: cache)
+        return lmHead(configuration.lmHeadFloat32 ? hidden.asType(.float32) : hidden)
+    }
+
+    /// - Throws: `KVCacheConfigurationError.incompatibleCapacity` for a bounded KV cache: the
+    ///   indexer needs every past key.
+    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+        if let capacity = try parameters?.effectiveKVCacheCapacity() {
+            throw KVCacheConfigurationError.incompatibleCapacity(
+                expected: capacity.maxTokens, count: model.layers.count)
+        }
+        return model.newCache()
+    }
+
+    /// Give the layers that have scales in `checkpoint` their quantized modules.
+    ///
+    /// mlx-swift cannot replace modules in a list whose first entry keeps its own, and the first
+    /// layer has no routed experts. So each layer is quantized by itself.
+    func quantizeLayers(for checkpoint: ModelCheckpoint) {
+        guard let settings = checkpoint.perLayerQuantization else { return }
+        for (i, layer) in model.layers.enumerated() {
+            quantize(model: layer) { path, _ in
+                let path = "model.layers.\(i).\(path)"
+                guard checkpoint.weights[path + ".scales"] != nil else { return nil }
+                return settings.quantization(layer: path)?.asTuple
+            }
+        }
+    }
+
+    package func loadCheckpointSidecars(directory: URL) throws {
+        model.tables = try HyV4FlashNgramTable.load(configuration, directory: directory)
+    }
+}

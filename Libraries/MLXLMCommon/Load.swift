@@ -33,17 +33,17 @@ package func rejectSeparateLoopResAdapter(in directory: URL) throws {
 // loader's own reads.
 
 /// One tensor's byte range in a safetensors file, from the file's own header.
-struct SafetensorSpan: Sendable {
-    let name: String
-    let byteCount: Int64
-    let byteOffset: Int64
+package struct SafetensorSpan: Sendable {
+    package let name: String
+    package let byteCount: Int64
+    package let byteOffset: Int64
 }
 
 /// The tensors of the safetensors file at `url`, ordered by their position in the file.
 ///
 /// Reads the 8-byte header length and the JSON header only. Throws when the file is not a
 /// well-formed safetensors file; callers fall back to loading the file whole.
-func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
+package func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
     struct Malformed: Error {}
 
     let handle = try FileHandle(forReadingFrom: url)
