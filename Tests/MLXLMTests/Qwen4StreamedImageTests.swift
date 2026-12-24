@@ -89,6 +89,7 @@ final class Qwen4StreamedImageTests: XCTestCase {
     private func check(_ a: Run, _ b: Run, _ name: String) {
         let difference = abs(a.logits - b.logits).max().item(Float.self)
         print("QWEN_IMAGE \(name) max logit difference=\(difference) tokens=\(a.tokens)")
+        XCTAssertEqual(difference, 0, name)
         XCTAssertEqual(a.tokens, b.tokens, name)
     }
 

@@ -146,7 +146,7 @@ public struct ModelConfiguration: Sendable {
     /// Opt into Qwen 4 expert streaming. This plan also selects file-backed n-grams.
     public var qwen4ExpertPlan: Qwen4ExpertPlan?
 
-    /// File-backed Inkling 2 Mini oQ3e experts for local text inference.
+    /// File-backed Inkling 2 Mini oQ3e experts for local inference.
     public var inkling2ExpertPlan: Inkling2ExpertPlan?
 
     /// Components to never load, such as ``ModelComponent/vision`` for text-only use.

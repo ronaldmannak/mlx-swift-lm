@@ -221,9 +221,10 @@ struct Inkling2KernelTests {
 
     @Test("A bfloat16 model prefills through the kernels as through the reference path")
     func modelPrefill() throws {
-        MLXRandom.seed(0)
-        let model = try bfloat16Model()
-        let tokens = MLXRandom.randInt(Int32(0) ..< 120, [2, 48])
+        // Tests in other suites draw from the shared random state at the same time.
+        let (model, tokens) = try withRandomState(MLXRandom.RandomState(seed: 0)) {
+            (try bfloat16Model(), MLXRandom.randInt(Int32(0) ..< 120, [2, 48]))
+        }
 
         func prefill() throws -> [MLXArray] {
             let cache = try model.newCache(parameters: nil)
