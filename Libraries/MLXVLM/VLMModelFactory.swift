@@ -442,9 +442,9 @@ public final class VLMModelFactory: GenericModelFactory {
         configuration: ResolvedModelConfiguration,
         tokenizerLoader: any TokenizerLoader
     ) async throws -> sending ModelContext {
-        guard configuration.qwen4ExpertPlan == nil, configuration.inkling2ExpertPlan == nil else {
+        guard configuration.inkling2ExpertPlan == nil else {
             throw ModelFactoryError.invalidConfiguration(
-                "Expert streaming requires the text factory")
+                "Inkling 2 expert streaming requires the text factory")
         }
         let modelDirectory = configuration.modelDirectory
 
@@ -469,8 +469,16 @@ public final class VLMModelFactory: GenericModelFactory {
         do {
             let modelConfigData = try configuration.applyingInkling2CacheMode(
                 to: configData, modelType: baseConfig.modelType)
-            model = try await typeRegistry.createModel(
-                configuration: modelConfigData, modelType: baseConfig.modelType)
+            if let plan = configuration.qwen4ExpertPlan {
+                let pages = try plan.open(configuration, data: modelConfigData)
+                let args = try JSONDecoder.json5().decode(
+                    Qwen4MoEConfiguration.self, from: modelConfigData)
+                try args.validateModelConfiguration()
+                model = Qwen4MoE(args, pages: pages)
+            } else {
+                model = try await typeRegistry.createModel(
+                    configuration: modelConfigData, modelType: baseConfig.modelType)
+            }
         } catch ModelFactoryError.unsupportedModelType
             where configuration.tensorParallelGroup != nil
         {
@@ -549,8 +557,11 @@ public final class VLMModelFactory: GenericModelFactory {
                     "\(baseConfig.modelType) requires a shardable model with an image encoder")
             }
         }
+        if let plan = configuration.qwen4ExpertPlan {
+            mutableConfiguration.qwen4NGramPolicy = .fileBacked(plan.ngrams)
+        }
         try await loadModelWeights(
-            model: model, configuration: configuration, baseConfig: baseConfig)
+            model: model, configuration: mutableConfiguration, baseConfig: baseConfig)
 
         let tokenizer = try await tokenizerTask
         try model.validate(tokenizer: tokenizer)
