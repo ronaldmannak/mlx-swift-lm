@@ -442,10 +442,6 @@ public final class VLMModelFactory: GenericModelFactory {
         configuration: ResolvedModelConfiguration,
         tokenizerLoader: any TokenizerLoader
     ) async throws -> sending ModelContext {
-        guard configuration.inkling2ExpertPlan == nil else {
-            throw ModelFactoryError.invalidConfiguration(
-                "Inkling 2 expert streaming requires the text factory")
-        }
         let modelDirectory = configuration.modelDirectory
 
         // Load config.json once and decode for both base config and model-specific config
@@ -475,6 +471,11 @@ public final class VLMModelFactory: GenericModelFactory {
                     Qwen4MoEConfiguration.self, from: modelConfigData)
                 try args.validateModelConfiguration()
                 model = Qwen4MoE(args, pages: pages)
+            } else if let plan = configuration.inkling2ExpertPlan {
+                let pages = try plan.open(configuration, data: configData)
+                let args = try JSONDecoder.json5().decode(
+                    Inkling2Configuration.self, from: modelConfigData)
+                model = Inkling2VLM(args, pages: pages)
             } else {
                 model = try await typeRegistry.createModel(
                     configuration: modelConfigData, modelType: baseConfig.modelType)
@@ -622,6 +623,7 @@ public final class VLMModelFactory: GenericModelFactory {
             inkling2RecurrentKVCacheMode: mutableConfiguration.inkling2RecurrentKVCacheMode,
             embeddingStorage: configuration.embeddingStorage)
         modelConfig.tensorParallelGroup = configuration.tensorParallelGroup
+        modelConfig.inkling2ExpertPlan = configuration.inkling2ExpertPlan
 
         return .init(
             configuration: modelConfig, model: model, processor: processor,

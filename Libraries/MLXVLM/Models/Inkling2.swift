@@ -251,8 +251,8 @@ public final class Inkling2VLMBackbone: Module {
     @ModuleInfo(key: "language_model") public var languageModel: Inkling2TextModel
     @ModuleInfo(key: "vision_tower") public var visionTower: Inkling2VisionModel?
 
-    init(_ config: Inkling2Configuration) {
-        _languageModel.wrappedValue = Inkling2TextModel(config.text)
+    init(_ config: Inkling2Configuration, pages: Inkling2ExpertPages?) {
+        _languageModel.wrappedValue = Inkling2TextModel(config.text, pages: pages)
         _visionTower.wrappedValue = config.vision.map {
             Inkling2VisionModel($0, textHiddenSize: config.text.hiddenSize)
         }
@@ -265,13 +265,20 @@ public final class Inkling2VLM: Module, VLMModel {
     @ModuleInfo(key: "model") public var model: Inkling2VLMBackbone
     @ModuleInfo(key: "lm_head") var lmHead: Linear
 
+    private let expertNamespaces: [String]
+
     public var vocabularySize: Int { configuration.text.unpaddedVocabularySize }
     public var toolCallFormat: ToolCallFormat? { .inkling }
 
     /// Without a `vision_config` the model reads text only.
-    public init(_ config: Inkling2Configuration) {
+    public convenience init(_ config: Inkling2Configuration) {
+        self.init(config, pages: nil)
+    }
+
+    package init(_ config: Inkling2Configuration, pages: Inkling2ExpertPages?) {
         configuration = config
-        _model.wrappedValue = Inkling2VLMBackbone(config)
+        expertNamespaces = pages?.namespaces ?? []
+        _model.wrappedValue = Inkling2VLMBackbone(config, pages: pages)
         _lmHead.wrappedValue = Linear(
             config.text.hiddenSize, config.text.vocabularySize, bias: false)
     }
@@ -346,6 +353,8 @@ public final class Inkling2VLM: Module, VLMModel {
             embeddings: embeddings, cache: cache, state: state, prefill: prefill,
             chunkShortPrompts: true)
     }
+
+    public var excludedCheckpointNamespaces: [String] { expertNamespaces }
 
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
         try Inkling2Checkpoint.prepare(
