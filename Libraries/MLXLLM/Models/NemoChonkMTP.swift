@@ -532,6 +532,8 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             block = concatenated([bonus, MLXArray(copy).reshaped(1, -1)], axis: 1)
         } else {
             block = propose(depth: depth)
+            // Start the GPU now, so it drafts while the CPU sets up the verification pass.
+            asyncEval(block)
         }
         let verification = NemoVerification(shareGDPWeights: shareGDPWeights)
         let target = predictor.target
