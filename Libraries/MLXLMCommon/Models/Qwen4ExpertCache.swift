@@ -29,6 +29,7 @@ extension Qwen4ExpertPages {
         private var requests = 0
         private var hits = 0
         private var trims = 0
+        private var replaced = false
         private var monitor: ExpertPressureMonitor?
 
         init(
@@ -63,7 +64,12 @@ extension Qwen4ExpertPages {
             if target == 0 {
                 pools.removeAll()
             } else if target < slots {
-                pools = pools.mapValues { $0.resized(to: target) }
+                // One layer at a time, so shrinking needs little extra memory. Leave
+                // the banks that had not grown yet. A copy of `pools` would hold them all.
+                for layer in Array(pools.keys) where pools[layer]!.capacity > target {
+                    pools[layer] = pools[layer]!.resized(to: target)
+                    Memory.clearCache()
+                }
             }
             slots = target
         }
@@ -73,6 +79,11 @@ extension Qwen4ExpertPages {
         func pool(for layer: Int) -> DecodePool? {
             lock.withLock {
                 guard pressure != .critical else { return nil }
+                if layer == 0 && replaced {
+                    // MLX keeps replaced banks, and `systemLimits` counts them as used.
+                    Memory.clearCache()
+                    replaced = false
+                }
                 if layer == 0 && pressure == .normal {
                     if countdown == 0 {
                         let allocated =
@@ -88,7 +99,12 @@ extension Qwen4ExpertPages {
                     }
                 }
                 guard slots > 0 else { return nil }
-                if let pool = pools[layer], pool.capacity == slots { return pool }
+                if let pool = pools[layer],
+                    pool.capacity == slots || pressure == .warning && pool.capacity < slots
+                {
+                    return pool
+                }
+                replaced = replaced || pools[layer] != nil
                 let pool =
                     pools[layer]?.resized(to: slots)
                     ?? DecodePool(persistent: true, slots: slots)

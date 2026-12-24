@@ -275,6 +275,8 @@ final class DeepseekV41StreamedExperts {
     private final class ExpertCache: @unchecked Sendable {
         private let lock = NSLock()
         private var bank: ExpertBank?
+        /// Recent outputs that may still read the bank.
+        private var pending = [MLXArray]()
         private let heat: ExpertHeat?
         private var maximum: Int
         private var pressure = ExpertPressure.normal
@@ -328,15 +330,16 @@ final class DeepseekV41StreamedExperts {
         }
 
         func projectBank(
-            _ ids: [Int], decode: Bool, projections: [Projection],
+            _ ids: [Int], fill: Bool, projections: [Projection],
             direct: (Expert, [Int32]) -> MLXArray, compact: ([Expert]) -> MLXArray,
             load: ([Int]) -> [Expert]
         ) -> MLXArray {
             lock.withLock {
-                if let previous = bank?.previous { eval(previous) }
-                bank?.previous = nil
                 let output: MLXArray
-                if decode && capacity >= ids.count {
+                if fill && capacity >= ids.count {
+                    // Only new experts overwrite rows.
+                    eval(pending)
+                    pending = []
                     let tensors = projections.flatMap { [$0.weight, $0.scales, $0.biases] }
                     if bank == nil {
                         bank = ExpertBank(
@@ -360,6 +363,8 @@ final class DeepseekV41StreamedExperts {
                     misses += selection.loaded
                     output = direct(Self.expert(bank.weights), selection.rows.map(Int32.init))
                 } else {
+                    // Let the last group run while this one loads.
+                    if pending.count > 1 { eval(pending.removeFirst()) }
                     let mapped = projections[0].weight.mapping != nil
                     let resident = ids.map { lookup($0, mapped: mapped) }
                     let cold = ids.indices.compactMap { resident[$0] == nil ? ids[$0] : nil }
@@ -368,7 +373,7 @@ final class DeepseekV41StreamedExperts {
                     var loaded = load(cold).makeIterator()
                     output = compact(resident.map { $0 ?? loaded.next()! })
                 }
-                bank?.previous = output
+                if bank != nil { pending.append(output) }
                 return output
             }
         }
@@ -532,7 +537,11 @@ final class DeepseekV41StreamedExperts {
             // The handler owns only the caches, never the reader.
             let caches = layers.map { $0.cache }
             reader.monitor = ExpertPressureMonitor { level in
-                for cache in caches { cache.adjust(to: level) }
+                for cache in caches {
+                    cache.adjust(to: level)
+                    // Return each old bank before the next layer copies its experts.
+                    if level != .normal { Memory.clearCache() }
+                }
             }
         }
         return layers
@@ -559,8 +568,11 @@ final class DeepseekV41StreamedExperts {
         // same routes, that changes quantized accumulation and subsequent routing.
         let sorted = mode == .fast
         let window = mode == .serial ? 32 : 64
+        // Keep the experts of decode steps and of short blocks that check drafts. A
+        // prompt would replace them.
+        let fill = mode == .serial && x.dim(0) <= 8 * batchRows
         if routes.count <= window {
-            return projectRoutes(x, routes, weights, decode: decode).sum(axis: -2)
+            return projectRoutes(x, routes, weights, fill: fill).sum(axis: -2)
         }
         let metal = mode != .serial && k == 6 && DeepseekV41Metal.canRound(x)
         let order = routes.indices.sorted { routes[$0] < routes[$1] }
@@ -587,7 +599,7 @@ final class DeepseekV41StreamedExperts {
             // replacing the decode working set with the tail of that scan.
             let output = projectRoutes(
                 inputs, group.map { routes[$0] }, scores,
-                sorted: sorted, metal: metal, retain: mode == .serial)
+                sorted: sorted, metal: metal, retain: mode == .serial, fill: fill)
             // Load the next group while MLX evaluates this one. Wait before submitting
             // another so that at most one previous group's packed tensors stay in flight.
             if let previous = results.last { eval(previous) }
@@ -609,7 +621,7 @@ final class DeepseekV41StreamedExperts {
 
     private func projectRoutes(
         _ x: MLXArray, _ routes: [Int32], _ weights: MLXArray, sorted: Bool = false,
-        metal: Bool = false, retain: Bool = true, decode: Bool = false
+        metal: Bool = false, retain: Bool = true, fill: Bool
     ) -> MLXArray {
         var slots = [Int: Int32]()
         var unique = [Int]()
@@ -632,7 +644,7 @@ final class DeepseekV41StreamedExperts {
         }
         if persistent {
             return cache.projectBank(
-                unique, decode: decode, projections: projections,
+                unique, fill: fill, projections: projections,
                 direct: { bank, rows in
                     let ids = MLXArray(local.map { rows[Int($0)] }, weights.shape)
                     return run(x, weights, ids: ids, sorted: false, metal: false) { key, _ in

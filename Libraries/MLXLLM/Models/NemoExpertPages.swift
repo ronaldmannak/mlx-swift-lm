@@ -210,6 +210,7 @@ final class NemoExpertPages {
             lock.withLock { (directCalls, directReads, direct?.slots.count ?? 0, savedBytes) }
         }
         private var previous: MLXArray?
+        private var stale = false
         private var trace: [[Int]]?
         var calibrationRoutes: [[Int]] { lock.withLock { trace ?? [] } }
         private var requests = 0
@@ -269,6 +270,22 @@ final class NemoExpertPages {
             }
         }
 
+        /// Drop the decode storage. The caller evaluated `previous`.
+        private func retire() {
+            previous = nil
+            stale = stale || bank != nil || direct != nil
+            bank = nil
+            direct = nil
+        }
+
+        /// MLX keeps dropped storage. It gets there shortly after the last output that
+        /// read it is done, so return it one call later.
+        private func clearStale() {
+            guard stale else { return }
+            Memory.clearCache()
+            stale = false
+        }
+
         func project(
             _ latent: MLXArray, indices: MLXArray, verifying: Bool = false,
             reusePrefill: Bool = false
@@ -316,6 +333,7 @@ final class NemoExpertPages {
             // bank changes that ratio, so retain compact staging at this cutoff.
             if prompt && (!reusePrefill || distinct <= ids.count / 4) {
                 lock.withLock {
+                    clearStale()
                     prefillBytes += distinct * bytes
                     if let flashCache {
                         flashCache.observe(
@@ -326,15 +344,14 @@ final class NemoExpertPages {
                         let held = direct?.storage.count ?? bank?.byteCount ?? 0
                         if held > 0 && held > pressure.adjust(flashCache.grant(layerID)) {
                             if let previous { eval(previous) }
-                            previous = nil
-                            bank = nil
-                            direct = nil
+                            retire()
                         }
                     }
                 }
                 return transient(ids)
             }
             return lock.withLock {
+                clearStale()
                 if let previous { eval(previous) }
                 // A verification block may include rejected drafts.
                 if !verifying && latent.dim(1) == 1 { heat?.record(ids) }
@@ -353,17 +370,13 @@ final class NemoExpertPages {
                 {
                     // Verification can leave a dense bank. Retire its views before
                     // switching back to the compact cache on the next decode call.
-                    if bank != nil {
-                        previous = nil
-                        bank = nil
-                    }
+                    if bank != nil { retire() }
                     let bytesAvailable = min(
                         pressure.adjust(budget), (direct?.storage.count ?? 0) + headroom)
                     // Match the byte allocation of the dense control, including rounding.
                     let targetBytes = min(512, bytesAvailable / bytes) * bytes
                     if direct?.storage.count != targetBytes {
-                        previous = nil
-                        direct = nil
+                        retire()
                         if targetBytes >= bytes {
                             direct = DirectBank(
                                 bytes: targetBytes, file: file, dense: bytes,
@@ -411,10 +424,7 @@ final class NemoExpertPages {
                     misses += distinct
                     return transient(ids)
                 }
-                if direct != nil {
-                    previous = nil
-                    direct = nil
-                }
+                if direct != nil { retire() }
                 let target = min(
                     512, min(pressure.adjust(budget), (bank?.byteCount ?? 0) + headroom) / bytes)
                 // An oversized prompt must leave the active decode rows intact.
@@ -432,15 +442,13 @@ final class NemoExpertPages {
                         misses += distinct
                         return transient(ids)
                     }
-                    bank = nil
-                    previous = nil
+                    retire()
                     requests += distinct
                     misses += distinct
                     return transient(ids)
                 }
                 if bank?.capacity != target {
-                    previous = nil
-                    bank = nil
+                    retire()
                     bank = ExpertBank(
                         capacity: target,
                         planes: tensors.map {

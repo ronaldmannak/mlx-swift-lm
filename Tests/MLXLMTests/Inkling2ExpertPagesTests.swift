@@ -111,6 +111,24 @@ final class Inkling2ExpertPagesTests: XCTestCase {
         XCTAssertEqual(run(ids).asData().data, expected)
     }
 
+    func testPressureReturnsABankThatAPendingOutputStillHeld() throws {
+        let (tensors, _) = try fixture(0)
+        let row = tensors.reduce(0) { $0 + $1.stride }
+        let pool = Pages.Pool(layout: tensors, cacheBytes: 1024 * row)
+        let layer = Pages.Layer(index: 0, tensors: tensors, pool: pool, gateCap: 4, upCap: 25)
+        func run() -> MLXArray {
+            layer(
+                MLXArray.ones([1, 1, 128], dtype: .bfloat16),
+                indices: MLXArray((0 ..< 8).map(Int32.init)).reshaped(1, 1, 8))
+        }
+        let pending = run()
+        pool.adjust(to: .critical)
+        Memory.clearCache()
+        let next = [run(), run()]
+        XCTAssertLessThan(Memory.cacheMemory, 512 * row)
+        for output in next { XCTAssertEqual(output.asData().data, pending.asData().data) }
+    }
+
     func testPrefillBudgetRespectsCeilingAndDecodeStorage() throws {
         let gib = 1 << 30
         XCTAssertEqual(

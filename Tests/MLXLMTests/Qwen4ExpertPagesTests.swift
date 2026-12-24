@@ -292,6 +292,46 @@ final class Qwen4ExpertPagesTests: XCTestCase {
         XCTAssertEqual(grown.asData().data, expected)
     }
 
+    func testPressureShrinksOneLayerAtATimeAndNeverGrowsABank() throws {
+        nonisolated(unsafe) var available = 5 << 30
+        let cache = Pages.AdaptiveCache(budget: 32 << 30, monitor: false) { _ in
+            (64 << 30, available)
+        }
+        let p = try projection(file())
+        let layer = Pages.Layer(
+            gate: p, up: p, down: p, pool: Pages.DecodePool(persistent: true), cache: cache)
+        let x = MLXArray.ones([1, 1, width], dtype: .bfloat16)
+        let ids = MLXArray((0 ..< 8).map(Int32.init)).reshaped(1, 1, 8)
+        eval(layer.project(x, indices: ids).output)
+        let tensors = [p, p, p].flatMap { [$0.weight, $0.scales, $0.biases] }
+        let row = tensors.reduce(0) { $0 + $1.stride }
+        func use(_ index: Int) throws -> Int {
+            let pool = try XCTUnwrap(cache.pool(for: index))
+            let expanded = expandedDimensions(x, axes: [-2, -3])
+            eval(pool.decode(expanded, indices: ids, tensors: tensors))
+            return pool.capacity
+        }
+        let small = try use(0)
+        XCTAssertEqual(try use(9), small)
+
+        // Grow every layer except the last one, as if the warning arrived in between.
+        available = 64 << 30
+        while try use(0) == small {}
+        for index in 1 ..< 9 { _ = try use(index) }
+        let grown = try use(0)
+        XCTAssertGreaterThan(grown, 2 * small)
+        // The next step returns the storage that growing replaced.
+        XCTAssertLessThan(Memory.cacheMemory, 9 * small * row)
+
+        Memory.clearCache()
+        Memory.peakMemory = 0
+        let before = Memory.activeMemory
+        cache.adjust(to: .warning)
+        XCTAssertLessThan(Memory.peakMemory - before, 2 * (grown / 2) * row)
+        XCTAssertEqual(try use(0), grown / 2)
+        XCTAssertEqual(try use(9), small)
+    }
+
     func testPlainReadsMatchTheMapping() throws {
         let shard = try XCTUnwrap(Pages.Shard.open(file()))
         let spec = try XCTUnwrap(shard.header[prefix + "weight"])

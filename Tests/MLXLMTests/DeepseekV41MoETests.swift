@@ -302,6 +302,22 @@ final class DeepseekV41MoETests: XCTestCase {
             XCTAssertEqual(reader.statistics.cached, 4)
         }
 
+        // Batched decode steps and short blocks that check drafts also fill the slots.
+        // Seventeen rows of two routes cross the serial grouping threshold.
+        for (rows, batch) in [(17, 17), (6, 1)] {
+            let reader = try DeepseekV41StreamedExperts.load(
+                config, directory: directory, cacheBytes: 64 * 3840, options: .slots)[0]
+            func step() -> MLXArray {
+                reader(x[..<rows], ids[..<rows], scores[..<rows], batchRows: batch)
+            }
+            let first = step()
+            XCTAssertEqual(reader.statistics.cached, 2 * rows)
+            let second = step()
+            XCTAssertEqual(reader.statistics.hits, 2 * rows)
+            XCTAssertLessThan(abs(first - expected[..<rows]).max().item(Float.self), 0.001)
+            XCTAssertLessThan(abs(second - expected[..<rows]).max().item(Float.self), 0.001)
+        }
+
         // A warning halves eight slots. Without heat the four newest experts
         // survive. With heat the oldest pair is hot and displaces 4 and 5.
         for (persistent, frequency) in [
