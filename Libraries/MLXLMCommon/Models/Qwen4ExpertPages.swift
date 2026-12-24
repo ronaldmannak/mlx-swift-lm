@@ -178,6 +178,14 @@ package struct Qwen4ExpertPages {
             destination.copyMemory(from: base + offset, byteCount: count)
         }
 
+        /// Read through the file cache. Copying from the mapping faults in one page at a time.
+        func read(at offset: Int, count: Int, to destination: UnsafeMutableRawPointer) {
+            precondition(offset >= 0 && count > 0 && count <= size - offset)
+            if !readExpert(file.fileDescriptor, at: offset, count: count, to: destination) {
+                copy(at: offset, count: count, to: destination)
+            }
+        }
+
         func bytes(at offset: Int, count: Int) -> MLXArray {
             precondition(offset >= 0 && count > 0 && count <= size - offset)
             let skip = offset % page
@@ -193,6 +201,13 @@ package struct Qwen4ExpertPages {
         let shard: Shard
         let spec: Spec
         var stride: Int { spec.count / spec.shape[0] }
+        var dtype: DType { spec.dtype == "U32" ? .uint32 : .bfloat16 }
+        var plane: ExpertBank.Plane { .init(shape: Array(spec.shape.dropFirst()), dtype: dtype) }
+
+        func read(_ id: Int, to destination: UnsafeMutableRawPointer) {
+            precondition((0 ..< spec.shape[0]).contains(id))
+            shard.read(at: spec.offset + id * stride, count: stride, to: destination)
+        }
 
         func advise(_ ids: [Int]) {
             #if os(macOS)
@@ -221,7 +236,7 @@ package struct Qwen4ExpertPages {
                 slices.count == 1
                 ? concatenated([slices[0], MLXArray.zeros([4], dtype: .uint8)])[..<stride]
                 : stacked(slices)
-            return dense.view(dtype: spec.dtype == "U32" ? .uint32 : .bfloat16)
+            return dense.view(dtype: dtype)
                 .reshaped([ids.count, spec.shape[1], spec.shape[2]])
         }
     }
@@ -239,20 +254,27 @@ package struct Qwen4ExpertPages {
         }
     }
 
-    /// One pool per model. The staged path recycles only after the final MLX release.
+    /// One pool per layer when cached, otherwise one per model. The staged path
+    /// recycles only after the final MLX release.
     final class DecodePool: @unchecked Sendable {
         private let lock = NSLock()
         private var idle = [Buffer]()
         private let persistent: Bool
         private let decodeLock = NSLock()
-        private var storage: (buffer: Buffer, array: MLXArray)?
-        private var lastOutput: MLXArray?
-
-        private var slots: ExpertSlots?
+        private var bank: ExpertBank?
+        /// Zero keeps no experts between calls.
+        let capacity: Int
 
         init(persistent: Bool = false, slots: Int = 0) {
             self.persistent = persistent
-            self.slots = slots > 0 ? ExpertSlots(slots) : nil
+            capacity = slots
+        }
+
+        /// Copy the most recent experts into a new pool. GPU work can keep reading this one.
+        func resized(to count: Int) -> DecodePool {
+            let pool = DecodePool(persistent: true, slots: count)
+            decodeLock.withLock { pool.bank = bank?.resized(to: count) }
+            return pool
         }
 
         private final class Buffer: @unchecked Sendable {
@@ -269,60 +291,34 @@ package struct Qwen4ExpertPages {
         }
 
         func stage(_ tensors: [Tensor], ids: [Int]) -> [MLXArray] {
-            precondition(!persistent)
-            return prepare(tensors, ids: ids)
-        }
-
-        private func prepare(_ tensors: [Tensor], ids: [Int], copies: [(id: Int, row: Int)]? = nil)
-            -> [MLXArray]
-        {
-            let rows = slots?.capacity ?? ids.count
-            precondition(tensors.count == 9 && !ids.isEmpty)
+            precondition(!persistent && tensors.count == 9 && !ids.isEmpty)
             var size = 0
             let starts = tensors.map { tensor in
                 let offset = size
-                size += tensor.stride * rows
+                size += tensor.stride * ids.count
                 return offset
             }
-            let cached = storage?.buffer ?? lock.withLock { idle.popLast() }
+            let cached = lock.withLock { idle.popLast() }
             let buffer = cached.flatMap { $0.capacity >= size ? $0 : nil } ?? Buffer(bytes: size)
-
             // Each worker owns one route and projection, including scales and biases.
-            DispatchQueue.concurrentPerform(iterations: (copies?.count ?? ids.count) * 3) { i in
-                let row = copies?[i / 3].row ?? i / 3
-                let id = copies?[i / 3].id ?? ids[row]
+            DispatchQueue.concurrentPerform(iterations: ids.count * 3) { i in
+                let row = i / 3
                 let first = (i % 3) * 3
                 for j in first ..< first + 3 {
-                    let t = tensors[j]
-                    precondition((0 ..< t.spec.shape[0]).contains(id))
-                    t.shard.copy(
-                        at: t.spec.offset + id * t.stride, count: t.stride,
-                        to: buffer.base + starts[j] + row * t.stride)
+                    tensors[j].read(
+                        ids[row], to: buffer.base + starts[j] + row * tensors[j].stride)
                 }
             }
-            let bytes: MLXArray
-            if persistent {
-                if let storage, storage.buffer === buffer {
-                    bytes = storage.array
-                } else {
-                    // The last view may outlive the model. Capture the allocation only.
-                    bytes = MLXArray(rawPointer: buffer.base, [buffer.capacity], dtype: .uint8) {
-                        [buffer] in withExtendedLifetime(buffer) {}
-                    }
-                    storage = (buffer, bytes)
-                }
-            } else {
-                bytes = MLXArray(rawPointer: buffer.base, [buffer.capacity], dtype: .uint8) {
-                    [self, buffer] in
-                    lock.withLock {
-                        if idle.count < 2 { idle.append(buffer) }
-                    }
+            let bytes = MLXArray(rawPointer: buffer.base, [buffer.capacity], dtype: .uint8) {
+                [self, buffer] in
+                lock.withLock {
+                    if idle.count < 2 { idle.append(buffer) }
                 }
             }
             return tensors.enumerated().map { i, t in
-                bytes[starts[i] ..< starts[i] + t.stride * rows]
-                    .view(dtype: t.spec.dtype == "U32" ? .uint32 : .bfloat16)
-                    .reshaped([rows, t.spec.shape[1], t.spec.shape[2]])
+                bytes[starts[i] ..< starts[i] + t.stride * ids.count]
+                    .view(dtype: t.dtype)
+                    .reshaped([ids.count, t.spec.shape[1], t.spec.shape[2]])
             }
         }
 
@@ -333,19 +329,36 @@ package struct Qwen4ExpertPages {
             guard persistent else {
                 return project(expanded, indices: indices, weights: stage(tensors, ids: ids))
             }
-            return decodeLock.withLock {
+            let (result, hits) = decodeLock.withLock {
                 // The down projection depends on all three weight groups. Finish it
                 // before overwriting any bytes, including for an unevaluated caller.
-                if let lastOutput { eval(lastOutput) }
-                let selection = slots?.select(ids)
-                let weights = prepare(tensors, ids: ids, copies: selection?.copies)
-                cache?.record(
-                    requests: ids.count, hits: ids.count - (selection?.copies.count ?? ids.count))
+                if let previous = bank?.previous { eval(previous) }
+                bank?.previous = nil
+                let rows = max(capacity, ids.count)
+                if bank?.capacity != rows {
+                    bank = ExpertBank(capacity: rows, planes: tensors.map(\.plane))
+                }
+                let bank = bank!
+                let read: @Sendable (Int, Int, [UnsafeMutableRawBufferPointer]) -> Void = {
+                    id, first, rows in
+                    for (i, row) in rows.enumerated() {
+                        tensors[first + i].read(id, to: row.baseAddress!)
+                    }
+                }
+                var selection: (rows: [Int], loaded: Int)?
+                if capacity > 0 {
+                    selection = bank.select(ids, group: 3, read: read)
+                } else {
+                    bank.fill(ids.enumerated().map { ($1, $0) }, group: 3, read: read)
+                }
                 let result = project(
-                    expanded, indices: indices, weights: weights, rows: selection?.rows)
-                lastOutput = result
-                return result
+                    expanded, indices: indices, weights: bank.weights, rows: selection?.rows)
+                bank.previous = result
+                return (result, ids.count - (selection?.loaded ?? ids.count))
             }
+            // The cache takes this pool's lock while resizing, so never call it with the lock held.
+            cache?.record(requests: ids.count, hits: hits)
+            return result
         }
 
         private func project(

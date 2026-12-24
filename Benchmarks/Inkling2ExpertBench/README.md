@@ -55,7 +55,7 @@ A fresh process can reuse warm file pages.
 
 The package-only `stream` mode reads the six packed expert arrays from
 local oQ3e shards. Keep the files immutable throughout the run. The last
-argument sets the decode budget in MiB (27–4096). Compare equal prompt
+argument sets the decode budget in MiB (27–10206, enough for all experts). Compare equal prompt
 files, actual step sizes, output counts and MLX allocator limits.
 
 ```sh
@@ -81,7 +81,9 @@ bank. The unchanged expert axis preserves sorted kernel selection. The
 first one-token visit releases that bank. A shared LRU maps physical layer
 and expert IDs into persistent decode rows. The previous down projection
 finishes before any row is reused. The output stage runs outside the compiled
-trace so each visit sees fresh routes.
+trace so each visit sees fresh routes. A memory warning frees that storage
+and continues with half as many rows. Critical pressure leaves eight. The next
+prompt after pressure ends restores the full size.
 
 `reader.groupedBytes` counts logical copies for multi-token visits.
 `reader.decodeRequests` and `reader.decodeMisses` include all one-token

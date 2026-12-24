@@ -188,7 +188,7 @@ final class Qwen4ExpertPagesTests: XCTestCase {
         }
         XCTAssertEqual(32 * unit, 2160 << 20)
         XCTAssertEqual(slots(16, 16, 32 * unit), 0)
-        XCTAssertEqual(slots(24, 16, 32 * unit), 16)
+        XCTAssertEqual(slots(24, 16, 32 * unit), 32)
         XCTAssertEqual(slots(32, 16, 32 * unit), 32)
         XCTAssertEqual(slots(64, 16, 0), 0)
         XCTAssertEqual(slots(64, 16, 8 * unit - 1), 0)
@@ -213,7 +213,7 @@ final class Qwen4ExpertPagesTests: XCTestCase {
     }
 
     func testEvictionProtectsLaterRoutesAndPreservesDuplicates() {
-        var slots = Pages.ExpertSlots(3)
+        var slots = ExpertSlots(3)
         XCTAssertEqual(slots.select([0, 1, 2]).rows, [0, 1, 2])
         let mixed = slots.select([3, 0, 3])
         XCTAssertEqual(mixed.rows, [1, 0, 1])
@@ -259,6 +259,96 @@ final class Qwen4ExpertPagesTests: XCTestCase {
         cache.adjust(to: .critical)
         XCTAssertNil(cache.pool(for: 0))
         XCTAssertEqual(cache.statistics["trims"], 2)
+    }
+
+    func testResizingKeepsRecentExpertsAndPendingOutputs() throws {
+        let cache = Pages.AdaptiveCache(budget: 1080 << 20, monitor: false) { _ in
+            (32 << 30, 16 << 30)
+        }
+        let p = try projection(file())
+        let mapped = Pages.Layer(gate: p, up: p, down: p)
+        let layer = Pages.Layer(
+            gate: p, up: p, down: p, pool: Pages.DecodePool(persistent: true), cache: cache)
+        let x = MLXArray.ones([1, 1, width], dtype: .bfloat16)
+        let a = MLXArray((0 ..< 8).map(Int32.init)).reshaped(1, 1, 8)
+        let b = MLXArray((8 ..< 16).map(Int32.init)).reshaped(1, 1, 8)
+        let expected = mapped.project(x, indices: b).output.asData().data
+        _ = layer.project(x, indices: a).output
+        let pending = layer.project(x, indices: b).output
+        XCTAssertEqual(cache.statistics["slotsPerLayer"], 16)
+
+        cache.adjust(to: .warning)
+        XCTAssertEqual(cache.statistics["slotsPerLayer"], 8)
+        let shrunk = layer.project(x, indices: b).output
+        XCTAssertEqual(cache.statistics["hits"], 8)
+        XCTAssertEqual(shrunk.asData().data, expected)
+        XCTAssertEqual(pending.asData().data, expected)
+
+        cache.adjust(to: .normal)
+        for _ in 0 ..< 64 { XCTAssertNotNil(cache.pool(for: 0)) }
+        let grown = layer.project(x, indices: b).output
+        XCTAssertEqual(cache.statistics["slotsPerLayer"], 16)
+        XCTAssertEqual(cache.statistics["hits"], 16)
+        XCTAssertEqual(grown.asData().data, expected)
+    }
+
+    func testPressureShrinksOneLayerAtATimeAndNeverGrowsABank() throws {
+        nonisolated(unsafe) var available = 5 << 30
+        let cache = Pages.AdaptiveCache(budget: 32 << 30, monitor: false) { _ in
+            (64 << 30, available)
+        }
+        let p = try projection(file())
+        let layer = Pages.Layer(
+            gate: p, up: p, down: p, pool: Pages.DecodePool(persistent: true), cache: cache)
+        let x = MLXArray.ones([1, 1, width], dtype: .bfloat16)
+        let ids = MLXArray((0 ..< 8).map(Int32.init)).reshaped(1, 1, 8)
+        eval(layer.project(x, indices: ids).output)
+        let tensors = [p, p, p].flatMap { [$0.weight, $0.scales, $0.biases] }
+        let row = tensors.reduce(0) { $0 + $1.stride }
+        func use(_ index: Int) throws -> Int {
+            let pool = try XCTUnwrap(cache.pool(for: index))
+            let expanded = expandedDimensions(x, axes: [-2, -3])
+            eval(pool.decode(expanded, indices: ids, tensors: tensors))
+            return pool.capacity
+        }
+        let small = try use(0)
+        XCTAssertEqual(try use(9), small)
+
+        // Grow every layer except the last one, as if the warning arrived in between.
+        available = 64 << 30
+        while try use(0) == small {}
+        for index in 1 ..< 9 { _ = try use(index) }
+        let grown = try use(0)
+        XCTAssertGreaterThan(grown, 2 * small)
+        // The next step returns the storage that growing replaced.
+        XCTAssertLessThan(Memory.cacheMemory, 9 * small * row)
+
+        Memory.clearCache()
+        Memory.peakMemory = 0
+        let before = Memory.activeMemory
+        cache.adjust(to: .warning)
+        XCTAssertLessThan(Memory.peakMemory - before, 2 * (grown / 2) * row)
+        XCTAssertEqual(try use(0), grown / 2)
+        XCTAssertEqual(try use(9), small)
+    }
+
+    func testPlainReadsMatchTheMapping() throws {
+        let shard = try XCTUnwrap(Pages.Shard.open(file()))
+        let spec = try XCTUnwrap(shard.header[prefix + "weight"])
+        let bytes = spec.count / count
+        // The fixture starts its tensors on an odd byte.
+        for id in [0, 3, count - 1] {
+            var mapped = [UInt8](repeating: 0, count: bytes)
+            var plain = [UInt8](repeating: 255, count: bytes)
+            mapped.withUnsafeMutableBytes {
+                shard.copy(at: spec.offset + id * bytes, count: bytes, to: $0.baseAddress!)
+            }
+            plain.withUnsafeMutableBytes {
+                shard.read(at: spec.offset + id * bytes, count: bytes, to: $0.baseAddress!)
+            }
+            XCTAssertEqual(plain, mapped)
+            XCTAssertEqual(plain, [UInt8](repeating: UInt8(id), count: bytes))
+        }
     }
 
     func testRejectsOverlappingAndTruncatedSpans() throws {

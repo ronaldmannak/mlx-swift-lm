@@ -4,34 +4,33 @@ import Foundation
 import MLX
 
 extension Qwen4ExpertPages {
-    /// One budget for all 40 layers. Pressure events discard banks without mutating live views.
+    /// One budget for all 40 layers. Pressure events replace banks without mutating live views.
     final class AdaptiveCache: @unchecked Sendable {
-        enum Pressure { case normal, warning, critical }
-
         static let bytesPerSlot = 40 * 3 * (512 + 32 + 32) * 1024
+        /// Slots per layer. The largest step holds every expert.
+        static let steps = [256, 192, 128, 96, 64, 48, 32, 16, 8]
 
         static func capacity(physical: Int, available: Int, budget: Int) -> Int {
             let gib = 1 << 30
             // Retain no experts on 16 GiB. Use at most a quarter of spare MLX headroom.
-            let tier = physical >= 32 * gib ? 32 : physical >= 24 * gib ? 16 : 0
+            let tier = physical >= 24 * gib ? 256 : 0
             let headroom = max(0, available - 2 * gib) / 4
             let limit = min(budget, headroom) / bytesPerSlot
-            return [32, 16, 8].first { $0 <= min(limit, tier) } ?? 0
+            return steps.first { $0 <= min(limit, tier) } ?? 0
         }
 
         private let budget: Int
         private let limits: @Sendable (Int) -> (physical: Int, available: Int)
         private let lock = NSLock()
-        private var pressure = Pressure.normal
+        private var pressure = ExpertPressure.normal
         private var pools = [Int: DecodePool]()
         private var slots = 0
         private var countdown = 0
         private var requests = 0
         private var hits = 0
         private var trims = 0
-        #if os(macOS)
-        private var source: DispatchSourceMemoryPressure?
-        #endif
+        private var replaced = false
+        private var monitor: ExpertPressureMonitor?
 
         init(
             budget: Int, monitor: Bool = true,
@@ -40,37 +39,20 @@ extension Qwen4ExpertPages {
         ) {
             self.budget = budget
             self.limits = limits
-            #if os(macOS)
             if monitor {
-                let source = DispatchSource.makeMemoryPressureSource(
-                    eventMask: [.normal, .warning, .critical], queue: .global(qos: .utility))
-                self.source = source
-                source.setEventHandler { [weak self] in
-                    guard let events = self?.source?.data else { return }
-                    if events.contains(.critical) {
-                        self?.adjust(to: .critical)
-                    } else if events.contains(.warning) {
-                        self?.adjust(to: .warning)
-                    } else if events.contains(.normal) {
-                        self?.adjust(to: .normal)
-                    }
-                }
-                source.activate()
+                self.monitor = ExpertPressureMonitor { [weak self] in self?.adjust(to: $0) }
             }
-            #endif
         }
 
-        deinit {
-            #if os(macOS)
-            source?.cancel()
-            #endif
-        }
-
-        func adjust(to newPressure: Pressure) {
+        func adjust(to newPressure: ExpertPressure) {
             lock.withLock {
                 guard newPressure != pressure else { return }
                 pressure = newPressure
-                if newPressure != .normal { resize(0) }
+                switch newPressure {
+                case .normal: break
+                case .warning: resize(Self.steps.first { $0 <= slots / 2 } ?? 0)
+                case .critical: resize(0)
+                }
                 countdown = 64
             }
         }
@@ -78,18 +60,34 @@ extension Qwen4ExpertPages {
         private func resize(_ target: Int) {
             guard target != slots else { return }
             if target < slots { trims += 1 }
+            // Release memory now. Larger banks are built when a layer next decodes.
+            if target == 0 {
+                pools.removeAll()
+            } else if target < slots {
+                // One layer at a time, so shrinking needs little extra memory. Leave
+                // the banks that had not grown yet. A copy of `pools` would hold them all.
+                for layer in Array(pools.keys) where pools[layer]!.capacity > target {
+                    pools[layer] = pools[layer]!.resized(to: target)
+                    Memory.clearCache()
+                }
+            }
             slots = target
-            pools.removeAll()
         }
 
         // The caller holds a strong reference through projection. Trimming never
         // changes the contents of a bank that still has work in flight.
         func pool(for layer: Int) -> DecodePool? {
             lock.withLock {
-                guard pressure == .normal else { return nil }
-                if layer == 0 {
+                guard pressure != .critical else { return nil }
+                if layer == 0 && replaced {
+                    // MLX keeps replaced banks, and `systemLimits` counts them as used.
+                    Memory.clearCache()
+                    replaced = false
+                }
+                if layer == 0 && pressure == .normal {
                     if countdown == 0 {
-                        let allocated = pools.count * slots * (Self.bytesPerSlot / 40)
+                        let allocated =
+                            pools.values.reduce(0) { $0 + $1.capacity } * (Self.bytesPerSlot / 40)
                         let memory = limits(allocated)
                         resize(
                             Self.capacity(
@@ -101,8 +99,15 @@ extension Qwen4ExpertPages {
                     }
                 }
                 guard slots > 0 else { return nil }
-                if let pool = pools[layer] { return pool }
-                let pool = DecodePool(persistent: true, slots: slots)
+                if let pool = pools[layer],
+                    pool.capacity == slots || pressure == .warning && pool.capacity < slots
+                {
+                    return pool
+                }
+                replaced = replaced || pools[layer] != nil
+                let pool =
+                    pools[layer]?.resized(to: slots)
+                    ?? DecodePool(persistent: true, slots: slots)
                 pools[layer] = pool
                 return pool
             }
@@ -132,42 +137,6 @@ extension Qwen4ExpertPages {
                     "hits": hits, "trims": trims,
                 ]
             }
-        }
-    }
-
-    /// Select all current hits before reusing old slots. The order of the returned
-    /// indices is the original router order, including duplicates.
-    struct ExpertSlots {
-        let capacity: Int
-        private var assigned = [Int: Int]()
-        private var order = [Int]()
-
-        init(_ capacity: Int) { self.capacity = capacity }
-
-        mutating func select(_ ids: [Int]) -> (rows: [Int], copies: [(id: Int, row: Int)]) {
-            let needed = Set(ids)
-            precondition(needed.count <= capacity)
-            var rows = [Int]()
-            var copies = [(id: Int, row: Int)]()
-            for id in ids {
-                let row: Int
-                if let existing = assigned[id] {
-                    row = existing
-                    order.removeAll { $0 == id }
-                } else {
-                    if assigned.count < capacity {
-                        row = assigned.count
-                    } else {
-                        let victim = order.firstIndex { !needed.contains($0) }!
-                        row = assigned.removeValue(forKey: order.remove(at: victim))!
-                    }
-                    assigned[id] = row
-                    copies.append((id, row))
-                }
-                rows.append(row)
-                order.append(id)
-            }
-            return (rows, copies)
         }
     }
 }

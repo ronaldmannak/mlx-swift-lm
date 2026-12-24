@@ -59,10 +59,10 @@ final class NemoExpertPages {
             start = 8 + Int(length)
         }
         func copy(to dst: UnsafeMutableRawPointer, offset: Int, bytes: Int) {
-            if let reader, pread(reader.fileDescriptor, dst, bytes, off_t(offset)) == bytes {
+            if let reader, readExpert(reader.fileDescriptor, at: offset, count: bytes, to: dst) {
                 return
             }
-            // Nano uses the mapped path. It also covers short or interrupted reads.
+            // Covers files without positional I/O.
             dst.copyMemory(from: address + offset, byteCount: bytes)
         }
 
@@ -132,6 +132,16 @@ final class NemoExpertPages {
                 address = .allocate(byteCount: count, alignment: page)
             }
         }
+        /// One expert's bytes in each tensor.
+        func row(_ row: Int, of tensors: [Tensor]) -> [UnsafeMutableRawBufferPointer] {
+            var start = address
+            return tensors.map { t in
+                defer { start += capacity * t.stride }
+                return UnsafeMutableRawBufferPointer(
+                    start: start + row * t.stride, count: t.stride)
+            }
+        }
+
         func views(_ tensors: [Tensor]) -> [MLXArray] {
             // A full Flash layer is 5.58 GiB. A flat UInt8 shape overflows
             // MLX's Int32 dimensions. All four projections are page-aligned.
@@ -154,67 +164,21 @@ final class NemoExpertPages {
         }
     }
 
-    struct Slots {
-        let capacity: Int
-        private var assigned = [Int: Int]()
-        var count: Int { assigned.count }
-        private var order = [Int]()
-        init(_ capacity: Int) { self.capacity = capacity }
-
-        // Protect the entire union of both rows before replacing a cold entry.
-        mutating func select(_ ids: [Int], heat: ExpertHeat? = nil) -> (
-            rows: [Int], copies: [(Int, Int)]
-        ) {
-            let needed = Set(ids)
-            precondition(needed.count <= capacity)
-            var rows = [Int]()
-            var copies = [(Int, Int)]()
-            for id in ids {
-                let slot: Int
-                if let existing = assigned[id] {
-                    slot = existing
-                    order.removeAll { $0 == id }
-                } else {
-                    if assigned.count < capacity {
-                        slot = assigned.count
-                    } else {
-                        let preferred = heat?.protectedIDs(capacity: capacity, sizes: nil)
-                        let victim = ExpertHeat.victim(order, needed: needed, preferred: preferred)!
-                        slot = assigned.removeValue(forKey: order.remove(at: victim))!
-                    }
-                    assigned[id] = slot
-                    copies.append((id, slot))
-                }
-                rows.append(slot)
-                order.append(id)
-            }
-            return (rows, copies)
-        }
-    }
-
     // Apply pressure changes on the next bank access. The notification thread
     // must never mutate a bank while an MLX command still references it.
     final class Pressure: @unchecked Sendable {
         private let lock = NSLock()
         private var divisor = 1
-        #if canImport(Darwin)
-        private let source = DispatchSource.makeMemoryPressureSource(
-            eventMask: [.normal, .warning, .critical], queue: .global(qos: .utility))
+        private var monitor: ExpertPressureMonitor?
+
         init() {
-            source.setEventHandler { [weak self] in
-                guard let self else { return }
-                let events = source.data
-                update(events)
-            }
-            source.activate()
+            monitor = ExpertPressureMonitor { [weak self] in self?.update($0) }
         }
-        func update(_ events: DispatchSource.MemoryPressureEvent) {
-            lock.withLock {
-                divisor = events.contains(.critical) ? 0 : events.contains(.warning) ? 2 : 1
-            }
+
+        func update(_ level: ExpertPressure) {
+            lock.withLock { divisor = level == .critical ? 0 : level == .warning ? 2 : 1 }
         }
-        deinit { source.cancel() }
-        #endif
+
         func adjust(_ budget: Int) -> Int {
             lock.withLock { divisor == 0 ? 0 : budget / divisor }
         }
@@ -233,21 +197,20 @@ final class NemoExpertPages {
         private let flashCache: NemoFlashCache?
         let file: NemoExpertFile?
         let lock = NSLock()
-        private var bank: Bank?
-        private var slots = Slots(0)
-        private var packed: [MLXArray] = []
+        private var bank: ExpertBank?
         private var direct: DirectBank?
         private var directEnabled = false
         private var directCalls = 0
         private var directReads = 0
         private var savedBytes = 0
         var activeRecords: Int {
-            lock.withLock { direct?.slots.count ?? slots.count }
+            lock.withLock { direct?.slots.count ?? bank?.slots.count ?? 0 }
         }
         var directStats: (Int, Int, Int, Int) {
             lock.withLock { (directCalls, directReads, direct?.slots.count ?? 0, savedBytes) }
         }
         private var previous: MLXArray?
+        private var stale = false
         private var trace: [[Int]]?
         var calibrationRoutes: [[Int]] { lock.withLock { trace ?? [] } }
         private var requests = 0
@@ -279,7 +242,7 @@ final class NemoExpertPages {
         }
 
         var stats: (Int, Int, Int) {
-            lock.withLock { (requests, misses, direct?.storage.count ?? bank?.count ?? 0) }
+            lock.withLock { (requests, misses, direct?.storage.count ?? bank?.byteCount ?? 0) }
         }
 
         var staged: (prefill: Int, decode: Int) {
@@ -297,24 +260,30 @@ final class NemoExpertPages {
         }
 
         private static func copy(
-            _ id: Int, to row: Int, storage: Bank, parts: [Tensor], file: NemoExpertFile?
+            _ id: Int, to rows: [UnsafeMutableRawBufferPointer], parts: [Tensor],
+            file: NemoExpertFile?
         ) {
-            var dst = storage.address
-            if let file {
-                let buffers = parts.map { t in
-                    defer { dst += t.stride * storage.capacity }
-                    return UnsafeMutableRawBufferPointer(
-                        start: dst + row * t.stride, count: t.stride)
-                }
-                if file.restore(id, into: buffers) { return }
-                dst = storage.address
-            }
-            for t in parts {
+            if let file, file.restore(id, into: rows) { return }
+            for (t, row) in zip(parts, rows) {
                 t.mapping.copy(
-                    to: dst + row * t.stride, offset: t.offset + id * t.stride,
-                    bytes: t.stride)
-                dst += t.stride * storage.capacity
+                    to: row.baseAddress!, offset: t.offset + id * t.stride, bytes: t.stride)
             }
+        }
+
+        /// Drop the decode storage. The caller evaluated `previous`.
+        private func retire() {
+            previous = nil
+            stale = stale || bank != nil || direct != nil
+            bank = nil
+            direct = nil
+        }
+
+        /// MLX keeps dropped storage. It gets there shortly after the last output that
+        /// read it is done, so return it one call later.
+        private func clearStale() {
+            guard stale else { return }
+            Memory.clearCache()
+            stale = false
         }
 
         func project(
@@ -350,7 +319,8 @@ final class NemoExpertPages {
                 let parts = tensors
                 let file = self.file
                 Self.copyRows(unique.count, packed: file != nil) { row in
-                    Self.copy(unique[row], to: row, storage: storage, parts: parts, file: file)
+                    Self.copy(
+                        unique[row], to: storage.row(row, of: parts), parts: parts, file: file)
                 }
                 let output = run(latent, storage.views(parts), routes)
                 eval(output)
@@ -363,6 +333,7 @@ final class NemoExpertPages {
             // bank changes that ratio, so retain compact staging at this cutoff.
             if prompt && (!reusePrefill || distinct <= ids.count / 4) {
                 lock.withLock {
+                    clearStale()
                     prefillBytes += distinct * bytes
                     if let flashCache {
                         flashCache.observe(
@@ -370,20 +341,17 @@ final class NemoExpertPages {
                         )
                         // A new prompt may be the first call after a pressure event.
                         // Release over-budget decode storage before staging its union.
-                        let held = direct?.storage.count ?? bank?.count ?? 0
+                        let held = direct?.storage.count ?? bank?.byteCount ?? 0
                         if held > 0 && held > pressure.adjust(flashCache.grant(layerID)) {
                             if let previous { eval(previous) }
-                            previous = nil
-                            packed = []
-                            bank = nil
-                            direct = nil
-                            slots = Slots(0)
+                            retire()
                         }
                     }
                 }
                 return transient(ids)
             }
             return lock.withLock {
+                clearStale()
                 if let previous { eval(previous) }
                 // A verification block may include rejected drafts.
                 if !verifying && latent.dim(1) == 1 { heat?.record(ids) }
@@ -402,19 +370,13 @@ final class NemoExpertPages {
                 {
                     // Verification can leave a dense bank. Retire its views before
                     // switching back to the compact cache on the next decode call.
-                    if bank != nil {
-                        previous = nil
-                        bank = nil
-                        packed = []
-                        slots = Slots(0)
-                    }
+                    if bank != nil { retire() }
                     let bytesAvailable = min(
                         pressure.adjust(budget), (direct?.storage.count ?? 0) + headroom)
                     // Match the byte allocation of the dense control, including rounding.
                     let targetBytes = min(512, bytesAvailable / bytes) * bytes
                     if direct?.storage.count != targetBytes {
-                        previous = nil
-                        direct = nil
+                        retire()
                         if targetBytes >= bytes {
                             direct = DirectBank(
                                 bytes: targetBytes, file: file, dense: bytes,
@@ -462,12 +424,9 @@ final class NemoExpertPages {
                     misses += distinct
                     return transient(ids)
                 }
-                if direct != nil {
-                    previous = nil
-                    direct = nil
-                }
+                if direct != nil { retire() }
                 let target = min(
-                    512, min(pressure.adjust(budget), (bank?.count ?? 0) + headroom) / bytes)
+                    512, min(pressure.adjust(budget), (bank?.byteCount ?? 0) + headroom) / bytes)
                 // An oversized prompt must leave the active decode rows intact.
                 if prompt && target < distinct {
                     prefillBytes += distinct * bytes
@@ -483,43 +442,37 @@ final class NemoExpertPages {
                         misses += distinct
                         return transient(ids)
                     }
-                    bank = nil
-                    packed = []
-                    previous = nil
-                    slots = Slots(0)
+                    retire()
                     requests += distinct
                     misses += distinct
                     return transient(ids)
                 }
-                if bank == nil || slots.capacity != target {
-                    previous = nil
-                    packed = []
-                    bank = nil
-                    let allocation = Bank(
-                        target, bytes: bytes, owned: flashCache?.policy.owned == true)
-                    packed = allocation.views(tensors)
-                    bank = allocation
-                    slots = Slots(target)
+                if bank?.capacity != target {
+                    retire()
+                    bank = ExpertBank(
+                        capacity: target,
+                        planes: tensors.map {
+                            .init(shape: Array($0.shape.dropFirst()), dtype: $0.dtype)
+                        })
                 }
                 func cached(_ input: MLXArray, ids: [Int], count: Int) -> MLXArray {
-                    let selection = slots.select(ids, heat: heat)
-                    let copies = selection.copies
-                    let storage = bank!
+                    let bank = bank!
                     let parts = tensors
+                    let file = self.file
+                    let selection = bank.select(
+                        ids, heat: heat, group: parts.count, workers: file == nil ? .max : 8
+                    ) { id, _, rows in
+                        Self.copy(id, to: rows, parts: parts, file: file)
+                    }
                     if prompt {
-                        prefillBytes += copies.count * bytes
+                        prefillBytes += selection.loaded * bytes
                     } else {
                         requests += count
-                        misses += copies.count
-                    }
-                    let file = self.file
-                    Self.copyRows(copies.count, packed: file != nil) { index in
-                        let (id, row) = copies[index]
-                        Self.copy(id, to: row, storage: storage, parts: parts, file: file)
+                        misses += selection.loaded
                     }
                     let routes = MLXArray(selection.rows.map(Int32.init)).asType(indices.dtype)
                         .reshaped(input.dim(0), input.dim(1), indices.dim(-1))
-                    let out = run(input, packed, routes)
+                    let out = run(input, bank.weights, routes)
                     previous = out
                     return out
                 }
@@ -607,7 +560,7 @@ final class NemoExpertPages {
                     else { throw Self.invalid(key) }
                     if mapped[name] == nil {
                         mapped[name] = try Mapping(
-                            directory.appendingPathComponent(name), direct: layout.width == 7168)
+                            directory.appendingPathComponent(name), direct: true)
                     }
                     tensors.append(
                         try Tensor(mapped[name]!, key, [512, output, input / divisor], dtype))
@@ -617,9 +570,6 @@ final class NemoExpertPages {
         }
         guard adaptive == nil || packLayers.isEmpty else {
             throw Self.invalid("Cannot combine adaptive and manual layers")
-        }
-        guard flashCachePolicy == nil || layout.width == 7168 else {
-            throw Self.invalid("Flash cache allocation requires Flash expert shapes")
         }
         let ready = try adaptive?.open(parts, cacheBytes: budget) ?? [:]
         let flashCache = flashCachePolicy.map {

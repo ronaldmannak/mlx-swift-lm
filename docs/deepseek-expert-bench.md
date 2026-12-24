@@ -18,7 +18,7 @@ Run alternate orders when the GPU is idle. Repeat any trials contaminated by ano
 
 ## Direct decode from MLX-owned banks
 
-`bank` fills private MLX storage with parallel positional reads. `mappedBank` copies missing rows directly from shared pages after advising their ranges. Decode uses slot indices into the packed weights, scales and biases of all three projections. The allocator protects every route required by the batch. The layer finishes the prior output before overwriting any of its rows. Prefill and oversized requests use compact projections, including any hits in the bank. A pressure change discards a mismatched bank. Later decode can recreate it under the new ceiling.
+`bank` fills private MLX storage with parallel positional reads. `mappedBank` copies missing rows directly from shared pages after advising their ranges. Decode uses slot indices into the packed weights, scales and biases of all three projections. The allocator protects every route required by the batch. The layer finishes the prior output before overwriting any of its rows. Prefill and oversized requests use compact projections, including any hits in the bank. Under memory pressure the bank shrinks at once and keeps the experts it would evict last. Critical pressure releases it. It grows back during later decode steps. `bankUncached` is `bank` without the macOS file cache, so every miss reads the disk.
 
 ## Initial layer allocation
 
@@ -28,4 +28,4 @@ Compare `slotsByLayer` and its sum across trials. These are planned ceilings, in
 
 ## Eviction preferences
 
-`DEEPSEEK_FREQUENCY=1` counts each route once per single-position decode across batch rows. The shared Flash and DeepSeek policy prefers up to half the slots for long-term reuse and another quarter for recent reuse. Within each group, evict the oldest entries first. A preference cannot block a current route, and the policy never proactively reads a preferred expert. Prefill does not increase the counts. This option works independently of adaptive allocation. When memory pressure shrinks a `parallel` or `mapped` cache, the same preferences choose what stays. The bank readers discard their bank instead.
+`DEEPSEEK_FREQUENCY=1` counts each route once per single-position decode across batch rows. The shared Flash and DeepSeek policy prefers up to half the slots for long-term reuse and another quarter for recent reuse. Within each group, evict the oldest entries first. A preference cannot block a current route, and the policy never proactively reads a preferred expert. Prefill does not increase the counts. This option works independently of adaptive allocation. When memory pressure shrinks a cache or bank, the same preferences choose what stays.

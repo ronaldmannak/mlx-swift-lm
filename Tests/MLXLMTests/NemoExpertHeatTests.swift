@@ -1,5 +1,6 @@
 // Copyright © 2026 PicoMLX
 
+import MLXLMCommon
 import Testing
 
 @testable import MLXLLM
