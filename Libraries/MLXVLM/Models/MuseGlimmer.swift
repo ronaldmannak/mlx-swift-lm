@@ -374,6 +374,26 @@ final class MuseRowLinear: QuantizedLinear {
     }
 }
 
+/// How a pass rounds the rows of its projections.
+private enum MuseRows {
+    /// MLX's choice, which depends on the number of rows.
+    case any
+    /// The same for each token, whatever shares the pass. A block that checks drafts also gives
+    /// each row its keys in the order of one-token decode.
+    case repeatable(verifying: Bool)
+
+    var ordersKeys: Bool {
+        if case .repeatable(verifying: true) = self { true } else { false }
+    }
+}
+
+private func project(_ layer: Linear, _ x: MLXArray, rows: MuseRows) -> MLXArray {
+    switch rows {
+    case .any: layer(x)
+    case .repeatable: MuseSharedRows.projectBlock(layer, x)
+    }
+}
+
 private class MuseGlimmerTextMLP: Module, UnaryLayer {
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
@@ -388,9 +408,13 @@ private class MuseGlimmerTextMLP: Module, UnaryLayer {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    func callAsFunction(_ x: MLXArray) -> MLXArray { self(x, rows: .any) }
+
+    func callAsFunction(_ x: MLXArray, rows: MuseRows) -> MLXArray {
         // Compiled `silu(gate) * up` — identical arithmetic, one kernel.
-        downProj(swiGLU(gateProj(x), upProj(x)))
+        let hidden = swiGLU(
+            project(gateProj, x, rows: rows), project(upProj, x, rows: rows))
+        return project(downProj, hidden, rows: rows)
     }
 }
 
@@ -461,13 +485,17 @@ private class MuseGlimmerTextAttention: Module {
     func callAsFunction(
         _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
-        cache: KVCache?
+        cache: KVCache?,
+        rows: MuseRows
     ) -> MLXArray {
         let (batch, length) = (x.dim(0), x.dim(1))
 
-        var queries = queryProj(x).reshaped(batch, length, heads, headDimensions)
-        var keys = keyProj(x).reshaped(batch, length, kvHeads, headDimensions)
-        var values = valueProj(x).reshaped(batch, length, kvHeads, headDimensions)
+        var queries = project(queryProj, x, rows: rows)
+            .reshaped(batch, length, heads, headDimensions)
+        var keys = project(keyProj, x, rows: rows)
+            .reshaped(batch, length, kvHeads, headDimensions)
+        var values = project(valueProj, x, rows: rows)
+            .reshaped(batch, length, kvHeads, headDimensions)
 
         // Scale queries in fp32 before RoPE, as Python MLX-VLM does. Folding the factor into
         // the SDPA scale is the same expression but rounds differently in bf16.
@@ -491,6 +519,11 @@ private class MuseGlimmerTextAttention: Module {
             let (k, v) = batch.update(keys: keys, values: values)
             output = MLXFast.scaledDotProductAttention(
                 queries: queries, keys: k, values: v, scale: scale, leftPadding: padding)
+        } else if rows.ordersKeys, let cache = cache as? any RowOrderedKVCache,
+            cache.canOrderRows
+        {
+            output = attendRows(
+                queries: queries, rows: cache.updateRows(keys: keys, values: values))
         } else {
             output = attentionWithCacheUpdate(
                 queries: queries, keys: keys, values: values, cache: cache, scale: scale, mask: mask
@@ -499,8 +532,29 @@ private class MuseGlimmerTextAttention: Module {
         output = output.transposed(0, 2, 1, 3).reshaped(batch, length, -1)
 
         // Gate is computed from the layer input, not the attention output.
-        output = _sigmoidGate(output, gateProj(x))
-        return outputProj(output)
+        output = _sigmoidGate(output, project(gateProj, x, rows: rows))
+        return project(outputProj, output, rows: rows)
+    }
+
+    /// Attends with the kernel that one-token decode uses. MLX leaves it above 32 grouped
+    /// queries, and can switch to another from 1,024 keys.
+    private func attendRows(queries: MLXArray, rows: [(MLXArray, MLXArray)]) -> MLXArray {
+        var outputs = [MLXArray]()
+        var row = 0
+        while row < rows.count {
+            var (end, kv) = (row + 1, rows[row])
+            if end < rows.count, 2 * heads <= 32 * kvHeads, rows[end].0.dim(2) < 1024,
+                rows[end].0.dim(2) == kv.0.dim(2) + 1
+            {
+                (end, kv) = (end + 1, rows[end])
+            }
+            outputs.append(
+                MLXFast.scaledDotProductAttention(
+                    queries: queries[0..., 0..., row ..< end, 0...], keys: kv.0, values: kv.1,
+                    scale: scale, mask: end - row > 1 ? .causal : .none))
+            row = end
+        }
+        return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 2)
     }
 }
 
@@ -538,11 +592,13 @@ private class MuseGlimmerDecoderLayer: Module {
     func callAsFunction(
         _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
-        cache: KVCache?
+        cache: KVCache?,
+        rows: MuseRows
     ) -> MLXArray {
         var h = postAttentionLayerNorm.addedTo(
-            x, selfAttention(inputLayerNorm(x), mask: mask, cache: cache))
-        h = postFeedforwardLayerNorm.addedTo(h, mlp(preFeedforwardLayerNorm(h)))
+            x, selfAttention(inputLayerNorm(x), mask: mask, cache: cache, rows: rows))
+        h = postFeedforwardLayerNorm.addedTo(
+            h, mlp(preFeedforwardLayerNorm(h), rows: rows))
         return h
     }
 }
@@ -589,7 +645,8 @@ private class MuseGlimmerTextModel: Module {
         _ inputs: MLXArray?,
         cache: [KVCache?]? = nil,
         inputEmbedding: MLXArray? = nil,
-        targetLayers: [Int] = []
+        targetLayers: [Int] = [],
+        rows: MuseRows = .any
     ) -> (MLXArray, MLXArray?) {
         var h: MLXArray
         if let inputEmbedding {
@@ -614,7 +671,9 @@ private class MuseGlimmerTextModel: Module {
         // DFlash-2 reads post-block residuals, before the final normalization.
         var taps = [MLXArray]()
         for (i, layer) in layers.enumerated() {
-            h = layer(h, mask: layer.isSliding ? slidingMask : fullMask, cache: layerCache[i])
+            h = layer(
+                h, mask: layer.isSliding ? slidingMask : fullMask, cache: layerCache[i],
+                rows: rows)
             if targetLayers.contains(i) { taps.append(h) }
         }
         return (norm(h), taps.isEmpty ? nil : concatenated(taps, axis: -1))
@@ -652,14 +711,15 @@ private class MuseGlimmerLanguageModel: Module, KVCacheDimensionProvider {
         _ inputs: MLXArray? = nil,
         cache: [KVCache]? = nil,
         inputEmbedding: MLXArray? = nil,
-        targetLayers: [Int] = []
+        targetLayers: [Int] = [],
+        rows: MuseRows = .any
     ) -> LMOutput {
         let optionalCache = cache?.map { $0 as KVCache? }
         let (out, taps) = model(
             inputs, cache: optionalCache, inputEmbedding: inputEmbedding,
-            targetLayers: targetLayers)
+            targetLayers: targetLayers, rows: rows)
 
-        var logits = lmHead(out) * config.outputMultiplier
+        var logits = project(lmHead, out, rows: rows) * config.outputMultiplier
         let cap = config.finalLogitSoftcapping
         if cap > 0 {
             logits = tanh(logits / cap) * cap
@@ -1453,11 +1513,45 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
     public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?)
         -> LMOutput
     {
-        languageModel(input.tokens, cache: cache, targetLayers: draftLayers(state))
+        languageModel(
+            input.tokens, cache: cache, targetLayers: draftLayers(state),
+            rows: rows(for: input.tokens, state: state))
+    }
+
+    private func rows(for tokens: MLXArray, state: LMOutput.State?) -> MuseRows {
+        guard draftsExactly, RepeatableDecode.isOn else { return .any }
+        // Hidden rows from an earlier pass mean this block checks proposals, not a prompt.
+        let verifying =
+            tokens.dim(0) == 1 && state?[mtpEmitFlagKey] == true
+            && state?[mtpLastHiddenStatesKey] != nil
+        let count = tokens.dim(-1)
+        guard count == 1 || verifying && count <= MuseSharedRows.blockRows.upperBound
+        else { return .any }
+        return .repeatable(verifying: verifying)
+    }
+
+    /// Whether greedy requests get the same text with DFlash-2 blocks of up to 16 tokens as
+    /// without drafts. See ``enableExactDrafting()``.
+    public private(set) var draftsExactly = false
+
+    /// Makes greedy requests give the same text with and without drafts. Call it before the first
+    /// request, and only when a drafter is available: greedy decode without drafts gets slower.
+    ///
+    /// - Returns: `false`, with no change, unless the chip has tensor units and the weights are
+    ///   4-bit.
+    @discardableResult
+    public func enableExactDrafting() -> Bool {
+        draftsExactly =
+            MuseSharedRows.supportsBlocks
+            && languageModel.leafModules().flattened().allSatisfy { _, module in
+                guard let layer = module as? Linear else { return true }
+                return MuseSharedRows.repeatsBlocks(layer)
+            }
+        return draftsExactly
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
-        languageModel(inputs, cache: cache).logits
+        self(.init(tokens: inputs), cache: cache, state: nil).logits
     }
 
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {

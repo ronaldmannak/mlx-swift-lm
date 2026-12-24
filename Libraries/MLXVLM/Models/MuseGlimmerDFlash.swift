@@ -401,8 +401,11 @@ public final class MuseGlimmerDFlashDraftModel: Module, GroupedWindowDraft, Wind
             x = layer(x, position: state.nextPosition, cache: cache)
         }
         let hidden = norm(x)[0..., 1..., 0...]
-        return selector(
+        let drafts = selector(
             hidden, logits: muse.draftLogits(hidden), anchor: anchor, samplers: [sampler])
+        // Start the GPU now, so it drafts while the CPU sets up the verification pass.
+        asyncEval(drafts)
+        return drafts
     }
 
     package func canGroup(target: any LanguageModel) -> Bool {
