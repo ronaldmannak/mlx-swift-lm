@@ -100,7 +100,7 @@ func liveVerification(
     return (target.projectLogits(result.hidden), result.features)
 }
 
-private func generateLive(
+func generateLive(
     _ job: Job, target: LFM3Model, draft: DFlash2DraftModel, verifier: RowVerifier?
 ) throws -> LiveRun {
     var run = LiveRun()

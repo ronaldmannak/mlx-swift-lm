@@ -323,7 +323,7 @@ func run() throws {
     let args = CommandLine.arguments
     guard args.count >= 4 || (args.count == 3 && args[2] == "--audit-rollback") else {
         throw ModelFactoryError.invalidConfiguration(
-            "Usage: LFM3ReplayBench TARGET DRAFT JOBS.json BITS TRIAL [--grouped | --shared | --live] or TARGET --audit-rollback or TARGET (--diagnose | --audit | --audit-shared) TRACE..."
+            "Usage: LFM3ReplayBench TARGET DRAFT JOBS.json BITS TRIAL [--grouped | --shared | --live | --tree] or TARGET --audit-rollback or TARGET (--diagnose | --audit | --audit-shared) TRACE..."
         )
     }
     let directory = URL(fileURLWithPath: args[1])
@@ -355,7 +355,8 @@ func run() throws {
     let live = args.count == 7 && args[6] == "--live"
     let grouped = args.count == 7 && args[6] == "--grouped"
     let shared = args.count == 7 && args[6] == "--shared"
-    guard args.count == 6 || grouped || shared || live, let bits = Int(args[4]),
+    let tree = args.count == 7 && args[6] == "--tree"
+    guard args.count == 6 || grouped || shared || live || tree, let bits = Int(args[4]),
         [16, 8, 4].contains(bits),
         let trial = Int(args[5]), trial > 0
     else {
@@ -370,13 +371,17 @@ func run() throws {
                 && job.prompt.allSatisfy { (0 ..< 128000).contains($0) }
         })
     else { throw ModelFactoryError.invalidConfiguration("Invalid workload") }
-    if live {
+    if live || tree {
         guard bits == 4 else {
-            throw ModelFactoryError.invalidConfiguration("Live run requires 4 bits")
+            throw ModelFactoryError.invalidConfiguration("Live and tree runs require 4 bits")
         }
         let draft = try LFM3DFlash2Replay.load(
             directory: URL(fileURLWithPath: args[2]), bits: bits, target: target)
-        try runLive(target: target, draft: draft, jobs: jobs, trials: trial)
+        if tree {
+            try runTrees(target: target, draft: draft, jobs: jobs, trials: trial)
+        } else {
+            try runLive(target: target, draft: draft, jobs: jobs, trials: trial)
+        }
         return
     }
     var standalonePeakBytes = [String: Int]()

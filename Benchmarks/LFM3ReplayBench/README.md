@@ -25,6 +25,9 @@ only the accepted prefix and its anchor.
   position near attention window boundaries. The
   [live results](../../docs/lfm3-live.md) include the 8,192-token code run.
 
+[TreeGeneration.swift](TreeGeneration.swift) runs draft trees when invoked with
+`--tree`. See [Draft trees](#draft-trees).
+
 ## Inputs
 
 Ordinary inference needs only the target. Both speculative modes use the
@@ -212,6 +215,21 @@ reduction within each row. Partial blocks with incompatible sizes fall
 back to the grouped MLX implementation. The pinned arithmetic reference
 is `affine_qmv_fast` in
 [MLX quantized.h](https://github.com/PicoMLX/mlx-swift/blob/e8a749ff2b806e014e10c03574781db7dfc34d68/Source/Cmlx/mlx/mlx/backend/metal/kernels/quantized.h).
+
+## Draft trees
+
+`LFM3TreeDecoder` drafts 15 tokens as a tree of the likeliest paths and scores
+them all in one target pass. The GPU decides which path to keep, so the next
+round is already queued when the CPU reads the tokens.
+
+```sh
+"$BIN" "$T" "$D" "$B/jobs.json" 4 3 --tree > "$B/tree.jsonl"
+```
+
+Each mode adds one change to the one before it: `ordinary` is the `TokenIterator`,
+`fast` is Fast 15 from the live benchmark, `queued` accepts the same chain on the
+GPU, and `tree` drafts a tree. A block rounds differently from single tokens, so
+the last three can change the output where the target's top two logits nearly tie.
 
 ## Live greedy generation with rollback
 
