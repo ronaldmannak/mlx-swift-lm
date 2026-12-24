@@ -308,12 +308,16 @@ public final class HyV4FlashModel: Module, LLMModel, KVCacheDimensionProvider,
         return lmHead(configuration.lmHeadFloat32 ? hidden.asType(.float32) : hidden)
     }
 
-    /// - Throws: `KVCacheConfigurationError.incompatibleCapacity` for a bounded KV cache: the
-    ///   indexer needs every past key.
+    /// - Throws: `KVCacheConfigurationError` for a bounded or compressed KV cache: the indexer
+    ///   needs every past key, and the attention reads the cached arrays itself.
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-        if let capacity = try parameters?.effectiveKVCacheCapacity() {
+        let configuration = try parameters?.resolvedKVCacheConfiguration()
+        if let capacity = configuration?.capacity {
             throw KVCacheConfigurationError.incompatibleCapacity(
                 expected: capacity.maxTokens, count: model.layers.count)
+        }
+        if let strategy = configuration?.strategy, strategy != .fullPrecision {
+            throw KVCacheConfigurationError.noCompatibleLayers(strategy: strategy.identifier)
         }
         return model.newCache()
     }

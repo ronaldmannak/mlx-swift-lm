@@ -2,10 +2,10 @@
 
 import Foundation
 import MLX
-import MLXLMCommon
 import Testing
 
 @testable import MLXLLM
+@testable import MLXLMCommon
 
 /// A small Hy4 Flash checkpoint with generated weights under the released tensor names.
 private struct TinyHyV4Flash {
@@ -413,6 +413,19 @@ struct HyV4FlashTests {
         #expect(throws: (any Error).self) {
             try model.newCache(parameters: .init(maxKVSize: 1024))
         }
+        // The attention reads the cached arrays, so a compressed cache would stop the process.
+        for parameters in [
+            GenerateParameters(kvBits: 4), GenerateParameters(kvBits: 8, quantizedKVStart: 512),
+            GenerateParameters(kvScheme: "turbo4"),
+        ] {
+            let strategy = try #require(parameters.kvCachePlan().configuration?.strategy)
+            #expect(
+                throws: KVCacheConfigurationError.noCompatibleLayers(strategy: strategy.identifier)
+            ) {
+                try model.newCache(parameters: parameters)
+            }
+        }
+        #expect(try model.newCache(parameters: .init(temperature: 0)).count == 12)
         let text = String(decoding: configuration, as: UTF8.self)
         for (key, value) in [
             ("tie_word_embeddings", "true"), ("attention_bias", "true"), ("engram_seed", "1"),

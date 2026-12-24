@@ -18,8 +18,9 @@ The INT4 release uses about 94 GB of memory. On a Mac with 128 GB, generate with
 `WiredMemoryTicket`: without one, macOS can compress or evict weights between tokens,
 which makes generation many times slower.
 
-The KV cache cannot be bounded, because the sparse layers choose from every past key.
-`newCache` throws when the parameters ask for a maximum size.
+The KV cache cannot be bounded or compressed, because the sparse layers choose from every
+past key and read the cached arrays directly. `newCache` throws when the parameters ask for a
+maximum size or for KV quantization.
 
 The decoder is a port of [oMLX's](https://github.com/jundot/omlx/tree/main/omlx/patches/hy_v4),
 and the tests compare with its logits.
