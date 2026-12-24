@@ -72,8 +72,8 @@ enum SharedRowProjection {
         let rows = x.dim(1)
         let channels = weight.dim(0)
         let columns = x.dim(2)
-        guard let biases, x.dtype == .bfloat16, weight.dtype == .uint32,
-            scales.dtype == .bfloat16, biases.dtype == .bfloat16,
+        guard let biases, [.bfloat16, .float16].contains(x.dtype),
+            weight.dtype == .uint32, scales.dtype == x.dtype, biases.dtype == x.dtype,
             bits == 4 || bits == 8, rows == 2 || rows.isMultiple(of: 4),
             columns.isMultiple(of: 512), channels.isMultiple(of: 8),
             weight.shape == [channels, columns / (32 / bits)],

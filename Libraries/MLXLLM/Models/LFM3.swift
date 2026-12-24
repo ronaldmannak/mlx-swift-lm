@@ -71,6 +71,11 @@ public class LFM3Model: Module, LLMModel, KVCacheDimensionProvider {
                 weights[name] = value.transposed(0, 2, 1)
             }
         }
+        // Run the model in float16. In bfloat16, scoring a token alone or in a block rounds
+        // differently, so greedy DFlash output differs from ordinary output more often.
+        for (name, value) in weights where value.dtype == .bfloat16 {
+            weights[name] = value.asType(.float16)
+        }
         checkpoint.weights = weights
         return checkpoint
     }
