@@ -1033,3 +1033,82 @@ func testRewindAfterReplacementUsesOnlyRetainedHistory(retainPrefillHistory: Boo
         before.expectUnchanged(replacement, "replacement has no rewind history")
     }
 }
+
+/// Attention adds in key order, so a verified row needs its keys where one-token decode has them.
+struct RowOrderedKVCacheTests {
+    @Test func greedyAndSeededSamplersRepeat() {
+        #expect(GenerateParameters(temperature: 0).sampler().repeatsTokens)
+        #expect(GenerateParameters(temperature: 0.6, seed: 1).sampler().repeatsTokens)
+        #expect(GenerateParameters(temperature: 0.6, topP: 0.9, seed: 1).sampler().repeatsTokens)
+        #expect(GenerateParameters(temperature: 0.6, topK: 1).sampler().repeatsTokens)
+        #expect(!GenerateParameters(temperature: 0.6).sampler().repeatsTokens)
+        #expect(!GenerateParameters(temperature: 0.6, topP: 0.9).sampler().repeatsTokens)
+    }
+
+    @Test func preservedPrefixDoesNotOrderRows() throws {
+        let cache = RotatingKVCache(maxSize: 8, keep: 2)
+        #expect(!cache.canOrderRows)
+        let round = try #require(
+            KVCacheStorage([cache], plan: .disabled).beginRound(maximumPositions: 4))
+        for cache in round.caches {
+            #expect((cache as? any RowOrderedKVCache)?.canOrderRows != true)
+        }
+    }
+
+    @Test(
+        "Speculative rows read the ring in one-token order",
+        arguments: [3, 7, 8, 13, 16], [0, 4])
+    func rotatingRowsKeepOneTokenOrder(prompt: Int, reserve: Int) throws {
+        func prefilled(_ reserve: Int) -> RotatingKVCache {
+            let cache = RotatingKVCache(maxSize: 8, rewindCapacity: reserve)
+            let (keys, values) = positionedKV(0 ..< prompt)
+            _ = cache.update(keys: keys, values: values)
+            return cache
+        }
+        let ordinary = prefilled(0)
+        let expected = (prompt ..< prompt + 48).map { position in
+            let (keys, values) = positionedKV(position ..< position + 1)
+            return encodedPositions(ordinary.update(keys: keys, values: values).0)
+        }
+
+        var live = prefilled(reserve)
+        var storage = KVCacheStorage([live], plan: .disabled)
+        var position = prompt
+        func check(_ rows: [(MLXArray, MLXArray)]) {
+            for (row, kv) in rows.enumerated() {
+                #expect(encodedPositions(kv.0) == expected[position + row - prompt])
+                #expect(encodedPositions(-kv.1) == expected[position + row - prompt])
+            }
+        }
+        for (step, retained) in [4, 1, 3, 0, 2, 4, 1, 2, 4, 3, 1].enumerated() {
+            if retained == 0 {
+                // A plain step writes the live ring directly.
+                let (keys, values) = positionedKV(position ..< position + 1)
+                check(live.updateRows(keys: keys, values: values))
+                storage.commitProcessedTokens(1)
+                position += 1
+                continue
+            }
+            let round = try #require(storage.beginRound(maximumPositions: 4))
+            let staged = try #require(round.caches[0] as? any RowOrderedKVCache)
+            let (keys, values) = positionedKV(position ..< position + 4)
+            check(staged.updateRows(keys: keys, values: values))
+            storage.commit(round, retaining: retained)
+            position += retained
+            if step == 5 {
+                live = try #require(live.copy() as? RotatingKVCache)
+                storage = KVCacheStorage([live], plan: .disabled)
+            }
+        }
+    }
+
+    @Test("Global rows see only their own past")
+    func simpleRows() {
+        let cache = KVCacheSimple()
+        let (prompt, block) = (positionedKV(0 ..< 5), positionedKV(5 ..< 8))
+        _ = cache.update(keys: prompt.0, values: prompt.1)
+        let rows = cache.updateRows(keys: block.0, values: block.1)
+        #expect(
+            rows.map { encodedPositions($0.0) } == [Array(0 ... 5), Array(0 ... 6), Array(0 ... 7)])
+    }
+}

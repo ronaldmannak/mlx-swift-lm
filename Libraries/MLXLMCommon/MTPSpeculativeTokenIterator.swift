@@ -567,7 +567,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             y = tokens
             // Final prompt position not yet evaluated -- run one forward to
             // produce the bonus token AND prime drafter state.
-            let result = mainModel(y[text: .newAxis], cache: mainCache, state: prefillState)
+            let result = callTarget(y, cache: mainCache, state: prefillState)
             mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
             let modelLogits = result.logits[0..., -1, 0...]
             let logits = processor?.process(logits: modelLogits) ?? modelLogits
@@ -632,7 +632,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             if placeable, missingRequiredDrafterState {
                 var primeState = mainState ?? prefillState
                 primeState[mtpEmitFlagKey] = true
-                let primed = mainModel(y[text: .newAxis], cache: mainCache, state: primeState)
+                let primed = callTarget(y, cache: mainCache, state: primeState)
                 mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
                 mainState = primed.state
                 if !reconcileSharedKVState(
@@ -799,6 +799,14 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         }
         // The step's hidden state has one position, which the next round drafts from.
         lastRoundAccepted = nil
+    }
+
+    private func callTarget(
+        _ input: LMInput.Text, cache: [KVCache], state: LMOutput.State?
+    ) -> LMOutput {
+        RepeatableDecode.$isOn.withValue(sampler.repeatsTokens) {
+            mainModel(input[text: .newAxis], cache: cache, state: state)
+        }
     }
 
     /// Single round: draft `blockSize - 1` tokens, verify with main, accept
@@ -977,15 +985,14 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             mainResult = verified.output
         } else if shareInklingHead {
             mainResult = Inkling2Verification.$shareHead.withValue(true) {
-                mainModel(verifyInput[text: .newAxis], cache: verifyCache, state: verifyState)
+                callTarget(verifyInput, cache: verifyCache, state: verifyState)
             }
         } else if drafterState?.qwen4Context != nil {
             mainResult = Qwen4Verification.$shareWeights.withValue(true) {
-                mainModel(verifyInput[text: .newAxis], cache: verifyCache, state: verifyState)
+                callTarget(verifyInput, cache: verifyCache, state: verifyState)
             }
         } else {
-            mainResult = mainModel(
-                verifyInput[text: .newAxis], cache: verifyCache, state: verifyState)
+            mainResult = callTarget(verifyInput, cache: verifyCache, state: verifyState)
         }
         let mainLogits = mainResult.logits
         mainState = mainResult.state
@@ -1272,7 +1279,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             stepState?[mtpTargetLayerIdsKey] = drafter.targetLayerIds
             stepState?[mtpCacheCheckpointIndexKey] = nil
         }
-        let result = mainModel(y[text: .newAxis], cache: mainCache, state: stepState)
+        let result = callTarget(y, cache: mainCache, state: stepState)
         mainState = result.state
         mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
         telemetry.recordPlainStep()

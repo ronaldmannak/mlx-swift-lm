@@ -706,6 +706,31 @@ package protocol RotatingKVCacheLayout: KVCache {
 
 extension RotatingKVCache: RotatingKVCacheLayout {}
 
+/// A cache that can give each row of a block the keys, in the order, of one-token decode.
+/// Attention adds in key order, so another order rounds differently.
+package protocol RowOrderedKVCache: KVCache {
+    /// False for a ring that preserves a prefix, which `updateRows` does not support.
+    var canOrderRows: Bool { get }
+    func updateRows(keys: MLXArray, values: MLXArray) -> [(MLXArray, MLXArray)]
+}
+
+extension RotatingKVCache: RowOrderedKVCache {
+    package var canOrderRows: Bool { keep == 0 }
+}
+
+extension KVCacheSimple: RowOrderedKVCache {
+    package var canOrderRows: Bool { true }
+
+    package func updateRows(keys: MLXArray, values: MLXArray) -> [(MLXArray, MLXArray)] {
+        let count = keys.dim(2)
+        let (keys, values) = update(keys: keys, values: values)
+        return (1 ... count).map { row in
+            let end = keys.dim(2) - count + row
+            return (keys[.ellipsis, ..<end, 0...], values[.ellipsis, ..<end, 0...])
+        }
+    }
+}
+
 /// Rotating KV cache for sliding window attention
 public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebugStringConvertible {
     public override class var serializedClassName: String? { "RotatingKVCache" }
@@ -765,6 +790,10 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
     public private(set) var rewindCapacity: Int
 
     private var storageCapacity: Int { maxCacheSize + rewindCapacity }
+
+    /// The position that one-token decode without a reserve would write to slot zero,
+    /// modulo the window. Prefill sets it, and speculative commits keep it.
+    var ringOrigin = 0
 
     /// In ring layout all rows are live, with `idx...` preceding `keep ..< idx`.
     /// At the end of the buffer the ring is already in temporal order. Otherwise,
@@ -1025,6 +1054,7 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
         offset += keys.dim(2)
         idx = self.keys!.dim(2)
         wrappedFlag = false
+        ringOrigin = offset >= maxCacheSize ? offset % maxCacheSize : 0
 
         return (self.keys!, self.values!)
     }
@@ -1086,6 +1116,43 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
             )
         }
         return (self.keys!, self.values!)
+    }
+
+    /// Writes rows that one-token decode would have written singly, so its key order is kept.
+    package func updateKeepingOrigin(keys: MLXArray, values: MLXArray) {
+        let origin = ringOrigin
+        _ = update(keys: keys, values: values)
+        ringOrigin = origin
+    }
+
+    package func updateRows(keys: MLXArray, values: MLXArray) -> [(MLXArray, MLXArray)] {
+        let (first, count) = (offset, keys.dim(2))
+        let live = wrapped ? (self.keys?.dim(2) ?? 0) : idx
+        updateKeepingOrigin(keys: keys, values: values)
+        let (keys, values) = retainedView(tail: Swift.min(live, maxCacheSize - 1) + count)!
+        return oneTokenRows(keys: keys, values: values, first: first, count: count)
+    }
+
+    /// Splits keys held oldest first into the view each of the last `count` rows would have in
+    /// one-token decode. `first` is the position of the earliest of those rows.
+    func oneTokenRows(
+        keys: MLXArray, values: MLXArray, first: Int, count: Int
+    ) -> [(MLXArray, MLXArray)] {
+        precondition(keep == 0)
+        return (0 ..< count).map { row in
+            let end = keys.dim(2) - count + row + 1
+            let start = Swift.max(0, end - maxCacheSize)
+            let slot = (first + row - ringOrigin) % maxCacheSize
+            // A ring that is not full yet holds its keys oldest first.
+            let split = end - start < maxCacheSize ? start : end - slot - 1
+            func ordered(_ x: MLXArray) -> MLXArray {
+                if split == start { return x[.ellipsis, start ..< end, 0...] }
+                return concatenated(
+                    [x[.ellipsis, split ..< end, 0...], x[.ellipsis, start ..< split, 0...]],
+                    axis: 2)
+            }
+            return (ordered(keys), ordered(values))
+        }
     }
 
     public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
@@ -1223,6 +1290,11 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
                 // arrays are available, then freeze the layout before any mutation.
                 self.wrappedFlag = nil
             }
+            // The next one-token write lands on `idx` in a wrapped ring, and on slot zero after
+            // a prefill that filled the window.
+            ringOrigin =
+                offsetVal < maxSizeVal || maxSizeVal == 0
+                ? 0 : (wrappedFlag == true ? offsetVal - idxVal : offsetVal) % maxSizeVal
             dropPendingCheckpointCopies(above: offsetVal)
         }
     }
@@ -1371,6 +1443,7 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
             new.state = s.map { $0[.ellipsis] }
         }
         new.metaState = self.metaState
+        new.ringOrigin = ringOrigin
         return new
     }
 

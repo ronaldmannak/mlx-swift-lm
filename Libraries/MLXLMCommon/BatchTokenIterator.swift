@@ -1354,8 +1354,10 @@ public struct BatchTokenIterator {
     /// Feeds the next tokens, samples their successors and returns the fed tokens.
     private mutating func step() throws -> [Int] {
         let current = nextTokens!
-        let output = model.nextTokenLogits(
-            .init(tokens: current[0..., .newAxis]), cache: cache, state: state)
+        let output = RepeatableDecode.$isOn.withValue(rows.contains { $0.sampler.repeatsTokens }) {
+            model.nextTokenLogits(
+                .init(tokens: current[0..., .newAxis]), cache: cache, state: state)
+        }
         if output.state?.isEmpty == false, rows.count > 1, stateModel == nil {
             invalidation = StateError.invalidatedByModelState
             throw StateError.invalidatedByModelState

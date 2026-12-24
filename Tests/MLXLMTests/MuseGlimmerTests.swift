@@ -1382,6 +1382,105 @@ struct MuseGlimmerForwardTests {
         #expect(verified.passthroughReason == nil)
     }
 
+    @Test("Shared rows give each token the bits it gets alone", arguments: [2, 3, 4])
+    func sharedRows(count: Int) throws {
+        let layer = QuantizedLinear(1024, 256, bias: false, groupSize: 128, bits: 4)
+        layer.apply { $0.dtype.isFloatingPoint ? $0.asType(.float16) : $0 }
+        let x = MLXRandom.normal([1, count, 1024], dtype: .float16, key: MLXRandom.key(3))
+        // `nil` means this chip uses another one-row kernel.
+        guard let shared = MuseSharedRows.project(layer, x) else { return }
+        let alone = concatenated((0 ..< count).map { layer(x[0..., $0 ..< $0 + 1, 0...]) }, axis: 1)
+        #expect(arrayEqual(shared, alone).item(Bool.self))
+        #expect(MuseSharedRows.project(layer, x.asType(.float32)) == nil)
+        let wide = MLXRandom.normal([1, 5, 1024], dtype: .float16)
+        #expect(MuseSharedRows.project(layer, wide) == nil)
+    }
+
+    @Test("A token gets the same bits in a block of any size", arguments: [512, 256])
+    func blockRows(outputs: Int) throws {
+        guard MuseSharedRows.supportsBlocks else { return }
+        let layer = QuantizedLinear(1024, outputs, bias: false, groupSize: 128, bits: 4)
+        layer.apply { $0.dtype.isFloatingPoint ? $0.asType(.float16) : $0 }
+        let x = MLXRandom.normal([1, 16, 1024], dtype: .float16, key: MLXRandom.key(4))
+        let full = MuseSharedRows.projectBlock(layer, x)
+        for count in 1 ..< 16 {
+            let block = MuseSharedRows.projectBlock(layer, x[0..., ..<count, 0...])
+            #expect(arrayEqual(block, full[0..., ..<count, 0...]).item(Bool.self), "\(count) rows")
+        }
+        // Requests that share a pass keep the same bits too, also past one kernel call.
+        let rows = MLXRandom.normal([18, 1, 1024], dtype: .float16, key: MLXRandom.key(5))
+        let rowLayer = MuseRowLinear(
+            weight: layer.weight, bias: nil, scales: layer.scales, biases: layer.biases,
+            groupSize: 128, bits: 4)
+        let shared = MuseSharedRows.projectBlock(rowLayer, rows)
+        for row in 0 ..< 18 {
+            let alone = MuseSharedRows.projectBlock(rowLayer, rows[row ..< row + 1])
+            #expect(arrayEqual(shared[row ..< row + 1], alone).item(Bool.self), "request \(row)")
+        }
+    }
+
+    @Test("Verified blocks give one-token logits past the window and after rejections")
+    func verifiedBlocksMatchOneTokenDecode() throws {
+        let json = Self.tinyJSON
+            .replacingOccurrences(
+                of: "\"hidden_size\": 32,\n    \"num_h", with: "\"hidden_size\": 512,\n    \"num_h"
+            )
+            .replacingOccurrences(of: "\"head_dim\": 8", with: "\"head_dim\": 128")
+            .replacingOccurrences(
+                of: "\"intermediate_size\": 64", with: "\"intermediate_size\": 1024")
+        let configuration = try JSONDecoder().decode(
+            MuseGlimmerConfiguration.self, from: Data(json.utf8))
+        #expect(configuration.textConfiguration.hiddenSize == 512)
+        let model = withRandomState(MLXRandom.RandomState(seed: 5)) {
+            MuseGlimmer(configuration, languageOnly: true)
+        }
+        quantize(
+            model: model, groupSize: 128, bits: 4,
+            filter: { path, _ in path.hasPrefix("language_model.") })
+        try applyCheckpoint(
+            model.prepareCheckpoint(.init(weights: Self.released(model))), to: model)
+        #expect(!model.draftsExactly)
+        // Only chips with tensor units draft exactly.
+        guard model.enableExactDrafting() else {
+            #expect(!MuseSharedRows.supportsBlocks)
+            return
+        }
+
+        let prompt = MLXArray(Int32(1) ... Int32(13)).reshaped(1, -1)
+        let tokens = (0 ..< 24).map { Int32($0 * 7 % 64) }
+        let ordinary = try model.newCache(parameters: nil)
+        _ = model(prompt, cache: ordinary)
+        let expected = RepeatableDecode.$isOn.withValue(true) {
+            tokens.map { model(MLXArray([$0]).reshaped(1, 1), cache: ordinary)[0, 0] }
+        }
+
+        let cache = try model.newCache(parameters: nil)
+        _ = model(prompt, cache: cache)
+        let storage = KVCacheStorage(cache, plan: .disabled)
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = true
+        state[mtpTargetLayerIdsKey] = [1]
+        state[mtpLastHiddenStatesKey] = MLXArray.zeros([1, 1, 512])
+        var position = 0
+        for retained in [8, 1, 5, 2, 8] {
+            let round = try #require(storage.beginRound(maximumPositions: 8))
+            // Rows after the retained ones hold wrong guesses.
+            let block = (0 ..< 8).map { $0 < retained ? tokens[position + $0] : 63 }
+            let output = RepeatableDecode.$isOn.withValue(true) {
+                model(
+                    .init(tokens: MLXArray(block).reshaped(1, -1)), cache: round.caches,
+                    state: state)
+            }
+            for row in 0 ..< retained {
+                #expect(
+                    arrayEqual(output.logits[0, row], expected[position + row]).item(Bool.self),
+                    "position \(position + row)")
+            }
+            storage.commit(round, retaining: retained)
+            position += retained
+        }
+    }
+
     /// Regression test: the text-only path once returned 2-D embeddings, so the
     /// prefill chunked along the hidden dimension instead of the sequence and
     /// crashed inside MLX. Both paths must produce `[1, length, hidden]`.

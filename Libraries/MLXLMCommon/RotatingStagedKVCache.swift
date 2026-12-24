@@ -9,7 +9,7 @@ import MLXNN
 /// `update(keys:values:)` stages its arguments instead of writing them and returns the trailing
 /// window of the live ring followed by everything staged so far -- the same arrays, in the same
 /// chronological order, that the live cache would have returned had it written them.
-final class RotatingStagedKVCache: KVCache, RotatingKVCacheLayout {
+final class RotatingStagedKVCache: KVCache, RotatingKVCacheLayout, RowOrderedKVCache {
     let live: RotatingKVCache
 
     private var stagedKeys: MLXArray?
@@ -50,6 +50,14 @@ final class RotatingStagedKVCache: KVCache, RotatingKVCacheLayout {
         return presentation(stagedKeys: stagedKeys, stagedValues: stagedValues)
     }
 
+    var canOrderRows: Bool { live.canOrderRows }
+
+    func updateRows(keys: MLXArray, values: MLXArray) -> [(MLXArray, MLXArray)] {
+        let (first, count) = (offset, keys.dim(2))
+        let (keys, values) = update(keys: keys, values: values)
+        return live.oneTokenRows(keys: keys, values: values, first: first, count: count)
+    }
+
     /// The live cache's own mask.
     ///
     /// For a multi-token write ``RotatingKVCache`` builds a causal-intersect-window mask over
@@ -72,7 +80,7 @@ final class RotatingStagedKVCache: KVCache, RotatingKVCacheLayout {
         guard let stagedKeys, let stagedValues else { return }
         let keep = Swift.min(Swift.max(retaining, 0), stagedKeys.dim(2))
         guard keep > 0 else { return }
-        _ = live.update(
+        live.updateKeepingOrigin(
             keys: stagedKeys[.ellipsis, ..<keep, 0...],
             values: stagedValues[.ellipsis, ..<keep, 0...])
     }

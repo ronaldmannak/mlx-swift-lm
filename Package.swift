@@ -271,6 +271,15 @@ let package = Package(
             exclude: ["README.md", "prompt.json"]
         ),
         .executableTarget(
+            name: "GlimmerParityBench",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXVLM",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Benchmarks/GlimmerParityBench"
+        ),
+        .executableTarget(
             name: "NanoExpertBench",
             dependencies: [
                 "MLXLMCommon",

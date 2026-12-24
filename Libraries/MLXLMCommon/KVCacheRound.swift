@@ -164,10 +164,12 @@ struct RotatingRestorePoint: KVCacheLeafRestorePoint {
         guard let live = leaf as? RotatingKVCache else { return false }
         // Order matters and mirrors `copy()`: the state setter deliberately leaves `offset`
         // alone, because `idx` and `offset` both arrive with the metadata.
+        let origin = live.ringOrigin
         live.state = state
         live.metaState = metaState
+        live.ringOrigin = origin
         guard retaining > 0, let replay else { return true }
-        _ = live.update(
+        live.updateKeepingOrigin(
             keys: replay.0[.ellipsis, ..<retaining, 0...],
             values: replay.1[.ellipsis, ..<retaining, 0...])
         return true

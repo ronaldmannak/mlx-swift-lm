@@ -585,6 +585,7 @@ public struct TopPSampler: LogitDistributionSampler {
     let minP: MLXArray?
     let negInf: MLXArray
     let randomState: MLXRandom.RandomState
+    let isSeeded: Bool
 
     public init(
         temperature: Float, topP: Float = 1.0, topK: Int = 0, minP: Float = 0.0,
@@ -602,6 +603,7 @@ public struct TopPSampler: LogitDistributionSampler {
         // A seed makes sampling reproducible; nil keeps the prior
         // entropy-seeded behavior.
         self.randomState = seed.map { MLXRandom.RandomState(seed: $0) } ?? MLXRandom.RandomState()
+        self.isSeeded = seed != nil
     }
 
     public func sample(logits: MLXArray) -> MLXArray {
@@ -691,12 +693,14 @@ public struct TopPSampler: LogitDistributionSampler {
 public struct CategoricalSampler: LogitDistributionSampler {
     let temp: MLXArray
     let randomState: MLXRandom.RandomState
+    let isSeeded: Bool
 
     public init(temperature: Float, seed: UInt64? = nil) {
         self.temp = MLXArray(temperature)
         // A seed makes sampling reproducible; nil keeps the prior
         // entropy-seeded behavior.
         self.randomState = seed.map { MLXRandom.RandomState(seed: $0) } ?? MLXRandom.RandomState()
+        self.isSeeded = seed != nil
     }
 
     public func sample(logits: MLXArray) -> MLXArray {
@@ -1619,8 +1623,10 @@ public struct TokenIterator: TokenIteratorProtocol {
     /// Evaluate the next token and return the new token (y), updating cache state
     mutating func step(previous: LMInput.Text, applyingCachePlan: Bool = true) -> MLXArray {
         let result = withPreparedCache(cache, lengths: previous.sequenceLengths) {
-            model.nextTokenLogits(
-                previous[text: .newAxis], cache: cache.isEmpty ? nil : cache, state: state)
+            RepeatableDecode.$isOn.withValue(sampler.repeatsTokens) {
+                model.nextTokenLogits(
+                    previous[text: .newAxis], cache: cache.isEmpty ? nil : cache, state: state)
+            }
         }
         cacheStorage.commitProcessedTokens(previous.cacheSequenceLength)
         self.state = result.state
