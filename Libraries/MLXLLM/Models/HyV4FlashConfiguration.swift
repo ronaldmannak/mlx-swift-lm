@@ -70,21 +70,22 @@ public struct HyV4FlashConfiguration: Decodable, Sendable {
     let engramHeadSizes: [Int: [[Int]]]
     let engramHeadDim: Int
     let engramPadId: Int
+    /// The sparse layers whose cached keys the bundled drafter reads.
+    let draftLayers: [Int]
     let imageTokenId: Int
     let videoTokenId: Int
 
     /// The table heads of one Engram layer: bigram heads, then trigram heads.
     var engramHeads: Int { engramHeadSizes.values.first?.reduce(0) { $0 + $1.count } ?? 0 }
 
-    func heads(_ layer: Int) -> Heads {
-        layerTypes[layer] == .sparse ? sparseHeads : slidingHeads
-    }
+    func heads(_ kind: AttentionKind) -> Heads { kind == .sparse ? sparseHeads : slidingHeads }
 
     func engramLayer(at index: Int) -> Int? {
         engramLayerIds.contains(index + 1) ? index + 1 : nil
     }
 
     private enum RootKeys: String, CodingKey {
+        case draftLayers = "dfly_target_kv_layers"
         case textConfig = "text_config"
         case imageTokenId = "image_token_id"
         case videoTokenId = "video_token_id"
@@ -143,6 +144,7 @@ public struct HyV4FlashConfiguration: Decodable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let root = try decoder.container(keyedBy: RootKeys.self)
+        draftLayers = try root.decodeIfPresent([Int].self, forKey: .draftLayers) ?? []
         imageTokenId = try root.decodeIfPresent(Int.self, forKey: .imageTokenId) ?? 120120
         videoTokenId = try root.decodeIfPresent(Int.self, forKey: .videoTokenId) ?? 120124
         let c =

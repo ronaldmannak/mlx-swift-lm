@@ -887,7 +887,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         assert(
             {
                 guard let sources = state[mtpSharedKVSourceIndicesKey] else { return false }
+                let queryRows = state[mtpSharedQueryRowsKey] ?? []
                 return sharedKV.allSatisfy { key, entry in
+                    if queryRows.contains(key) { return true }
                     guard let leaf = sources[key] else { return false }
                     return entry.0.dim(-2) == mainCacheStorage.emittedLength(forLeaf: leaf)
                 }
@@ -1258,6 +1260,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         mainState?[mtpLastHiddenStatesKey] = nil
         mainState?[mtpSharedKVStatesKey] = nil
         mainState?[mtpSharedKVSourceIndicesKey] = nil
+        mainState?[mtpSharedQueryRowsKey] = nil
         mainState?[mtpSharedKVOffsetsKey] = nil
         mainState?[mtpPositionDeltasKey] = nil
     }
@@ -1549,6 +1552,7 @@ private func persistentTargetState(from state: LMOutput.State?) -> LMOutput.Stat
     state[mtpLastHiddenStatesKey] = nil
     state[mtpSharedKVStatesKey] = nil
     state[mtpSharedKVSourceIndicesKey] = nil
+    state[mtpSharedQueryRowsKey] = nil
     state[mtpSharedKVOffsetsKey] = nil
     state[mtpPositionDeltasKey] = nil
     return state.isEmpty ? nil : state

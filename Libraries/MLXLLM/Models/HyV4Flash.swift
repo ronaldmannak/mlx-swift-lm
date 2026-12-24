@@ -56,7 +56,7 @@ final class HyV4FlashHyperConnection: Module {
     }
 }
 
-private final class HyV4FlashMLP: Module, UnaryLayer {
+final class HyV4FlashMLP: Module, UnaryLayer {
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
@@ -156,7 +156,8 @@ private final class HyV4FlashLayer: Module {
     @ModuleInfo(key: "engram_layer") var engram: HyV4FlashEngram?
 
     init(_ args: HyV4FlashConfiguration, layer: Int) {
-        _attention.wrappedValue = HyV4FlashAttention(args, layer: layer)
+        let kind = args.layerTypes[layer]
+        _attention.wrappedValue = HyV4FlashAttention(args, kind: kind, indexed: kind == .sparse)
         _mlp.wrappedValue =
             layer < args.firstKDenseReplace
             ? HyV4FlashMLP(args, width: args.intermediateSize, postNorm: true)
@@ -169,10 +170,14 @@ private final class HyV4FlashLayer: Module {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray, mask: MLXArray?, cache: KVCache) -> MLXArray {
+    func callAsFunction(
+        _ x: MLXArray, mask: MLXArray?, cache: KVCache, share: ((HyV4FlashHistory) -> Void)?
+    ) -> MLXArray {
         let list = cache as? CacheList
         let streams = attentionHC(x) {
-            attention(inputNorm($0), mask: mask, cache: list?[0] ?? cache, indexCache: list?[1])
+            attention(
+                inputNorm($0), mask: mask, cache: list?[0] ?? cache, indexCache: list?[1],
+                share: share)
         }
         return mlpHC(streams) { mlp(postNorm($0)) }
     }
@@ -244,7 +249,10 @@ private final class HyV4FlashBackbone: Module {
         return HyV4FlashMemory(rows: Dictionary(uniqueKeysWithValues: zip(order, rows)), keep: keep)
     }
 
-    func callAsFunction(_ tokens: MLXArray, cache: [KVCache]?) -> MLXArray {
+    /// - Parameter share: receives the keys of each layer that the drafter reads.
+    func callAsFunction(
+        _ tokens: MLXArray, cache: [KVCache]?, share: ((Int, HyV4FlashHistory) -> Void)? = nil
+    ) -> MLXArray {
         let caches = cache.flatMap { $0.isEmpty ? nil : $0 } ?? newCache()
         precondition(caches.count == layers.count, "Hy4 Flash needs one cache per layer")
         let (batch, length) = tokens.shape2
@@ -272,7 +280,10 @@ private final class HyV4FlashBackbone: Module {
             if let engram = layer.engram, let memory {
                 streams = engram(streams, rows: memory.rows[i]!, keep: memory.keep)
             }
-            streams = layer(streams, mask: masks[args.layerTypes[i]] ?? nil, cache: caches[i])
+            let shared = args.draftLayers.contains(i) ? share : nil
+            streams = layer(
+                streams, mask: masks[args.layerTypes[i]] ?? nil, cache: caches[i],
+                share: shared.map { share in { share(i, $0) } })
         }
         return norm(head.collapse(streams))
     }
@@ -304,8 +315,40 @@ public final class HyV4FlashModel: Module, LLMModel, KVCacheDimensionProvider,
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        let hidden = model(inputs, cache: cache)
-        return lmHead(configuration.lmHeadFloat32 ? hidden.asType(.float32) : hidden)
+        logits(model(inputs, cache: cache))
+    }
+
+    /// Also emits what ``HyV4FlashDFlyDraftModel`` reads, when the iterator asks for it.
+    public func callAsFunction(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        guard var state, state[mtpEmitFlagKey] == true else {
+            return LMOutput(logits: self(input.tokens, cache: cache))
+        }
+        var shared = [String: (MLXArray, MLXArray)]()
+        var sources = [String: Int]()
+        var picked = Set<String>()
+        let hidden = model(input.tokens, cache: cache) { layer, history in
+            let names = self.configuration.draftEntries(layer)
+            shared[names.keys] = (history.latent, history.rope)
+            sources[names.keys] = layer
+            if let picks = history.picks {
+                shared[names.picks] = (picks, picks)
+                sources[names.picks] = layer
+                picked.insert(names.picks)
+            }
+        }
+        state[mtpLastHiddenStatesKey] = hidden
+        state[mtpSharedKVStatesKey] = shared
+        state[mtpSharedKVSourceIndicesKey] = sources
+        state[mtpSharedQueryRowsKey] = picked
+        return LMOutput(logits: logits(hidden), state: state)
+    }
+
+    func embed(_ tokens: MLXArray) -> MLXArray { model.embedTokens(tokens) }
+
+    func logits(_ hidden: MLXArray) -> MLXArray {
+        lmHead(configuration.lmHeadFloat32 ? hidden.asType(.float32) : hidden)
     }
 
     /// - Throws: `KVCacheConfigurationError` for a bounded or compressed KV cache: the indexer

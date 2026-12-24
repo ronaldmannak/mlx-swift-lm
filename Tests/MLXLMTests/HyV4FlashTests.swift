@@ -2,6 +2,7 @@
 
 import Foundation
 import MLX
+import MLXNN
 import Testing
 
 @testable import MLXLLM
@@ -49,6 +50,13 @@ private struct TinyHyV4Flash {
             return try JSONSerialization.data(withJSONObject: [
                 "model_type": "hy_v4_flash", "image_token_id": 310, "video_token_id": 311,
                 "text_config": text,
+                "dfly_num_hidden_layers": 2, "dfly_block_size": 8, "dfly_mask_token_id": 309,
+                "dfly_target_kv_layers": [5, 9], "dfly_target_index_layer": [5, 9],
+                "dfly_intermediate_size": 192, "dfly_mtp_fusion": "fuse012",
+                "dfly_attn_causal": true, "dfly_attn_post_proj_norm": true,
+                "dfly_sample_from_anchor": true, "dfly_enable_logit_correction": true,
+                "dfly_logit_correction_intermediate_size": 64, "dfly_logit_correction_rank": 32,
+                "dfly_logit_correction_num_slots": 7,
             ])
         }
     }
@@ -75,15 +83,9 @@ private struct TinyHyV4Flash {
                     "down_proj.weight": [d, width],
                 ])
         }
-        connection("model.hc_head.hc_head_", sides: 1)
-        for layer in 0 ..< layers {
-            let path = "model.layers.\(layer)."
-            let heads = isSparse(layer) ? 4 : 8
-            add(path, ["input_layernorm.weight": [d], "post_attention_layernorm.weight": [d]])
-            connection(path + "hc_attn_layer.hc_pre.hc_", sides: 2)
-            connection(path + "hc_mlp_layer.hc_pre.hc_", sides: 2)
+        func attention(_ prefix: String, heads: Int) {
             add(
-                path + "self_attn.",
+                prefix,
                 [
                     "q_a_proj.weight": [48, d], "q_a_layernorm.weight": [48],
                     "q_b_proj.weight": [heads * 32, 48], "kv_a_proj_with_mqa.weight": [48, d],
@@ -91,6 +93,15 @@ private struct TinyHyV4Flash {
                     "linear_gate.weight": [heads * 32, d], "o_proj.weight": [d, heads * 32],
                     "post_proj_norm.weight": [d], "learnable_sink_param": [heads],
                 ])
+        }
+        connection("model.hc_head.hc_head_", sides: 1)
+        for layer in 0 ..< layers {
+            let path = "model.layers.\(layer)."
+            let heads = isSparse(layer) ? 4 : 8
+            add(path, ["input_layernorm.weight": [d], "post_attention_layernorm.weight": [d]])
+            connection(path + "hc_attn_layer.hc_pre.hc_", sides: 2)
+            connection(path + "hc_mlp_layer.hc_pre.hc_", sides: 2)
+            attention(path + "self_attn.", heads: heads)
             if isSparse(layer) {
                 add(
                     path + "self_attn.compressed_indexer.",
@@ -141,6 +152,28 @@ private struct TinyHyV4Flash {
                 }
             }
         }
+        for layer in 0 ..< 2 {
+            let path = "model.dfly_layers.\(layer)."
+            add(path, ["input_layernorm.weight": [d], "post_attention_layernorm.weight": [d]])
+            attention(path + "self_attn.", heads: 4)
+            mlp(path + "mlp.", 192)
+        }
+        add(
+            "model.dfly_layers.",
+            [
+                "final_norm.weight": [d], "mtp_fusion.eh_proj.weight": [d, 2 * d],
+                "mtp_fusion.enorm.weight": [d], "mtp_fusion.hnorm.weight": [d],
+                "mtp_fusion.gate": [d], "mtp_fusion.gate1": [d], "mtp_fusion.gate2": [d],
+                "logit_correction.hidden_norm.weight": [d],
+                "logit_correction.embed_norm.weight": [d],
+                "logit_correction.gate_proj.weight": [64, 2 * d],
+                "logit_correction.up_proj.weight": [64, 2 * d],
+                "logit_correction.down_proj.weight": [32, 64],
+                "logit_correction.out_proj.weight": [320, 32],
+                "logit_correction.slot_scale": [7],
+                // The released drafter has these, and they are not used.
+                "lm_head.weight": [320, d], "confidence_head.proj.weight": [1, d + 32],
+            ])
         return shapes
     }
 
@@ -175,24 +208,57 @@ private struct TinyHyV4Flash {
     func model(_ change: (inout [String: MLXArray]) throws -> Void = { _ in }) throws
         -> HyV4FlashModel
     {
+        try load(change).model
+    }
+
+    func load(_ change: (inout [String: MLXArray]) throws -> Void = { _ in }) throws
+        -> (model: HyV4FlashModel, drafter: HyV4FlashDFlyDraftModel?)
+    {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("HyV4Flash-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // The model keeps its tables open.
         defer { try? FileManager.default.removeItem(at: directory) }
         var weights = weights
-        // Not part of the text model.
         weights["vit.perceive.proj.weight"] = MLXArray.zeros([2])
-        weights["model.dfly_layers.0.self_attn.q_a_proj.weight"] = MLXArray.zeros([2])
         try change(&weights)
         let file = "model-00001-of-00001.safetensors"
         try save(arrays: weights, url: directory.appendingPathComponent(file))
         try JSONSerialization.data(withJSONObject: ["weight_map": weights.mapValues { _ in file }])
             .write(to: directory.appendingPathComponent("model.safetensors.index.json"))
+        let configuration = try configuration
+        try configuration.write(to: directory.appendingPathComponent("config.json"))
         let model = HyV4FlashModel(
             try JSONDecoder().decode(HyV4FlashConfiguration.self, from: configuration))
         try loadWeights(modelDirectory: directory, model: model)
-        return model
+        // The drafter reads layers that the smallest models do not have.
+        let drafter = layers > 9 ? try HyV4FlashDFlyDraftModel.loadBundled(from: directory) : nil
+        return (model, drafter)
+    }
+}
+
+/// Pack a weight as Tencent does: eight signed 4-bit codes in each word, lowest bits first, and
+/// one scale for 32 columns. Returns the values that the codes stand for.
+private func pack(_ weight: MLXArray) -> (words: MLXArray, scale: MLXArray, values: MLXArray) {
+    let axes = Array(weight.shape.dropLast())
+    let groups = weight.reshaped(axes + [-1, 32])
+    let scale = (abs(groups).max(axis: -1) / 7).asType(.bfloat16)
+    let codes = clip(round(groups / scale.expandedDimensions(axis: -1)), min: -8, max: 7)
+    let nibbles = (codes + 8).asType(.uint32).reshaped(axes + [-1, 8])
+    let words = (nibbles << MLXArray((0 ..< 8).map { UInt32($0 * 4) })).sum(axis: -1)
+    let values = codes * scale.expandedDimensions(axis: -1).asType(.float32)
+    return (
+        words.asType(.uint32).view(dtype: .int32), scale, values.reshaped(weight.shape)
+    )
+}
+
+/// Takes the most likely token and keeps the logits.
+private final class RecordingSampler: LogitSampler {
+    var logits = [MLXArray]()
+
+    func sample(logits: MLXArray) -> MLXArray {
+        self.logits.append(logits)
+        return argMax(logits, axis: -1)
     }
 }
 
@@ -347,7 +413,6 @@ struct HyV4FlashTests {
         }
     }
 
-    /// Tencent's INT4 release packs eight signed codes into each word, lowest bits first.
     @Test func packedExpertsMatchTheirValues() throws {
         try Device.withDefaultDevice(.cpu) {
             let tiny = TinyHyV4Flash(layers: 2, latent: 64, engramSizes: [:])
@@ -355,20 +420,10 @@ struct HyV4FlashTests {
             var values = [String: MLXArray]()
             let packed = try tiny.model { weights in
                 for name in names {
-                    let weight = weights.removeValue(forKey: name)!
-                    let groups = weight.reshaped(weight.dim(0), weight.dim(1), -1, 32)
-                    let scale = (abs(groups).max(axis: -1) / 7).asType(.bfloat16)
-                    let codes = clip(
-                        round(groups / scale.expandedDimensions(axis: -1)), min: -8, max: 7)
-                    values[name] =
-                        (codes * scale.expandedDimensions(axis: -1).asType(.float32))
-                        .reshaped(weight.shape)
-                    let nibbles = (codes + 8).asType(.uint32)
-                        .reshaped(weight.dim(0), weight.dim(1), -1, 8)
-                    let shifts = MLXArray((0 ..< 8).map { UInt32($0 * 4) })
-                    weights[name + "_packed"] = (nibbles << shifts).sum(axis: -1)
-                        .asType(.uint32).view(dtype: .int32)
-                    weights[name + "_scale"] = scale
+                    let packed = pack(weights.removeValue(forKey: name)!)
+                    values[name] = packed.values
+                    weights[name + "_packed"] = packed.words
+                    weights[name + "_scale"] = packed.scale
                 }
             }
             let plain = try tiny.model { weights in
@@ -454,6 +509,179 @@ struct HyV4FlashTests {
             _ = try TinyHyV4Flash().model { weights in
                 weights["model.layers.1.engram_layer.lookup_table"] =
                     MLXArray((0 ..< 300).map { Int32($0) })
+            }
+        }
+    }
+
+    // MARK: - Drafter
+
+    /// Draft after `chunks`. With `keep`, the last chunk is a round that kept only its first
+    /// `keep` tokens.
+    private func drafts(
+        _ model: HyV4FlashModel, _ drafter: HyV4FlashDFlyDraftModel, chunks: [Int],
+        keep: Int? = nil
+    ) throws -> (tokens: [Int32], logits: MLXArray) {
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = true
+        let cache = try model.newCache(parameters: nil)
+        var (position, output) = (0, LMOutput.State?.none)
+        for count in chunks {
+            let part = Self.tokens[position ..< position + count]
+            output =
+                model(.init(tokens: MLXArray(part)[.newAxis]), cache: cache, state: state).state
+            position += count
+        }
+        let dropped = keep.map { chunks.last! - $0 } ?? 0
+        position -= dropped
+        #expect(reconcileSharedKVState(&output, discarding: dropped, lengths: { _ in position }))
+        let hidden = try #require(output?[mtpLastHiddenStatesKey])
+        let row = hidden.dim(1) - dropped - 1
+        let sampler = RecordingSampler()
+        let tokens = drafter.draftBlock(
+            target: model, lastToken: MLXArray([Self.tokens[position]]),
+            lastHidden: hidden[0..., row ..< row + 1],
+            sharedKV: try #require(output?[mtpSharedKVStatesKey]), positionDeltas: nil,
+            queryOffset: position, blockSize: 8, sampler: sampler)
+        return (tokens.asArray(Int32.self), concatenated(sampler.logits))
+    }
+
+    private struct DraftReference {
+        /// Ways to read the same text. With `keep`, only that many tokens of the last chunk stay.
+        let runs: [(chunks: [Int], keep: Int?)]
+        let tokens: [Int32]
+        let rows: [Int: [Float]]
+    }
+
+    // oMLX PR 7000 e1c0084, MLX 0.33.0 FP32 with MLX_ENABLE_TF32=0, on the same weights.
+    private static let draftReferences: [DraftReference] = [
+        // The queries see every key.
+        DraftReference(
+            runs: [([12], nil)], tokens: [206, 32, 20, 242, 32, 190, 242],
+            rows: [
+                0: [-0.83403, -0.45096, 0.65333, -1.29526, 1.05956],
+                1: [-0.48311, -0.90868, 0.94770, 0.18615, 0.33324],
+                6: [-2.21918, -0.83129, 0.06477, -1.02672, 0.89192],
+            ]),
+        // The indexer picks keys.
+        DraftReference(
+            runs: [([40], nil), ([33, 7], nil), ([38, 1, 1], nil), ([37, 8], 3)],
+            tokens: [268, 223, 32, 29, 223, 29, 29],
+            rows: [
+                0: [-0.63708, 1.10862, 0.29423, -1.26389, 0.17161],
+                1: [0.73035, -1.01633, -1.52433, -1.73202, 0.78739],
+                6: [1.82075, 0.65537, -0.25574, -2.06207, 0.63097],
+            ]),
+    ]
+
+    @Test func draftsMatchReference() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let (model, drafter) = try TinyHyV4Flash().load()
+            for reference in Self.draftReferences {
+                for (chunks, keep) in reference.runs {
+                    let (tokens, logits) = try drafts(
+                        model, #require(drafter), chunks: chunks, keep: keep)
+                    #expect(tokens == reference.tokens, "\(chunks)")
+                    for (row, expected) in reference.rows {
+                        let actual = logits[row].asArray(Float.self)
+                        for (column, value) in zip(Self.referenceColumns, expected) {
+                            #expect(
+                                Swift.abs(actual[column] - value) < 1e-4,
+                                "\(chunks), \(row), \(column)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The target can only choose between two tokens, so that the drafter is often right.
+    @Test func draftingKeepsTheText() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let (model, drafter) = try TinyHyV4Flash().load { weights in
+                let row = weights["lm_head.weight"]![7 ..< 8]
+                let factors = MLXArray.zeros([320, 1])
+                factors[11] = MLXArray(Float(1))
+                factors[200] = MLXArray(Float(-1))
+                weights["lm_head.weight"] = factors * row
+                let correction = "model.dfly_layers.logit_correction.out_proj.weight"
+                weights[correction] = MLXArray.zeros([320, 32])
+            }
+            let parameters = GenerateParameters(maxTokens: 50, temperature: 0)
+            // The second request continues a cache that was filled without the drafter.
+            for start in [0, 9] {
+                func cache() throws -> [KVCache] {
+                    let cache = try model.newCache(parameters: nil)
+                    if start > 0 {
+                        _ = try logits(model, Self.tokens, chunks: [start], cache: cache)
+                    }
+                    return cache
+                }
+                let input = LMInput(tokens: MLXArray(Self.tokens[start ..< 12]))
+                let plain = Array(
+                    try TokenIterator(
+                        input: input, model: model, cache: cache(), parameters: parameters))
+                var iterator = try MTPSpeculativeTokenIterator(
+                    input: input, mainModel: model, drafter: #require(drafter),
+                    mainCache: cache(), parameters: parameters, blockSize: 8)
+                var drafted = [Int]()
+                while let token = iterator.next() { drafted.append(token) }
+                #expect(drafted == plain)
+                #expect(Set(plain) == [11, 200])
+                #expect(iterator.passthroughReason == nil)
+                #expect(iterator.acceptedDraftTokens > 0)
+                #expect(iterator.acceptedDraftTokens < iterator.proposedDraftTokens)
+            }
+        }
+    }
+
+    @Test func packedCorrectionMatchesItsValues() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let names = ["gate_proj", "up_proj", "down_proj", "out_proj"].map {
+                "model.dfly_layers.logit_correction.\($0).weight"
+            }
+            var values = [String: MLXArray]()
+            let (model, packed) = try TinyHyV4Flash().load { weights in
+                for name in names {
+                    let packed = pack(weights.removeValue(forKey: name)!)
+                    values[name] = packed.values
+                    weights[name + "_packed"] = packed.words
+                    weights[name + "_scale"] = packed.scale
+                    weights[name + "_shape"] = MLXArray(packed.values.shape.map(Int64.init))
+                }
+            }
+            let (_, plain) = try TinyHyV4Flash().load { weights in
+                weights.merge(values) { $1 }
+            }
+            let kinds = try #require(packed).leafModules().flattened().map { $0.1 }
+            #expect(kinds.filter { $0 is QuantizedLinear }.count == 4)
+            #expect(
+                try largestDifference(
+                    drafts(model, #require(packed), chunks: [40]).logits,
+                    drafts(model, #require(plain), chunks: [40]).logits) < 1e-4)
+        }
+    }
+
+    @Test func rejectsOtherDraftersAndTargets() throws {
+        let configuration = try TinyHyV4Flash().configuration
+        let drafter = HyV4FlashDFlyDraftModel(
+            try JSONDecoder().decode(HyV4FlashDFlyConfiguration.self, from: configuration))
+        let small = try JSONDecoder().decode(
+            HyV4FlashConfiguration.self, from: TinyHyV4Flash(layers: 10).configuration)
+        #expect(throws: MTPDrafterCompatibilityError.self) {
+            try drafter.validateCompatibility(with: HyV4FlashModel(small))
+        }
+        let text = String(decoding: configuration, as: UTF8.self)
+        for (setting, value) in [
+            ("\"dfly_mtp_fusion\":\"fuse012\"", "\"dfly_mtp_fusion\":\"slot0\""),
+            ("\"dfly_enable_logit_correction\":true", "\"dfly_enable_logit_correction\":false"),
+            ("\"dfly_target_index_layer\":[5,9]", "\"dfly_target_index_layer\":[1,9]"),
+            ("\"dfly_num_hidden_layers\":2", "\"dfly_num_hidden_layers\":3"),
+            ("\"dfly_block_size\":8", "\"dfly_block_size\":9"),
+        ] {
+            let changed = text.replacingOccurrences(of: setting, with: value)
+            #expect(changed != text)
+            #expect(throws: HyV4FlashError.self) {
+                try JSONDecoder().decode(HyV4FlashDFlyConfiguration.self, from: Data(changed.utf8))
             }
         }
     }

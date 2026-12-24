@@ -540,6 +540,11 @@ public let mtpCacheCheckpointIndexKey =
 public let mtpSharedKVSourceIndicesKey =
     LMOutput.Key<[String: Int]>("mtp.sharedKVSourceIndices")
 
+/// Names of ``mtpSharedKVStatesKey`` entries with one row per token of the last pass, instead of
+/// one per cached position. Once a round drops its rejected tokens, the last row belongs to the
+/// last kept one. A sparse target uses this to tell its drafter which positions it attended to.
+package let mtpSharedQueryRowsKey = LMOutput.Key<Set<String>>("mtp.sharedQueryRows")
+
 // MARK: - Iterator stats surface
 
 /// Introspection surface for token iterators that perform MTP speculative
