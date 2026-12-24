@@ -1,5 +1,5 @@
 {
-  "originHash" : "068ab1a220e73af9cba1f8e1263016f47bb9056d9662f99556627b300c14d7de",
+  "originHash" : "6cacfbe113f6bac24024bcc87d3f2875575adfcc818ae3faa0772fe10628b3fe",
   "pins" : [
     {
       "identity" : "mlx-swift",
@@ -7,7 +7,7 @@
       "location" : "https://github.com/PicoMLX/mlx-swift",
       "state" : {
         "branch" : "pico/integration",
-        "revision" : "6bf2b35f2455dc124528bbdc47ebf078b295a03c"
+        "revision" : "8c22495897b81a930d9a8bd7c1b080a83c23110f"
       }
     },
     {
