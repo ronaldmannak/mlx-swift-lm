@@ -35,7 +35,8 @@ final class HyV4FlashHyperConnection: Module {
 
     private func mixes(_ streams: MLXArray) -> MLXArray {
         let flat = streams.flattened(start: -2).asType(.float32)
-        return matmul(MLXFast.rmsNorm(flat, weight: .mlxNone, eps: normEps), fn.T)
+        return HyV4FlashExact.multiply(
+            MLXFast.rmsNorm(flat, weight: .mlxNone, eps: normEps), fn)
     }
 
     private func sum(_ streams: MLXArray, _ mixes: MLXArray) -> MLXArray {
@@ -72,7 +73,9 @@ final class HyV4FlashMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let y = downProj(silu(gateProj(x)) * upProj(x))
+        let gated =
+            silu(HyV4FlashExact.project(gateProj, x)) * HyV4FlashExact.project(upProj, x)
+        let y = HyV4FlashExact.project(downProj, gated)
         return postNorm?(y) ?? y
     }
 }
@@ -95,12 +98,16 @@ private final class HyV4FlashRouter: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> (MLXArray, MLXArray) {
-        let scores = sigmoid(matmul(x.asType(.float32), weight.asType(.float32).T))
+        let scores = sigmoid(
+            HyV4FlashExact.multiply(x.asType(.float32), weight.asType(.float32)))
         // The bias affects the selection only.
         let selected = argPartition(-(scores + correctionBias), kth: topK - 1, axis: -1)[
             .ellipsis, ..<topK]
         var weights = takeAlong(scores, selected, axis: -1)
-        if normalize { weights = weights / (weights.sum(axis: -1, keepDims: true) + 1e-20) }
+        if normalize {
+            let total = HyV4FlashExact.eachRow(weights) { $0.sum(axis: -1, keepDims: true) }
+            weights = weights / (total + 1e-20)
+        }
         return (selected, weights * routeScale)
     }
 }
@@ -133,9 +140,10 @@ private final class HyV4FlashMoE: Module, UnaryLayer {
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let flat = x.reshaped(-1, x.dim(-1))
         let (indices, weights) = gate(flat)
-        let outputs = experts(latentDown(flat), indices)
+        let outputs = experts(HyV4FlashExact.project(latentDown, flat), indices)
         let routed = weightedExpertSum(outputs, weights.asType(outputs.dtype))
-        return outputNorm(latentUp(routed) + sharedExperts(flat)).reshaped(x.shape)
+        return outputNorm(HyV4FlashExact.project(latentUp, routed) + sharedExperts(flat))
+            .reshaped(x.shape)
     }
 }
 
@@ -328,27 +336,43 @@ public final class HyV4FlashModel: Module, LLMModel, KVCacheDimensionProvider,
         var shared = [String: (MLXArray, MLXArray)]()
         var sources = [String: Int]()
         var picked = Set<String>()
-        let hidden = model(input.tokens, cache: cache) { layer, history in
-            let names = self.configuration.draftEntries(layer)
-            shared[names.keys] = (history.latent, history.rope)
-            sources[names.keys] = layer
-            if let picks = history.picks {
-                shared[names.picks] = (picks, picks)
-                sources[names.picks] = layer
-                picked.insert(names.picks)
+        let exact = checksDrafts(input.tokens, cache: cache, state: state)
+        return HyV4FlashExact.$isOn.withValue(exact) {
+            let hidden = model(input.tokens, cache: cache) { layer, history in
+                let names = self.configuration.draftEntries(layer)
+                shared[names.keys] = (history.latent, history.rope)
+                sources[names.keys] = layer
+                if let picks = history.picks {
+                    shared[names.picks] = (picks, picks)
+                    sources[names.picks] = layer
+                    picked.insert(names.picks)
+                }
             }
+            state[mtpLastHiddenStatesKey] = hidden
+            state[mtpSharedKVStatesKey] = shared
+            state[mtpSharedKVSourceIndicesKey] = sources
+            state[mtpSharedQueryRowsKey] = picked
+            return LMOutput(logits: logits(hidden), state: state)
         }
-        state[mtpLastHiddenStatesKey] = hidden
-        state[mtpSharedKVStatesKey] = shared
-        state[mtpSharedKVSourceIndicesKey] = sources
-        state[mtpSharedQueryRowsKey] = picked
-        return LMOutput(logits: logits(hidden), state: state)
+    }
+
+    /// Whether a pass checks drafts of a request that must get the same text without them.
+    private func checksDrafts(
+        _ tokens: MLXArray, cache: [KVCache]?, state: LMOutput.State
+    ) -> Bool {
+        // Hidden rows from an earlier pass mean that this one checks drafts, not a prompt.
+        RepeatableDecode.isOn && state[mtpLastHiddenStatesKey] != nil && tokens.dim(0) == 1
+            && (2 ... 8).contains(tokens.dim(1))
+            && (cache ?? []).allSatisfy {
+                (($0 as? CacheList)?[0] ?? $0) is any RowOrderedKVCache
+            }
     }
 
     func embed(_ tokens: MLXArray) -> MLXArray { model.embedTokens(tokens) }
 
     func logits(_ hidden: MLXArray) -> MLXArray {
-        lmHead(configuration.lmHeadFloat32 ? hidden.asType(.float32) : hidden)
+        HyV4FlashExact.project(
+            lmHead, configuration.lmHeadFloat32 ? hidden.asType(.float32) : hidden)
     }
 
     /// - Throws: `KVCacheConfigurationError` for a bounded or compressed KV cache: the indexer

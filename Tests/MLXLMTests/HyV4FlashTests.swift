@@ -634,6 +634,84 @@ struct HyV4FlashTests {
         }
     }
 
+    /// The tiny weights in the released types. BF16 rounds enough to show a different kernel.
+    private func releasedTypes(_ weights: inout [String: MLXArray]) {
+        let float32 = [
+            ".hc_", "e_score_correction_bias", "key_value_projection", "key_gate_projection",
+            "indexer.key_norm", "intra_group_ape", "sink_param",
+        ]
+        for (name, value) in weights
+        where value.dtype == .float32 && !float32.contains(where: name.contains) {
+            weights[name] = value.asType(.bfloat16)
+        }
+    }
+
+    /// Port of oMLX's `test_exact_verify_rows_match_decode`, over several rounds with rejected
+    /// drafts. The window is full after 8 tokens, and the indexer picks after 16.
+    @Test(arguments: [3, 6, 13, 16, 28]) func checkedDraftsMatchOneTokenDecode(prompt: Int) throws {
+        try Device.withDefaultDevice(.gpu) {
+            let model = try TinyHyV4Flash().model(releasedTypes)
+            var emitting = LMOutput.State()
+            emitting[mtpEmitFlagKey] = true
+            func pass(
+                _ tokens: [Int32], _ cache: [KVCache], _ state: LMOutput.State?
+            ) -> LMOutput {
+                RepeatableDecode.$isOn.withValue(true) {
+                    model(
+                        .init(tokens: MLXArray(tokens).reshaped(1, -1)), cache: cache,
+                        state: state)
+                }
+            }
+            let start = (0 ..< prompt).map { Self.tokens[$0 % Self.tokens.count] }
+            let tokens = (0 ..< 30).map { Int32($0 * 7 % 300 + 3) }
+
+            let ordinary = try model.newCache(parameters: nil)
+            _ = pass(start, ordinary, nil)
+            let expected = tokens.map { pass([$0], ordinary, nil).logits[0, 0] }
+
+            let cache = try model.newCache(parameters: nil)
+            var state = try #require(pass(start, cache, emitting).state)
+            let storage = KVCacheStorage(cache, plan: .disabled)
+            var position = 0
+            for (count, retained) in [(8, 8), (8, 1), (5, 5), (2, 1), (6, 2), (5, 3), (8, 7)] {
+                let round = try #require(storage.beginRound(maximumPositions: count))
+                // Rows after the retained ones hold wrong guesses.
+                let block = (0 ..< count).map { $0 < retained ? tokens[position + $0] : 301 }
+                let output = pass(block, round.caches, state)
+                for row in 0 ..< retained {
+                    #expect(
+                        arrayEqual(output.logits[0, row], expected[position + row])
+                            .item(Bool.self), "position \(position + row)")
+                }
+                state = try #require(output.state)
+                storage.commit(round, retaining: retained)
+                position += retained
+            }
+        }
+    }
+
+    /// The projections of the released model, which the tiny one is too small for.
+    @Test func sharedWeightsMatchOneRowCalls() throws {
+        try Device.withDefaultDevice(.gpu) {
+            for (inputs, outputs, dtype) in [
+                (1024, 8192, DType.bfloat16), (1024, 16384, .bfloat16), (3072, 576, .bfloat16),
+                (3072, 1536, .bfloat16), (16384, 3072, .bfloat16), (8192, 3072, .bfloat16),
+                (3072, 512, .float32), (3072, 4096, .float32),
+            ] {
+                let layer = Linear(
+                    weight: MLXRandom.normal([outputs, inputs], key: MLXRandom.key(5))
+                        .asType(dtype))
+                let x = MLXRandom.normal([1, 8, inputs], key: MLXRandom.key(3)).asType(dtype)
+                let alone = concatenated((0 ..< 8).map { layer(x[0..., $0 ..< $0 + 1]) }, axis: 1)
+                let block = HyV4FlashExact.$isOn.withValue(true) {
+                    HyV4FlashExact.project(layer, x)
+                }
+                #expect(arrayEqual(block, alone).item(Bool.self), "\(inputs) x \(outputs)")
+                #expect(HyV4FlashExact.sharesRows(layer.weight, dtype), "\(inputs) x \(outputs)")
+            }
+        }
+    }
+
     @Test func packedCorrectionMatchesItsValues() throws {
         try Device.withDefaultDevice(.cpu) {
             let names = ["gate_proj", "up_proj", "down_proj", "out_proj"].map {
