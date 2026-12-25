@@ -332,6 +332,45 @@ final class Qwen4ExpertPagesTests: XCTestCase {
         XCTAssertEqual(try use(9), small)
     }
 
+    /// Every row gets the bytes it gets alone, also when the rows' experts exceed the cache.
+    func testBatchedDecodeMatchesEachRowAlone() throws {
+        let p = try projection(file())
+        let mapped = Pages.Layer(gate: p, up: p, down: p)
+        let x = MLXRandom.normal([4, 1, width], key: MLXRandom.key(3)).asType(.bfloat16)
+        let distinct = (0 ..< 32).map { Int32(($0 * 37) % count) }
+        let shared = (0 ..< 4).flatMap { row in (0 ..< 8).map { Int32((row + $0) % 11) } }
+        for slots in [0, 8, 16, 32] {
+            let cache = Pages.AdaptiveCache(
+                budget: slots * Pages.AdaptiveCache.bytesPerSlot, monitor: false
+            ) { _ in (64 << 30, 60 << 30) }
+            let layer = Pages.Layer(
+                gate: p, up: p, down: p, pool: Pages.DecodePool(persistent: true), cache: cache)
+            var pending = [(output: MLXArray, alone: [Data])]()
+            for ids in [distinct, shared, distinct] {
+                let routes = MLXArray(ids).reshaped(4, 1, 8)
+                let alone = (0 ..< 4).map { row in
+                    mapped.project(x[row ..< row + 1], indices: routes[row ..< row + 1])
+                        .output.asData().data
+                }
+                let result = layer.project(x, indices: routes)
+                XCTAssertNil(result.inverseOrder)
+                XCTAssertEqual(result.output.shape, [4, 1, 8, width])
+                pending.append((result.output, alone))
+            }
+            XCTAssertEqual(cache.statistics["slotsPerLayer"], slots)
+            // Later calls reuse the bank, so earlier outputs must keep their values.
+            for (output, alone) in pending.reversed() {
+                for row in 0 ..< 4 {
+                    XCTAssertEqual(output[row ..< row + 1].asData().data, alone[row])
+                }
+            }
+            if slots == 32 {
+                XCTAssertEqual(cache.statistics["requests"], 96)
+                XCTAssertGreaterThanOrEqual(cache.statistics["hits"]!, 42)
+            }
+        }
+    }
+
     func testPlainReadsMatchTheMapping() throws {
         let shard = try XCTUnwrap(Pages.Shard.open(file()))
         let spec = try XCTUnwrap(shard.header[prefix + "weight"])
