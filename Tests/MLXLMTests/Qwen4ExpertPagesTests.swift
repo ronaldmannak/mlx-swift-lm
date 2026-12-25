@@ -371,6 +371,39 @@ final class Qwen4ExpertPagesTests: XCTestCase {
         }
     }
 
+    /// One row needs eight experts at once, so a cache holds at least eight per layer or none.
+    func testCacheNeverHoldsLessThanOneRow() throws {
+        for budget in stride(from: 0, through: 20 << 30, by: 41 << 20) {
+            for available in [1, 2, 3, 5, 11, 90].map({ $0 << 30 }) {
+                let slots = Pages.AdaptiveCache.capacity(
+                    physical: 64 << 30, available: available, budget: budget)
+                XCTAssertTrue(slots == 0 || slots >= 8, "\(budget) \(available)")
+            }
+        }
+
+        let p = try projection(file())
+        let mapped = Pages.Layer(gate: p, up: p, down: p)
+        let x = MLXRandom.normal([1, 1, width], key: MLXRandom.key(5)).asType(.bfloat16)
+        // Between 48 and 64 slots, then half of that after each warning.
+        let cache = Pages.AdaptiveCache(
+            budget: 63 * Pages.AdaptiveCache.bytesPerSlot + 1, monitor: false
+        ) { _ in (64 << 30, 60 << 30) }
+        let layer = Pages.Layer(
+            gate: p, up: p, down: p, pool: Pages.DecodePool(persistent: true), cache: cache)
+        var sizes = [Int]()
+        for step in 0 ..< 5 {
+            let routes = MLXArray((0 ..< 8).map { Int32((step * 8 + $0) % count) })
+                .reshaped(1, 1, 8)
+            let output = layer.project(x, indices: routes).output
+            XCTAssertEqual(
+                output.asData().data, mapped.project(x, indices: routes).output.asData().data)
+            sizes.append(cache.statistics["slotsPerLayer"]!)
+            cache.adjust(to: .warning)
+            cache.adjust(to: .normal)
+        }
+        XCTAssertEqual(sizes, [48, 16, 8, 0, 0])
+    }
+
     func testPlainReadsMatchTheMapping() throws {
         let shard = try XCTUnwrap(Pages.Shard.open(file()))
         let spec = try XCTUnwrap(shard.header[prefix + "weight"])
