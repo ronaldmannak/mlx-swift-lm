@@ -14,9 +14,9 @@ not change the files while the model is in use. The four Engram tables (127 GB) 
 disk, and each token reads its rows from them. They are not part of `model.parameters()`,
 so saving just the parameters omits part of the model.
 
-The INT4 release uses about 94 GB of memory. On a Mac with 128 GB, generate with a
-`WiredMemoryTicket`: without one, macOS can compress or evict weights between tokens,
-which makes generation many times slower.
+The INT4 release uses about 94 GB of memory, and a prompt of 32,653 tokens peaks at 100 GB.
+On a Mac with 128 GB, generate with a `WiredMemoryTicket`: without one, macOS can compress or
+evict weights between tokens, which makes generation many times slower.
 
 The KV cache cannot be bounded or compressed, because the sparse layers choose from every
 past key and read the cached arrays directly. `newCache` throws when the parameters ask for a
@@ -32,7 +32,12 @@ let drafter = try HyV4FlashDFlyDraftModel.loadBundled(from: directory)
 ```
 
 It reads keys that the model already cached, so it has no cache of its own and can start in
-the middle of a chat. The older DFly2 drafter of Hy4-flash is not supported.
+the middle of a chat. It adds about 1.6 GB. The older DFly2 drafter of Hy4-flash is not
+supported.
+
+Greedy text can differ from the text without the drafter. The model checks several tokens in
+one pass, which rounds a little differently, and that can decide between two tokens that are
+almost equally likely.
 
 The decoder is a port of [oMLX's](https://github.com/jundot/omlx/tree/main/omlx/patches/hy_v4),
 and the drafter of [its DFly2.1 pull request](https://github.com/jundot/omlx/pull/7000). The
