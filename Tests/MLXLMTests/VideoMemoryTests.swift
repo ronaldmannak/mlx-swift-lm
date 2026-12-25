@@ -34,11 +34,11 @@ struct VideoMemoryTests {
            "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]}}
         """
 
-    private static func muse() throws -> MuseGlimmerProcessor {
+    private static func muse(videos: Int = 1) throws -> MuseGlimmerProcessor {
         MuseGlimmerProcessor(
             try JSONDecoder().decode(
                 MuseGlimmerProcessorConfiguration.self, from: Data(museJSON.utf8)),
-            tokenizer: MuseGlimmerVideoTokenizer())
+            tokenizer: VideoTokenizer(videos: videos))
     }
 
     /// Frames that differ from each other and across the picture.
@@ -95,7 +95,8 @@ struct VideoMemoryTests {
                 video, processing: processing, temporalPatchSize: 2, frameProcessing: resize,
                 patchify: { try Self.patchify($0, qwen: qwen) })
             #expect(whole.frames.count == count)
-            #expect(patched.grid == grid)
+            #expect(
+                [patched.grid.t, patched.grid.h, patched.grid.w] == [grid.t, grid.h, grid.w])
             #expect(patched.timestamps == whole.timestamps)
             #expect(patched.pixels.shape == expected.shape)
             #expect(arrayEqual(patched.pixels, expected).item(Bool.self))
@@ -134,7 +135,7 @@ struct VideoMemoryTests {
         let host = Host()
         let both = try await MediaProcessing.$reserveVideo.withValue({ try await host.reserve($0) })
         {
-            try await Self.muse().prepare(input: input([first, second]))
+            try await Self.muse(videos: 2).prepare(input: input([first, second]))
         }
         let pixels = try #require(both.video?.pixels)
         #expect(arrayEqual(pixels, concatenated(alone)).item(Bool.self))
@@ -147,7 +148,7 @@ struct VideoMemoryTests {
         let small = Host(limit: reserved[1])
         await #expect(throws: Refused.self) {
             try await MediaProcessing.$reserveVideo.withValue({ try await small.reserve($0) }) {
-                _ = try await Self.muse().prepare(input: input([first, second]))
+                _ = try await Self.muse(videos: 2).prepare(input: input([first, second]))
             }
         }
     }
@@ -226,10 +227,30 @@ struct VideoMemoryTests {
             let pixels = try #require(buffer)
             context.render(frame(index, width: width, height: height), to: pixels)
             try #require(
-                adaptor.append(pixels, withPresentationTime: CMTime(value: Int64(index), timescale: 2)))
+                adaptor.append(
+                    pixels, withPresentationTime: CMTime(value: Int64(index), timescale: 2)))
         }
         input.markAsFinished()
         await writer.finishWriting()
         #expect(writer.status == .completed)
     }
+}
+
+/// Renders one video placeholder per clip, and encodes text as its Unicode scalars.
+private struct VideoTokenizer: Tokenizer {
+    let videos: Int
+
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        text.unicodeScalars.map { Int($0.value) }
+    }
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
+    func convertTokenToId(_ token: String) -> Int? { nil }
+    func convertIdToToken(_ id: Int) -> String? { nil }
+    var bosToken: String? { nil }
+    var eosToken: String? { nil }
+    var unknownToken: String? { nil }
+    func applyChatTemplate(
+        messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] { [1] + Array(repeating: 200091, count: videos) + [2] }
 }
