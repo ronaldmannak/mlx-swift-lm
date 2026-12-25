@@ -26,6 +26,8 @@ private struct Run: Encodable {
     let peakBytes: Int
     let proposed: Int
     let accepted: Int
+    /// The accepted tokens that came from the prompt instead of a draft model.
+    let copied: Int
     let ids: [Int]
     let thermal: Int
 }
@@ -56,12 +58,21 @@ private func input(_ tokens: [Int]) -> LMInput {
     LMInput(tokens: MLXArray(tokens.map { Int32($0) }))
 }
 
-private func counts(_ iterator: any TokenIteratorProtocol) -> (proposed: Int, accepted: Int) {
+private func counts(
+    _ iterator: any TokenIteratorProtocol
+) -> (proposed: Int, accepted: Int, copied: Int) {
     if let nano = iterator as? NemoChonkRow {
-        return (nano.iterator.proposed, nano.iterator.accepted)
+        return (
+            nano.iterator.proposed, nano.iterator.accepted, nano.iterator.promptLookupAccepted
+        )
     }
     let telemetry = iterator.speculativeDecodingTelemetry
-    return (telemetry?.draftTokenCount ?? 0, telemetry?.acceptedDraftTokenCount ?? 0)
+    let accepted = telemetry?.acceptedDraftTokenCount ?? 0
+    // Without a draft model, every accepted token is a copy.
+    let copied =
+        iterator is PromptCopyTokenIterator
+        ? accepted : (iterator as? MTPSpeculativeTokenIterator)?.promptLookupAccepted ?? 0
+    return (telemetry?.draftTokenCount ?? 0, accepted, copied)
 }
 
 /// NemoChonk's own iterator returns a batch of rows.
@@ -84,7 +95,8 @@ private struct NemoChonkRow: TokenIteratorProtocol {
 private func bench() async throws {
     let args = CommandLine.arguments
     guard args.count == 7, let repeats = Int(args[5]), repeats > 0 else {
-        print("VerifiedEditBench qwen4|inkling2|nano|flash|glimmer MODEL DRAFT|- PROMPTS REPEATS OUT")
+        print(
+            "VerifiedEditBench qwen4|inkling2|nano|flash|glimmer MODEL DRAFT|- PROMPTS REPEATS OUT")
         throw Usage()
     }
     setvbuf(stdout, nil, _IOLBF, 0)
@@ -283,12 +295,12 @@ private func bench() async throws {
         }
         Stream.gpu.synchronize()
         let end = now()
-        let (proposed, accepted) = counts(iterator)
+        let (proposed, accepted, copied) = counts(iterator)
         return Run(
             turn: prompt.name, mode: mode.name, repetition: repetition,
             promptTokens: prompt.tokens.count, totalSeconds: end - start,
             firstTokenSeconds: firstToken - start, peakBytes: Memory.peakMemory,
-            proposed: proposed, accepted: accepted, ids: ids,
+            proposed: proposed, accepted: accepted, copied: copied, ids: ids,
             thermal: ProcessInfo.processInfo.thermalState.rawValue)
     }
 
@@ -313,7 +325,8 @@ private func bench() async throws {
                     String(
                         format: "%.2f s total, %.2f s first token",
                         result.totalSeconds, result.firstTokenSeconds),
-                    "\(result.ids.count) tokens, copied/drafted \(result.accepted)/\(result.proposed)",
+                    "\(result.ids.count) tokens, accepted \(result.accepted)/\(result.proposed),",
+                    "copied \(result.copied),",
                     same, "thermal \(result.thermal)")
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.sortedKeys]

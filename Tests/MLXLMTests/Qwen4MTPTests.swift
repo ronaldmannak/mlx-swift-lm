@@ -183,13 +183,18 @@ import Testing
             var expected = [Int]()
             while let token = ordinary.next() { expected.append(token) }
             params.kvCache = KVCacheConfiguration(rewind: try .init(maxTokens: 16))
+            // Random weights never repeat the prompt, so the lookup also gets the reply with a
+            // few tokens changed. The model still reads only the prompt.
+            let edited = expected.enumerated().map { $0 % 17 == 16 ? $1 + 1 : $1 }
             var it = PromptCopyTokenIterator(
                 try TokenIterator(input: input, model: model, parameters: params),
-                prompt: prompt, blockSize: 16)
+                prompt: edited + prompt, blockSize: 16)
             var output = [Int]()
             while let token = it.next() { output.append(token) }
             #expect(output == expected)
-            #expect(try #require(it.speculativeDecodingTelemetry).acceptedDraftTokenCount > 0)
+            let stats = try #require(it.speculativeDecodingTelemetry)
+            #expect(stats.acceptedDraftTokenCount > 20)
+            #expect(stats.rejectedDraftTokenCount > 0)
         }
     }
 

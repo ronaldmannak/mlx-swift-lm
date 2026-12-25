@@ -9,7 +9,8 @@ Times whole coding-agent turns on one model, with and without copying from the p
 
 Every mode decodes the same prompt greedily. The report keeps the token IDs, the load time and
 memory of the target and of its predictor, the peak memory, and the time to the first and the
-last token. Each turn starts from an unprocessed prompt, so "after first" is what a warm prompt
+last token. "copied" counts the accepted tokens that came from the prompt; the table warns when a
+rewrite copied none. Each turn starts from an unprocessed prompt, so "after first" is what a warm prompt
 would leave.
 
 | Family | Modes |
