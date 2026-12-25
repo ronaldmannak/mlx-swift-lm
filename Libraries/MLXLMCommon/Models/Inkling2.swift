@@ -17,7 +17,7 @@ import Foundation
 import MLX
 import MLXNN
 
-/// Opt in before creating the model. Fixed for the lifetime of the compiled traces.
+/// The process default for ``Inkling2TextModel/orderedVerification``.
 private let inkling2DecodeOrder =
     ProcessInfo.processInfo.environment["MLX_INKLING2_DECODE_ORDER"] == "1"
 
@@ -1386,6 +1386,9 @@ package final class Inkling2DecoderLayer: Module {
     @ModuleInfo(key: "v_message_gate") var valueMessageGate: Inkling2MessageGate?
     @ModuleInfo(key: "mlp_message_gate") var mlpMessageGate: Inkling2MessageGate?
 
+    /// Set by ``Inkling2TextModel/orderedVerification``.
+    fileprivate var orderedVerification = inkling2DecodeOrder
+
     init(_ args: Inkling2TextConfiguration, index: Int, pages: Inkling2ExpertPages.Layer? = nil) {
         self.index = index
         isSliding = args.isSliding(index)
@@ -1735,7 +1738,7 @@ package final class Inkling2DecoderLayer: Module {
         // Also align a singleton at the end of chunked prefill or after a rejection.
         let ring = cache.keyValues as? Inkling2RingCache
         let alignSingle =
-            L == 1 && inkling2DecodeOrder && B == 1 && x.dtype == .bfloat16
+            L == 1 && orderedVerification && B == 1 && x.dtype == .bfloat16
             && supportsOrderedAttention && (ring.map { $0.offset > $0.window } ?? false)
         if decodeOrder || alignSingle {
             attended = attention.verifyAttention(
@@ -1797,6 +1800,13 @@ public final class Inkling2TextModel: Module {
     @ModuleInfo(key: "norm") var norm: RMSNorm
     @ModuleInfo(key: "message_input") var messageInput: Inkling2MessageInput?
 
+    /// Whether a speculative round reproduces one-token decoding bit for bit. Only a round and
+    /// a single token over a rewindable cache read it, so ordinary decoding stays as it is.
+    /// Set it on an idle model.
+    package var orderedVerification = inkling2DecodeOrder {
+        didSet { for layer in layers { layer.orderedVerification = orderedVerification } }
+    }
+
     /// Benchmark instrumentation. Install only on an idle model. All loop passes
     /// report the same physical layer index for a given set of weights.
     package func observeExpertRoutes(_ observer: ((Int, MLXArray) -> Void)?) {
@@ -1851,7 +1861,7 @@ public final class Inkling2TextModel: Module {
 
     /// The prefill implementation joins all prompt taps, including earlier chunks.
     package var orderedPromptPrefill: Bool {
-        inkling2DecodeOrder && !training && inkling2UsesKernels()
+        orderedVerification && !training && inkling2UsesKernels()
             && layers.allSatisfy { $0.supportsOrderedAttention }
     }
 
@@ -2100,7 +2110,7 @@ extension Inkling2LanguageModel {
         let emits = state?[mtpEmitFlagKey] ?? false
         let visits = emits ? (state?[mtpTargetLayerIdsKey] ?? []) : []
         let decodeOrder =
-            inkling2DecodeOrder && emits && outputRows == nil
+            inkling2TextModel.orderedVerification && emits && outputRows == nil
             && inkling2TextModel.supportsDecodeOrder(embeddings, cache: cache)
         let (hidden, taps) = inkling2TextModel.hiddenStates(
             embeddings: embeddings, cache: cache, outputRows: emits ? nil : outputRows,
