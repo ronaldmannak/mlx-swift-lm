@@ -46,6 +46,16 @@ nonisolated(unsafe) private let context = CIContext(options: [.cacheIntermediate
 /// This is the responsibility of the `UserInputProcessor`.
 public enum MediaProcessing {
 
+    /// Called with a clip's size in bytes before its frames are rendered, so that a host can
+    /// refuse a clip that does not fit in memory by throwing.
+    @TaskLocal public static var reserveVideo: (@Sendable (_ bytes: Int) async throws -> Void)?
+
+    /// Bytes of a pixel as rendered (RGBA) and in a model's input (RGB), in float32.
+    private static let (renderedPixelBytes, inputPixelBytes) = (16, 12)
+
+    /// How many source frames an asset may decode ahead of their processing.
+    private static let decodeAhead = 8
+
     /// VLM media processing is normally done without regard to the colorspace. Many,
     /// though not all, images are stored in sRGB and this will be the implicit colorspace
     /// used. This converts to a colorspace with an sRGB tone curve, though not necessarily
@@ -424,37 +434,122 @@ public enum MediaProcessing {
         maxFrames: Int = Int.max,
         frameProcessing: (VideoFrame, Int) async throws -> VideoFrame
     ) async throws -> ProcessedFrames {
-        switch video.source {
-        case .avAsset(let asset):
-            try await Self.validateAsset(asset)
-            return try await _asProcessedSequence(
-                asset,
-                processing: processing,
-                targetFPS: targetFPS,
-                maxFrames: maxFrames,
-                frameProcessing: frameProcessing
-            )
-
-        case .url(let url):
-            let asset = AVAsset(url: url)
-            try await Self.validateAsset(asset)
-            return try await _asProcessedSequence(
-                asset,
-                processing: processing,
-                targetFPS: targetFPS,
-                maxFrames: maxFrames,
-                frameProcessing: frameProcessing
-            )
-
-        case .frames(let videoFrames):
-            return try await _asProcessedSequence(
-                videoFrames,
-                processing: processing,
-                targetFPS: targetFPS,
-                maxFrames: maxFrames,
-                frameProcessing: frameProcessing
-            )
+        try await collected {
+            try await sampled(
+                video, processing: processing, targetFPS: targetFPS, maxFrames: maxFrames,
+                frameProcessing: frameProcessing, receive: $0)
         }
+    }
+
+    /// Samples a clip as ``asProcessedSequence(_:processing:targetFPS:maxFrames:frameProcessing:)``
+    /// does, but patchifies each temporal group as it is decoded. Only the patches and one group
+    /// of frames are in memory at a time.
+    ///
+    /// - Parameter patchify: the rows and grid of one group, which is short when the frames run out
+    package static func asPatchedSequence(
+        _ video: UserInput.Video,
+        processing: UserInput.VideoProcessing,
+        targetFPS: ((CMTime) -> Double)? = nil,
+        maxFrames: Int = Int.max,
+        temporalPatchSize: Int,
+        frameProcessing: (VideoFrame, Int) async throws -> VideoFrame,
+        patchify: ([MLXArray]) throws -> (MLXArray, THW)
+    ) async throws -> (pixels: MLXArray, grid: THW, timestamps: [CMTime]) {
+        var pixels: MLXArray?
+        var grid = THW(0, 0, 0)
+        var group: [MLXArray] = []
+
+        func pack(of groups: Int) throws {
+            let (rows, size) = try patchify(group)
+            group = []
+            if pixels == nil {
+                pixels = MLXArray.zeros([groups * rows.dim(0), rows.dim(1)], dtype: rows.dtype)
+            }
+            let start = grid.t * rows.dim(0)
+            pixels?[start ..< start + rows.dim(0)] = rows
+            // Evaluated each time, so the update reuses the buffer and the frames are freed.
+            if let pixels { eval(pixels) }
+            grid = THW(grid.t + 1, size.h, size.w)
+        }
+
+        var groups = 0
+        let (timestamps, _) = try await sampled(
+            video, processing: processing, targetFPS: targetFPS, maxFrames: maxFrames,
+            frameProcessing: frameProcessing
+        ) { image, count in
+            if groups == 0 {
+                groups = (count + temporalPatchSize - 1) / temporalPatchSize
+                // Every patch, and one group as rendered and as patches.
+                try await reserve(
+                    image,
+                    bytesPerPixel: temporalPatchSize
+                        * ((groups + 1) * inputPixelBytes + renderedPixelBytes))
+            }
+            group.append(image.asMLXArray())
+            if group.count == temporalPatchSize { try pack(of: groups) }
+        }
+        if !group.isEmpty { try pack(of: groups) }
+        guard let pixels else {
+            throw VLMError.processing("The video has no readable frames")
+        }
+        // Frames that failed to decode leave unused rows at the end.
+        return (pixels[0 ..< grid.product], grid, timestamps)
+    }
+
+    /// Joins the patches of a prompt's clips, reserving the copy that needs.
+    package static func joinedClips(_ clips: [MLXArray]) async throws -> MLXArray {
+        guard clips.count > 1 else { return clips[0] }
+        try await reserveVideo?(clips.reduce(0) { $0 + $1.nbytes })
+        let joined = concatenated(clips)
+        eval(joined)
+        return joined
+    }
+
+    /// Reserves memory for each pixel of `image`, over all the frames of its clip.
+    private static func reserve(_ image: CIImage, bytesPerPixel: Int) async throws {
+        let size = image.extent.size
+        try await reserveVideo?(
+            Int(size.width.rounded()) * Int(size.height.rounded()) * bytesPerPixel)
+    }
+
+    /// Renders every frame that `sample` passes on, and keeps them all.
+    private static func collected(
+        _ sample: ((CIImage, Int) async throws -> Void) async throws -> ([CMTime], CMTime)
+    ) async throws -> ProcessedFrames {
+        var frames: [MLXArray] = []
+        let (timestamps, duration) = try await sample { image, count in
+            if frames.isEmpty {
+                // The model's input is a second copy of the frames.
+                try await reserve(
+                    image, bytesPerPixel: count * (renderedPixelBytes + inputPixelBytes))
+            }
+            frames.append(image.asMLXArray())
+        }
+        return ProcessedFrames(frames: frames, timestamps: timestamps, totalDuration: duration)
+    }
+
+    /// Passes each processed frame to `receive`, with the number of frames sampled.
+    private static func sampled(
+        _ video: UserInput.Video,
+        processing: UserInput.VideoProcessing,
+        targetFPS: ((CMTime) -> Double)?,
+        maxFrames: Int,
+        frameProcessing: (VideoFrame, Int) async throws -> VideoFrame,
+        receive: (CIImage, Int) async throws -> Void
+    ) async throws -> ([CMTime], CMTime) {
+        let asset: AVAsset
+        switch video.source {
+        case .avAsset(let source): asset = source
+        case .url(let url): asset = AVAsset(url: url)
+        case .frames(let videoFrames):
+            return try await sampled(
+                videoFrames, processing: processing, targetFPS: targetFPS, maxFrames: maxFrames,
+                frameProcessing: frameProcessing, receive: receive)
+        }
+        try await validateAsset(asset)
+        return try await sampled(
+            asset, processing: processing, targetFPS: targetFPS, maxFrames: maxFrames,
+            frameProcessing: frameProcessing, receive: receive)
     }
 
     /// Extract and process a sequence of video frames according to `UserInput.Processing` options.
@@ -515,13 +610,11 @@ public enum MediaProcessing {
         frameProcessing: (VideoFrame) throws -> VideoFrame = { $0 }
     ) async throws -> ProcessedFrames {
         try await withoutActuallyEscaping(targetFPS) { targetFPS in
-            try await Self._asProcessedSequence(
-                asset,
-                processing: .init(),
-                targetFPS: targetFPS,
-                maxFrames: maxFrames,
-                frameProcessing: { frame, _ in try frameProcessing(frame) }
-            )
+            try await collected {
+                try await sampled(
+                    asset, processing: .init(), targetFPS: targetFPS, maxFrames: maxFrames,
+                    frameProcessing: { frame, _ in try frameProcessing(frame) }, receive: $0)
+            }
         }
     }
 
@@ -532,22 +625,22 @@ public enum MediaProcessing {
         _ asset: AVAsset, samplesPerSecond: Int,
         frameProcessing: (VideoFrame) throws -> VideoFrame = { $0 }
     ) async throws -> ProcessedFrames {
-        return try await _asProcessedSequence(
-            asset,
-            processing: .init(targetFramesPerSecond: Double(samplesPerSecond)),
-            targetFPS: nil,
-            maxFrames: Int.max,
-            frameProcessing: { frame, _ in try frameProcessing(frame) }
-        )
+        return try await collected {
+            try await sampled(
+                asset, processing: .init(targetFramesPerSecond: Double(samplesPerSecond)),
+                targetFPS: nil, maxFrames: Int.max,
+                frameProcessing: { frame, _ in try frameProcessing(frame) }, receive: $0)
+        }
     }
 
-    static private func _asProcessedSequence(
+    static private func sampled(
         _ asset: AVAsset,
         processing: UserInput.VideoProcessing,
         targetFPS: ((CMTime) -> Double)?,
         maxFrames: Int,
-        frameProcessing: (VideoFrame, Int) async throws -> VideoFrame
-    ) async throws -> ProcessedFrames {
+        frameProcessing: (VideoFrame, Int) async throws -> VideoFrame,
+        receive: (CIImage, Int) async throws -> Void
+    ) async throws -> ([CMTime], CMTime) {
         // Use AVAssetImageGenerator to extract frames
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
@@ -567,38 +660,36 @@ public enum MediaProcessing {
             maxFrames: maxFrames
         )
 
-        // Collect the frames
-        var frames: [MLXArray] = []
         var timestamps: [CMTime] = []
-
-        for await result in generator.images(for: sampledTimes) {
-            switch result {
-            case .success(requestedTime: _, let image, actualTime: let actual):
-                let ciImage = CIImage(
-                    cgImage: image, options: [.colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!])
-                let frame = try await frameProcessing(
-                    .init(image: .ciImage(ciImage), timeStamp: actual), sampledTimes.count)
-                frames.append(try frame.image.asCIImage().asMLXArray())
-                timestamps.append(frame.timeStamp)
-            case .failure(requestedTime: _, _):
-                break
+        for start in stride(from: 0, to: sampledTimes.count, by: decodeAhead) {
+            // The generator decodes ahead of this loop, so give it a few times at once.
+            let times = Array(sampledTimes[start ..< min(start + decodeAhead, sampledTimes.count)])
+            for await result in generator.images(for: times) {
+                switch result {
+                case .success(requestedTime: _, let image, actualTime: let actual):
+                    let ciImage = CIImage(
+                        cgImage: image,
+                        options: [.colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!])
+                    let frame = try await frameProcessing(
+                        .init(image: .ciImage(ciImage), timeStamp: actual), sampledTimes.count)
+                    try await receive(try frame.image.asCIImage(), sampledTimes.count)
+                    timestamps.append(frame.timeStamp)
+                case .failure(requestedTime: _, _):
+                    break
+                }
             }
         }
-
-        return ProcessedFrames(
-            frames: frames,
-            timestamps: timestamps,
-            totalDuration: duration
-        )
+        return (timestamps, duration)
     }
 
-    static private func _asProcessedSequence(
+    static private func sampled(
         _ videoFrames: [VideoFrame],
         processing: UserInput.VideoProcessing,
         targetFPS: ((CMTime) -> Double)?,
         maxFrames: Int,
-        frameProcessing: (VideoFrame, Int) async throws -> VideoFrame
-    ) async throws -> ProcessedFrames {
+        frameProcessing: (VideoFrame, Int) async throws -> VideoFrame,
+        receive: (CIImage, Int) async throws -> Void
+    ) async throws -> ([CMTime], CMTime) {
 
         guard !videoFrames.isEmpty else {
             throw VLMError.processing("Video frame input must contain at least one frame.")
@@ -641,18 +732,13 @@ public enum MediaProcessing {
             }
         }
 
-        var frames: [MLXArray] = []
         var timestamps: [CMTime] = []
         for index in indices {
             let frame = try await frameProcessing(videoFrames[index], indices.count)
-            frames.append(try frame.image.asCIImage().asMLXArray())
+            try await receive(try frame.image.asCIImage(), indices.count)
             timestamps.append(frame.timeStamp)
         }
-        return ProcessedFrames(
-            frames: frames,
-            timestamps: timestamps,
-            totalDuration: duration
-        )
+        return (timestamps, duration)
     }
 }
 
