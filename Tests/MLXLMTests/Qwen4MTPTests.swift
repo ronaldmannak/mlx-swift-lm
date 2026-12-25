@@ -166,6 +166,33 @@ import Testing
         }
     }
 
+    @Test(arguments: [nil, 4, 6] as [Int?]) func promptCopiesKeepGreedyTokens(headBits: Int?) throws
+    {
+        try withRandomState(MLXRandom.RandomState(seed: 73)) {
+            let (model, _) = try fixture()
+            if let headBits {
+                quantize(model: model, groupSize: 64, bits: headBits) { path, _ in
+                    path == "lm_head"
+                }
+            }
+            var params = GenerateParameters(maxTokens: 64, temperature: 0)
+            params.prefill = .init(stepSize: 12)
+            let prompt = (0 ..< 37).map { $0 % 9 + 40 }
+            let input = LMInput(tokens: MLXArray(prompt.map { Int32($0) }))
+            var ordinary = try TokenIterator(input: input, model: model, parameters: params)
+            var expected = [Int]()
+            while let token = ordinary.next() { expected.append(token) }
+            params.kvCache = KVCacheConfiguration(rewind: try .init(maxTokens: 16))
+            var it = PromptCopyTokenIterator(
+                try TokenIterator(input: input, model: model, parameters: params),
+                prompt: prompt, blockSize: 16)
+            var output = [Int]()
+            while let token = it.next() { output.append(token) }
+            #expect(output == expected)
+            #expect(try #require(it.speculativeDecodingTelemetry).acceptedDraftTokenCount > 0)
+        }
+    }
+
     @Test func reducedDraftVocabularyKeepsTargetAndPrefix() throws {
         let (model, _) = try fixture()
         quantize(model: model, groupSize: 64, bits: 6) { path, _ in path == "lm_head" }

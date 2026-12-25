@@ -255,6 +255,25 @@ struct Inkling2DSparkTests {
         }
     }
 
+    @Test("Copies from the prompt keep the greedy tokens without a draft model")
+    func promptCopies() throws {
+        try onCPU {
+            let model = try makeTarget()
+            let prompt = (0 ..< 29).map { $0 % 9 + 3 }
+            let input = LMInput(tokens: MLXArray(prompt.map { Int32($0) }))
+            let expected = try greedy(model, input, maxTokens: 64)
+            var iterator = PromptCopyTokenIterator(
+                try TokenIterator(
+                    input: input, model: model, parameters: try speculative(maxTokens: 64)),
+                prompt: prompt, blockSize: 4)
+            var result = [Int]()
+            while let token = iterator.next() { result.append(token) }
+            #expect(result == expected)
+            let stats = try #require(iterator.speculativeDecodingTelemetry)
+            #expect(stats.acceptedDraftTokenCount > 0)
+        }
+    }
+
     @Test("Lookup matches the complete suffix and handles signed token IDs")
     func promptLookupSuffix() {
         var history = VerifiedPromptLookup()

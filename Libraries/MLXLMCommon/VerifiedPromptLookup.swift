@@ -39,6 +39,15 @@ package struct VerifiedPromptLookup {
         }
     }
 
+    /// Whether the last five tokens occur earlier, so that one more matching token starts a copy.
+    package mutating func expectsCopy() -> Bool {
+        if cooldown > 0 {
+            cooldown -= 1
+            return false
+        }
+        return source(matching: 5) != nil
+    }
+
     /// Require a six-token verbatim suffix and two available source tokens.
     package mutating func copied(limit: Int) -> [Int32]? {
         guard limit >= 2, history.count >= 8 else { return nil }
@@ -46,9 +55,22 @@ package struct VerifiedPromptLookup {
             cooldown -= 1
             return nil
         }
+        guard let source = source(matching: 6) else {
+            widen = false
+            return nil
+        }
+        // Only widen after the previous seven-token copy was accepted in full.
+        copiedCount = min(limit, widen ? 15 : 7, history.count - source)
+        copyRounds += 1
+        return Array(history[source ..< source + copiedCount])
+    }
+
+    /// Where the tokens after the longest earlier match of the history's end start.
+    private func source(matching minimum: Int) -> Int? {
         let n = history.count
-        var best = 5
-        var source = 0
+        guard n >= minimum + 2 else { return nil }
+        var best = minimum - 1
+        var source: Int?
         for end in (ends[key] ?? []).suffix(33).reversed() where end <= n - 2 {
             var length = 3
             while length < min(64, end), history[n - length - 1] == history[end - length - 1] {
@@ -59,13 +81,6 @@ package struct VerifiedPromptLookup {
                 source = end
             }
         }
-        guard source > 0 else {
-            widen = false
-            return nil
-        }
-        // Only widen after the previous seven-token copy was accepted in full.
-        copiedCount = min(limit, widen ? 15 : 7, n - source)
-        copyRounds += 1
-        return Array(history[source ..< source + copiedCount])
+        return source
     }
 }
