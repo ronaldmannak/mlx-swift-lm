@@ -1333,6 +1333,42 @@ struct BatchTokenIteratorTests {
         }
     }
 
+    @Test("The host picks the chunk size as each prompt starts")
+    func prefillStepSizePerPrompt() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = tinyLlama()
+            let prompt = Array(1 ..< 12)
+            func run(_ step: (() -> Int)?) throws -> (chunks: [Int: [Int]], tokens: [[Int]]) {
+                var iterator = BatchTokenIterator(
+                    model: model, maxTokens: 4, prefill: PrefillParameters(stepSize: 16))
+                iterator.prefillStepSize = step
+                let ids = iterator.insert(prompts: [prompt, prompt])
+                var chunks = [Int: [Int]]()
+                var tokens = [Int: [Int]]()
+                while let events = try iterator.next() {
+                    for event in events {
+                        switch event {
+                        case .prefill(let id, let processed, _):
+                            chunks[id, default: []].append(processed)
+                        case .token(let id, let token): tokens[id, default: []].append(token)
+                        default: break
+                        }
+                    }
+                }
+                return (chunks, ids.map { tokens[$0] ?? [] })
+            }
+            let fixed = try run(nil)
+            #expect(fixed.chunks.values.allSatisfy { $0.last == 11 && $0.count <= 2 })
+            var sizes = [8, 2]
+            let varied = try run { sizes.removeFirst() }
+            // Asked once per prompt, not once per chunk.
+            #expect(sizes.isEmpty)
+            let counts = varied.chunks.sorted { $0.key < $1.key }.map(\.value.count)
+            #expect(counts[1] > counts[0])
+            #expect(varied.tokens == fixed.tokens)
+        }
+    }
+
     @Test(
         "Batch resize evaluates replacement buffers only when trimming", arguments: [false, true])
     func batchResizeEvaluation(trim: Bool) throws {

@@ -163,6 +163,15 @@ public struct BatchTokenIterator {
     private let stopTokens: Set<Int>
     private let maxTokens: Int
     private let prefill: PrefillParameters
+    /// Asked for the chunk size as each prompt starts, so a host can follow the memory it has
+    /// left. `nil` keeps the size the iterator was created with.
+    public var prefillStepSize: (() -> Int)?
+    /// The prefill parameters for a prompt that starts now.
+    private var rowPrefill: PrefillParameters {
+        var parameters = prefill
+        if let prefillStepSize { parameters.stepSize = prefillStepSize() }
+        return parameters
+    }
     /// Share a long Qwen4 text prompt with its requested snapshot as the row joins.
     /// Has no effect when the caller does not request prompt capture for the row.
     public var shareQwen4PromptCaches = true
@@ -757,17 +766,18 @@ public struct BatchTokenIterator {
                     throw KVCacheError(
                         message: "Qwen4 prefill exceeds the memory budget even without peers")
                 }
+                let rowPrefill = rowPrefill
                 let rowCache = try rowCache(for: item, joining: [], admittedState: nil)
                 item.row.promptPositionCount = promptPositionCount(for: item, cache: rowCache)
                 let prompt = LMInput.Text(tokens: MLXArray(item.prompt.map { Int32($0) }))
                 let media = try (model as? any ResumableMediaPrefillModel)?.mediaPrefill(
-                    item.input ?? LMInput(text: prompt), prefill: prefill)
+                    item.input ?? LMInput(text: prompt), prefill: rowPrefill)
                 resume = Resume(
                     cache: rowCache, prompt: prompt,
                     chunks: media?.chunks
                         ?? Qwen4SharedPrefix.remainingChunks(
-                            cache: rowCache, total: total, prefill: prefill)
-                        ?? model.prefillChunks(for: prompt, prefill: prefill),
+                            cache: rowCache, total: total, prefill: rowPrefill)
+                        ?? model.prefillChunks(for: prompt, prefill: rowPrefill),
                     media: media)
                 item.input = nil
             }
@@ -1183,6 +1193,7 @@ public struct BatchTokenIterator {
         // together right-padded: the recurrent models' scans do not honour the prepared
         // lengths yet.
         let input = item.input ?? LMInput(tokens: MLXArray(item.prompt.map { Int32($0) }))
+        let prefill = rowPrefill
         let output: LMOutput
         var item = item
         item.row.promptPositionCount = promptPositionCount(
