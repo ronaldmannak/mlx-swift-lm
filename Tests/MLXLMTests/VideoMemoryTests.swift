@@ -95,8 +95,7 @@ struct VideoMemoryTests {
                 video, processing: processing, temporalPatchSize: 2, frameProcessing: resize,
                 patchify: { try Self.patchify($0, qwen: qwen) })
             #expect(whole.frames.count == count)
-            #expect(
-                [patched.grid.t, patched.grid.h, patched.grid.w] == [grid.t, grid.h, grid.w])
+            #expect(patched.grid.sizes == grid.sizes)
             #expect(patched.timestamps == whole.timestamps)
             #expect(patched.pixels.shape == expected.shape)
             #expect(arrayEqual(patched.pixels, expected).item(Bool.self))
@@ -234,6 +233,11 @@ struct VideoMemoryTests {
         await writer.finishWriting()
         #expect(writer.status == .completed)
     }
+}
+
+extension THW {
+    /// `THW` is not Equatable.
+    fileprivate var sizes: [Int] { [t, h, w] }
 }
 
 /// Renders one video placeholder per clip, and encodes text as its Unicode scalars.
