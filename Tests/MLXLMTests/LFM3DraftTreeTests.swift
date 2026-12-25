@@ -231,11 +231,12 @@ struct LFM3DraftTreeTests {
         let parameters = GenerateParameters(temperature: temperature, seed: 7)
         let sampler = parameters.sampler()
         var expected = [Int]()
+        var rows = [MLXArray]()
         let serial = try model.newCache(parameters: nil)
         var input = MLXArray(prompt).expandedDimensions(axis: 0)
         while expected.count < count {
-            let id = sampler.sample(logits: model(input, cache: serial)[0..., -1, 0...])
-                .item(Int.self)
+            rows.append(model(input, cache: serial)[0..., -1, 0...])
+            let id = sampler.sample(logits: rows.last!).item(Int.self)
             expected.append(id)
             input = MLXArray([Int32(id)]).expandedDimensions(axis: 0)
         }
@@ -258,6 +259,24 @@ struct LFM3DraftTreeTests {
             cache: cache, target: model, drafter: draft, chain: chain,
             temperature: temperature, randomState: randomState)
         while output.count < count { output += decoder.next() }
-        #expect(Array(output.prefix(count)) == expected)
+        guard temperature > 0,
+            let index = zip(output, expected).enumerated().first(where: { $1.0 != $1.1 })?.offset
+        else {
+            #expect(Array(output.prefix(count)) == expected)
+            return
+        }
+        // A draw picks the token whose share of the cumulative probability holds a random
+        // number. TF32 moves that share by 0.0006 here, and reading another row's logits by
+        // 0.02. Full precision may not move it past the number.
+        let keys = MLXRandom.RandomState(seed: 7)
+        let key = (0 ... index).map { _ in keys.next() }.last!
+        let number = MLXRandom.uniform(0 ..< 1, [1], key: key).item(Float.self)
+        let upper = cumsum(softmax(rows[index][0] / temperature)).asArray(Float.self)
+        func distance(_ token: Int) -> Float {
+            max(0, (token == 0 ? 0 : upper[token - 1]) - number, number - upper[token])
+        }
+        #expect(distance(expected[index]) < 1e-5)
+        #expect(
+            distance(output[index]) < MatmulPrecision.tolerance(float32: Float(0), reduced: 2e-3))
     }
 }
