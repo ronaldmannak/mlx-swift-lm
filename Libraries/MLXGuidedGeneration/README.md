@@ -1,6 +1,6 @@
 # MLXGuidedGeneration
 
-Guided (constrained) generation for MLX. It forces a language model's output to conform to a JSON Schema, an EBNF grammar, or an XGrammar structural tag by masking the token logits at every decoding step, so the result is always structurally valid. It works with any MLX language model and runs on macOS 14 / iOS 17 and later.
+Guided (constrained) generation for MLX. It forces a language model's output to conform to a JSON Schema, an EBNF grammar, or an XGrammar structural tag by masking the token logits at every decoding step, so the result is always structurally valid. It works with any MLX language model and runs on macOS 14 / iOS 18 and later.
 
 ## When to use it
 
@@ -45,7 +45,7 @@ Learn more about how [`MLXFoundationModels`](../MLXFoundationModels/README.md) i
 
 ### Standalone on any MLX model
 
-MLXGuidedGeneration constrains any MLX model's output to a JSON Schema, just as in the `@Generable` example above. It supports macOS 14 / iOS 17 and later.
+MLXGuidedGeneration constrains any MLX model's output to a JSON Schema, just as in the `@Generable` example above. It supports macOS 14 / iOS 18 and later.
 
 ```swift
 import HuggingFace
