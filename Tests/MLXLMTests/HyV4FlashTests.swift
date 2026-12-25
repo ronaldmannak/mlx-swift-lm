@@ -712,6 +712,92 @@ struct HyV4FlashTests {
         }
     }
 
+    /// One attention layer of the released size, where MLX picks other kernels than for the tiny
+    /// model. The rounds run before, across and after the point where the window is full (512) and
+    /// where the indexer starts to pick (2,048), each with a rejected draft.
+    @Test(arguments: [
+        (HyV4FlashConfiguration.AttentionKind.sliding, 300), (.sliding, 504), (.sliding, 509),
+        (.sliding, 700), (.sparse, 300), (.sparse, 1021), (.sparse, 2045), (.sparse, 2100),
+    ]) func releasedAttentionMatchesOneTokenDecode(
+        kind: HyV4FlashConfiguration.AttentionKind, prompt: Int
+    ) throws {
+        try Device.withDefaultDevice(.gpu) {
+            let layer = try Self.releasedAttention(kind)
+            let rounds = [(5, 5), (5, 2), (5, 5), (2, 1), (8, 8)]
+            let total = rounds.reduce(0) { $0 + $1.1 }
+            let x = MLXRandom.normal([1, prompt + total, 3072], key: MLXRandom.key(1))
+                .asType(.bfloat16)
+            let wrong = MLXRandom.normal([1, 8, 3072], key: MLXRandom.key(2)).asType(.bfloat16)
+            func filled() -> [KVCache] {
+                let caches: [KVCache] =
+                    kind == .sliding
+                    ? [RotatingKVCache(maxSize: 512)] : [KVCacheSimple(), KVCacheSimple()]
+                eval(run(x[0..., ..<prompt], caches))
+                return caches
+            }
+            func run(_ x: MLXArray, _ caches: [KVCache]) -> MLXArray {
+                layer(x, mask: nil, cache: caches[0], indexCache: caches.dropFirst().first)
+            }
+            let ordinary = filled()
+            let expected = (prompt ..< prompt + total).map { token in
+                let y = run(x[0..., token ..< token + 1], ordinary)
+                eval(y)
+                return y
+            }
+            let storage = KVCacheStorage(filled(), plan: .disabled)
+            var position = prompt
+            for (count, retained) in rounds {
+                let round = try #require(storage.beginRound(maximumPositions: count))
+                let block = concatenated(
+                    [
+                        x[0..., position ..< position + retained],
+                        wrong[0..., ..<(count - retained)],
+                    ], axis: 1)
+                let output = HyV4FlashExact.$isOn.withValue(true) { run(block, round.caches) }
+                for row in 0 ..< retained {
+                    let one = expected[position - prompt + row]
+                    let differ = (output[0..., row ..< row + 1] .!= one).asType(.int32).sum()
+                        .item(Int.self)
+                    #expect(differ == 0, "\(kind) position \(position + row), row \(row)")
+                }
+                storage.commit(round, retaining: retained)
+                position += retained
+            }
+        }
+    }
+
+    private static func releasedAttention(_ kind: HyV4FlashConfiguration.AttentionKind) throws
+        -> HyV4FlashAttention
+    {
+        var json = try #require(
+            JSONSerialization.jsonObject(with: TinyHyV4Flash().configuration) as? [String: Any])
+        var text = try #require(json["text_config"] as? [String: Any])
+        for (key, value) in [
+            "hidden_size": 3072, "num_attention_heads": 32, "swa_num_attention_heads": 64,
+            "qk_nope_head_dim": 192, "qk_rope_head_dim": 64, "v_head_dim": 256,
+            "sliding_window": 512, "q_lora_rank": 1024, "kv_lora_rank": 512,
+            "compressed_indexer_head_dim": 128, "index_topk": 2048,
+        ] { text[key] = value }
+        json["text_config"] = text
+        let configuration = try JSONDecoder().decode(
+            HyV4FlashConfiguration.self, from: JSONSerialization.data(withJSONObject: json))
+        let layer = withRandomState(MLXRandom.RandomState(seed: 11)) {
+            HyV4FlashAttention(configuration, kind: kind, indexed: kind == .sparse)
+        }
+        let float32 = ["key_value_projection", "key_gate_projection", "key_norm", "intra_group"]
+        layer.update(
+            parameters: .unflattened(
+                layer.parameters().flattened().map { name, value in
+                    (
+                        name,
+                        float32.contains(where: name.contains) || name.contains("sink")
+                            ? value : value.asType(.bfloat16)
+                    )
+                }))
+        eval(layer)
+        return layer
+    }
+
     @Test func packedCorrectionMatchesItsValues() throws {
         try Device.withDefaultDevice(.cpu) {
             let names = ["gate_proj", "up_proj", "down_proj", "out_proj"].map {

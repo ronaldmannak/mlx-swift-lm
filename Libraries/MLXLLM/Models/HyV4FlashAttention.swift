@@ -360,27 +360,16 @@ final class HyV4FlashAttention: Module {
             }
             share(HyV4FlashHistory(latent: latent, rope: keyRope, picks: slots))
         }
-        let rows = views.enumerated().map { row, view in
-            HyV4FlashHistory(latent: view.0, rope: view.1, picks: picks?[row]).selected(mask: nil)
-        }
-        func queries(_ x: MLXArray, _ range: Range<Int>) -> MLXArray {
-            x[0, 0..., range].swappedAxes(0, 1).expandedDimensions(axis: 2)
-        }
-        // Rows with the same number of keys share a pass, one batch row for each.
-        let together =
-            rows.allSatisfy {
-                $0.latent.dim(2) == rows[0].latent.dim(2)
-                    && ($0.mask == nil) == (rows[0].mask == nil)
-            }
-        let groups = together ? [0 ..< rows.count] : rows.indices.map { $0 ..< $0 + 1 }
-        let attended = groups.map { group in
-            let part = rows[group]
+        // MLX picks other kernels for several queries, so each one gets a pass of its own.
+        let attended = views.enumerated().map { row, view in
+            let keys = HyV4FlashHistory(latent: view.0, rope: view.1, picks: picks?[row])
+                .selected(mask: nil)
             return attend(
-                queries(new.queries, group), queries(new.queryRope, group),
-                concatenated(part.map(\.latent)), concatenated(part.map(\.rope)),
-                mask: part.first!.mask == nil ? nil : concatenated(part.map { $0.mask! }))
+                new.queries[0..., 0..., row ..< row + 1, 0...],
+                new.queryRope[0..., 0..., row ..< row + 1, 0...],
+                keys.latent, keys.rope, mask: keys.mask)
         }
-        return concatenated(attended).swappedAxes(0, 2)
+        return concatenated(attended, axis: 2)
     }
 
     /// A few queries, each with its own picks.
@@ -405,13 +394,8 @@ final class HyV4FlashAttention: Module {
         _ queries: MLXArray, _ queryRope: MLXArray, _ latent: MLXArray, _ keyRope: MLXArray,
         mask: MLXArray?
     ) -> MLXArray {
-        // The rotary part of the scores enters as an additive mask. MLX multiplies the heads of a
-        // single query as one matrix, and does so for several batch rows only when told.
-        let scaled = queryRope * scale
-        var scores =
-            scaled.dim(2) == 1
-            ? matmul(scaled.swappedAxes(1, 2), keyRope.swappedAxes(-1, -2)).swappedAxes(1, 2)
-            : matmul(scaled, keyRope.swappedAxes(-1, -2))
+        // The rotary part of the scores enters as an additive mask.
+        var scores = matmul(queryRope * scale, keyRope.swappedAxes(-1, -2))
         if let mask {
             scores = MLX.where(mask, scores, MLXArray(-Float.infinity, dtype: scores.dtype))
         }
