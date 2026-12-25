@@ -102,18 +102,27 @@ private final class ScriptedModel: Module, LanguageModel, KVCacheDimensionProvid
     }
 
     @Test func fiveMatchingTokensAnnounceACopy() {
+        // The lookup mutates, which `#expect` can't do to its argument.
         var history = VerifiedPromptLookup()
         history.append([1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4])
-        #expect(!history.expectsCopy())
+        let afterFour = history.expectsCopy()
+        #expect(!afterFour)
         history.append([5])
-        #expect(history.expectsCopy())
-        #expect(history.copied(limit: 7) == nil)
+        let afterFive = history.expectsCopy()
+        #expect(afterFive)
+        let early = history.copied(limit: 7)
+        #expect(early == nil)
         history.append([6])
-        #expect(history.copied(limit: 7) == [7, 8, 1, 2, 3, 4, 5])
+        let copy = history.copied(limit: 7)
+        #expect(copy == [7, 8, 1, 2, 3, 4, 5])
         // A copy with no accepted token pauses the lookup.
         history.append([9], accepted: 0)
         history.append([1, 2, 3, 4, 5])
-        for _ in 0 ..< 8 { #expect(!history.expectsCopy()) }
-        #expect(history.expectsCopy())
+        for _ in 0 ..< 8 {
+            let paused = history.expectsCopy()
+            #expect(!paused)
+        }
+        let resumed = history.expectsCopy()
+        #expect(resumed)
     }
 }
