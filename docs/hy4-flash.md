@@ -35,9 +35,12 @@ It reads keys that the model already cached, so it has no cache of its own and c
 the middle of a chat. It adds about 1.6 GB. The older DFly2 drafter of Hy4-flash is not
 supported.
 
-Greedy text can differ from the text without the drafter. The model checks several tokens in
-one pass, which rounds a little differently, and that can decide between two tokens that are
-almost equally likely.
+Greedy and seeded requests check drafts with the arithmetic of one-token decode, so the text
+is meant to be the same with and without the drafter. This makes drafting slower than an
+approximate check would be. Requests that sample without a seed use the approximate check.
+
+Drafting works for one request at a time. Requests that run together in a batch round a little
+differently from a request that runs alone, so their greedy text can differ from it.
 
 The decoder is a port of [oMLX's](https://github.com/jundot/omlx/tree/main/omlx/patches/hy_v4),
 and the drafter of [its DFly2.1 pull request](https://github.com/jundot/omlx/pull/7000). The
