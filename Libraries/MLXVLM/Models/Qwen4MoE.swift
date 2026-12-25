@@ -304,7 +304,24 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider, Qwen4Ch
     }
 }
 
+extension Qwen4MoEConfiguration {
+    /// ESTIMATE, not measured: replace with the encoder's peak on the longest clips.
+    private static let visionBlocksInFlight = 2
+
+    /// The tower takes all images in one pass, and all video in another.
+    func encodingBytes(images: [THW], video: [THW]) -> Int {
+        let patches = [images, video].map { $0.reduce(0) { $0 + $1.product } }
+        return visionPassBytes(
+            patches: max(patches[0], patches[1]), hidden: vision.hiddenSize,
+            intermediate: vision.intermediateSize, blocksInFlight: Self.visionBlocksInFlight)
+    }
+}
+
 extension Qwen4MoE: TensorParallelImageEncoder {
+    public func encodingBytes(images: [THW], video: [THW]) -> Int {
+        config.encodingBytes(images: images, video: video)
+    }
+
     public var imageFeatureWidth: Int { config.text.text.hiddenSize }
     public var imagePositionWidth: Int { 3 }
     public var imagePlaceholderID: Int { config.imageTokenId }

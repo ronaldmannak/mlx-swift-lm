@@ -720,6 +720,17 @@ final class Qwen4MoETests: XCTestCase {
         }
     }
 
+    func testEncodingBytesGrowWithTheClip() throws {
+        let configuration = try configuration()
+        let clip = configuration.encodingBytes(images: [], video: [THW(1, 48, 64)])
+        XCTAssertGreaterThan(clip, 0)
+        // The tower takes a whole clip in one pass, and images in a pass of their own.
+        XCTAssertEqual(
+            configuration.encodingBytes(images: [THW(1, 48, 64)], video: [THW(16, 48, 64)]),
+            16 * clip)
+        XCTAssertEqual(configuration.encodingBytes(images: [], video: []), 0)
+    }
+
     func testDistributedVideoRejectsAMismatchedGrid() throws {
         try Device.withDefaultDevice(.cpu) {
             let model = try referenceModel()

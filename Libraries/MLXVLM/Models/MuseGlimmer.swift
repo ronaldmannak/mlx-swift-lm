@@ -1630,6 +1630,19 @@ extension MuseGlimmer: TensorParallelImageEncoder {
     public var imagePlaceholderID: Int { config.imageTokenId }
     public var videoPlaceholderID: Int? { config.videoTokenId }
 
+    /// ESTIMATE, not measured: replace with the encoder's peak on the longest clips.
+    private static let visionBlocksInFlight = 2
+
+    /// The tower takes all images in one pass, and video one temporal group at a time.
+    public func encodingBytes(images: [THW], video: [THW]) -> Int {
+        let vision = config.visionConfiguration
+        return visionPassBytes(
+            patches: max(
+                images.reduce(0) { $0 + $1.product }, video.map { $0.h * $0.w }.max() ?? 0),
+            hidden: vision.hiddenSize, intermediate: vision.intermediateSize,
+            blocksInFlight: Self.visionBlocksInFlight)
+    }
+
     public func encodeImages(_ input: LMInput) throws -> TensorParallelImageInput {
         guard input.image != nil || input.video != nil, input.audio == nil else {
             throw VLMError.processing("Expected a Muse prompt with images or video")

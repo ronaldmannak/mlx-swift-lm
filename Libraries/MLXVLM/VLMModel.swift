@@ -23,6 +23,12 @@ extension TensorParallelImageEncoder {
     }
 }
 
+/// The bytes a vision tower works in for one pass over `patches`, in half precision: the inputs
+/// and outputs of the MLP's two layers, its widest step, for each block that is in flight.
+func visionPassBytes(patches: Int, hidden: Int, intermediate: Int, blocksInFlight: Int) -> Int {
+    patches * 2 * (hidden + intermediate) * DType.bfloat16.size * blocksInFlight
+}
+
 // The iterator parity tests cover these models with text-only prompts and fresh caches.
 extension Idefics3: BatchDecodableModel {}
 extension Qwen2VL: BatchDecodableModel {}

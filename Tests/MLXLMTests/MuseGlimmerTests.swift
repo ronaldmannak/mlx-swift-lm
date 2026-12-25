@@ -2799,6 +2799,19 @@ struct MuseGlimmerVideoTests {
         #expect(!allClose(base, try run(image, video * -1), atol: 1e-5).item(Bool.self))
     }
 
+    @Test("A longer clip takes the encoder no more memory, since each group has its own pass")
+    func encodingBytes() throws {
+        let model = try Self.model(compressionRatio: 4)
+        func bytes(images: [THW] = [], video: [THW] = []) -> Int {
+            model.encodingBytes(images: images, video: video)
+        }
+        #expect(bytes(video: [THW(1, 64, 64)]) > 0)
+        #expect(bytes(video: [THW(300, 64, 64)]) == bytes(video: [THW(1, 64, 64)]))
+        let images = [THW(1, 64, 64), THW(1, 64, 64)]
+        #expect(bytes(images: images) == 2 * bytes(video: [THW(1, 64, 64)]))
+        #expect(bytes() == 0)
+    }
+
     @Test("A cluster host's media rows give the same logits as one Mac")
     func distributedRows() throws {
         let model = try Self.model(compressionRatio: 4)

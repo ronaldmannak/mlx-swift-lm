@@ -102,10 +102,15 @@ public protocol TensorParallelImageEncoder: TensorParallelImageModel {
     /// Encode a complete unpadded prompt with images, video or both, starting from an empty cache.
     /// The members place the rows by index, so they need no video support of their own.
     func encodeImages(_ input: LMInput) throws -> TensorParallelImageInput
+
+    /// The bytes ``encodeImages(_:)`` works in for media with these patch grids, besides its
+    /// input and its rows, for a host to reserve first. Zero when the model has no estimate.
+    func encodingBytes(images: [THW], video: [THW]) -> Int
 }
 
 extension TensorParallelImageEncoder {
     public var videoPlaceholderID: Int? { nil }
+    public func encodingBytes(images: [THW], video: [THW]) -> Int { 0 }
 }
 
 /// Why a model cannot be sharded.
