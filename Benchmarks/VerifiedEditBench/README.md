@@ -17,6 +17,7 @@ would leave.
 | `qwen4` | `ordinary`, `copy` (no predictor), `predictor` when a draft directory is given |
 | `inkling2` | `ordinary`, `ordinary-ordered` (the setting an edit needs), `predictor` |
 | `nano` | `ordinary`, `fixed-2` (PicoCore's default), `predictor` |
+| `flash` | `ordinary`, `drafting` (off by default while experts stream), `predictor` |
 | `glimmer` | `ordinary`, `drafting` (PicoCore's default), `predictor` |
 
 Build in Release, then run every model with one command:
@@ -26,5 +27,7 @@ xcodebuild build -scheme VerifiedEditBench -configuration Release \
     -destination 'platform=macOS' -skipPackagePluginValidation
 run.sh BENCH PYTHON REWRITE.txt OPENCODE.json OUT_DIR REPEATS FAMILY=MODEL[=DRAFT] ...
 ```
+
+`flash` streams its experts from disk with a 48 GiB cache, so it needs a 128 GB Mac.
 
 A model that bundles its predictor takes the same directory twice. `PYTHON` needs `transformers`.

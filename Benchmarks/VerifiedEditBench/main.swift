@@ -84,7 +84,7 @@ private struct NemoChonkRow: TokenIteratorProtocol {
 private func bench() async throws {
     let args = CommandLine.arguments
     guard args.count == 7, let repeats = Int(args[5]), repeats > 0 else {
-        print("VerifiedEditBench qwen4|inkling2|nano|glimmer MODEL DRAFT|- PROMPTS REPEATS OUT")
+        print("VerifiedEditBench qwen4|inkling2|nano|flash|glimmer MODEL DRAFT|- PROMPTS REPEATS OUT")
         throw Usage()
     }
     setvbuf(stdout, nil, _IOLBF, 0)
@@ -107,16 +107,26 @@ private func bench() async throws {
     report.model = directory.lastPathComponent
     var start = now()
     let model: any LanguageModel
-    if family == "glimmer" {
+    // Flash doesn't fit in memory. PicoCore's grant on a 128 GB Mac is about this large.
+    let expertCacheBytes = family == "flash" ? 48 << 30 : 0
+    if family == "flash" {
+        // Loads its weights too, except the experts it reads during a turn.
+        model = try NemoChonkModel.streamingFlash(
+            directory: directory, cacheBytes: expertCacheBytes, prefetch: true)
+    } else if family == "glimmer" {
         model = MuseGlimmer(
             try decoder.decode(MuseGlimmerConfiguration.self, from: data), languageOnly: true)
     } else {
         model = try await LLMTypeRegistry.shared.createModel(
             configuration: data, modelType: base.modelType)
     }
-    try await loadWeights(
-        modelDirectory: directory, model: model, perLayerQuantization: base.perLayerQuantization)
+    if family != "flash" {
+        try await loadWeights(
+            modelDirectory: directory, model: model,
+            perLayerQuantization: base.perLayerQuantization)
+    }
     model.train(false)
+    eval(model)
     report.targetSeconds = now() - start
     report.targetBytes = Memory.activeMemory
 
@@ -196,10 +206,10 @@ private func bench() async throws {
                 }
             ),
         ]
-    case "nano":
+    case "nano", "flash":
         guard let target = model as? NemoChonkModel, let draftDirectory else { throw Usage() }
         let predictor = try NemoChonkPredictor(
-            target: target, directory: draftDirectory, useQ4Draft: true)
+            target: target, directory: draftDirectory, useQ4Draft: family == "nano")
         func drafting(_ name: String, _ policy: NemoChonkDraftPolicy, lookup: Bool) -> Mode {
             (
                 name,
@@ -207,13 +217,17 @@ private func bench() async throws {
                     NemoChonkRow(
                         iterator: try NemoChonkMTPGreedyIterator(
                             predictor: predictor, prompts: [tokens], policy: policy,
-                            sharedVerification: true,
-                            promptChunkSize: parameters.prefill.resolvedStepSize(),
+                            sharedVerification: family == "nano",
+                            promptChunkSize: family == "nano"
+                                ? parameters.prefill.resolvedStepSize() : nil,
                             usePromptLookup: lookup), maxTokens: parameters.maxTokens)
                 }
             )
         }
-        modes.append(drafting("fixed-2", .fixed(2), lookup: false))
+        modes.append(
+            family == "nano"
+                ? drafting("fixed-2", .fixed(2), lookup: false)
+                : drafting("drafting", .adaptive, lookup: false))
         modes.append(drafting("predictor", .adaptive, lookup: true))
     case "glimmer":
         guard let target = model as? MuseGlimmer, let draftDirectory else { throw Usage() }
@@ -245,9 +259,16 @@ private func bench() async throws {
     print("target \(report.targetSeconds) s, \(report.targetBytes) bytes")
     print("draft \(report.draftSeconds) s, \(report.draftBytes) bytes")
 
+    // Keep the weights resident, as an app does. Flash's cache fills during the turns.
+    let ticket = MLX.WiredMemoryTicket(
+        size: min(Memory.activeMemory + expertCacheBytes + (8 << 30), 100 << 30),
+        policy: MLX.WiredSumPolicy(), manager: .shared, kind: .active)
+    print("wired", await ticket.start())
+
     func run(_ mode: Mode, _ prompt: Prompt, _ repetition: Int, limit: Int) throws -> Run {
         var parameters = GenerateParameters(maxTokens: limit, temperature: 0)
-        parameters.useModelDecodeCommandBuffers = true
+        parameters.useModelDecodeCommandBuffers = family != "flash"
+        if family == "flash" { parameters.prefill.stepSize = 4096 }
         Memory.clearCache()
         Memory.peakMemory = 0
         Stream.gpu.synchronize()
@@ -277,6 +298,10 @@ private func bench() async throws {
         for prompt in prompts {
             // Alternate the order, so that a warming Mac doesn't favor one mode.
             for mode in repetition.isMultiple(of: 2) ? modes.reversed() : modes {
+                // PicoCore drafts on a streamed model only up to this prompt length.
+                if family == "flash", mode.name == "drafting", prompt.tokens.count > 4096 {
+                    continue
+                }
                 let result = try run(mode, prompt, repetition, limit: prompt.maxTokens)
                 report.runs.append(result)
                 let reference = report.runs.first {
@@ -296,6 +321,7 @@ private func bench() async throws {
             }
         }
     }
+    _ = await ticket.end()
 }
 
 try await bench()
