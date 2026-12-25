@@ -1409,11 +1409,8 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
             image.insert(into: embeddings)
         }
         if let video {
-            let features = try encodeVideo(video.pixels, grid: video.frames ?? [])
-            try placed(
-                features.asType(embeddings.dtype), ids: ids, tokenId: config.videoTokenId,
-                kind: "Video"
-            ).insert(into: embeddings)
+            try projectedVideo(ids: ids, video: video, dtype: embeddings.dtype)
+                .insert(into: embeddings)
         }
         return embeddings
     }
@@ -1427,6 +1424,13 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         // deliberately do not go through `embed_norm`.
         let imageFeatures = try (encoded ?? encodeImage(pixels, grid: grid)).asType(dtype)
         return try placed(imageFeatures, ids: ids, tokenId: config.imageTokenId, kind: "Image")
+    }
+
+    private func projectedVideo(ids: MLXArray, video: LMInput.ProcessedVideo, dtype: DType) throws
+        -> TensorParallelImageInput
+    {
+        let features = try encodeVideo(video.pixels, grid: video.frames ?? []).asType(dtype)
+        return try placed(features, ids: ids, tokenId: config.videoTokenId, kind: "Video")
     }
 
     /// Pairs each feature with its placeholder token.
@@ -1624,16 +1628,26 @@ extension MuseGlimmer: TensorParallelImageEncoder {
     public var imageFeatureWidth: Int { config.textConfiguration.hiddenSize }
     public var imagePositionWidth: Int { 0 }
     public var imagePlaceholderID: Int { config.imageTokenId }
+    public var videoPlaceholderID: Int? { config.videoTokenId }
 
     public func encodeImages(_ input: LMInput) throws -> TensorParallelImageInput {
-        guard let image = input.image, let grid = image.frames, input.video == nil,
-            input.audio == nil
-        else {
-            throw VLMError.processing("Expected a Muse image prompt with a patch grid")
+        guard input.image != nil || input.video != nil, input.audio == nil else {
+            throw VLMError.processing("Expected a Muse prompt with images or video")
         }
         let ids = input.text.tokens
         let dtype = draftEmbedding(ids.reshaped(-1)[..<1]).dtype
-        return try projectedImage(ids: ids, pixels: image.pixels, grid: grid, dtype: dtype)
+        var media = [TensorParallelImageInput]()
+        if let image = input.image {
+            guard let grid = image.frames else {
+                throw VLMError.processing("Expected a patch grid for the Muse images")
+            }
+            media.append(
+                try projectedImage(ids: ids, pixels: image.pixels, grid: grid, dtype: dtype))
+        }
+        if let video = input.video {
+            media.append(try projectedVideo(ids: ids, video: video, dtype: dtype))
+        }
+        return .merging(media, positions: nil)
     }
 
     public func imageLogits(tokens: MLXArray, input: TensorParallelImageInput, cache: [KVCache])

@@ -123,6 +123,7 @@ func museParity(group: MLXDistributed.Group, quantized: Bool) throws -> [String:
           "sliding_window":8,"vocab_size":64},
          "vision_config":{"hidden_size":32,"intermediate_size":64,"num_attention_heads":2,
           "num_hidden_layers":2,"patch_size":14,"patch_temporal":2,"merge_size":2,
+          "video_compression_ratio":4,
           "pos_emb_height":32,"pos_emb_width":32}}
         """
     let config = try JSONDecoder().decode(MuseGlimmerConfiguration.self, from: Data(json.utf8))
@@ -142,11 +143,14 @@ func museParity(group: MLXDistributed.Group, quantized: Bool) throws -> [String:
     let reference = make()
     let model = try make(member: group.rank != 0)
     try model.shard(group: group)
-    let tokens = MLXArray([Int32(1), 2, 7, 3, 4]).reshaped(1, -1)
+    // A clip with two temporal groups on either side of an image.
+    let tokens = MLXArray([Int32(1), 8, 7, 8, 4]).reshaped(1, -1)
     let input = LMInput(
         text: .init(tokens: tokens),
         image: .init(
-            pixels: .ones([4, 2 * 3 * 14 * 14]), frames: [THW(1, 2, 2)]))
+            pixels: .ones([4, 2 * 3 * 14 * 14]), frames: [THW(1, 2, 2)]),
+        video: .init(
+            pixels: MLXArray.ones([32, 2 * 3 * 14 * 14]) * -0.5, frames: [THW(2, 4, 4)]))
     let cache = try reference.newCache(parameters: nil)
     guard
         case .logits(let result) = try reference.prepare(
@@ -155,9 +159,9 @@ func museParity(group: MLXDistributed.Group, quantized: Bool) throws -> [String:
     else {
         throw ModelFactoryError.invalidConfiguration("Expected Muse image logits")
     }
-    let local = try group.rank == 0 ? model.encodeImages(input).features : MLXArray.zeros([1, 64])
+    let local = try group.rank == 0 ? model.encodeImages(input).features : MLXArray.zeros([3, 64])
     let features = MLXDistributed.allSum(local, group: group)
-    let image = TensorParallelImageInput(features: features, indices: [2], positions: nil)
+    let image = TensorParallelImageInput(features: features, indices: [1, 2, 3], positions: nil)
     let shardCache = try model.newCache(parameters: nil)
     var whole = [result.logits[0, -1]]
     var sharded = [MLXArray]()

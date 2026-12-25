@@ -76,9 +76,12 @@ func makeShardingModel<Model: Module, Configuration: Decodable>(
 
 /// Run both roles in one process, or launch the same test twice with MLX_TEST_IMAGE_RING=1,
 /// MLX_RANK=0/1 and a shared MLX_HOSTFILE to split the model across two local processes.
+///
+/// `videoToken` is the placeholder of a prompt with video. The members do not know it: they place
+/// video rows by index.
 func assertShardedImageParity(
-    config: Data, processor: Data, input: LMInput, file: StaticString = #filePath,
-    line: UInt = #line,
+    config: Data, processor: Data, input: LMInput, videoToken: Int? = nil,
+    file: StaticString = #filePath, line: UInt = #line,
     fixture: () throws -> (any LanguageModel, [String: MLXArray])
 ) async throws -> TensorParallelImageInput {
     let env = ProcessInfo.processInfo.environment
@@ -147,11 +150,16 @@ func assertShardedImageParity(
         }
         if role == 0 {
             let host = try XCTUnwrap(model as? any TensorParallelImageEncoder)
+            if let videoToken {
+                XCTAssertEqual(host.videoPlaceholderID, videoToken, file: file, line: line)
+            }
             image = try host.encodeImages(input)
         } else {
             XCTAssertFalse(model.parameters().flattened().contains { $0.0.contains("vision") })
         }
-        let indices = ids.indices.filter { ids[$0] == model.imagePlaceholderID }
+        let indices = ids.indices.filter {
+            ids[$0] == model.imagePlaceholderID || ids[$0] == videoToken
+        }
         if ring {
             let features = broadcast(image?.features, [indices.count, model.imageFeatureWidth])
             let width = model.imagePositionWidth

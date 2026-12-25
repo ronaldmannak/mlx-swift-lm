@@ -3,7 +3,8 @@
 # Mac and checks Qwen 3.5 and batched DeepSeek V4.1 in float and 4-bit. DeepSeek
 # also loads a synthetic checkpoint with 4-bit routed experts and 8-bit projections,
 # plus an oMLX 1214 checkpoint with stacked MXFP4 experts and MXFP8 linears.
-# The image case sends encoded features from a vision host to a text-only member.
+# The image case sends encoded features from a vision host to a text-only member. Muse-Glimmer
+# sends an image and a clip.
 # Each rank must decode like the whole model and hold half the gate projection rows.
 #
 # Pass a local Muse-Glimmer 1.5 or Qwen4-35B-A3B-4bit checkpoint to exercise the factory's sharded loader.

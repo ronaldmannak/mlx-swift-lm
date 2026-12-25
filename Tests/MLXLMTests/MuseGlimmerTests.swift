@@ -2799,6 +2799,43 @@ struct MuseGlimmerVideoTests {
         #expect(!allClose(base, try run(image, video * -1), atol: 1e-5).item(Bool.self))
     }
 
+    @Test("A cluster host's media rows give the same logits as one Mac")
+    func distributedRows() throws {
+        let model = try Self.model(compressionRatio: 4)
+        let ids: [Int32] = [1, 8, 2, 8, 3, 7, 4, 8, 5]
+        let input = withRandomState(MLXRandom.RandomState(seed: 1)) {
+            LMInput(
+                text: Self.tokens(ids),
+                image: .init(
+                    pixels: MLXRandom.normal([4, 2 * 3 * 14 * 14]), frames: [THW(1, 2, 2)]),
+                video: .init(
+                    pixels: MLXRandom.normal([48, 2 * 3 * 14 * 14]),
+                    frames: [THW(2, 4, 4), THW(1, 4, 4)]))
+        }
+        #expect(model.videoPlaceholderID == 8)
+        let rows = try model.encodeImages(input)
+        #expect(rows.indices == [1, 3, 5, 7])
+        #expect(rows.positions == nil)
+        let cache = try model.newCache(parameters: nil)
+        var logits = MLXArray(0)
+        for range in [0 ..< 4, 4 ..< 6, 6 ..< 9] {
+            logits = model.imageLogits(
+                tokens: input.text.tokens[0..., range], input: rows.slice(range), cache: cache)
+            eval(logits)
+        }
+        let expected = try Self.logits(model, input)
+        #expect(allClose(logits[0, -1], expected[0, -1], atol: 1e-4).item(Bool.self))
+
+        let onlyVideo = try model.encodeImages(
+            LMInput(
+                text: Self.tokens([1, 8, 2]),
+                video: .init(pixels: MLXArray.ones([16, 2 * 3 * 14 * 14]), frames: [THW(1, 4, 4)])))
+        #expect(onlyVideo.indices == [1])
+        #expect(throws: (any Error).self) {
+            try model.encodeImages(LMInput(text: Self.tokens([1, 2])))
+        }
+    }
+
     @Test("A clip is sampled at 2 fps into labeled pairs of frames")
     func prompt() async throws {
         // 61 frames over 6 seconds: 12 samples, so 6 groups.

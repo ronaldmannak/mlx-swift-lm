@@ -43,11 +43,14 @@ func reportMuseCheckpoint(at directory: URL) async throws {
     else {
         throw ModelFactoryError.invalidConfiguration("Invalid Muse shard")
     }
-    let ids = MLXArray([Int32(200000), 200092, 16, 11, 200092, 17, 11]).reshaped(1, -1)
+    // An image, then a clip of one temporal group. Muse Glimmer 1.5 averages 2x2 merged patches.
+    let ids = MLXArray([Int32(200000), 200092, 16, 11, 200091, 17, 11]).reshaped(1, -1)
     let input = LMInput(
         text: .init(tokens: ids),
         image: .init(
-            pixels: .ones([8, 2 * 3 * 14 * 14]), frames: [THW(1, 2, 2), THW(1, 2, 2)]))
+            pixels: .ones([4, 2 * 3 * 14 * 14]), frames: [THW(1, 2, 2)]),
+        video: .init(
+            pixels: MLXArray.ones([16, 2 * 3 * 14 * 14]) * -0.5, frames: [THW(1, 4, 4)]))
     let cache = try model.newCache(parameters: nil)
     var logits: MLXArray
     if let group {
