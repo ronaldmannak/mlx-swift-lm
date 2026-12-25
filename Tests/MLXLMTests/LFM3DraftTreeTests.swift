@@ -218,19 +218,24 @@ struct LFM3DraftTreeTests {
         }
     }
 
-    /// Whatever the drafter proposes, greedy output must be the target's own.
-    @Test(arguments: [false, true])
-    func generatesTheTargetsOwnTokens(chain: Bool) throws {
+    /// Whatever the drafter proposes, output must be the target's own: its likeliest token,
+    /// or the one that one-token decoding draws with the same seed. The drafter's context
+    /// can come from a saved prompt.
+    @Test(arguments: [false, true], [Float(0), 0.6])
+    func generatesTheTargetsOwnTokens(chain: Bool, temperature: Float) throws {
         let model = try target()
         let draft = drafter()
         let prompt = (0 ..< 11).map { Int32(($0 * 5 + 2) % Self.vocabulary) }
         let count = 200
 
+        let parameters = GenerateParameters(temperature: temperature, seed: 7)
+        let sampler = parameters.sampler()
         var expected = [Int]()
         let serial = try model.newCache(parameters: nil)
         var input = MLXArray(prompt).expandedDimensions(axis: 0)
         while expected.count < count {
-            let id = argMax(model(input, cache: serial)[0, -1], axis: -1).item(Int.self)
+            let id = sampler.sample(logits: model(input, cache: serial)[0..., -1, 0...])
+                .item(Int.self)
             expected.append(id)
             input = MLXArray([Int32(id)]).expandedDimensions(axis: 0)
         }
@@ -239,10 +244,19 @@ struct LFM3DraftTreeTests {
         let (hidden, features) = model.replayHidden(
             MLXArray(prompt).expandedDimensions(axis: 0), cache: cache,
             layers: draft.targetLayerIds)
-        var output = [argMax(model.projectLogits(hidden)[0, -1], axis: -1).item(Int.self)]
+        let randomState = MLXRandom.RandomState(seed: 7)
+        let last = model.projectLogits(hidden)[0..., -1, 0...]
+        let first =
+            temperature == 0
+            ? argMax(last, axis: -1)
+            : categorical(last * (1 / temperature), key: randomState.next())
+        var output = [first.item(Int.self)]
+        let split = 8
         var decoder = try LFM3TreeDecoder(
-            anchor: output[0], features: features, cache: cache, target: model, drafter: draft,
-            chain: chain)
+            anchor: output[0], features: features[0..., split..., 0...],
+            context: draft.projectContext(features[0..., ..<split, 0...], position: 0),
+            cache: cache, target: model, drafter: draft, chain: chain,
+            temperature: temperature, randomState: randomState)
         while output.count < count { output += decoder.next() }
         #expect(Array(output.prefix(count)) == expected)
     }

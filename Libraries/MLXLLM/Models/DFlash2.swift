@@ -996,6 +996,13 @@ public final class DFlash2DraftModel: Module, DFlash2DrafterModel {
         }
     }
 
+    /// The context keys and values of every layer, `[keys, values, keys, values, ...]`, for
+    /// `[1, S, targetLayerIds.count * hidden]` target outputs from `position` on. A caller
+    /// can keep them to resume a prompt.
+    public func projectContext(_ targetHidden: MLXArray, position: Int) -> [MLXArray] {
+        projectContext(targetHidden, position: MLXArray([Int32(position)]))
+    }
+
     private func projectContext(_ targetHidden: MLXArray, position: MLXArray) -> [MLXArray] {
         let rows = targetHidden.dim(1)
         guard compiledTracesEnabled, rows <= Self.maxTracedContextRows else {

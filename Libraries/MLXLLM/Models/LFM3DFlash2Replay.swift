@@ -5,8 +5,8 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-/// Benchmark support for LFM3 generation with Liquid's text-only DFlash2 checkpoint.
-package enum LFM3DFlash2Replay {
+/// LFM3 generation with Liquid's text-only DFlash2 checkpoint.
+public enum LFM3DFlash2Replay {
     private struct LiquidConfiguration: Decodable {
         let architectures: [String]
         let modelType, targetModel, torchDtype: String
@@ -115,11 +115,8 @@ package enum LFM3DFlash2Replay {
     package static func load(
         directory: URL, bits: Int?, target: LFM3Model
     ) throws -> DFlash2DraftModel {
-        guard bits == nil || bits == 8 || bits == 4 else {
-            throw ModelFactoryError.invalidConfiguration("Expected BF16, 8-bit or 4-bit draft")
-        }
-        let config = try configuration(
-            Data(contentsOf: directory.appendingPathComponent("config.json")))
+        let draft = try load(directory: directory, bits: bits)
+        let config = draft.config
         let text = target.configuration
         guard text.modelType == "lfm3", text.tieWordEmbeddings,
             text.vocabularySize == config.vocabularySize, text.hiddenSize == config.hiddenSize,
@@ -131,6 +128,16 @@ package enum LFM3DFlash2Replay {
         else {
             throw ModelFactoryError.invalidConfiguration("Expected tied LFM3-1.7B text target")
         }
+        return draft
+    }
+
+    /// The drafter for LFM3-1.7B, with its linear layers quantized to `bits`.
+    public static func load(directory: URL, bits: Int?) throws -> DFlash2DraftModel {
+        guard bits == nil || bits == 8 || bits == 4 else {
+            throw ModelFactoryError.invalidConfiguration("Expected BF16, 8-bit or 4-bit draft")
+        }
+        let config = try configuration(
+            Data(contentsOf: directory.appendingPathComponent("config.json")))
         var weights = try remap(
             MLX.loadArrays(url: directory.appendingPathComponent("model.safetensors")))
         guard weights.count == 81, weights.values.allSatisfy({ $0.dtype == .bfloat16 }) else {
