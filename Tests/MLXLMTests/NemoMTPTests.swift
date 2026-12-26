@@ -319,6 +319,58 @@ struct NemoMTPTests {
         }
     }
 
+    @Test func nanoAffineTargetKeepsPredictionOverrides() throws {
+        let cfg = try NemoChonkTests.makeModel().configuration
+        let root = "language_model.mtp.layers.0."
+        let qkv = root + "self_attn.qkv_proj"
+        let q8 = BaseConfiguration.Quantization(groupSize: 64, bits: 8)
+        let mx = BaseConfiguration.Quantization(groupSize: 32, bits: 4, mode: .mxfp4)
+        var quant = BaseConfiguration.PerLayerQuantization(
+            quantization: .init(groupSize: 64, bits: 3), perLayerQuantization: [qkv: .quantize(q8)])
+        var weights = [qkv + ".scales": MLXArray.zeros([192, 1], dtype: .bfloat16)]
+        for part in ["w1", "w2"] {
+            let key = root + "mlp.switch_mlp." + part
+            quant.perLayerQuantization[key] = .quantize(mx)
+            weights[key + ".scales"] = .zeros([1, 1, 1], dtype: .uint8)
+        }
+        let head = NemoPredictionHead(cfg, dsa: cfg.dsa, shortcut: true, quantization: quant)
+        let checkpoint = try head.prepareCheckpoint(.init(weights: weights))
+        let mapped = try #require(checkpoint.perLayerQuantization)
+        #expect(mapped.quantization?.bits == 3)
+        for part in ["w1", "w2"] {
+            #expect(mapped.quantization(layer: "layer.mlp.switch_mlp." + part) == mx)
+        }
+        for part in ["q_proj", "k_proj", "v_proj"] {
+            #expect(mapped.quantization(layer: "layer.self_attn." + part) == q8)
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["NEMO_NANO_Q3_DIRECTORY"] != nil))
+    func streamedNanoAffineGreedy() throws {
+        let path = try #require(ProcessInfo.processInfo.environment["NEMO_NANO_Q3_DIRECTORY"])
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        let budget = 2 << 30
+        let target = try NemoChonkModel.streaming(
+            directory: directory, cacheBytes: budget, prefetch: true)
+        target.train(false)
+        let layers = try #require(target.pages).layers
+        #expect(layers.count == 28)
+        #expect(layers.values.allSatisfy { $0.format == .affine3 && $0.bytes == 2_752_512 })
+        let predictor = try NemoChonkPredictor(target: target, directory: directory)
+        let prompt = [1, 3, 7, 11]
+        let cache = try target.newCache(parameters: nil)
+        var x = MLXArray(prompt).reshaped(1, -1)
+        let iterator = try NemoChonkMTPGreedyIterator(
+            predictor: predictor, prompts: [prompt], policy: .fixed(3))
+        for _ in 0 ..< 8 {
+            x = argMax(target(x, cache: cache)[0..., -1, 0...], axis: -1).reshaped(1, 1)
+            let expected = x.asArray(Int.self)
+            #expect(iterator.next() == expected)
+        }
+        #expect(iterator.proposed > 0)
+        #expect(target.expertStatistics.allocated <= budget)
+    }
+
     @Test func packedProjection() throws {
         let cfg = try NemoChonkTests.makeModel().configuration
         let head = NemoPredictionHead(cfg, dsa: cfg.dsa, shortcut: false, quantization: nil)
