@@ -6,7 +6,9 @@ import Testing
 @testable import MLXLLM
 
 struct NemoExpertPagesTests {
-    private func expertFixture(url: URL, rows: Int, packing: Bool) throws
+    private func expertFixture(
+        url: URL, rows: Int, packing: Bool, format: NemoExpertPages.Format = .mxfp4
+    ) throws
         -> ([NemoExpertPages.Tensor], [String], MLXArray, MLXArray)
     {
         var arrays = [String: MLXArray]()
@@ -23,11 +25,16 @@ struct NemoExpertPagesTests {
                         matrix[11...],
                     ], axis: 0)
                 : matrix
-            let (w, scales, _) = quantized(
-                sparse.asType(.bfloat16), groupSize: 32, bits: 4, mode: .mxfp4)
+            let (w, scales, biases) = quantized(
+                sparse.asType(.bfloat16), groupSize: format.groupSize, bits: format.bits,
+                mode: format.mode)
             arrays["w\(i)"] = w
             arrays["s\(i)"] = scales
             keys += ["w\(i)", "s\(i)"]
+            if let biases {
+                arrays["b\(i)"] = biases
+                keys.append("b\(i)")
+            }
         }
         try save(arrays: arrays, url: url)
         let file = try NemoExpertPages.Mapping(url)
@@ -269,6 +276,66 @@ struct NemoExpertPagesTests {
 }
 
 extension NemoExpertPagesTests {
+    @Test func nanoAffineLayout() throws {
+        let nano = try NemoExpertPages.Layout(width: 4096, latent: 768, layerCount: 28)
+        let flash = try NemoExpertPages.Layout(width: 7168, latent: 1536, layerCount: 36)
+        let prefixes = [3, 4].map { "language_model.model.layers.\($0).mlp.switch_mlp" }
+        var q = BaseConfiguration.PerLayerQuantization(
+            quantization: .init(groupSize: 64, bits: 3), perLayerQuantization: [:])
+        let format = try nano.format(prefixes: prefixes, quantization: q)
+        #expect(format == .affine3)
+        #expect(format.fields(input: 768).map { $0.1 } == [72, 12, 12])
+        #expect(format.fields(input: 4096).map { $0.1 } == [384, 64, 64])
+        #expect(throws: ModelFactoryError.self) {
+            try flash.format(prefixes: prefixes, quantization: q)
+        }
+        let path = prefixes[1] + ".w2"
+        for override in [
+            BaseConfiguration.Quantization(groupSize: 32, bits: 4, mode: .mxfp4),
+            .init(groupSize: 32, bits: 3), .init(groupSize: 64, bits: 4),
+        ] {
+            q.perLayerQuantization[path] = .quantize(override)
+            #expect(throws: ModelFactoryError.self) {
+                try nano.format(prefixes: prefixes, quantization: q)
+            }
+        }
+    }
+
+    @Test(arguments: [1, 2])
+    func nanoAffineExpertsMatchResident(rows: Int) throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (tensors, _, x, routes) = try expertFixture(
+            url: url, rows: rows, packing: false, format: .affine3)
+        let resident = try loadArrays(url: url)
+        func project(_ x: MLXArray, _ i: Int) -> MLXArray {
+            gatherQuantizedMM(
+                x, resident["w\(i)"]!, scales: resident["s\(i)"]!, biases: resident["b\(i)"]!,
+                rhsIndices: routes, transpose: true, groupSize: 64, bits: 3)
+        }
+        let hidden = project(expandedDimensions(x, axes: [-2, -3]), 0)
+        let expected = project(squaredReLU(hidden, limit: 16), 1).squeezed(axis: -2)
+        eval(expected)
+
+        let bytes = 256 * 256 * 2 * 7 / 16
+        let layer = NemoExpertPages.Layer(
+            tensors: tensors, format: .affine3, budget: bytes * 8, layerCount: 1,
+            prefetch: true, limit: 16, pressure: NemoExpertPages.Pressure())
+        #expect(layer.bytes == bytes)
+        #expect(arrayEqual(layer.project(x, indices: routes), expected).item(Bool.self))
+        // Verification splits into several groups and overwrites some resident rows.
+        let verified = layer.project(x, indices: routes, verifying: true)
+        #expect(arrayEqual(verified, expected).item(Bool.self))
+        #expect(layer.stats.2 == bytes * 8)
+        let tail = layer.project(x[0..., 4..., 0...], indices: routes[0..., 4..., 0...])
+        #expect(arrayEqual(tail, expected[0..., 4..., 0...]).item(Bool.self))
+        #expect(layer.staged.decode == bytes * 12)
+        #expect(throws: ModelFactoryError.self) {
+            try NemoExpertPages.Tensor(tensors[2].mapping, "b0", [12, 256, 4], .uint8)
+        }
+    }
+
     @Test func supportedDimensions() throws {
         let nano = try NemoExpertPages.Layout(width: 4096, latent: 768, layerCount: 28)
         let flash = try NemoExpertPages.Layout(width: 7168, latent: 1536, layerCount: 36)

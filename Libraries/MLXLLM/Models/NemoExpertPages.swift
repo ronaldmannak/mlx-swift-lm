@@ -11,7 +11,7 @@ import Darwin
 import Glibc
 #endif
 
-/// File-backed, two-projection MXFP4 experts for the Nano and Flash oQ4e checkpoints.
+/// File-backed, two-projection experts for Nano oQ3e and Nano / Flash oQ4e.
 final class NemoExpertPages {
     static func invalid(_ key: String) -> ModelFactoryError {
         .invalidConfiguration("Invalid NemoChonk expert checkpoint: " + key)
@@ -77,8 +77,15 @@ final class NemoExpertPages {
         let shape: [Int]
 
         init(_ file: Mapping, _ key: String, _ shape: [Int], _ dtype: DType) throws {
+            let tag: String
+            switch dtype {
+            case .uint32: tag = "U32"
+            case .uint8: tag = "U8"
+            case .bfloat16: tag = "BF16"
+            default: throw invalid(key)
+            }
             guard let field = file.header[key] as? [String: Any],
-                field["dtype"] as? String == (dtype == .uint32 ? "U32" : "U8"),
+                field["dtype"] as? String == tag,
                 field["shape"] as? [Int] == shape,
                 let range = field["data_offsets"] as? [Int], range.count == 2,
                 range[0] >= 0, range[1] >= range[0], range[1] <= file.count - file.start,
@@ -144,7 +151,7 @@ final class NemoExpertPages {
 
         func views(_ tensors: [Tensor]) -> [MLXArray] {
             // A full Flash layer is 5.58 GiB. A flat UInt8 shape overflows
-            // MLX's Int32 dimensions. All four projections are page-aligned.
+            // MLX's Int32 dimensions. Each tensor starts on a page boundary.
             var offset = 0
             return tensors.map { t in
                 defer { offset += capacity * t.stride }
@@ -187,6 +194,7 @@ final class NemoExpertPages {
     final class Layer {
         let pressure: Pressure
         let tensors: [Tensor]
+        let format: Format
         let prefetch: Bool
         let bytes: Int
         let limit: Float
@@ -218,7 +226,8 @@ final class NemoExpertPages {
         private var prefillBytes = 0
 
         init(
-            tensors: [Tensor], budget: Int, layerCount: Int, prefetch: Bool, limit: Float,
+            tensors: [Tensor], format: Format = .mxfp4, budget: Int, layerCount: Int,
+            prefetch: Bool, limit: Float,
             pressure: Pressure, pack: Bool = false, store: URL? = nil, build: Bool = false,
             prepared: NemoExpertFile? = nil, calibrate: Bool = false, layerID: Int = 0,
             flashCache: NemoFlashCache? = nil
@@ -235,6 +244,7 @@ final class NemoExpertPages {
             self.layerCount = layerCount
             self.pressure = pressure
             self.tensors = tensors
+            self.format = format
             bytes = tensors.reduce(0) { $0 + $1.stride }
             self.budget = budget
             self.prefetch = prefetch
@@ -299,10 +309,11 @@ final class NemoExpertPages {
                 func matmul(_ y: MLXArray, _ start: Int) -> MLXArray {
                     MLX.gatherQuantizedMM(
                         y, weights[start], scales: weights[start + 1],
-                        rhsIndices: idx, transpose: true, groupSize: 32, bits: 4, mode: .mxfp4,
-                        sortedIndices: sorted)
+                        biases: format == .affine3 ? weights[start + 2] : nil,
+                        rhsIndices: idx, transpose: true, groupSize: format.groupSize,
+                        bits: format.bits, mode: format.mode, sortedIndices: sorted)
                 }
-                x = matmul(squaredReLU(matmul(x, 0), limit: limit), 2)
+                x = matmul(squaredReLU(matmul(x, 0), limit: limit), weights.count / 2)
                 if let inverse { x = scatterUnsort(x: x, invOrder: inverse, shape: routes.shape) }
                 return x.squeezed(axis: -2)
             }
@@ -504,6 +515,28 @@ final class NemoExpertPages {
     let layers: [Int: Layer]
     let root: String
 
+    enum Format {
+        case mxfp4, affine3
+
+        var bits: Int { self == .mxfp4 ? 4 : 3 }
+        var groupSize: Int { self == .mxfp4 ? 32 : 64 }
+        var mode: QuantizationMode { self == .mxfp4 ? .mxfp4 : .affine }
+
+        func fields(input: Int) -> [(String, Int, DType)] {
+            let words = input * bits / 32
+            let groups = input / groupSize
+            switch self {
+            case .mxfp4:
+                return [("weight", words, .uint32), ("scales", groups, .uint8)]
+            case .affine3:
+                return [
+                    ("weight", words, .uint32), ("scales", groups, .bfloat16),
+                    ("biases", groups, .bfloat16),
+                ]
+            }
+        }
+    }
+
     struct Layout {
         let width: Int
         let latent: Int
@@ -519,6 +552,26 @@ final class NemoExpertPages {
             self.layerCount = layerCount
         }
 
+        // All layers share the same cache row size. Resolve both projections
+        // of every routed block, since the checkpoint can override its defaults.
+        func format(
+            prefixes: [String], quantization: BaseConfiguration.PerLayerQuantization?
+        ) throws -> Format {
+            let supported: [Format] = width == 4096 ? [.mxfp4, .affine3] : [.mxfp4]
+            for format in supported {
+                if prefixes.allSatisfy({ prefix in
+                    projections.allSatisfy { name, _, _ in
+                        let q = quantization?.quantization(layer: "\(prefix).\(name)")
+                        return q?.mode == format.mode && q?.groupSize == format.groupSize
+                            && q?.bits == format.bits
+                    }
+                }) {
+                    return format
+                }
+            }
+            throw invalid("unsupported or mixed expert quantization")
+        }
+
         var projections: [(String, Int, Int)] {
             [("w1", latent, width), ("w2", width, latent)]
         }
@@ -530,13 +583,20 @@ final class NemoExpertPages {
         packLayers: Set<Int> = [], adaptive: NemoFlashPacking? = nil,
         flashCachePolicy: NemoFlashCachePolicy? = nil
     ) throws {
-        root = wrapped ? "language_model.model.layers" : "model.layers"
+        let root = wrapped ? "language_model.model.layers" : "model.layers"
+        self.root = root
         guard args.moe.numExperts == 512, args.moe.numExpertsPerTok == 10, budget >= 0
         else { throw Self.invalid("unsupported routing or cache size") }
         let blocks = args.blocks
+        let routed = blocks.indices.filter { blocks[$0].last == "E" }
         let layout = try Layout(
             width: args.moe.expertHiddenDim, latent: args.moe.expertLatentDim,
-            layerCount: blocks.filter { $0.last == "E" }.count)
+            layerCount: routed.count)
+        let prefixes = routed.map { "\(root).\($0).mlp.switch_mlp" }
+        let format = try layout.format(prefixes: prefixes, quantization: quantization)
+        guard format == .mxfp4 || (packLayers.isEmpty && adaptive == nil) else {
+            throw Self.invalid("packing requires MXFP4 experts")
+        }
         let raw = try Data(
             contentsOf: directory.appendingPathComponent("model.safetensors.index.json"))
         struct Index: Decodable { let weight_map: [String: String] }
@@ -545,16 +605,11 @@ final class NemoExpertPages {
         var mapped = [String: Mapping]()
         var layers = [Int: Layer]()
         var parts = [Int: [Tensor]]()
-        for (i, block) in blocks.enumerated() where block.last == "E" {
+        for (i, path) in zip(routed, prefixes) {
             var tensors = [Tensor]()
             for (part, input, output) in layout.projections {
-                let prefix = "\(root).\(i).mlp.switch_mlp.\(part)"
-                guard let format = quantization?.quantization(layer: prefix),
-                    format.mode == .mxfp4, format.groupSize == 32, format.bits == 4
-                else { throw Self.invalid(prefix) }
-                for (suffix, divisor, dtype) in [
-                    ("weight", 8, DType.uint32), ("scales", 32, DType.uint8),
-                ] {
+                let prefix = "\(path).\(part)"
+                for (suffix, columns, dtype) in format.fields(input: input) {
                     let key = prefix + "." + suffix
                     guard let name = index[key], !name.contains("/"), name.hasSuffix(".safetensors")
                     else { throw Self.invalid(key) }
@@ -563,7 +618,7 @@ final class NemoExpertPages {
                             directory.appendingPathComponent(name), direct: true)
                     }
                     tensors.append(
-                        try Tensor(mapped[name]!, key, [512, output, input / divisor], dtype))
+                        try Tensor(mapped[name]!, key, [512, output, columns], dtype))
                 }
             }
             parts[i] = tensors
@@ -572,10 +627,11 @@ final class NemoExpertPages {
             throw Self.invalid("Cannot combine adaptive and manual layers")
         }
         let ready = try adaptive?.open(parts, cacheBytes: budget) ?? [:]
+        guard let first = parts.values.first else { throw Self.invalid("missing expert layers") }
         let flashCache = flashCachePolicy.map {
             NemoFlashCache(
                 policy: $0, count: layout.layerCount, budget: budget,
-                stride: layout.width * layout.latent * 17 / 16)
+                stride: first.reduce(0) { $0 + $1.stride })
         }
         for (i, tensors) in parts {
             let env = ProcessInfo.processInfo.environment
@@ -583,7 +639,8 @@ final class NemoExpertPages {
                 URL(fileURLWithPath: $0).appendingPathComponent("flash-\(i).npk")
             }
             layers[i] = Layer(
-                tensors: tensors, budget: budget / layout.layerCount, layerCount: layout.layerCount,
+                tensors: tensors, format: format, budget: budget / layout.layerCount,
+                layerCount: layout.layerCount,
                 prefetch: prefetch,
                 limit: args.squaredReluTanhClampScale, pressure: pressure,
                 pack: layout.width == 7168 && packLayers.contains(i), store: store,
