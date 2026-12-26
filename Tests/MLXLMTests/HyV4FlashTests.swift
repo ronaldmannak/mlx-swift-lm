@@ -454,6 +454,15 @@ struct HyV4FlashTests {
                 try model.newCache(parameters: parameters)
             }
             let cache = try model.newCache(parameters: nil)
+            let draftCache = try model.newCache(parameters: nil)
+            #expect(
+                throws: KVCacheConfigurationError.noCompatibleLayers(strategy: strategy.identifier)
+            ) {
+                _ = try SpeculativeTokenIterator(
+                    input: LMInput(tokens: MLXArray([3])), mainModel: model, draftModel: model,
+                    mainCache: cache, draftCache: draftCache, parameters: parameters,
+                    numDraftTokens: 2)
+            }
             #expect(throws: KVCacheConfigurationError.self) {
                 _ = try TokenIterator(
                     input: LMInput(tokens: MLXArray([3])), model: model, cache: cache,

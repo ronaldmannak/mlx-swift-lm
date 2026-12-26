@@ -1885,6 +1885,11 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         precondition(
             draftCacheStorage.plan == kvCachePlan,
             "Speculative caches must use the same KV-cache plan")
+        // Supplied caches bypass newCache on either side of the pair.
+        try (mainModel as? any CheckedGenerationModel)?.validateGenerationCache(
+            mainCacheStorage.cache, configuration: kvCachePlan.configuration)
+        try (draftModel as? any CheckedGenerationModel)?.validateGenerationCache(
+            draftCacheStorage.cache, configuration: kvCachePlan.configuration)
         let mainCacheStorage = try kvCachePlan.validated(mainCacheStorage)
         let draftCacheStorage = try kvCachePlan.validated(draftCacheStorage)
         guard mainCacheStorage.processedTokenCount == draftCacheStorage.processedTokenCount else {
@@ -1993,6 +1998,8 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
             asyncEval(draftY.tokens)
         }
 
+        try mainModel.checkGeneration()
+        try draftModel.checkGeneration()
         try kvCachePlan.applyAndValidate(to: mainCacheStorage)
         try kvCachePlan.applyAndValidate(to: draftCacheStorage)
     }
@@ -2197,7 +2204,10 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         return token
     }
 
+    public private(set) var failure: (any Error)?
+
     mutating public func next() -> Int? {
+        guard failure == nil else { return nil }
         generationStreams.capture()
         if let maxTokens, tokenCount >= maxTokens {
             return nil
@@ -2217,6 +2227,10 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         mainCommittedPendingTokenCount = 0
         draftCommittedPendingTokenCount = 0
         autoreleasepool { speculateRound() }
+        failure =
+            (mainModel as? any CheckedGenerationModel)?.generationFailure
+            ?? (draftModel as? any CheckedGenerationModel)?.generationFailure
+        guard failure == nil else { return nil }
 
         if pendingTokens.isEmpty {
             return nil
