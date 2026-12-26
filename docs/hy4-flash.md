@@ -37,9 +37,11 @@ The vision tower adds about 890 MiB of BF16 weights. Each video frame runs
 through the tower separately. The processor accepts images and video in the same
 prompt and rejects audio. It limits each clip to 60,000 visual tokens.
 
-Use this context for one request at a time. Keep the default text context for
-batched requests or DFly. The media context adds a cache for three-axis positions
-and compressed key groups, so start a fresh cache when changing contexts.
+On one Mac, queue prepared inputs with `BatchTokenIterator.insert(inputs:)`.
+Each request projects its own frames and prefills in chunks. Ready rows decode
+together even when their image grids and clip lengths differ. The media context
+adds a cache for three-axis positions and compressed key groups. Start a fresh
+cache when changing contexts. DFly still requires the default text context.
 
 This path is experimental. The processor and decoder follow
 [Tencent’s Transformers implementation](https://github.com/huggingface/transformers/pull/50903).

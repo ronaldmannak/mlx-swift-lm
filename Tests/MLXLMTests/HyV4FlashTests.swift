@@ -367,32 +367,44 @@ struct HyV4FlashTests {
         }
     }
 
+    private func tinyVisionModel() throws -> HyV4FlashVisionModel {
+        var tiny = TinyHyV4Flash()
+        tiny.layers = 3
+        tiny.engramSizes = [:]
+        var config = try #require(
+            JSONSerialization.jsonObject(with: tiny.configuration) as? [String: Any])
+        var text = try #require(config["text_config"] as? [String: Any])
+        text["vocab_size"] = 120125
+        config["text_config"] = text
+        config["image_token_id"] = 120120
+        config["video_token_id"] = 120124
+        let decoder = HyV4FlashModel(
+            try JSONDecoder().decode(
+                HyV4FlashConfiguration.self,
+                from: JSONSerialization.data(withJSONObject: config)))
+        return HyV4FlashVisionModel(
+            decoder: decoder,
+            vision: HyV4FlashVision(
+                width: 64, hiddenSize: 8, intermediateSize: 16, layers: 1, heads: 1, edge: 4))
+    }
+
+    private func mediaInput(video: Bool) throws -> LMInput {
+        let grid = THW(video ? 3 : 1, 4, 4)
+        let ids = try HyV4FlashProcessor.expand(
+            video ? [1, 120122, 120124, 120123, 2] : [1, 120118, 120120, 120119, 2],
+            images: video ? [] : [grid], videos: video ? [grid] : [])
+        let pixels = MLXArray.ones([grid.product, 768])
+        return LMInput(
+            text: .init(tokens: MLXArray(ids)),
+            image: video ? nil : .init(pixels: pixels, frames: [grid]),
+            video: video ? .init(pixels: pixels, frames: [grid]) : nil)
+    }
+
     @Test func mediaCacheContinuesAfterChunkedPrefill() throws {
         try Device.withDefaultDevice(.cpu) {
-            var tiny = TinyHyV4Flash()
-            tiny.layers = 3
-            tiny.engramSizes = [:]
-            var config = try #require(
-                JSONSerialization.jsonObject(with: tiny.configuration) as? [String: Any])
-            var text = try #require(config["text_config"] as? [String: Any])
-            text["vocab_size"] = 120125
-            config["text_config"] = text
-            config["image_token_id"] = 120120
-            config["video_token_id"] = 120124
-            let decoder = HyV4FlashModel(
-                try JSONDecoder().decode(
-                    HyV4FlashConfiguration.self,
-                    from: JSONSerialization.data(withJSONObject: config)))
-            let model = HyV4FlashVisionModel(
-                decoder: decoder,
-                vision: HyV4FlashVision(
-                    width: 64, hiddenSize: 8, intermediateSize: 16, layers: 1, heads: 1, edge: 4))
-            let ids = try HyV4FlashProcessor.expand(
-                [1, 120118, 120120, 120119, 2], images: [THW(1, 4, 4)], videos: [])
-            let pixels = MLXArray.ones([16, 768])
-            let input = LMInput(
-                text: .init(tokens: MLXArray(ids)),
-                image: .init(pixels: pixels, frames: [THW(1, 4, 4)]))
+            let model = try tinyVisionModel()
+            let input = try mediaInput(video: false)
+            let pixels = try #require(input.image?.pixels)
             let cache = try model.newCache(parameters: nil)
             let full = try model.newCache(parameters: nil)
             _ = try model.prepare(input, cache: cache, state: nil, prefill: .init(stepSize: 3))
@@ -415,6 +427,88 @@ struct HyV4FlashTests {
             #expect(throws: VLMError.self) {
                 try model.prepare(invalid, cache: cache, state: nil, prefill: .init())
             }
+        }
+    }
+
+    @Test func mediaPositionsFollowRowsAcrossPaddingAndFiltering() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try tinyVisionModel()
+            let inputs = try [
+                mediaInput(video: false), mediaInput(video: true),
+                LMInput(tokens: MLXArray([3, 4, 5])),
+            ]
+            let solo = try inputs.enumerated().map { index, input in
+                let cache = try model.newCache(parameters: nil)
+                if index == 0 {
+                    // The image follows a two-token turn. All chunks must use the same prefix.
+                    _ = model(MLXArray([7, 8]).reshaped(1, 2), cache: cache)
+                }
+                _ = try model.prepare(input, cache: cache, state: nil, prefill: .init(stepSize: 4))
+                return cache
+            }
+            let batch = try solo[0].indices.map { i in try mergeCaches(solo.map { $0[i] }) }
+            let starts = [9, 13, 3]
+            var rows = [0, 1, 2]
+            for step in 0 ..< 4 {
+                if step == 2 {
+                    // Remove the longest row. The shared left padding disappears.
+                    rows = [2, 0]
+                    for layer in batch { layer.filter(batchIndices: MLXArray(rows)) }
+                }
+                let ids = MLXArray(rows.map { $0 + 10 + step }).reshaped(-1, 1)
+                let output = model(ids, cache: batch)
+                let positions = try #require(batch.last?.state.first)
+                for (index, row) in rows.enumerated() {
+                    let reference = model(ids[index ..< index + 1], cache: solo[row])
+                    #expect(largestDifference(output[index], reference[0]) < 1e-4)
+                    let expected = [Int](repeating: starts[row] + step, count: 3)
+                    #expect(positions[index, 0, -1].asArray(Int.self) == expected)
+                }
+            }
+            for (index, row) in rows.enumerated() {
+                let extracted = batch.map { $0.extract(index) }
+                try model.validateGenerationCache(extracted, configuration: nil)
+                let query = MLXArray([14]).reshaped(1, 1)
+                let restored = model(query, cache: extracted)
+                #expect(largestDifference(restored, model(query, cache: solo[row])) < 1e-4)
+            }
+        }
+    }
+
+    @Test func continuousMediaBatchKeepsMalformedRowsIsolated() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try tinyVisionModel()
+            var iterator = BatchTokenIterator(
+                model: model, maxTokens: 9, prefill: .init(stepSize: 8))
+            let image = try mediaInput(video: false)
+            let video = try mediaInput(video: true)
+            let ids = iterator.insert(
+                inputs: [image, video, LMInput(text: image.text)], maxTokens: [9, 3, 1])
+            var counts = [Int: Int]()
+            var rejected = [Int]()
+            var together = false
+            var clipChunks = 0
+            while let events = try iterator.next() {
+                var decoded = [Int]()
+                for event in events {
+                    switch event {
+                    case .token(let id, _):
+                        decoded.append(id)
+                        counts[id, default: 0] += 1
+                    case .failed(let id, let error):
+                        guard id == ids[2], error is VLMError else { throw error }
+                        rejected.append(id)
+                    case .prefill(let id, _, _) where id == ids[1]:
+                        clipChunks += 1
+                    default: break
+                    }
+                }
+                if decoded == [ids[0], ids[1]] { together = true }
+            }
+            #expect(together)
+            #expect(clipChunks > 1)
+            #expect(counts == [ids[0]: 9, ids[1]: 3])
+            #expect(rejected == [ids[2]])
         }
     }
 

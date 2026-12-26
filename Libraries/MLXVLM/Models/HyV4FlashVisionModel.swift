@@ -7,10 +7,10 @@ import MLXLLM
 import MLXLMCommon
 import MLXNN
 
-/// Single-request Hy4.1 media generation. The last cache records rotary positions so each
-/// conversation carries its own visual timeline, including across trims, copies and restores.
-public final class HyV4FlashVisionModel: Module, LanguageModel, KVCacheDimensionProvider,
-    CheckedGenerationModel
+/// Each Hy4.1 request prefills its own media. The final cache carries its three-axis
+/// positions as rows join and leave the shared decode batch.
+public final class HyV4FlashVisionModel: Module, BatchDecodableModel, KVCacheDimensionProvider,
+    ResumableMediaPrefillModel, CheckedGenerationModel
 {
     private typealias Processor = HyV4FlashProcessor
     private let decoder: HyV4FlashModel
@@ -167,16 +167,19 @@ public final class HyV4FlashVisionModel: Module, LanguageModel, KVCacheDimension
             positions: MLXArray(layout.positions).reshaped(-1, 3))
     }
 
-    private func nextPosition(_ history: KVCache) -> MLXArray {
-        guard history.offset > 0 else { return MLXArray(Int32(0)) }
-        return history.state[1][0, 0, -1, 0]
+    /// Batch caches right-align each row. The last value holds that row's next text position,
+    /// which can differ from its token count and from every other row in the same batch.
+    private func nextPosition(_ history: KVCache, excluding suffix: Int = 0) -> MLXArray {
+        let prefix = history.offset - suffix
+        guard prefix > 0 else { return MLXArray(Int32(0)) }
+        return history.state[1][0..., 0, prefix - 1, 0].reshaped(-1, 1, 1)
     }
 
     private func forward(
         _ tokens: MLXArray, media: TensorParallelImageInput?, positions: MLXArray,
         cache: [KVCache], lastOnly: Bool
     ) -> MLXArray {
-        let coordinates = positions.reshaped(1, 1, -1, 3)
+        let coordinates = positions.reshaped(tokens.dim(0), 1, tokens.dim(1), 3)
         let next = coordinates.max(axis: -1, keepDims: true) + Int32(1)
         let (history, _) = cache[cache.count - 1].update(keys: coordinates, values: next)
         return decoder.mediaLogits(
@@ -184,35 +187,59 @@ public final class HyV4FlashVisionModel: Module, LanguageModel, KVCacheDimension
             lastOnly: lastOnly)
     }
 
-    private func textPositions(_ length: Int) -> MLXArray {
-        broadcast(MLXArray(Int32(0) ..< Int32(length))[0..., .newAxis], to: [length, 3])
+    private func textForward(_ tokens: MLXArray, cache: [KVCache], lastOnly: Bool) -> MLXArray {
+        let (batch, length) = tokens.shape2
+        let steps = MLXArray(Int32(0) ..< Int32(length)).reshaped(1, length, 1)
+        let positions = steps + nextPosition(cache[cache.count - 1])
+        return forward(
+            tokens, media: nil, positions: broadcast(positions, to: [batch, length, 3]),
+            cache: cache, lastOnly: lastOnly)
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        guard let cache, let history = cache.last else { return decoder(inputs, cache: nil) }
-        let positions = textPositions(inputs.dim(1)) + nextPosition(history)
-        return forward(inputs, media: nil, positions: positions, cache: cache, lastOnly: false)
+        guard let cache, !cache.isEmpty else { return decoder(inputs, cache: nil) }
+        return textForward(inputs, cache: cache, lastOnly: false)
+    }
+
+    public func prefillChunks(for prompt: LMInput.Text, prefill: PrefillParameters) -> [Range<Int>]
+    {
+        prefill.chunkRanges(total: prompt.tokens.size, reserving: 1)
+    }
+
+    public func prefillChunk(_ prompt: LMInput.Text, range: Range<Int>, cache: [KVCache]) {
+        _ = textForward(prompt.tokens.reshaped(1, -1)[0..., range], cache: cache, lastOnly: true)
+    }
+
+    package func mediaPrefill(_ input: LMInput, prefill: PrefillParameters) throws -> MediaPrefill?
+    {
+        let tokens = input.text.tokens
+        guard input.audio == nil, input.text.masksNothing, tokens.size > 0,
+            tokens.ndim == 1 || (tokens.ndim == 2 && tokens.dim(0) == 1)
+        else { throw VLMError.processing("Expected one unpadded Hy4 Flash prompt") }
+        guard let media = try encode(input), let positions = media.positions else { return nil }
+        let ids = tokens.reshaped(1, -1)
+        let chunks = prefillChunks(for: input.text, prefill: prefill)
+        return MediaPrefill(chunks: chunks) { [self] range, cache in
+            // The grid already includes preceding chunks. Add only the earlier turn's offset.
+            let base = nextPosition(cache[cache.count - 1], excluding: range.lowerBound)
+            let logits = forward(
+                ids[0..., range], media: media.slice(range), positions: positions[range] + base,
+                cache: cache, lastOnly: true)
+            return LMOutput(logits: logits)
+        }
     }
 
     public func prepare(
         _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
     ) throws -> PrepareResult {
-        let tokens = input.text.tokens
-        guard input.audio == nil, input.text.masksNothing, tokens.size > 0,
-            tokens.ndim == 1 || (tokens.ndim == 2 && tokens.dim(0) == 1)
-        else { throw VLMError.processing("Expected one unpadded Hy4 Flash prompt") }
         let cache = try cache.isEmpty ? newCache(parameters: nil) : cache
         try validateGenerationCache(cache, configuration: nil)
-        let media = try encode(input)
-        let ids = tokens.reshaped(1, -1)
+        let media = try mediaPrefill(input, prefill: prefill)
+        let ids = input.text.tokens.reshaped(1, -1)
         let total = ids.size
-        let positions =
-            (media?.positions ?? textPositions(total)) + nextPosition(cache[cache.count - 1])
-
-        func chunk(_ range: Range<Int>) -> MLXArray {
-            forward(
-                ids[0..., range], media: media?.slice(range), positions: positions[range],
-                cache: cache, lastOnly: true)
+        func chunk(_ range: Range<Int>) -> LMOutput {
+            if let media { return media.forward(range, cache) }
+            return LMOutput(logits: textForward(ids[0..., range], cache: cache, lastOnly: true))
         }
         let consumed = try prefill.forEachChunk(total: total, reserving: 1) { range in
             _ = chunk(range)
@@ -222,13 +249,13 @@ public final class HyV4FlashVisionModel: Module, LanguageModel, KVCacheDimension
         let output = chunk(consumed ..< total)
         try checkGeneration()
         prefill.progress?(total, total)
-        return .logits(LMOutput(logits: output))
+        return .logits(output)
     }
 }
 
 extension ModelContext {
     /// Opt in after loading Tencent's original Hy4.1 Flash checkpoint with LLMModelFactory.
-    /// Use this context for single requests, without DFly or row batching.
+    /// Media requests can decode together on a single device. DFly requires the text context.
     public mutating func enableHyV4FlashVision(directory: URL) throws {
         struct Tokens: Decodable {
             let image_start_token_id, image_end_token_id, image_token_id: Int
