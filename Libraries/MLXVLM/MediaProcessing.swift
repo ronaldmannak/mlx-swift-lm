@@ -46,9 +46,13 @@ nonisolated(unsafe) private let context = CIContext(options: [.cacheIntermediate
 /// This is the responsibility of the `UserInputProcessor`.
 public enum MediaProcessing {
 
+    /// Signals that the reserved allocation is now visible in live memory.
+    public typealias VideoMaterialized = @Sendable () async -> Void
+
     /// Called with a clip's size in bytes before its frames are rendered, so that a host can
     /// refuse a clip that does not fit in memory by throwing.
-    @TaskLocal public static var reserveVideo: (@Sendable (_ bytes: Int) async throws -> Void)?
+    @TaskLocal public static var reserveVideo:
+        (@Sendable (_ bytes: Int) async throws -> VideoMaterialized?)?
 
     /// Bytes of a pixel as rendered (RGBA) and in a model's input (RGB), in float32.
     private static let (renderedPixelBytes, inputPixelBytes) = (16, 12)
@@ -472,6 +476,7 @@ public enum MediaProcessing {
             grid = THW(grid.t + 1, size.h, size.w)
         }
 
+        var materialized: VideoMaterialized?
         var groups = 0
         let (timestamps, _) = try await sampled(
             video, processing: processing, targetFPS: targetFPS, maxFrames: maxFrames,
@@ -480,7 +485,7 @@ public enum MediaProcessing {
             if groups == 0 {
                 groups = (count + temporalPatchSize - 1) / temporalPatchSize
                 // Every patch, and one group as rendered and as patches.
-                try await reserve(
+                materialized = try await reserve(
                     image,
                     bytesPerPixel: temporalPatchSize
                         * ((groups + 1) * inputPixelBytes + renderedPixelBytes))
@@ -492,6 +497,7 @@ public enum MediaProcessing {
         guard let pixels else {
             throw VLMError.processing("The video has no readable frames")
         }
+        await materialized?()
         // Frames that failed to decode leave unused rows at the end.
         return (pixels[0 ..< grid.product], grid, timestamps)
     }
@@ -499,16 +505,19 @@ public enum MediaProcessing {
     /// Joins the patches of a prompt's clips, reserving the copy that needs.
     package static func joinedClips(_ clips: [MLXArray]) async throws -> MLXArray {
         guard clips.count > 1 else { return clips[0] }
-        try await reserveVideo?(clips.reduce(0) { $0 + $1.nbytes })
+        let materialized = try await reserveVideo?(clips.reduce(0) { $0 + $1.nbytes })
         let joined = concatenated(clips)
         eval(joined)
+        await materialized?()
         return joined
     }
 
     /// Reserves memory for each pixel of `image`, over all the frames of its clip.
-    private static func reserve(_ image: CIImage, bytesPerPixel: Int) async throws {
+    private static func reserve(_ image: CIImage, bytesPerPixel: Int) async throws
+        -> VideoMaterialized?
+    {
         let size = image.extent.size
-        try await reserveVideo?(
+        return try await reserveVideo?(
             Int(size.width.rounded()) * Int(size.height.rounded()) * bytesPerPixel)
     }
 
@@ -520,7 +529,8 @@ public enum MediaProcessing {
         let (timestamps, duration) = try await sample { image, count in
             if frames.isEmpty {
                 // The model's input is a second copy of the frames.
-                try await reserve(
+                // This path leaves the model input lazy. Keep its reservation pending.
+                _ = try await reserve(
                     image, bytesPerPixel: count * (renderedPixelBytes + inputPixelBytes))
             }
             frames.append(image.asMLXArray())
@@ -715,7 +725,8 @@ public enum MediaProcessing {
         // for rationalle for the follwing timing code
 
         var frameIndex = videoFrames.startIndex
-        for targetTime in sampledTimes {
+        for offset in sampledTimes {
+            let targetTime = CMTimeAdd(startTime, offset)
             // find the last frame <= the targetTime
             var targetIndex: Int?
             while frameIndex < videoFrames.endIndex {

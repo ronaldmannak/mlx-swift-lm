@@ -21,9 +21,15 @@ struct VideoMemoryTests {
 
         init(limit: Int = .max) { self.limit = limit }
 
-        func reserve(_ bytes: Int) throws {
+        private(set) var events: [Int] = []
+
+        private func materialized(_ bytes: Int) { events.append(-bytes) }
+
+        func reserve(_ bytes: Int) throws -> MediaProcessing.VideoMaterialized? {
             guard reserved.reduce(0, +) <= limit - bytes else { throw Refused() }
             reserved.append(bytes)
+            events.append(bytes)
+            return { await self.materialized(bytes) }
         }
     }
 
@@ -121,6 +127,19 @@ struct VideoMemoryTests {
         #expect(processed == 1)
     }
 
+    @Test(
+        "Frame selection is independent of the source timeline origin", arguments: [-6000, 0, 6000])
+    func shiftedFrames(start: Int) async throws {
+        let frames = (0 ..< 3).map { i in
+            VideoFrame(
+                image: .ciImage(Self.frame(i, width: 28, height: 28)),
+                timeStamp: CMTime(value: Int64(start + i), timescale: 600))
+        }
+        let result = try await MediaProcessing.asProcessedSequence(
+            .frames(frames), processing: .init(targetFrames: 3))
+        #expect(result.timestamps == frames.map(\.timeStamp))
+    }
+
     @Test("Several clips each count, and their joined patches do too")
     func clipsAddUp() async throws {
         let input = { (clips: [UserInput.Video]) in
@@ -142,6 +161,7 @@ struct VideoMemoryTests {
         #expect(reserved.count == 3)
         #expect(reserved[0] > alone[0].nbytes && reserved[1] > alone[1].nbytes)
         #expect(reserved[2] == pixels.nbytes)
+        #expect(await host.events == reserved.flatMap { [$0, -$0] })
 
         // Room for either clip is not room for both.
         let small = Host(limit: reserved[1])
