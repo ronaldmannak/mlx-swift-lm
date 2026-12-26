@@ -218,19 +218,47 @@ struct LFM3DraftTreeTests {
         }
     }
 
-    /// Whatever the drafter proposes, greedy output must be the target's own.
-    @Test(arguments: [false, true])
-    func generatesTheTargetsOwnTokens(chain: Bool) throws {
+    @Test func rejectsMalformedTreeInputs() throws {
+        let model = try target()
+        let draft = drafter()
+        let cache = try model.newCache(parameters: nil)
+        let features = MLXArray.zeros([1, 2, 2 * Self.hidden])
+        func make(_ input: MLXArray, context: [MLXArray] = [], nodes: Int = 15) throws {
+            _ = try LFM3TreeDecoder(
+                anchor: 1, features: input, context: context, cache: cache,
+                target: model, drafter: draft, nodes: nodes)
+        }
+        for count in [0, -1, 16] {
+            #expect(throws: ModelFactoryError.self) { try make(features, nodes: count) }
+        }
+        #expect(throws: ModelFactoryError.self) { try make(MLXArray([1])) }
+        #expect(throws: ModelFactoryError.self) { try make(features, context: [features]) }
+        let malformed = Array(repeating: MLXArray([1]), count: 4)
+        #expect(throws: ModelFactoryError.self) { try make(features, context: malformed) }
+        var context = draft.projectContext(features, position: 0)
+        context[1] = MLXArray.zeros([1, 2, 3, 16])
+        #expect(throws: ModelFactoryError.self) { try make(features, context: context) }
+    }
+
+    /// Whatever the drafter proposes, output must be the target's own: its likeliest token,
+    /// or the one that one-token decoding draws with the same seed. The drafter's context
+    /// can come from a saved prompt.
+    @Test(arguments: [false, true], [Float(0), 0.6])
+    func generatesTheTargetsOwnTokens(chain: Bool, temperature: Float) throws {
         let model = try target()
         let draft = drafter()
         let prompt = (0 ..< 11).map { Int32(($0 * 5 + 2) % Self.vocabulary) }
         let count = 200
 
+        let parameters = GenerateParameters(temperature: temperature, seed: 7)
+        let sampler = parameters.sampler()
         var expected = [Int]()
+        var rows = [MLXArray]()
         let serial = try model.newCache(parameters: nil)
         var input = MLXArray(prompt).expandedDimensions(axis: 0)
         while expected.count < count {
-            let id = argMax(model(input, cache: serial)[0, -1], axis: -1).item(Int.self)
+            rows.append(model(input, cache: serial)[0..., -1, 0...])
+            let id = sampler.sample(logits: rows.last!).item(Int.self)
             expected.append(id)
             input = MLXArray([Int32(id)]).expandedDimensions(axis: 0)
         }
@@ -239,11 +267,38 @@ struct LFM3DraftTreeTests {
         let (hidden, features) = model.replayHidden(
             MLXArray(prompt).expandedDimensions(axis: 0), cache: cache,
             layers: draft.targetLayerIds)
-        var output = [argMax(model.projectLogits(hidden)[0, -1], axis: -1).item(Int.self)]
+        let randomState = MLXRandom.RandomState(seed: 7)
+        let last = model.projectLogits(hidden)[0..., -1, 0...]
+        let first =
+            temperature == 0
+            ? argMax(last, axis: -1)
+            : categorical(last * (1 / temperature), key: randomState.next())
+        var output = [first.item(Int.self)]
+        let split = 8
         var decoder = try LFM3TreeDecoder(
-            anchor: output[0], features: features, cache: cache, target: model, drafter: draft,
-            chain: chain)
+            anchor: output[0], features: features[0..., split..., 0...],
+            context: draft.projectContext(features[0..., ..<split, 0...], position: 0),
+            cache: cache, target: model, drafter: draft, chain: chain,
+            temperature: temperature, randomState: randomState)
         while output.count < count { output += decoder.next() }
-        #expect(Array(output.prefix(count)) == expected)
+        guard temperature > 0,
+            let index = zip(output, expected).enumerated().first(where: { $1.0 != $1.1 })?.offset
+        else {
+            #expect(Array(output.prefix(count)) == expected)
+            return
+        }
+        // A draw picks the token whose share of the cumulative probability holds a random
+        // number. TF32 moves that share by 0.0006 here, and reading another row's logits by
+        // 0.02. Full precision may not move it past the number.
+        let keys = MLXRandom.RandomState(seed: 7)
+        let key = (0 ... index).map { _ in keys.next() }.last!
+        let number = MLXRandom.uniform(0 ..< 1, [1], key: key).item(Float.self)
+        let upper = cumsum(softmax(rows[index][0] / temperature)).asArray(Float.self)
+        func distance(_ token: Int) -> Float {
+            max(0, (token == 0 ? 0 : upper[token - 1]) - number, number - upper[token])
+        }
+        #expect(distance(expected[index]) < 1e-5)
+        #expect(
+            distance(output[index]) < MatmulPrecision.tolerance(float32: Float(0), reduced: 2e-3))
     }
 }

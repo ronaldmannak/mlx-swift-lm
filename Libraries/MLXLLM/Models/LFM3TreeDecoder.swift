@@ -4,7 +4,7 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-/// Greedy LFM3 generation that checks a tree of DFlash2 drafts in each target pass.
+/// LFM3 generation that checks a tree of DFlash2 drafts in each target pass.
 ///
 /// The GPU decides how many drafts to keep, and the next round is built from that lazy
 /// result while the current one still runs. The CPU reads one small array per round, so
@@ -12,7 +12,11 @@ import MLXNN
 ///
 /// A tree pass sums in a different order than a one-token step, so output can differ from
 /// ``TokenIterator`` where the target's top two logits nearly tie.
-package struct LFM3TreeDecoder {
+///
+/// Sampling draws the target's token at every row and keeps a draft only when it is that
+/// token, so the target's distribution is unchanged. Each output position has one random
+/// key, whichever row fills it, and takes the keys in the order one-token sampling does.
+public struct LFM3TreeDecoder {
     private struct Round {
         let tree: DFlash2DraftTree
         let pass: LFM3TreePass
@@ -31,35 +35,83 @@ package struct LFM3TreeDecoder {
     /// Position of the anchor of `round`.
     private var anchorPosition: Int
 
+    private let temperature: Float
+    private let randomState: MLXRandom.RandomState
+    /// Random keys for the tokens after `keyPosition` and the positions that follow it.
+    private var keys: [MLXArray] = []
+    private var keyPosition: Int
+
     /// - Parameters:
     ///   - anchor: the token the target chose after the prompt.
-    ///   - features: `[1, prompt, layers * hidden]` target outputs the drafter reads.
+    ///   - features: `[1, rows, layers * hidden]` target outputs for the end of the prompt.
+    ///   - context: ``DFlash2DraftModel/projectContext(_:position:)`` of the prompt before
+    ///     `features`, or empty when `features` covers it all.
     ///   - cache: the target's caches after the prompt.
     ///   - nodes: drafted tokens per pass.
     ///   - chain: draft one path instead of a tree.
-    package init(
-        anchor: Int, features: MLXArray, cache: [KVCache], target: LFM3Model,
-        drafter: DFlash2DraftModel, nodes: Int = 15, chain: Bool = false
+    ///   - temperature: 0 takes the target's likeliest token.
+    ///   - randomState: where the keys for sampling come from.
+    public init(
+        anchor: Int, features: MLXArray, context: [MLXArray] = [], cache: [KVCache],
+        target: LFM3Model, drafter: DFlash2DraftModel, nodes: Int = 15, chain: Bool = false,
+        temperature: Float = 0, randomState: MLXRandom.RandomState = .init()
     ) throws {
-        guard drafter.candidateSelector != nil else {
+        guard let selector = drafter.candidateSelector else {
             throw ModelFactoryError.invalidConfiguration("A draft tree needs a DFlash2 selector")
+        }
+        let config = drafter.config
+        guard nodes > 0, nodes < selector.topK, selector.topK <= min(32, target.vocabularySize),
+            drafter.blockSize > 1, !chain || nodes < drafter.blockSize,
+            (0 ..< target.vocabularySize).contains(anchor), Int32(exactly: anchor) != nil,
+            temperature.isFinite, temperature >= 0
+        else {
+            throw ModelFactoryError.invalidConfiguration(
+                "Invalid draft tree size, anchor or temperature")
+        }
+        guard config.hiddenSize == target.configuration.hiddenSize,
+            features.ndim == 3, features.dim(0) == 1, features.dim(1) > 0,
+            features.dim(2) == drafter.targetLayerIds.count * config.hiddenSize
+        else {
+            throw ModelFactoryError.invalidConfiguration("Invalid draft tree prompt features")
+        }
+        guard context.isEmpty || context.count == 2 * config.hiddenLayers,
+            context.allSatisfy({ $0.ndim == 4 })
+        else {
+            throw ModelFactoryError.invalidConfiguration("Expected a key and value per draft layer")
+        }
+        let reused = context.first?.dim(2) ?? 0
+        guard context.allSatisfy({ $0.shape == [1, config.kvHeads, reused, config.headDim] }),
+            reused <= Int(Int32.max) - features.dim(1) - drafter.blockSize
+        else {
+            throw ModelFactoryError.invalidConfiguration("Invalid draft tree context dimensions")
         }
         self.target = target
         self.drafter = drafter
         self.nodes = nodes
         self.chain = chain
         state = try LFM3TreeState(cache, model: target.model)
+        self.temperature = temperature
+        self.randomState = randomState
         drafterState = drafter.makeState()
+        if reused > 0 {
+            for (index, cache) in drafterState.contextCaches.enumerated() {
+                cache.append(
+                    keys: context[2 * index], values: context[2 * index + 1],
+                    positions: (0 ..< reused).map(Int32.init))
+                cache.resolve(newest: reused, valid: reused)
+            }
+        }
         let rows = features.dim(1)
-        anchorPosition = rows
+        anchorPosition = reused + rows
+        keyPosition = anchorPosition
         build(
-            anchor: MLXArray([Int32(anchor)]), features: features, featurePosition: 0,
-            valid: MLXArray([Int32(rows)]), bounds: rows ... rows)
+            anchor: MLXArray([Int32(anchor)]), features: features, featurePosition: reused,
+            valid: MLXArray([Int32(rows)]), bounds: anchorPosition ... anchorPosition)
         resolveDrafter(newest: rows, valid: rows)
     }
 
     /// The next tokens: the accepted drafts, then one of the target's own.
-    package mutating func next() -> [Int] {
+    public mutating func next() -> [Int] {
         let current = round!
         let outcome = current.tree.accept(current.choices)
         asyncEval(outcome.packed)
@@ -103,13 +155,32 @@ package struct LFM3TreeDecoder {
             logProbabilities: logProbabilities, candidates: candidates, anchor: anchor,
             nodes: nodes, window: target.configuration.convLCache, chain: chain)
 
+        let position = MLXArray([Int32(featurePosition)]) + valid
         let pass = state.score(
-            tree.tokens, layout: tree.layout,
-            position: MLXArray([Int32(featurePosition)]) + valid, bounds: bounds,
+            tree.tokens, layout: tree.layout, position: position, bounds: bounds,
             model: target.model, capture: drafter.targetLayerIds)
-        let choices = argMax(target.projectLogits(pass.hidden)[0], axis: -1).asType(.int32)
+        let choices = choose(
+            target.projectLogits(pass.hidden)[0], positions: position + tree.layout.depths,
+            bounds: bounds)
         asyncEval(choices)
         round = Round(tree: tree, pass: pass, choices: choices)
+    }
+
+    /// The target's `[L]` int32 token after each row of `logits`, at `positions`.
+    private mutating func choose(
+        _ logits: MLXArray, positions: MLXArray, bounds: ClosedRange<Int>
+    ) -> MLXArray {
+        guard temperature > 0 else { return argMax(logits, axis: -1).asType(.int32) }
+        // Which key a row needs is only known on the GPU, so pass all it could be.
+        keys.removeFirst(bounds.lowerBound - keyPosition)
+        keyPosition = bounds.lowerBound
+        let rows = logits.dim(0)
+        while keys.count < bounds.count - 1 + rows { keys.append(randomState.next()) }
+        let rowKeys = take(stacked(keys), positions - Int32(keyPosition), axis: 0)
+        let scaled = logits * (1 / MLXArray(temperature))
+        return concatenated(
+            (0 ..< rows).map { categorical(scaled[$0 ..< ($0 + 1)], key: rowKeys[$0]) }
+        ).asType(.int32)
     }
 
     private func resolveDrafter(newest: Int, valid: Int) {
