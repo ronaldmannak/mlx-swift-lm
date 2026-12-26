@@ -88,6 +88,23 @@ struct HyV4FlashVisionTests {
         }
     }
 
+    @Test func releasedRotaryHeadShapes() {
+        Device.withDefaultDevice(.cpu) {
+            let positions = MLXArray(0 ..< 66).reshaped(1, 22, 3)
+            // Shared keys, compressed indexer, sparse attention and sliding attention.
+            for heads in [1, 16, 32, 64] {
+                let theta: Float = heads == 64 ? 1e4 : 1e7
+                let rotation = HyV4FlashRotation(positions: positions, width: 64, theta: theta)
+                let input = MLXArray.ones([1, heads, 22, 64])
+                let output = rotation(input)
+                #expect(output.shape == input.shape)
+                let expected = cos(Float(63)) - sin(Float(63))
+                let last = output[0, heads - 1, 21, 0].item(Float.self)
+                #expect(abs(last - expected) < 1e-5)
+            }
+        }
+    }
+
     @Test func towerMappingAndLearnedNewlines() throws {
         try Device.withDefaultDevice(.cpu) {
             let tower = HyV4FlashVision(
