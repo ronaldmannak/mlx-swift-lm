@@ -161,6 +161,11 @@ length, so to follow the router, prepare the input, call
 it returns. The 2B checkpoint has no fine path. The multi-token prediction drafter of
 the checkpoints is not used.
 
+For concurrent conversions, pass each prepared prompt as a separate row to
+`BatchTokenIterator.insert(inputs:)`. Both checkpoints can share a vision pass
+for up to 8,192 patches. Larger pages use their own vision pass and can still
+decode with the other rows. Each row keeps its own tiles, routes and text cache.
+
 ## Qwen4 MoE
 
 Qwen4-35B-A3B (`qwen4_moe`) loads through `VLMModelFactory` with image and video input,
