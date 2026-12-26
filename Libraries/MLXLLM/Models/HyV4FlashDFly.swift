@@ -217,7 +217,7 @@ public final class HyV4FlashDFlyDraftModel: Module, MTPDrafterModel {
 
     public func validateCompatibility(with target: any LanguageModel) throws {
         let args = configuration.target
-        guard let model = target as? HyV4FlashModel, !model.isSharded,
+        guard let model = target as? HyV4FlashModel, !model.isSharded, model.expertPages == nil,
             model.configuration.vocabSize == args.vocabSize,
             model.configuration.hiddenSize == args.hiddenSize,
             model.configuration.layerTypes == args.layerTypes,
@@ -226,7 +226,7 @@ public final class HyV4FlashDFlyDraftModel: Module, MTPDrafterModel {
         else {
             throw MTPDrafterCompatibilityError.incompatibleTarget(
                 drafter: "HyV4FlashDFlyDraftModel",
-                expected: "the unsharded Hy4.1 Flash model it came with",
+                expected: "the unsharded Hy4.1 Flash model with resident experts",
                 actual: String(describing: type(of: target)))
         }
     }

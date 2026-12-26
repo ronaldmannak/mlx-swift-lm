@@ -118,6 +118,7 @@ extension HyV4FlashModel {
     /// read from their files.
     public var excludedCheckpointNamespaces: [String] {
         ["vit", "model.dfly_layers"] + HyV4FlashNgramTable.tableNames(configuration)
+            + (expertPages?.namespaces ?? [])
     }
 
     public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {

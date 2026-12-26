@@ -119,20 +119,31 @@ private final class HyV4FlashMoE: Module, UnaryLayer {
     @ModuleInfo(key: "gate") var gate: HyV4FlashRouter
     @ModuleInfo(key: "routed_expert_down_proj") var latentDown: Linear
     @ModuleInfo(key: "routed_expert_up_proj") var latentUp: Linear
-    @ModuleInfo(key: "experts") var experts: FusedGateUpSwitchGLU
+    @ModuleInfo(key: "experts") var experts: FusedGateUpSwitchGLU?
     @ModuleInfo(key: "shared_experts") var sharedExperts: HyV4FlashMLP
     @ModuleInfo(key: "combine_output_norm") var outputNorm: RMSNorm
 
-    init(_ args: HyV4FlashConfiguration) {
+    private let pages: HyV4FlashExpertPages?
+    private let layer: Int
+    private let activate: @Sendable (MLXArray, MLXArray) -> MLXArray
+
+    init(_ args: HyV4FlashConfiguration, layer: Int, pages: HyV4FlashExpertPages?) {
+        self.layer = layer
+        self.pages = pages
         let latent = args.routedExpertHiddenSize
         let limit = args.swigluLimit
         _gate.wrappedValue = HyV4FlashRouter(args)
         _latentDown.wrappedValue = Linear(args.hiddenSize, latent, bias: false)
         _latentUp.wrappedValue = Linear(latent, args.hiddenSize, bias: false)
-        _experts.wrappedValue = FusedGateUpSwitchGLU(
-            inputDims: latent, hiddenDims: args.moeIntermediateSize,
-            numExperts: args.nRoutedExperts, activation: silu,
-            activationProduct: { clampedSwiGLU($0, $1, limit: limit).asType($1.dtype) })
+        let activate: @Sendable (MLXArray, MLXArray) -> MLXArray = {
+            clampedSwiGLU($0, $1, limit: limit).asType($1.dtype)
+        }
+        self.activate = activate
+        if pages == nil {
+            _experts.wrappedValue = FusedGateUpSwitchGLU(
+                inputDims: latent, hiddenDims: args.moeIntermediateSize,
+                numExperts: args.nRoutedExperts, activation: silu, activationProduct: activate)
+        }
         _sharedExperts.wrappedValue = HyV4FlashMLP(
             args, width: args.moeIntermediateSize * args.nSharedExperts)
         _outputNorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
@@ -142,7 +153,13 @@ private final class HyV4FlashMoE: Module, UnaryLayer {
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let flat = x.reshaped(-1, x.dim(-1))
         let (indices, weights) = gate(flat)
-        let outputs = experts(HyV4FlashExact.project(latentDown, flat), indices)
+        let latent = HyV4FlashExact.project(latentDown, flat)
+        let outputs =
+            if let pages {
+                pages.project(latent, indices: indices, layer: layer, activate: activate)
+            } else {
+                experts!(latent, indices)
+            }
         var routed = weightedExpertSum(outputs, weights.asType(outputs.dtype))
         // The latent up projection, shared experts and normalization run once per rank.
         if let rankGroup { routed = MLXDistributed.allSum(routed, group: rankGroup) }
@@ -167,13 +184,13 @@ private final class HyV4FlashLayer: Module {
     @ModuleInfo(key: "hc_mlp_layer") var mlpHC: HyV4FlashHyperConnection
     @ModuleInfo(key: "engram_layer") var engram: HyV4FlashEngram?
 
-    init(_ args: HyV4FlashConfiguration, layer: Int) {
+    init(_ args: HyV4FlashConfiguration, layer: Int, pages: HyV4FlashExpertPages?) {
         let kind = args.layerTypes[layer]
         _attention.wrappedValue = HyV4FlashAttention(args, kind: kind, indexed: kind == .sparse)
         _mlp.wrappedValue =
             layer < args.firstKDenseReplace
             ? HyV4FlashMLP(args, width: args.intermediateSize, postNorm: true)
-            : HyV4FlashMoE(args)
+            : HyV4FlashMoE(args, layer: layer, pages: pages)
         _inputNorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
         _postNorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
         _attentionHC.wrappedValue = HyV4FlashHyperConnection(args)
@@ -206,11 +223,13 @@ private final class HyV4FlashBackbone: Module {
     /// Engram tables by layer index.
     var tables = [Int: HyV4FlashNgramTable]()
 
-    init(_ args: HyV4FlashConfiguration) {
+    init(_ args: HyV4FlashConfiguration, pages: HyV4FlashExpertPages?) {
         self.args = args
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabSize, dimensions: args.hiddenSize)
-        _layers.wrappedValue = (0 ..< args.numHiddenLayers).map { HyV4FlashLayer(args, layer: $0) }
+        _layers.wrappedValue = (0 ..< args.numHiddenLayers).map {
+            HyV4FlashLayer(args, layer: $0, pages: pages)
+        }
         _head.wrappedValue = HyV4FlashHyperConnection(args, head: true)
         _norm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
         super.init()
@@ -334,11 +353,18 @@ public final class HyV4FlashModel: Module, LLMModel, KVCacheDimensionProvider,
             implicitEndDelimiters: ["<tool_calls:opensource>"])
     }
 
-    public init(_ args: HyV4FlashConfiguration) {
+    let expertPages: HyV4FlashExpertPages?
+
+    public convenience init(_ args: HyV4FlashConfiguration) {
+        self.init(args, expertPages: nil)
+    }
+
+    init(_ args: HyV4FlashConfiguration, expertPages: HyV4FlashExpertPages?) {
+        self.expertPages = expertPages
         configuration = args
         vocabularySize = args.vocabSize
         kvHeads = Array(repeating: 1, count: args.numHiddenLayers)
-        _model.wrappedValue = HyV4FlashBackbone(args)
+        _model.wrappedValue = HyV4FlashBackbone(args, pages: expertPages)
         _lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabSize, bias: false)
         super.init()
     }
@@ -459,16 +485,17 @@ extension HyV4FlashModel: TensorParallelModel {
     /// Split each routed expert's intermediate channels. Keep attention, routing and
     /// Engram on every rank, including the token history used to select table rows.
     public func shard(group: MLXDistributed.Group) throws {
+        guard expertPages == nil else { throw HyV4FlashError("Streaming requires one rank") }
         guard !isSharded else { throw TensorParallelError.alreadySharded }
         try validateShardable(self)
         let layers = model.layers.compactMap { $0.mlp as? HyV4FlashMoE }
         guard !layers.isEmpty else { throw HyV4FlashError("No routed experts to shard") }
         let size = try group.size
         for layer in layers {
-            try layer.experts.validateExpertSharding(size: size)
+            try layer.experts!.validateExpertSharding(size: size)
         }
         for layer in layers {
-            try layer.experts.shardExperts(group: group)
+            try layer.experts!.shardExperts(group: group)
             layer.rankGroup = group
         }
     }
@@ -477,7 +504,10 @@ extension HyV4FlashModel: TensorParallelModel {
 extension HyV4FlashModel: CheckedGenerationModel {
     /// Direct callers of the nonthrowing forward must discard output on a read failure.
     public var generationFailure: (any Error)? {
-        model.tables.values.contains(where: { $0.readFailed })
+        if expertPages?.readFailed == true {
+            return HyV4FlashError("Cannot read the routed experts. Reload the checkpoint.")
+        }
+        return model.tables.values.contains(where: { $0.readFailed })
             ? HyV4FlashError("Cannot read the Engram table. Reload the checkpoint.") : nil
     }
 
