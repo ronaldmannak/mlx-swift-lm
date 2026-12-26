@@ -30,6 +30,9 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
     private var written = 0
     /// Whether writes have wrapped around the buffer.
     private var rotated = false
+
+    /// Slot of the oldest key when decoding a ring out of temporal order.
+    var ringWriteIndex: Int? { rotated && idx < window ? idx : nil }
     // A merged, prefilled row has no padding in the incoming query.
     private var mergedPrefill = false
 

@@ -126,6 +126,24 @@ final class Inkling2ExpertPagesTests: XCTestCase {
         }
     }
 
+    func testRepeatableRowsShareExpertPages() throws {
+        let (tensors, _) = try fixture(1)
+        let stride = tensors.reduce(0) { $0 + $1.stride }
+        let pool = Pages.Pool(layout: tensors, cacheBytes: 16 * stride)
+        let batch = Pages.Layer(index: 1, tensors: tensors, pool: pool, gateCap: 4, upCap: 25)
+        let x = MLXRandom.normal([2, 1, 128]).asType(.bfloat16)
+        let ids = MLXArray(Array(0 ..< 8) + Array(4 ..< 12)).asType(.int32).reshaped(2, 1, 8)
+        let together = batch(x, indices: ids, orderRows: true)
+        XCTAssertEqual(pool.statistics["decodeRequests"], 16)
+        XCTAssertEqual(pool.statistics["decodeMisses"], 12)
+        for row in 0 ..< 2 {
+            let range = row ..< row + 1
+            let solo = batch(x[range], indices: ids[range])
+            XCTAssertEqual(together[range].asData().data, solo.asData().data)
+        }
+        XCTAssertEqual(pool.statistics["decodeMisses"], 12)
+    }
+
     func testPressureShrinksDecodeStorageUntilTheNextPrompt() throws {
         let (tensors, _) = try fixture(0)
         let row = tensors.reduce(0) { $0 + $1.stride }
