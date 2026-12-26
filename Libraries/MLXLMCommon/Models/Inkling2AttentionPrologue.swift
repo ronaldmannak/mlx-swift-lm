@@ -133,7 +133,7 @@ extension Inkling2Attention {
     func fusedDecodePrologue(
         query: MLXArray, key: MLXArray, value: MLXArray,
         states: (MLXArray?, MLXArray?), mask: MLXArray?, lengths: MLXArray?,
-        keepWindows: Bool = false
+        keepWindows: Bool = false, orderRows: Bool = false
     ) -> (
         queries: MLXArray, relative: MLXArray, keys: MLXArray, values: MLXArray,
         gate: MLXArray, sinks: MLXArray, keyState: MLXArray, valueState: MLXArray
@@ -187,12 +187,17 @@ extension Inkling2Attention {
             })
         else { return nil }
 
-        let rawKeys = kProjection(key)
-        let keyTaps = dynamic?.0.weightProjection(key).asType(.float32)
-        let rawValues = vProjection(value)
-        let valueTaps = dynamic?.1.weightProjection(value).asType(.float32)
-        let rawQueries = qProjection(query)
-        let rawRelative = rProjection(query)
+        let rawKeys = inkling2Projection(kProjection, key, decodeOrder: orderRows)
+        let keyTaps = dynamic.map {
+            inkling2Projection($0.0.weightProjection, key, decodeOrder: orderRows).asType(.float32)
+        }
+        let rawValues = inkling2Projection(vProjection, value, decodeOrder: orderRows)
+        let valueTaps = dynamic.map {
+            inkling2Projection($0.1.weightProjection, value, decodeOrder: orderRows).asType(
+                .float32)
+        }
+        let rawQueries = inkling2Projection(qProjection, query, decodeOrder: orderRows)
+        let rawRelative = inkling2Projection(rProjection, query, decodeOrder: orderRows)
         let batch = query.dim(0)
         let relativeDim = relativeClip.scale.dim(1)
         guard [rawQueries, rawRelative, rawKeys, rawValues].allSatisfy({ $0.dtype == .bfloat16 }),
