@@ -349,10 +349,11 @@ struct HyV4FlashTests {
 
             let cache = try decoder.newCache(parameters: nil)
             for range in [0 ..< 22, 22 ..< 41, 41 ..< 43, 43 ..< 60] {
+                let history = positions[..<range.upperBound].expandedDimensions(axis: 0)
+                try #require(history.shape == [1, range.upperBound, 3])
                 let part = decoder.mediaLogits(
                     ids[0..., range], media: visual.slice(range),
-                    positions: positions[.newAxis, ..<range.upperBound], cache: cache,
-                    lastOnly: false)
+                    positions: history, cache: cache, lastOnly: false)
                 #expect(largestDifference(part, full[0..., range]) < 1e-4)
             }
         }
