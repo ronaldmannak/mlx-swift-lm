@@ -64,6 +64,17 @@ struct ExpertCacheTests {
         #expect(load(grown, [12, 13], heat: heat).loaded == 0)
     }
 
+    @Test func rowGroupsFitTheBank() {
+        let ids = [0, 1, 2, 1, 3, 4, 4, 3, 5, 5]
+        #expect(expertRowGroups(ids, rows: 5, capacity: 6) == [0 ..< 5])
+        #expect(expertRowGroups(ids, rows: 5, capacity: 3) == [0 ..< 2, 2 ..< 5])
+        #expect(
+            expertRowGroups(ids, rows: 5, capacity: 2) == [0 ..< 1, 1 ..< 2, 2 ..< 4, 4 ..< 5])
+        // Without a cache every row runs alone.
+        #expect(expertRowGroups(ids, rows: 5, capacity: 0) == (0 ..< 5).map { $0 ..< $0 + 1 })
+        #expect(expertRowGroups([7, 7], rows: 1, capacity: 1) == [0 ..< 1])
+    }
+
     @Test func readsReportMissingBytes() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }

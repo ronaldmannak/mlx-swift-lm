@@ -110,6 +110,27 @@ package struct ExpertSlots {
     }
 }
 
+/// Split a decode batch into consecutive rows whose distinct experts fit in `capacity`.
+/// Finish each group before loading the next, so loading never replaces an expert in use.
+/// `ids` holds the same number of routes for every row. A group has at least one row.
+package func expertRowGroups(_ ids: [Int], rows: Int, capacity: Int) -> [Range<Int>] {
+    let routes = ids.count / rows
+    var groups = [Range<Int>]()
+    var experts = Set<Int>()
+    var start = 0
+    for row in 0 ..< rows {
+        let needed = ids[row * routes ..< (row + 1) * routes]
+        experts.formUnion(needed)
+        if row > start && experts.count > capacity {
+            groups.append(start ..< row)
+            start = row
+            experts = Set(needed)
+        }
+    }
+    groups.append(start ..< rows)
+    return groups
+}
+
 /// A fixed number of experts in MLX-owned storage. With raw buffers outside MLX's
 /// residency sets, decoding slows down several times once memory fills up.
 /// The caller serializes access and evaluates `previous` before the next change.

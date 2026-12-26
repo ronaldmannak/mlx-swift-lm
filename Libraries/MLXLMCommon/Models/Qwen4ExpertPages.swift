@@ -329,12 +329,31 @@ package struct Qwen4ExpertPages {
             guard persistent else {
                 return project(expanded, indices: indices, weights: stage(tensors, ids: ids))
             }
+            let routes = indices.dim(-1)
+            let groups = expertRowGroups(ids, rows: ids.count / routes, capacity: capacity)
+            if groups.count == 1 {
+                return decode(expanded, indices: indices, ids: ids, tensors: tensors, cache: cache)
+            }
+            return concatenated(
+                groups.map { rows in
+                    decode(
+                        expanded[rows], indices: indices[rows],
+                        ids: Array(ids[rows.lowerBound * routes ..< rows.upperBound * routes]),
+                        tensors: tensors, cache: cache)
+                }, axis: 0)
+        }
+
+        /// One group of rows. Without a cache it is a single row.
+        private func decode(
+            _ expanded: MLXArray, indices: MLXArray, ids: [Int], tensors: [Tensor],
+            cache: AdaptiveCache?
+        ) -> MLXArray {
             let (result, hits) = decodeLock.withLock {
                 // The down projection depends on all three weight groups. Finish it
                 // before overwriting any bytes, including for an unevaluated caller.
                 if let previous = bank?.previous { eval(previous) }
                 bank?.previous = nil
-                let rows = max(capacity, ids.count)
+                let rows = capacity > 0 ? capacity : ids.count
                 if bank?.capacity != rows {
                     bank = ExpertBank(capacity: rows, planes: tensors.map(\.plane))
                 }
@@ -392,7 +411,8 @@ package struct Qwen4ExpertPages {
             output: MLXArray, inverseOrder: MLXArray?
         ) {
             let expanded = MLX.expandedDimensions(x, axes: [-2, -3])
-            if let pool, x.size == x.dim(-1) {
+            // Decoding feeds one position per row. Prompts keep their own path.
+            if let pool, x.size == x.dim(-1) || (x.ndim == 3 && x.dim(1) == 1) {
                 let tensors = [gate, up, down].flatMap { [$0.weight, $0.scales, $0.biases] }
                 let selected = cache?.pool(for: layer) ?? pool
                 return (
