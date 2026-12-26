@@ -180,6 +180,39 @@ struct Qwen4GroupedPrefillTests {
         }
     }
 
+    @Test func dynamicBudgetControlsWavesAndContinuationBoundaries() throws {
+        let (model, prefix) = try fixture()
+        try grouped {
+            let progress = Mutex<[Int]>([])
+            var iterator = BatchTokenIterator(
+                model: model, maxTokens: 1,
+                prefill: .init(
+                    stepSize: 8, progress: { done, _ in progress.withLock { $0.append(done) } }))
+            iterator.prefillStepSize = { 4 }
+            let prompts = (0 ..< 3).map { row in Array((40 + row) ..< (47 + row)) }
+            let ids = iterator.insert(
+                prompts: prompts, caches: prompts.map { _ in prefix.makeCache() })
+            var captured = [Int]()
+            while let step = try iterator.next(
+                capturingPromptCachesFor: Set(ids), finalCachesFor: [])
+            {
+                for case .failed(_, let error) in step.events { throw error }
+                for snapshot in step.promptCaches {
+                    let saved = try #require(snapshot.qwen4Continuation)
+                    #expect(saved.tokenCount == 23 + 6)
+                    #expect(saved.continuationWidth == 3)
+                    #expect(
+                        !saved.canResumeInBatch(
+                            promptTokenCount: 23 + 15, prefill: .init(stepSize: 8)))
+                    captured.append(snapshot.id)
+                }
+            }
+            iterator.synchronizeGeneration()
+            #expect(captured == ids)
+            #expect(progress.withLock { $0 } == [3, 6, 7, 3, 6, 7, 3, 6, 7])
+        }
+    }
+
     @Test func defaultDoesNotGroupOrUseTheAdmissionCallback() throws {
         let (model, prefix) = try fixture()
         var iterator = BatchTokenIterator(model: model, maxTokens: 1)

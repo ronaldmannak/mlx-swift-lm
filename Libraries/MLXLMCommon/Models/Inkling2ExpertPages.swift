@@ -133,12 +133,15 @@ package struct Inkling2ExpertPages {
         }
 
         func callAsFunction(_ x: MLXArray, indices: MLXArray) -> MLXArray {
-            pool.withWeights(layer: index, tensors: tensors, indices: indices) { bank, routes in
+            pool.withWeights(layer: index, tensors: tensors, x, indices: indices) {
+                bank, x, routes, prompt in
+                // MLX picks its sorted kernel from the number of rows in the bank, which can
+                // be small while decoding. Only prompts report sorted routes.
                 Inkling2Experts.project(
                     x, indices: routes, quantized: true,
                     gateCap: gateCap, upCap: upCap,
-                    gateUp: { Self.project(bank.weights[0 ..< 3], $0, $1, $2) },
-                    down: { Self.project(bank.weights[3 ..< 6], $0, $1, $2) })
+                    gateUp: { Self.project(bank.weights[0 ..< 3], $0, $1, $2 && prompt) },
+                    down: { Self.project(bank.weights[3 ..< 6], $0, $1, $2 && prompt) })
             }
         }
     }
@@ -207,8 +210,9 @@ package struct Inkling2ExpertPages {
         }
 
         func withWeights(
-            layer: Int, tensors: [Tensor], indices: MLXArray,
-            project: (ExpertBank, MLXArray) -> MLXArray
+            layer: Int, tensors: [Tensor], _ x: MLXArray, indices: MLXArray,
+            project: (_ bank: ExpertBank, _ x: MLXArray, _ routes: MLXArray, _ prompt: Bool)
+                -> MLXArray
         ) -> MLXArray {
             let ids = indices.asArray(Int32.self).map(Int.init)
             precondition(ids.allSatisfy { (0 ..< experts).contains($0) })
@@ -232,17 +236,30 @@ package struct Inkling2ExpertPages {
                     if stale == 0 { Memory.clearCache() }
                 }
                 let result: MLXArray
-                if ids.count == 8 {
+                // Decoding feeds one position per row.
+                if indices.dim(-2) == 1 {
                     prompt = nil
                     let bank = decode ?? ExpertBank(capacity: rows, planes: planes)
                     decode = bank
-                    let selected = bank.select(
-                        ids.map { layer * experts + $0 }, group: 3, read: read)
+                    let keys = ids.map { layer * experts + $0 }
+                    let count = indices.dim(-1)
+                    let groups = expertRowGroups(keys, rows: keys.count / count, capacity: rows)
+                    var outputs = [MLXArray]()
+                    for group in groups {
+                        // Finish a group before the next one replaces its experts.
+                        if let last = outputs.last { eval(last) }
+                        let selected = bank.select(
+                            Array(keys[group.lowerBound * count ..< group.upperBound * count]),
+                            group: 3, read: read)
+                        misses += selected.loaded
+                        let input = groups.count == 1 ? x : x[group]
+                        let slots = MLXArray(selected.rows.map(Int32.init))
+                            .asType(indices.dtype)
+                            .reshaped(groups.count == 1 ? indices.shape : [group.count, 1, count])
+                        outputs.append(project(bank, input, slots, false))
+                    }
                     requests += ids.count
-                    misses += selected.loaded
-                    let routes = MLXArray(selected.rows.map(Int32.init))
-                        .asType(indices.dtype).reshaped(indices.shape)
-                    result = project(bank, routes)
+                    result = outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 0)
                 } else {
                     if pressure == .normal { resize(maximum) }
                     // Preserve the full expert axis for MLX's sorted kernel selection.
@@ -251,7 +268,7 @@ package struct Inkling2ExpertPages {
                     let unique = Set(ids).sorted()
                     bank.fill(unique.map { ($0, $0) }, group: 3, read: read)
                     grouped += unique.count
-                    result = project(bank, indices)
+                    result = project(bank, x, indices, true)
                 }
                 lastOutput = result
                 return result

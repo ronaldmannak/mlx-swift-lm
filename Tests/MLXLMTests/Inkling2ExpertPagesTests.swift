@@ -82,6 +82,50 @@ final class Inkling2ExpertPagesTests: XCTestCase {
         XCTAssertEqual(pool.statistics["groupedBytes"], 8 * layout.reduce(0) { $0 + $1.stride })
     }
 
+    /// Every row gets the bytes it gets alone, also when the rows' experts exceed the bank.
+    /// The bank never holds less than the eight experts of one row.
+    func testBatchedDecodeMatchesEachRowAlone() throws {
+        let (tensors, _) = try fixture(1)
+        let stride = tensors.reduce(0) { $0 + $1.stride }
+        let x = MLXRandom.normal([4, 1, 128]).asType(.bfloat16)
+        let batches: [[Int32]] = [
+            (0 ..< 4).flatMap { row in (0 ..< 8).map { Int32((row * 5 + $0) % 16) } },
+            (0 ..< 4).flatMap { row in (0 ..< 8).map { Int32((row + $0 * 2) % 16) } },
+        ]
+        for (bytes, level, rows) in [
+            (0, ExpertPressure.normal, 8), (9 * stride + 1, .normal, 9), (16 * stride, .normal, 16),
+            (16 * stride, .warning, 8), (12 * stride, .warning, 8), (32 * stride, .critical, 8),
+        ] {
+            func layer(_ bytes: Int) -> (Pages.Pool, Pages.Layer) {
+                let pool = Pages.Pool(layout: tensors, cacheBytes: bytes)
+                return (
+                    pool,
+                    Pages.Layer(index: 1, tensors: tensors, pool: pool, gateCap: 4, upCap: 25)
+                )
+            }
+            let (pool, together) = layer(bytes)
+            let (_, single) = layer(16 * stride)
+            pool.adjust(to: level)
+            var pending = [(output: MLXArray, alone: [Data])]()
+            for ids in batches + batches {
+                let routes = MLXArray(ids).reshaped(4, 1, 8)
+                let alone = (0 ..< 4).map { row in
+                    single(x[row ..< row + 1], indices: routes[row ..< row + 1]).asData().data
+                }
+                pending.append((together(x, indices: routes), alone))
+            }
+            XCTAssertEqual(pool.statistics["capacityBytes"], rows * stride)
+            XCTAssertEqual(pool.statistics["groupedBytes"], 0)
+            XCTAssertEqual(pool.statistics["decodeRequests"], 128)
+            if rows == 16 { XCTAssertEqual(pool.statistics["decodeMisses"], 16) }
+            for (output, alone) in pending.reversed() {
+                for row in 0 ..< 4 {
+                    XCTAssertEqual(output[row ..< row + 1].asData().data, alone[row])
+                }
+            }
+        }
+    }
+
     func testPressureShrinksDecodeStorageUntilTheNextPrompt() throws {
         let (tensors, _) = try fixture(0)
         let row = tensors.reduce(0) { $0 + $1.stride }

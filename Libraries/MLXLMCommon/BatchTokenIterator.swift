@@ -163,6 +163,15 @@ public struct BatchTokenIterator {
     private let stopTokens: Set<Int>
     private let maxTokens: Int
     private let prefill: PrefillParameters
+    /// Asked for the chunk size as each prompt starts, so a host can follow the memory it has
+    /// left. `nil` keeps the size the iterator was created with.
+    public var prefillStepSize: (() -> Int)?
+    /// The prefill parameters for a prompt that starts now.
+    private var rowPrefill: PrefillParameters {
+        var parameters = prefill
+        if let prefillStepSize { parameters.stepSize = prefillStepSize() }
+        return parameters
+    }
     /// Share a long Qwen4 text prompt with its requested snapshot as the row joins.
     /// Has no effect when the caller does not request prompt capture for the row.
     public var shareQwen4PromptCaches = true
@@ -215,6 +224,7 @@ public struct BatchTokenIterator {
 
     /// A queued row partway through a resumable prefill: its own cache and the chunks left.
     private struct Resume {
+        let prefill: PrefillParameters
         let cache: [KVCache]
         let prompt: LMInput.Text
         let chunks: [Range<Int>]
@@ -757,17 +767,18 @@ public struct BatchTokenIterator {
                     throw KVCacheError(
                         message: "Qwen4 prefill exceeds the memory budget even without peers")
                 }
+                let rowPrefill = rowPrefill
                 let rowCache = try rowCache(for: item, joining: [], admittedState: nil)
                 item.row.promptPositionCount = promptPositionCount(for: item, cache: rowCache)
                 let prompt = LMInput.Text(tokens: MLXArray(item.prompt.map { Int32($0) }))
                 let media = try (model as? any ResumableMediaPrefillModel)?.mediaPrefill(
-                    item.input ?? LMInput(text: prompt), prefill: prefill)
+                    item.input ?? LMInput(text: prompt), prefill: rowPrefill)
                 resume = Resume(
-                    cache: rowCache, prompt: prompt,
+                    prefill: rowPrefill, cache: rowCache, prompt: prompt,
                     chunks: media?.chunks
                         ?? Qwen4SharedPrefix.remainingChunks(
-                            cache: rowCache, total: total, prefill: prefill)
-                        ?? model.prefillChunks(for: prompt, prefill: prefill),
+                            cache: rowCache, total: total, prefill: rowPrefill)
+                        ?? model.prefillChunks(for: prompt, prefill: rowPrefill),
                     media: media)
                 item.input = nil
             }
@@ -789,7 +800,7 @@ public struct BatchTokenIterator {
                         resume.continuation =
                             Qwen4SharedPrefix.continuation(
                                 cache: resume.cache, start: item.row.promptPositionCount - total,
-                                processed: range.upperBound, total: total, prefill: prefill)
+                                processed: range.upperBound, total: total, prefill: resume.prefill)
                             ?? resume.continuation
                     }
                     // As PrefillParameters.forEachChunk does after each chunk.
@@ -813,7 +824,7 @@ public struct BatchTokenIterator {
             }
             prefill.progress?(total, total)
             let (row, rowState) = try joinable(
-                item, cache: resume.cache, output: output, joining: [],
+                item, cache: resume.cache, output: output, joining: [], prefill: resume.prefill,
                 capturingPrompt: promptIDs.contains(id), continuation: resume.continuation)
             pending.removeFirst()
             let joined = join([row], state: rowState)
@@ -910,7 +921,11 @@ public struct BatchTokenIterator {
     }
 
     private func canGroupFirstRows(_ model: any Qwen4GroupedPrefillModel) -> Bool {
-        guard pending.count >= Qwen4PrefillGroup.minRows else { return false }
+        // A wave evaluates every suffix in full before the rows start. A dynamic
+        // budget must instead be read when each prompt starts, after its peers.
+        guard prefillStepSize == nil, pending.count >= Qwen4PrefillGroup.minRows else {
+            return false
+        }
         var group = Qwen4PrefillGroup()
         return pending.prefix(Qwen4PrefillGroup.minRows).allSatisfy { item in
             item.prepared == nil && item.resume == nil && item.input == nil
@@ -930,7 +945,8 @@ public struct BatchTokenIterator {
         pending = []
         var wave = [Pending]()
         var peers = rows.map(\.id)
-        var grouping = true
+        // Keep per-row memory admission even when dynamic sizing prevents grouping.
+        var grouping = prefillStepSize == nil
         let limit = min(prefill.resolvedStepSize(), Qwen4PrefillGroup.maxSuffix)
         for (index, item) in queue.enumerated() {
             if index >= Qwen4PrefillGroup.maxRows || peers.count >= Qwen4PrefillGroup.maxRows
@@ -1011,7 +1027,7 @@ public struct BatchTokenIterator {
         prefill.progress?(item.prompt.count, item.prompt.count)
         return try joinable(
             item, cache: prepared.cache, output: LMOutput(logits: prepared.logits),
-            joining: admitted, capturingPrompt: capturingPrompt)
+            joining: admitted, prefill: prefill, capturingPrompt: capturingPrompt)
     }
 
     /// Prefills the queued prompts separately, in queue order, and joins the ones that can
@@ -1183,6 +1199,7 @@ public struct BatchTokenIterator {
         // together right-padded: the recurrent models' scans do not honour the prepared
         // lengths yet.
         let input = item.input ?? LMInput(tokens: MLXArray(item.prompt.map { Int32($0) }))
+        let prefill = rowPrefill
         let output: LMOutput
         var item = item
         item.row.promptPositionCount = promptPositionCount(
@@ -1217,7 +1234,7 @@ public struct BatchTokenIterator {
             output = prepared
         }
         return try joinable(
-            item, cache: rowCache, output: output, joining: admitted,
+            item, cache: rowCache, output: output, joining: admitted, prefill: prefill,
             capturingPrompt: capturingPrompt, continuation: continuation)
     }
 
@@ -1285,7 +1302,7 @@ public struct BatchTokenIterator {
     /// - Returns: the row, and the model state its prefill returned, if any
     private func joinable(
         _ item: Pending, cache rowCache: [KVCache], output: LMOutput, joining admitted: [Prefilled],
-        capturingPrompt: Bool, continuation: Qwen4SharedPrefix? = nil
+        prefill: PrefillParameters, capturingPrompt: Bool, continuation: Qwen4SharedPrefix? = nil
     ) throws -> (Prefilled, LMOutput.State?) {
         try model.checkGeneration()
         let rowState = output.state?.isEmpty == false ? output.state : nil
