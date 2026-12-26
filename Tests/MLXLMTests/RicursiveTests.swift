@@ -130,6 +130,43 @@ final class RicursiveTests: XCTestCase {
         }
     }
 
+    func testUnequalBatchPositionsMatchReferenceThroughWindowAndFilter() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try makeTiny()
+            let prompt = RicursiveReferenceValues.prompt
+            let expected = try reference(RicursiveReferenceValues.fullLogits)
+            // The short row still has padding when the long row has wrapped its window.
+            var starts = [3, 13]
+            let singles = try starts.map { length in
+                let cache = try model.newCache()
+                eval(model(MLXArray(prompt.prefix(length).map(Int32.init))[.newAxis], cache: cache))
+                eval(cache)
+                return cache
+            }
+            let batch = try singles[0].indices.map { layer in
+                try mergeCaches(singles.map { $0[layer] })
+            }
+            func check(_ length: Int) {
+                let tokens = starts.flatMap { start in
+                    prompt[start ..< start + length].map(Int32.init)
+                }
+                let logits = model(MLXArray(tokens).reshaped(starts.count, length), cache: batch)
+                for (row, start) in starts.enumerated() {
+                    let difference = maxDifference(
+                        rows(logits[row]), Array(expected[start ..< start + length]))
+                    XCTAssertLessThan(difference, 2e-5, "row \(row) at position \(start)")
+                }
+                starts = starts.map { $0 + length }
+            }
+            check(1)
+            check(2)
+            for _ in 0 ..< 4 { check(1) }
+            for layer in batch { layer.filter(batchIndices: MLXArray([Int32(0)])) }
+            starts.removeLast()
+            check(1)
+        }
+    }
+
     func testPrepareLeavesTheLastTokenAndKeepsParity() throws {
         try Device.withDefaultDevice(.cpu) {
             let model = try makeTiny()
@@ -272,7 +309,7 @@ final class RicursiveTests: XCTestCase {
                 [-source[.ellipsis, 8...], source[.ellipsis, ..<8]], axis: -1)
             let expected = (source * cosine + rotated * sine).asType(.bfloat16)
             let tables = ricursiveRoPETables(
-                offset: 300, length: 3, inverseFrequencies: inverseFrequencies)
+                offset: .scalar(300), length: 3, inverseFrequencies: inverseFrequencies)
             let actual = ricursiveRoPE(x, cosine: tables.cosine, sine: tables.sine)
             XCTAssertEqual(actual.dtype, .bfloat16)
             XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self))
