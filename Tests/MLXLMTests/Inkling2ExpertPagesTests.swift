@@ -1,6 +1,7 @@
 // Copyright © 2026 PicoMLX. All rights reserved.
 
 #if os(macOS)
+import Cmlx
 import Foundation
 import MLX
 import XCTest
@@ -30,6 +31,21 @@ final class Inkling2ExpertPagesTests: XCTestCase {
             Pages.Tensor(shard: shard, spec: try XCTUnwrap(shard.header[name]))
         }
         return (tensors, arrays)
+    }
+
+    func testSharedPoolFinishesProjectionsBeforeReturning() throws {
+        let (tensors, _) = try fixture(0)
+        let pool = Pages.Pool(layout: tensors, cacheBytes: 0)
+        let layer = Pages.Layer(index: 0, tensors: tensors, pool: pool, gateCap: 4, upCap: 25)
+        // A two-row decode and an image prefill must each own a finished result.
+        for (batch, length) in [(2, 1), (1, 2)] {
+            let x = MLXArray.ones([batch, length, 128], dtype: .bfloat16)
+            let routes = MLXArray((0 ..< 16).map(Int32.init)).reshaped(batch, length, 8)
+            let result = layer(x, indices: routes)
+            var ready = false
+            XCTAssertEqual(_mlx_array_is_available(&ready, result.ctx), 0)
+            XCTAssertTrue(ready, "batch=\(batch), length=\(length)")
+        }
     }
 
     func testLoopReuseAndEvictionPreserveLazyOutputs() throws {
