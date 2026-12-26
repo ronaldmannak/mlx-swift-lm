@@ -8,9 +8,9 @@ let package = Package(
     name: "mlx-swift-lm",
     platforms: [
         .macOS(.v15),
-        .iOS(.v17),
-        .tvOS(.v17),
-        .visionOS(.v1),
+        .iOS(.v18),
+        .tvOS(.v18),
+        .visionOS(.v2),
     ],
     products: [
         .library(
@@ -407,7 +407,7 @@ let package = Package(
         // Grammar-constrained ("guided") generation engine built on the
         // vendored xgrammar C++ via CXGrammar. Standalone: depends only on
         // CXGrammar + MLXLMCommon + MLX, with no FoundationModels coupling and
-        // no @available floor beyond the package's macOS 15 / iOS 17 minimum.
+        // no @available floor beyond the package's macOS 15 / iOS 18 minimum.
         .target(
             name: "MLXGuidedGeneration",
             dependencies: [

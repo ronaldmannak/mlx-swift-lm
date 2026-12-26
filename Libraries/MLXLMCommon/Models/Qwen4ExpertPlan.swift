@@ -2,7 +2,7 @@
 
 import Foundation
 
-/// A local 35B A3B affine 4-bit text checkpoint with file-backed experts and n-grams.
+/// A local 35B A3B affine 4-bit checkpoint with file-backed experts and n-grams.
 /// Keep the files immutable until the model and all pending GPU work are released.
 /// Each load creates a private decode buffer and adaptive cache.
 public struct Qwen4ExpertPlan: Sendable, Equatable {

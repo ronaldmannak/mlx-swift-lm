@@ -6,6 +6,7 @@ import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
+import Synchronization
 
 /// Maps each token and the ones before it to the rows of one layer's table.
 struct HyV4FlashNgrams {
@@ -82,6 +83,8 @@ struct HyV4FlashNgrams {
 final class HyV4FlashNgramTable: Sendable {
     let ngrams: HyV4FlashNgrams
     private let file: FileHandle
+    private let failed = Mutex(false)
+    var readFailed: Bool { failed.withLock { $0 } }
     private let start: Int
     private let width: Int
 
@@ -127,14 +130,13 @@ final class HyV4FlashNgramTable: Sendable {
     private var stride: Int { width * DType.bfloat16.size }
 
     private func read(_ row: Int, into output: UnsafeMutableRawPointer) {
-        var done = 0
-        while done < stride {
-            let count = pread(
-                file.fileDescriptor, output + done, stride - done,
-                off_t(start + row * stride + done))
-            if count < 0 && errno == EINTR { continue }
-            precondition(count > 0, "Cannot read the Hy4 Engram table")
-            done += count
+        guard readExpert(file.fileDescriptor, at: start + row * stride, count: stride, to: output)
+        else {
+            // Never expose uninitialized bytes. The iterator rejects this forward and
+            // all later requests on the damaged checkpoint until it is reloaded.
+            output.initializeMemory(as: UInt8.self, repeating: 0, count: stride)
+            failed.withLock { $0 = true }
+            return
         }
     }
 }

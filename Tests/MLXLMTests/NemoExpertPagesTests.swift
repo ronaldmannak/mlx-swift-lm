@@ -586,6 +586,8 @@ extension NemoExpertPagesTests {
             #expect(held != nil)
             #expect(weights[1, 0, 0].item(UInt32.self) == 1021)
         }
+        // MLX releases memory it does not own just after it signals that the GPU is done.
+        for _ in 0 ..< 100 where held != nil { Thread.sleep(forTimeInterval: 0.01) }
         #expect(held == nil)
     }
 
