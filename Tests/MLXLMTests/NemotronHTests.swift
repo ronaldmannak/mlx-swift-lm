@@ -2,10 +2,11 @@
 
 import Foundation
 import MLX
-import MLXLLM
 import MLXLMCommon
 import MLXNN
 import XCTest
+
+@testable import MLXLLM
 
 public class NemotronHTests: XCTestCase {
 
@@ -33,6 +34,59 @@ public class NemotronHTests: XCTestCase {
             nGroup: 2,
             topkGroup: 1
         )
+    }
+
+    func testShardedRoutedExperts() throws {
+        for latent in [nil, 32] as [Int?] {
+            try assertShardingKeepsTheModel { quantized in
+                MLXRandom.seed(11)
+                var args = self.makeTestConfig(pattern: "ME*E")
+                args.nSharedExperts = 1
+                args.moeLatentSize = latent
+                let model = NemotronHModel(args)
+                if quantized {
+                    // Like Cascade, quantize every block so MLXNN receives a dense layer array.
+                    quantize(model: model, groupSize: 32, bits: 4)
+                }
+                eval(model)
+                return model
+            }
+        }
+    }
+
+    func testUnevenCascadeExpertGroups() throws {
+        let weights = [
+            "fc1.weight": MLXArray(0 ..< 1856 * 8).reshaped(1, 1856, 8),
+            "fc1.scales": MLXArray(0 ..< 1856).reshaped(1, 1856, 1),
+            "fc2.weight": MLXArray(0 ..< 64 * 232).reshaped(1, 64, 232),
+            "fc2.scales": MLXArray(0 ..< 64 * 29).reshaped(1, 64, 29),
+            "fc2.biases": MLXArray(0 ..< 64 * 29).reshaped(1, 64, 29),
+        ]
+        let full = ModuleParameters.unflattened(weights)
+        let parts = try (0 ..< 2).map { rank in
+            let part = try nemotronHExpertShard(
+                full, width: 1856, groupSize: 64, rank: rank, size: 2)
+            return Dictionary(uniqueKeysWithValues: part.flattened())
+        }
+        XCTAssertEqual(parts[0]["fc1.weight"]?.dim(1), 15 * 64)
+        XCTAssertEqual(parts[1]["fc2.weight"]?.dim(2), 14 * 8)
+        XCTAssertEqual(parts[1]["fc2.scales"]?.dim(2), 14)
+        for (key, whole) in weights {
+            let slices = try parts.map { try XCTUnwrap($0[key]) }
+            let joined = concatenated(slices, axis: key.hasPrefix("fc1.") ? 1 : 2)
+            XCTAssertTrue(arrayEqual(joined, whole).item(Bool.self))
+        }
+        XCTAssertThrowsError(
+            try nemotronHExpertShard(full, width: 1856, groupSize: 64, rank: 0, size: 30))
+    }
+
+    func testDenseCheckpointRejectsSharding() throws {
+        let model = NemotronHModel(makeTestConfig(pattern: "M*-"))
+        XCTAssertThrowsError(try model.shard(group: MLXDistributed.initialize())) { error in
+            guard case ModelFactoryError.invalidConfiguration = error else {
+                return XCTFail("Unexpected sharding error: \(error)")
+            }
+        }
     }
 
     // MARK: - Configuration Decoding Tests
