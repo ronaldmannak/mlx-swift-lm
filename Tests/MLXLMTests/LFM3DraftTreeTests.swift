@@ -218,6 +218,28 @@ struct LFM3DraftTreeTests {
         }
     }
 
+    @Test func rejectsMalformedTreeInputs() throws {
+        let model = try target()
+        let draft = drafter()
+        let cache = try model.newCache(parameters: nil)
+        let features = MLXArray.zeros([1, 2, 2 * Self.hidden])
+        func make(_ input: MLXArray, context: [MLXArray] = [], nodes: Int = 15) throws {
+            _ = try LFM3TreeDecoder(
+                anchor: 1, features: input, context: context, cache: cache,
+                target: model, drafter: draft, nodes: nodes)
+        }
+        for count in [0, -1, 16] {
+            #expect(throws: ModelFactoryError.self) { try make(features, nodes: count) }
+        }
+        #expect(throws: ModelFactoryError.self) { try make(MLXArray([1])) }
+        #expect(throws: ModelFactoryError.self) { try make(features, context: [features]) }
+        let malformed = Array(repeating: MLXArray([1]), count: 4)
+        #expect(throws: ModelFactoryError.self) { try make(features, context: malformed) }
+        var context = draft.projectContext(features, position: 0)
+        context[1] = MLXArray.zeros([1, 2, 3, 16])
+        #expect(throws: ModelFactoryError.self) { try make(features, context: context) }
+    }
+
     /// Whatever the drafter proposes, output must be the target's own: its likeliest token,
     /// or the one that one-token decoding draws with the same seed. The drafter's context
     /// can come from a saved prompt.

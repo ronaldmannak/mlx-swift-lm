@@ -56,8 +56,34 @@ public struct LFM3TreeDecoder {
         target: LFM3Model, drafter: DFlash2DraftModel, nodes: Int = 15, chain: Bool = false,
         temperature: Float = 0, randomState: MLXRandom.RandomState = .init()
     ) throws {
-        guard drafter.candidateSelector != nil else {
+        guard let selector = drafter.candidateSelector else {
             throw ModelFactoryError.invalidConfiguration("A draft tree needs a DFlash2 selector")
+        }
+        let config = drafter.config
+        guard nodes > 0, nodes < selector.topK, selector.topK <= min(32, target.vocabularySize),
+            drafter.blockSize > 1, !chain || nodes < drafter.blockSize,
+            (0 ..< target.vocabularySize).contains(anchor), Int32(exactly: anchor) != nil,
+            temperature.isFinite, temperature >= 0
+        else {
+            throw ModelFactoryError.invalidConfiguration(
+                "Invalid draft tree size, anchor or temperature")
+        }
+        guard config.hiddenSize == target.configuration.hiddenSize,
+            features.ndim == 3, features.dim(0) == 1, features.dim(1) > 0,
+            features.dim(2) == drafter.targetLayerIds.count * config.hiddenSize
+        else {
+            throw ModelFactoryError.invalidConfiguration("Invalid draft tree prompt features")
+        }
+        guard context.isEmpty || context.count == 2 * config.hiddenLayers,
+            context.allSatisfy({ $0.ndim == 4 })
+        else {
+            throw ModelFactoryError.invalidConfiguration("Expected a key and value per draft layer")
+        }
+        let reused = context.first?.dim(2) ?? 0
+        guard context.allSatisfy({ $0.shape == [1, config.kvHeads, reused, config.headDim] }),
+            reused <= Int(Int32.max) - features.dim(1) - drafter.blockSize
+        else {
+            throw ModelFactoryError.invalidConfiguration("Invalid draft tree context dimensions")
         }
         self.target = target
         self.drafter = drafter
@@ -67,9 +93,7 @@ public struct LFM3TreeDecoder {
         self.temperature = temperature
         self.randomState = randomState
         drafterState = drafter.makeState()
-        let reused = context.first?.dim(2) ?? 0
         if reused > 0 {
-            precondition(context.count == 2 * drafterState.contextCaches.count)
             for (index, cache) in drafterState.contextCaches.enumerated() {
                 cache.append(
                     keys: context[2 * index], values: context[2 * index + 1],
