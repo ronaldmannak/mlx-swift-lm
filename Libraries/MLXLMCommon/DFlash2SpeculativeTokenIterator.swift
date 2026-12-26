@@ -25,6 +25,14 @@ public enum DFlash2SpeculationError: Error, Equatable {
     case unsupportedBlockSize(requested: Int, maximum: Int)
 }
 
+/// Targets whose plain scratch KV rows are valid only for a restricted request.
+package protocol RestrictedDFlash2Target {
+    func validateDFlash2(
+        drafter: any DFlash2DrafterModel, input: LMInput, prefilledPrefixTokens: Int,
+        parameters: GenerateParameters, blockSize: Int
+    ) throws
+}
+
 /// Token iterator for DFlash2 block speculative decoding.
 ///
 /// Each round verifies `[anchor, draft_1, ..., draft_{S-1}]` in one target pass.
@@ -131,6 +139,11 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         }
         guard input.image == nil, input.video == nil, input.audio == nil else {
             throw DFlash2SpeculationError.textOnly
+        }
+        if let restricted = target as? any RestrictedDFlash2Target {
+            try restricted.validateDFlash2(
+                drafter: drafter, input: input, prefilledPrefixTokens: prefilledPrefixTokens,
+                parameters: parameters, blockSize: blockSize)
         }
         let promptLength = input.text.tokens.dim(-1)
         guard prefilledPrefixTokens >= 0, prefilledPrefixTokens < promptLength else {

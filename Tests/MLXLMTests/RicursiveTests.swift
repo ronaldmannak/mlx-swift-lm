@@ -471,4 +471,45 @@ final class RicursiveTests: XCTestCase {
         XCTAssertEqual(
             wrong, 0, "\(wrong) of \(checked.count) differ \(message)", file: file, line: line)
     }
+
+    func testRippleDFlashScratchRowsAndCaptureOrder() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try makeTiny()
+            XCTAssertThrowsError(try model.rippleDFlashCache())
+            XCTAssertFalse(model.dflash2SupportsCache(try model.newCache()))
+            let cache: [KVCache] = (0 ..< 5).map { _ in KVCacheSimple() }
+            let tokens = MLXArray(RicursiveReferenceValues.prompt.prefix(5).map(Int32.init))
+                .reshaped(1, 5)
+            let reference = model.dflash2Prefill(
+                tokens, cache: try model.newCache(), captureLayers: [0, 4])
+            let expected = model(tokens, cache: nil)
+            let prefill = model.dflash2Prefill(
+                tokens[0..., ..<2], cache: cache, captureLayers: [4, 0])
+            XCTAssertLessThan(
+                (prefill.logits - expected[0..., ..<2]).abs().max().item(Float.self), 1e-4)
+
+            // Verify a wrong suffix, keep the first token and overwrite the rejected rows.
+            let first = model.dflash2Verify(
+                DFlash2VerifyRequest(
+                    tokens: concatenated([tokens[0..., 2 ..< 3], tokens[0..., ..<2]], axis: 1),
+                    position: MLXArray([Int32(2)]), positionUpperBound: 2, captureLayers: [4, 0]),
+                cache: cache)
+            XCTAssertTrue(first.recurrentCaptures.isEmpty)
+            XCTAssertLessThan(
+                (first.logits[0, 0] - expected[0, 2]).abs().max().item(Float.self), 1e-4)
+            XCTAssertTrue(cache.allSatisfy { $0.offset == 2 })
+
+            let next = model.dflash2Verify(
+                DFlash2VerifyRequest(
+                    tokens: tokens[0..., 3...], position: MLXArray([Int32(2)]) + Int32(1),
+                    positionUpperBound: 5, captureLayers: [4, 0]), cache: cache)
+            XCTAssertLessThan(
+                (next.logits - expected[0..., 3...]).abs().max().item(Float.self), 1e-4)
+            XCTAssertEqual(next.hidden.count, 2)
+            for (actual, full) in zip(next.hidden, reference.hidden.reversed()) {
+                XCTAssertLessThan((actual - full[0..., 3...]).abs().max().item(Float.self), 1e-4)
+            }
+            XCTAssertTrue(cache.allSatisfy { $0.offset == 2 })
+        }
+    }
 }
