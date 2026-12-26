@@ -124,6 +124,7 @@ struct HyV4ToolCallTests {
             "b": ["anyOf": [["type": "integer"], ["type": "string"]]],
             "c": ["$ref": "#/$defs/Message"],
             "d": ["anyOf": [["type": "integer"], ["type": "boolean"]]],
+            "e": ["anyOf": [["$ref": "#/$defs/Message"], ["type": "null"]]],
         ]
         let parameters: [String: any Sendable] = [
             "type": "object", "properties": properties, "$defs": ["Message": ["type": "string"]],
@@ -134,12 +135,39 @@ struct HyV4ToolCallTests {
         ]
         let frame = Self.frame(
             "write" + Self.argument("a", "true") + Self.argument("b", "42")
-                + Self.argument("c", "null") + Self.argument("d", "true"))
+                + Self.argument("c", "null") + Self.argument("d", "true")
+                + Self.argument("e", "true"))
         let call = try #require(HyV4ToolCallParser().parse(content: frame, tools: [tool]))
         #expect(
             call.function.arguments == [
                 "a": .string("true"), "b": .string("42"), "c": .string("null"), "d": .bool(true),
+                "e": .string("true"),
             ])
+    }
+
+    @Test("Shared string definitions work across branches and circular references terminate")
+    func sharedReferences() {
+        let ref = ["$ref": "#/$defs/Message"]
+        let loop = ["$ref": "#/$defs/Loop"]
+        let parameters: [String: any Sendable] = [
+            "type": "object",
+            "properties": [
+                "text": ["allOf": [ref, ref]],
+                "cycle": loop,
+            ] as [String: any Sendable],
+            "$defs": ["Message": ["type": "string"], "Loop": ["anyOf": [loop, ref]]]
+                as [String: any Sendable],
+        ]
+        let tool: ToolSpec = [
+            "type": "function",
+            "function": ["name": "write", "parameters": parameters] as [String: any Sendable],
+        ]
+        #expect(
+            ToolArgumentNormalization.admitsString(
+                function: "write", argument: "text", tools: [tool]))
+        #expect(
+            !ToolArgumentNormalization.admitsString(
+                function: "write", argument: "cycle", tools: [tool]))
     }
 
     @Test("Quoted protocol text in a broken Hy4 frame cannot become a different call")

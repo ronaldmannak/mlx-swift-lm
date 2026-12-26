@@ -114,42 +114,58 @@ enum ToolArgumentNormalization {
         guard let tools,
             let parameters = ToolSchemaValidator.parametersSchema(ofToolNamed: function, in: tools),
             let properties = parameters["properties"] as? [String: any Sendable],
-            var schema = properties[argument] as? [String: any Sendable]
+            let schema = properties[argument] as? [String: any Sendable]
         else { return false }
         let defs = parameters["$defs"] as? [String: any Sendable]
+        // A nullable argument can put the reference inside anyOf. Cache each definition
+        // once per argument, treating a reference still being resolved as unknown.
         var visited = Set<String>()
-        while let ref = schema["$ref"] as? String, ref.hasPrefix("#/$defs/") {
-            guard visited.insert(ref).inserted,
-                let target = defs?[String(ref.dropFirst("#/$defs/".count))]
-                    as? [String: any Sendable]
-            else { return false }
-            schema = target
+        var resolved = [String: Set<String>]()
+        func resolve(_ ref: String, _ depth: Int) -> Set<String>? {
+            guard ref.hasPrefix("#/$defs/") else { return nil }
+            if !visited.insert(ref).inserted { return resolved[ref] }
+            let name = String(ref.dropFirst("#/$defs/".count))
+            guard !name.contains("/") else { return nil }
+            let key = name.replacingOccurrences(of: "~1", with: "/")
+                .replacingOccurrences(of: "~0", with: "~")
+            guard let target = defs?[key] as? [String: any Sendable] else { return nil }
+            let types = declaredTypes(target, depth: depth, resolve: resolve)
+            resolved[ref] = types
+            return types
         }
-        return declaredTypes(schema, depth: 0)?.contains("string") == true
+        return declaredTypes(schema, depth: 0, resolve: resolve)?.contains("string") == true
     }
 
-    /// Returns only interpretations every branch describes. Unknown branches
-    /// (notably references) prevent coercion rather than being silently ignored.
-    private static func declaredTypes(_ schema: [String: any Sendable], depth: Int) -> Set<String>?
-    {
+    /// Unknown branches prevent coercion rather than being silently ignored.
+    private static func declaredTypes(
+        _ schema: [String: any Sendable], depth: Int,
+        resolve: ((String, Int) -> Set<String>?)? = nil
+    ) -> Set<String>? {
         guard depth < 32,
-            ["$ref", "$dynamicRef", "not", "if", "then", "else"].allSatisfy({ schema[$0] == nil })
+            ["$dynamicRef", "not", "if", "then", "else"].allSatisfy({ schema[$0] == nil })
         else { return nil }
         var result: Set<String>?
+        if let raw = schema["$ref"] {
+            guard let ref = raw as? String, let types = resolve?(ref, depth + 1) else { return nil }
+            result = types
+        }
         if let raw = schema["type"] {
             let names = (raw as? String).map { [$0] } ?? (raw as? [String]) ?? []
             let mapped = names.compactMap(canonicalType)
             guard !names.isEmpty, mapped.count == names.count else { return nil }
-            result = Set(mapped)
+            var types = Set(mapped)
             // Integer is a subtype of number, so intersections such as
             // allOf(number, integer) still describe an integer.
-            if result?.contains("number") == true { result?.insert("integer") }
+            if types.contains("number") { types.insert("integer") }
+            result = result.map { $0.intersection(types) } ?? types
         }
         for key in ["anyOf", "oneOf", "allOf"] where schema[key] != nil {
             guard let branches = schema[key] as? [[String: any Sendable]], !branches.isEmpty else {
                 return nil
             }
-            let types = branches.compactMap { declaredTypes($0, depth: depth + 1) }
+            let types = branches.compactMap {
+                declaredTypes($0, depth: depth + 1, resolve: resolve)
+            }
             guard types.count == branches.count else { return nil }
             let combined = types.dropFirst().reduce(types[0]) {
                 key == "allOf" ? $0.intersection($1) : $0.union($1)
