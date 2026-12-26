@@ -15,6 +15,7 @@ private struct TinyHyV4Flash {
     var window = 8
     var indexTopk = 16
     var latent = 48
+    var moeWidth = 32
     var engramSizes = [2: [[101, 103], [107, 109]], 12: [[113, 127], [131, 137]]]
 
     private let hidden = 64
@@ -29,7 +30,7 @@ private struct TinyHyV4Flash {
             }
             let text: [String: Any] = [
                 "vocab_size": 320, "hidden_size": hidden, "intermediate_size": 96,
-                "moe_intermediate_size": 32, "routed_expert_hidden_size": latent,
+                "moe_intermediate_size": moeWidth, "routed_expert_hidden_size": latent,
                 "n_routed_experts": experts, "num_experts_per_tok": 3,
                 "routed_scaling_factor": 2.5, "swiglu_limit": 0.5,
                 "num_hidden_layers": layers, "first_k_dense_replace": 1, "layer_types": kinds,
@@ -119,13 +120,13 @@ private struct TinyHyV4Flash {
                 mlp(path + "mlp.", 96)
                 add(path, ["mlp.post_fc2_norm.weight": [d]])
             } else {
-                mlp(path + "mlp.shared_experts.", 32)
+                mlp(path + "mlp.shared_experts.", moeWidth)
                 add(
                     path + "mlp.",
                     [
                         "gate.weight": [experts, d], "gate.e_score_correction_bias": [experts],
-                        "experts.gate_up_proj": [experts, 64, latent],
-                        "experts.down_proj": [experts, latent, 32],
+                        "experts.gate_up_proj": [experts, 2 * moeWidth, latent],
+                        "experts.down_proj": [experts, latent, moeWidth],
                         "routed_expert_down_proj.weight": [latent, d],
                         "routed_expert_up_proj.weight": [d, latent],
                         "combine_output_norm.weight": [d],
@@ -220,6 +221,16 @@ private struct TinyHyV4Flash {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // The model keeps its tables open.
         defer { try? FileManager.default.removeItem(at: directory) }
+        let model = HyV4FlashModel(try write(to: directory, change))
+        try loadWeights(modelDirectory: directory, model: model)
+        // The drafter reads layers that the smallest models do not have.
+        let drafter = layers > 9 ? try HyV4FlashDFlyDraftModel.loadBundled(from: directory) : nil
+        return (model, drafter)
+    }
+
+    func write(to directory: URL, _ change: (inout [String: MLXArray]) throws -> Void) throws
+        -> HyV4FlashConfiguration
+    {
         var weights = weights
         weights["vit.perceive.proj.weight"] = MLXArray.zeros([2])
         try change(&weights)
@@ -229,20 +240,17 @@ private struct TinyHyV4Flash {
             .write(to: directory.appendingPathComponent("model.safetensors.index.json"))
         let configuration = try configuration
         try configuration.write(to: directory.appendingPathComponent("config.json"))
-        let model = HyV4FlashModel(
-            try JSONDecoder().decode(HyV4FlashConfiguration.self, from: configuration))
-        try loadWeights(modelDirectory: directory, model: model)
-        // The drafter reads layers that the smallest models do not have.
-        let drafter = layers > 9 ? try HyV4FlashDFlyDraftModel.loadBundled(from: directory) : nil
-        return (model, drafter)
+        return try JSONDecoder().decode(HyV4FlashConfiguration.self, from: configuration)
     }
 }
 
 /// Pack a weight as Tencent does: eight signed 4-bit codes in each word, lowest bits first, and
-/// one scale for 32 columns. Returns the values that the codes stand for.
-private func pack(_ weight: MLXArray) -> (words: MLXArray, scale: MLXArray, values: MLXArray) {
+/// one scale per group. Returns the values that the codes stand for.
+private func pack(_ weight: MLXArray, groupSize: Int = 32) -> (
+    words: MLXArray, scale: MLXArray, values: MLXArray
+) {
     let axes = Array(weight.shape.dropLast())
-    let groups = weight.reshaped(axes + [-1, 32])
+    let groups = weight.reshaped(axes + [-1, groupSize])
     let scale = (abs(groups).max(axis: -1) / 7).asType(.bfloat16)
     let codes = clip(round(groups / scale.expandedDimensions(axis: -1)), min: -8, max: 7)
     let nibbles = (codes + 8).asType(.uint32).reshaped(axes + [-1, 8])
@@ -517,6 +525,63 @@ struct HyV4FlashTests {
                 try largestDifference(
                     logits(packed, Self.tokens, chunks: chunks),
                     logits(plain, Self.tokens, chunks: chunks)) < 1e-4)
+        }
+    }
+
+    @Test func shardedExpertLogits() async throws {
+        let ring = ProcessInfo.processInfo.environment["MLX_TEST_HY4_RING"] == "1"
+        let group = try MLXDistributed.initialize(backend: ring ? .ring : .any, strict: ring)
+        let size = try group.size
+        try #require(size == (ring ? 2 : 1))
+        let tiny = TinyHyV4Flash(
+            layers: 2, latent: 128, moeWidth: 256, engramSizes: [2: [[101, 103], [107, 109]]])
+        for packed in [false, true] {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("HyV4Flash-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let args = try tiny.write(to: directory) { weights in
+                guard packed else { return }
+                for projection in ["gate_up_proj", "down_proj"] {
+                    let name = "model.layers.1.mlp.experts." + projection
+                    let p = pack(weights.removeValue(forKey: name)!, groupSize: 128)
+                    weights[name + "_packed"] = p.words
+                    weights[name + "_scale"] = p.scale
+                }
+            }
+            let whole = HyV4FlashModel(args)
+            try await loadWeights(modelDirectory: directory, model: whole)
+            let experts = try #require(
+                whole.modules().compactMap { $0 as? FusedGateUpSwitchGLU }.first)
+            try experts.validateExpertSharding(size: 2)
+            #expect(
+                throws: ShardingError.indivisible(dimension: "expert width", of: 256, across: 3)
+            ) {
+                try experts.validateExpertSharding(size: 3)
+            }
+            if packed {
+                #expect(
+                    throws: ShardingError.quantizationGroup(
+                        inputDimensions: 256, groupSize: 128, across: 4)
+                ) {
+                    try experts.validateExpertSharding(size: 4)
+                }
+            }
+
+            let sharded = HyV4FlashModel(args)
+            try await loadShardedWeights(modelDirectory: directory, model: sharded, group: group)
+            let weights = Dictionary(uniqueKeysWithValues: sharded.parameters().flattened())
+            let prefix = "model.layers.1.mlp.experts."
+            #expect(weights[prefix + "gate_up_proj.weight"]?.dim(1) == 512 / size)
+            #expect(weights[prefix + "down_proj.weight"]?.dim(2) == (packed ? 32 : 256) / size)
+            #expect(throws: TensorParallelError.alreadySharded) { try sharded.shard(group: group) }
+            let expected = try shardingLogits(whole)
+            let actual = try shardingLogits(sharded)
+            for (a, b) in zip(actual, expected) {
+                #expect(largestDifference(a, b) < 1e-4)
+            }
+            #expect(sharded.generationFailure == nil)
         }
     }
 
@@ -969,6 +1034,13 @@ struct HyV4FlashTests {
         let configuration = try TinyHyV4Flash().configuration
         let drafter = HyV4FlashDFlyDraftModel(
             try JSONDecoder().decode(HyV4FlashDFlyConfiguration.self, from: configuration))
+        let target = HyV4FlashModel(
+            try JSONDecoder().decode(HyV4FlashConfiguration.self, from: configuration))
+        try drafter.validateCompatibility(with: target)
+        try target.shard(group: MLXDistributed.initialize())
+        #expect(throws: MTPDrafterCompatibilityError.self) {
+            try drafter.validateCompatibility(with: target)
+        }
         let small = try JSONDecoder().decode(
             HyV4FlashConfiguration.self, from: TinyHyV4Flash(layers: 10).configuration)
         #expect(throws: MTPDrafterCompatibilityError.self) {
