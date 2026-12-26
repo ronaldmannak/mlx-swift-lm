@@ -151,7 +151,8 @@ final class DeepseekV41VLMTests: XCTestCase {
         let shard = "experts.safetensors"
         try MLX.save(arrays: tensors, url: directory.appendingPathComponent(shard))
         let index = directory.appendingPathComponent("model.safetensors.index.json")
-        try JSONEncoder().encode(["weight_map": tensors.mapValues { _ in shard }]).write(to: index)
+        var files = tensors.mapValues { _ in shard }
+        try JSONEncoder().encode(["weight_map": files]).write(to: index)
         root["omlx_deepseek_v41"] = ["version": 1, "quantized_modules": layout]
         let config = try JSONDecoder().decode(
             DeepseekV41VLMConfiguration.self, from: JSONSerialization.data(withJSONObject: root))
@@ -163,18 +164,22 @@ final class DeepseekV41VLMTests: XCTestCase {
         XCTAssertFalse(resident.excludedCheckpointNamespaces.contains(experts))
         let dense = Dictionary(uniqueKeysWithValues: streamed.parameters().flattened())
         try MLX.save(arrays: dense, url: directory.appendingPathComponent("dense.safetensors"))
+        for key in dense.keys { files[key] = "dense.safetensors" }
+        try JSONEncoder().encode(["weight_map": files]).write(to: index)
         for model in [streamed, resident] {
             try loadWeights(modelDirectory: directory, model: model)
             model.train(false)
         }
         XCTAssertNil(resident.streamedExpertLookups)
-        for input in [LMInput(tokens: MLXArray([1, 2, 3])), prompt()] {
-            let before = try XCTUnwrap(streamed.streamedExpertLookups).misses
-            let actual = try logits(streamed, input, step: 3)
-            let expected = try logits(resident, input, step: 3)
-            XCTAssertLessThan(abs(actual - expected).max().item(Float.self), 0.001)
-            XCTAssertGreaterThan(try XCTUnwrap(streamed.streamedExpertLookups).misses, before)
-        }
+        let text = MLXArray([1, 2, 3])
+        let delta = streamed(text, cache: nil) - resident(text, cache: nil)
+        XCTAssertLessThan(abs(delta).max().item(Float.self), 0.001)
+        let before = try XCTUnwrap(streamed.streamedExpertLookups).misses
+        XCTAssertGreaterThan(before, 0)
+        let actual = try logits(streamed, prompt(), step: 3)
+        let expected = try logits(resident, prompt(), step: 3)
+        XCTAssertLessThan(abs(actual - expected).max().item(Float.self), 0.001)
+        XCTAssertGreaterThan(try XCTUnwrap(streamed.streamedExpertLookups).misses, before)
     }
 
     func testVisionCheckpointAndRouterBias() throws {
