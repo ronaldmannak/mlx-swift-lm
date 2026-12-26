@@ -255,6 +255,29 @@ struct Inkling2DSparkTests {
         }
     }
 
+    @Test("Copies from the prompt keep the greedy tokens without a draft model")
+    func promptCopies() throws {
+        try onCPU {
+            let model = try makeTarget()
+            let prompt = (0 ..< 29).map { $0 % 9 + 3 }
+            let input = LMInput(tokens: MLXArray(prompt.map { Int32($0) }))
+            let expected = try greedy(model, input, maxTokens: 64)
+            // Random weights never repeat the prompt, so the lookup also gets the reply with a
+            // few tokens changed. The model still reads only the prompt.
+            let edited = expected.enumerated().map { $0 % 11 == 10 ? $1 + 1 : $1 }
+            var iterator = PromptCopyTokenIterator(
+                try TokenIterator(
+                    input: input, model: model, parameters: try speculative(maxTokens: 64)),
+                prompt: edited + prompt, blockSize: 4)
+            var result = [Int]()
+            while let token = iterator.next() { result.append(token) }
+            #expect(result == expected)
+            let stats = try #require(iterator.speculativeDecodingTelemetry)
+            #expect(stats.acceptedDraftTokenCount > 10)
+            #expect(stats.rejectedDraftTokenCount > 0)
+        }
+    }
+
     @Test("Lookup matches the complete suffix and handles signed token IDs")
     func promptLookupSuffix() {
         var history = VerifiedPromptLookup()

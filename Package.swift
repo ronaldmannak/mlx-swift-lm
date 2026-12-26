@@ -289,6 +289,17 @@ let package = Package(
             path: "Benchmarks/NanoExpertBench",
             exclude: ["README.md", "nano-prompts.json", "long-prompts.json"]
         ),
+        .executableTarget(
+            name: "VerifiedEditBench",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXLLM",
+                "MLXVLM",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Benchmarks/VerifiedEditBench",
+            exclude: ["README.md", "prompts.py", "run.sh"]
+        ),
         // PicoMLX fork only: one rank of the two-rank tensor-parallel decode check that
         // Tests/ShardedDecodeParity/run.sh launches.
         .executableTarget(
