@@ -13,8 +13,8 @@ import MLXNN
 enum GraniteDoclingLanguage {
 
     fileprivate class Attention: Module {
-        let heads: Int
-        let kvHeads: Int
+        var heads: Int
+        var kvHeads: Int
         let scale: Float
         let rope: RoPELayer
 
@@ -151,7 +151,7 @@ enum GraniteDoclingLanguage {
         @ModuleInfo var model: TextModel
         @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
-        let kvHeads: [Int]
+        var kvHeads: [Int] { model.layers.map { $0.attention.kvHeads } }
         var kvCacheStart: KVCacheStart { .deferred }
         let logitsScaling: Float
 
@@ -161,7 +161,6 @@ enum GraniteDoclingLanguage {
                 self._lmHead.wrappedValue = Linear(
                     config.hiddenSize, config.vocabularySize, bias: false)
             }
-            self.kvHeads = Array(repeating: config.kvHeads, count: config.hiddenLayers)
             self.logitsScaling = config.logitsScaling
         }
 
@@ -736,7 +735,7 @@ public struct GraniteDoclingProcessor: UserInputProcessor {
 /// The prompt is `<doclang>`, or a task prompt such as `<doclang> [<table>, <formula>]`.
 /// The tags in the output are tokens, so decode with special tokens kept.
 public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
-    @ModuleInfo(key: "vision_model") private var visionModel: Vision.VisionModel
+    @ModuleInfo(key: "vision_model") private var visionModel: Vision.VisionModel?
     @ModuleInfo(key: "language_model") private var languageModel:
         GraniteDoclingLanguage.LanguageModel
     @ModuleInfo(key: "density_router") private var densityRouter: DensityRouter?
@@ -751,12 +750,26 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
         languageModel.model.layers
     }
 
-    public init(_ config: GraniteDoclingConfiguration) {
+    private var isSharded = false
+    var supportsPredictionHeads: Bool { !isSharded && visionModel != nil }
+
+    public var excludedCheckpointNamespaces: [String] {
+        guard visionModel == nil else { return [] }
+        return ["vision_model", "density_router"].flatMap { [$0, "model." + $0] }
+    }
+
+    public convenience init(_ config: GraniteDoclingConfiguration) {
+        self.init(config, languageOnly: false)
+    }
+
+    /// The member loads only the decoder and receives the host's projected page rows.
+    public init(_ config: GraniteDoclingConfiguration, languageOnly: Bool) {
         self.config = config
-        self._visionModel.wrappedValue = Vision.VisionModel(config.visionConfiguration)
+        self._visionModel.wrappedValue =
+            languageOnly ? nil : Vision.VisionModel(config.visionConfiguration)
         self._languageModel.wrappedValue = GraniteDoclingLanguage.LanguageModel(
             config.textConfiguration)
-        if let routerHiddenSize = config.densityRouterHiddenSize {
+        if !languageOnly, let routerHiddenSize = config.densityRouterHiddenSize {
             self._densityRouter.wrappedValue = DensityRouter(
                 hiddenSize: config.visionConfiguration.hiddenSize,
                 routerHiddenSize: routerHiddenSize)
@@ -783,7 +796,7 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
     ///   tiles do not have the shape that the vision model reads, or when the frames do not
     ///   divide the tiles into pages
     public func predictFineRoutes(_ input: LMInput) throws -> [Bool] {
-        guard let densityRouter else {
+        guard let densityRouter, let visionModel else {
             throw VLMError.processing("This checkpoint has no density router.")
         }
         guard let image = input.image else {
@@ -824,8 +837,9 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
     ///
     /// Each tile has one run of image tokens in the prompt, and the length of the run is
     /// the number of image tokens that the tile's path makes.
-    private func connectorPaths(tiles: Int, runs: [Range<Int>]) throws -> [Vision.ConnectorPath] {
-        let connector = visionModel.connector
+    private func connectorPaths(
+        _ connector: Vision.Connector, tiles: Int, runs: [Range<Int>]
+    ) throws -> [Vision.ConnectorPath] {
         guard runs.count == tiles else {
             throw VLMError.processing(
                 "Image features and image tokens do not match: \(runs.count) runs of image tokens, but \(tiles) tiles."
@@ -856,6 +870,22 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
             return (embeddings, nil)
         }
 
+        let rows = try projectedRows(
+            inputIds: inputIds, pixelValues: pixelValues, encodedTiles: encodedTiles,
+            dtype: embeddings.dtype)
+        let deepStack = place(
+            base: rows.base, taps: rows.taps, indices: rows.indices, into: embeddings)
+        eval(deepStack)
+        return (embeddings, deepStack)
+    }
+
+    /// Preserve the order of the page runs and the tap order within each tile.
+    private func projectedRows(
+        inputIds: MLXArray, pixelValues: MLXArray, encodedTiles: MLXArray?, dtype: DType
+    ) throws -> (base: MLXArray, taps: MLXArray, indices: [Int]) {
+        guard let visionModel else {
+            throw VLMError.processing("Only the Granite Docling host encodes images.")
+        }
         // The image positions below are positions in one sequence.
         guard inputIds.dim(0) == 1 else {
             throw VLMError.processing(
@@ -876,8 +906,8 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
             while index < ids.count, ids[index] == config.imageTokenId { index += 1 }
             runs.append(start ..< index)
         }
-        let paths = try connectorPaths(tiles: pixelValues.dim(0), runs: runs)
-        let positions = MLXArray(runs.flatMap { Array($0) })
+        let paths = try connectorPaths(
+            visionModel.connector, tiles: pixelValues.dim(0), runs: runs)
 
         let hiddenStates: MLXArray
         let deepStackHiddenStates: [MLXArray]
@@ -904,16 +934,22 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
             start = end
         }
 
-        embeddings[0..., positions, 0...] = concatenated(imageFeatures).asType(embeddings.dtype)
+        return (
+            concatenated(imageFeatures).asType(dtype),
+            concatenated(deepStackFeatures).asType(dtype),
+            runs.flatMap { Array($0) }
+        )
+    }
 
-        let stackedFeatures = concatenated(deepStackFeatures).asType(embeddings.dtype)
+    private func place(
+        base: MLXArray, taps: MLXArray, indices: [Int], into embeddings: MLXArray
+    ) -> MLXArray {
+        let positions = MLXArray(indices)
+        embeddings[0..., positions, 0...] = base
         let deepStack = MLXArray.zeros(
-            [1, inputIds.dim(1), stackedFeatures.dim(1), stackedFeatures.dim(2)],
-            dtype: stackedFeatures.dtype)
-        deepStack[0..., positions, 0..., 0...] = stackedFeatures
-        eval(deepStack)
-
-        return (embeddings, deepStack)
+            [1, embeddings.dim(1), taps.dim(1), taps.dim(2)], dtype: taps.dtype)
+        deepStack[0..., positions, 0..., 0...] = taps
+        return deepStack
     }
 
     public func prepare(
@@ -937,6 +973,9 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
                 "Granite Docling expects unpadded text and optional page images.")
         }
 
+        guard !isSharded || input.image == nil else {
+            throw VLMError.processing("Use projected rows for distributed Granite Docling pages.")
+        }
         let (embeddings, deepStack) = try inputEmbeddings(
             inputIds: inputIds, pixelValues: input.image?.pixels, encodedTiles: encodedTiles)
 
@@ -1010,14 +1049,138 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
         if config.textConfiguration.tieWordEmbeddings {
             rules.append(.excludePrefix("language_model.lm_head"))
         }
+        if visionModel == nil {
+            rules += [.excludePrefix("vision_model"), .excludePrefix("density_router")]
+        }
         var checkpoint = try checkpoint.mapNames(using: CheckpointNameMapping(rules))
-        checkpoint.weights = visionModel.sanitize(weights: checkpoint.weights)
+        if let visionModel {
+            checkpoint.weights = visionModel.sanitize(weights: checkpoint.weights)
+        }
         return checkpoint
+    }
+}
+
+extension GraniteDocling: TensorParallelImageEncoder {
+    func validateSharding(size: Int) throws {
+        guard !isSharded else { throw TensorParallelError.alreadySharded }
+        try validateShardable(self)
+        let text = config.textConfiguration
+        let taps = config.visionConfiguration.deepStackVisualIndexes
+        guard (1 ... 2).contains(size), text.tieWordEmbeddings,
+            !text.attentionBias, !text.mlpBias, text.attentionHeads.isMultiple(of: text.kvHeads),
+            (0 ..< vocabularySize).contains(config.imageTokenId),
+            taps.count <= text.hiddenLayers, Set(taps).count == taps.count
+        else {
+            throw ModelFactoryError.invalidConfiguration(
+                "Unsupported Granite Docling text or DeepStack layout for \(size) ranks")
+        }
+        try requireDivisible(
+            [
+                "attention heads": text.attentionHeads,
+                "key-value heads": text.kvHeads,
+                "MLP width": text.intermediateSize,
+            ], by: size)
+        for case let q as any Quantized in languageModel.modules() {
+            guard q.mode == .affine, q.bits == 8, q.groupSize == 64 else {
+                throw ModelFactoryError.invalidConfiguration(
+                    "Granite Docling supports affine 8-bit shards with groups of 64")
+            }
+        }
+        for layer in languageModel.model.layers {
+            for case let q as QuantizedLinear in [layer.attention.wo, layer.mlp.down]
+            where !(q.shape.1 / size).isMultiple(of: q.groupSize) {
+                throw ShardingError.quantizationGroup(
+                    inputDimensions: q.shape.1, groupSize: q.groupSize, across: size)
+            }
+        }
+    }
+
+    /// Split whole heads and MLP channels. The tied token table stays on each rank.
+    public func shard(group: MLXDistributed.Group) throws {
+        let size = try group.size
+        let rank = try group.rank
+        try validateSharding(size: size)
+        guard size == 1 || (rank == 0) == (visionModel != nil) else {
+            throw ModelFactoryError.invalidConfiguration(
+                "Only rank zero should load the Granite Docling vision tower")
+        }
+        isSharded = true
+        for layer in languageModel.model.layers {
+            let attention = layer.attention
+            try attention.shardLinears(
+                allToSharded: ["q_proj", "k_proj", "v_proj"], shardedToAll: ["o_proj"],
+                group: group)
+            attention.heads /= size
+            attention.kvHeads /= size
+            try layer.mlp.shardLinears(
+                allToSharded: ["gate_proj", "up_proj"], shardedToAll: ["down_proj"], group: group)
+        }
+    }
+
+    public var imageFeatureWidth: Int {
+        config.textConfiguration.hiddenSize
+            * (1 + config.visionConfiguration.deepStackVisualIndexes.count)
+    }
+    public var imagePositionWidth: Int { 0 }
+    public var imagePlaceholderID: Int { config.imageTokenId }
+
+    /// Each placeholder carries its base embedding followed by all its DeepStack rows.
+    public func encodeImages(_ input: LMInput) throws -> TensorParallelImageInput {
+        guard visionModel != nil, input.video == nil, input.audio == nil,
+            let image = input.image, image.positionIds == nil,
+            let frames = image.frames, !frames.isEmpty
+        else {
+            throw VLMError.processing(
+                "Distributed Granite Docling requires page images on the host.")
+        }
+        let ids = input.text.tokens
+        let tokens = ids.ndim == 1 ? ids.expandedDimensions(axis: 0) : ids
+        guard tokens.ndim == 2, tokens.dim(0) == 1, tokens.dim(1) > 0, input.text.masksNothing
+        else { throw VLMError.processing("Expected one unpadded Granite Docling prompt.") }
+
+        try validateTiles(image.pixels)
+        var remaining = image.pixels.dim(0)
+        for page in frames {
+            guard page.t > 0, page.t <= remaining, page.w > 0, page.h > 0,
+                page.h <= page.t / page.w
+            else { throw VLMError.processing("Invalid Granite Docling page grid.") }
+            // A grid of multiple tiles includes a final global view of the page.
+            let tiles = page.h * page.w
+            guard tiles == 1 ? page.t == 1 : page.t - 1 == tiles else {
+                throw VLMError.processing("The page grid does not match its tile count.")
+            }
+            remaining -= page.t
+        }
+        guard remaining == 0 else { throw VLMError.processing("Unexpected page tiles.") }
+
+        let rows = try projectedRows(
+            inputIds: tokens, pixelValues: image.pixels, encodedTiles: nil,
+            dtype: predictionEmbedding(tokens[0..., ..<1]).dtype)
+        let features = concatenated(
+            [rows.base, rows.taps.reshaped(rows.indices.count, -1)], axis: 1)
+        return .init(features: features, indices: rows.indices, positions: nil)
+    }
+
+    public func imageLogits(tokens: MLXArray, input: TensorParallelImageInput, cache: [KVCache])
+        -> MLXArray
+    {
+        let embeddings = predictionEmbedding(tokens)
+        var deepStack: MLXArray?
+        if !input.indices.isEmpty {
+            let width = config.textConfiguration.hiddenSize
+            let taps = input.features[0..., width...].reshaped(input.indices.count, -1, width)
+            deepStack = place(
+                base: input.features[0..., ..<width], taps: taps, indices: input.indices,
+                into: embeddings)
+        }
+        return languageModel.logits(
+            languageModel.model(embeddings, deepStack: deepStack, cache: cache))
     }
 }
 
 extension GraniteDocling: BatchDecodableModel, GroupedImageEncoder, MTPChunkedPromptPrefillModel {
     package func groupedImageFeatures(_ inputs: [LMInput]) throws -> [Int: MLXArray] {
+        guard !isSharded, let visionModel else { return [:] }
         // Attention and learned positions restart at each tile. Bound the shared pass
         // to 8,192 patches and let larger requests run their usual tower pass.
         let vision = config.visionConfiguration

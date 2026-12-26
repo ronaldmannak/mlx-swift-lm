@@ -83,7 +83,7 @@ public final class GraniteDoclingMTPDraftModel: Module, MTPDrafterArchitecture,
     }
 
     public func validateCompatibility(with target: any LanguageModel) throws {
-        guard let model = target as? GraniteDocling,
+        guard let model = target as? GraniteDocling, model.supportsPredictionHeads,
             model.config.textConfiguration == textConfiguration
         else {
             throw MTPDrafterCompatibilityError.incompatibleTarget(
