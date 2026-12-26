@@ -174,6 +174,7 @@ func ricursiveEmbedScale(_ h: MLXArray, scale: Float) -> MLXArray {
 /// Values every layer of one forward pass shares: the widened value residual and the RoPE tables.
 private struct RicursiveForwardState {
     var valueResidualStart: MLXArray?
+    var verify: Qwen35DFlashAttention?
     var rope: (cosine: MLXArray, sine: MLXArray)?
 }
 
@@ -239,16 +240,17 @@ private final class RicursiveAttention: Module {
             keys = ricursiveRoPE(keys, cosine: rope.cosine, sine: rope.sine)
         }
 
-        var output = attentionWithCacheUpdate(
-            queries: queries,
-            keys: keys,
-            values: values.transposed(0, 2, 1, 3),
-            cache: cache,
-            scale: scale,
-            mask: mask
-        )
-        .transposed(0, 2, 1, 3)
-        .reshaped(B, L, -1)
+        let attention: MLXArray
+        if let verify = shared.verify, let plain = cache as? KVCacheSimple {
+            attention = verify(
+                queries: queries, keys: keys, values: values.transposed(0, 2, 1, 3),
+                cache: plain, scale: scale)
+        } else {
+            attention = attentionWithCacheUpdate(
+                queries: queries, keys: keys, values: values.transposed(0, 2, 1, 3),
+                cache: cache, scale: scale, mask: mask)
+        }
+        var output = attention.transposed(0, 2, 1, 3).reshaped(B, L, -1)
 
         if let gateProj {
             output = ricursiveGate(output, gate: gateProj(x), fullPrecision: gateFullPrecision)
@@ -358,32 +360,50 @@ private final class RicursiveBackbone: Module {
     }
 
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        forward(inputs, cache: cache, captureLayers: []).hidden
+    }
+
+    func forward(
+        _ inputs: MLXArray, cache: [KVCache]?, captureLayers: [Int],
+        verification: DFlash2VerifyRequest? = nil
+    ) -> (hidden: MLXArray, captured: [MLXArray]) {
         var h = embedTokens(inputs)
         if let embedScale = config.embedScale {
             h = ricursiveEmbedScale(h, scale: embedScale)
         }
         var shared = RicursiveForwardState()
+        shared.verify = verification.map { Qwen35DFlashAttention($0) }
         if config.useValueResidual {
             shared.valueResidualStart = h.asType(.float32)
         }
         // Every sliding cache holds the same positions, so the first one gives the offset.
         if let firstSliding {
             shared.rope = ricursiveRoPETables(
-                offset: cache?[firstSliding].ropeOffset ?? .scalar(0), length: h.dim(1),
+                offset: verification.map { RoPEOffset.batch($0.position) }
+                    ?? cache?[firstSliding].ropeOffset ?? .scalar(0),
+                length: h.dim(1),
                 inverseFrequencies: _inverseFrequencies)
         }
 
         // Masks depend only on the attention kind, so build one per kind.
-        let slidingMask = firstSliding.map {
-            createAttentionMask(h: h, cache: cache?[$0], windowSize: config.slidingWindow)
-        }
-        let fullMask = firstFull.map { createAttentionMask(h: h, cache: cache?[$0]) }
+        let slidingMask =
+            verification == nil
+            ? firstSliding.map {
+                createAttentionMask(h: h, cache: cache?[$0], windowSize: config.slidingWindow)
+            } : nil
+        let fullMask =
+            verification == nil
+            ? firstFull.map {
+                createAttentionMask(h: h, cache: cache?[$0])
+            } : nil
 
+        var captured = [Int: MLXArray]()
         for (i, layer) in layers.enumerated() {
             let mask = (layer.isSliding ? slidingMask : fullMask) ?? .none
             h = layer(h, mask: mask, cache: cache?[i], shared: shared)
+            if captureLayers.contains(i) { captured[i] = h }
         }
-        return norm(h)
+        return (norm(h), captureLayers.map { captured[$0]! })
     }
 }
 
@@ -503,5 +523,101 @@ extension RicursiveModel: HiddenStateLanguageModel, BatchDecodableModel {
 
     package func projectLogits(_ hiddenStates: MLXArray) -> MLXArray {
         lmHead(hiddenStates)
+    }
+}
+
+extension RicursiveConfiguration {
+    var supportsRippleDFlash: Bool {
+        modelType == "ricursive" && hiddenLayers == 80 && hiddenSize == 5120
+            && intermediateSize == 40960 && vocabularySize == 100352
+            && attentionHeads == 80 && kvHeads == 8 && headDim == 128
+            && rmsNormEps == 1e-6 && ropeTheta == 10000 && slidingWindow == 1024
+            && hiddenAct == "silu" && !tieWordEmbeddings && useValueResidual
+            && useGatedAttention && gateFullPrecision && ffnClampThreshold == 20
+            && embedScale == Float(71.55417527999327)
+            && layerTypes == (0 ..< 80).map { $0 % 5 == 4 ? "full_attention" : "sliding_attention" }
+    }
+
+    func validateRippleDFlash(
+        _ draft: DFlash2Configuration, input: LMInput, prefilledPrefixTokens: Int,
+        parameters: GenerateParameters, blockSize: Int
+    ) throws {
+        guard supportsRippleDFlash, draft.isRipple else {
+            throw DFlash2SpeculationError.unsupportedTarget
+        }
+        guard blockSize == draft.dflash.blockSize else {
+            throw DFlash2SpeculationError.unsupportedBlockSize(
+                requested: blockSize, maximum: draft.dflash.blockSize)
+        }
+        // Reserve two lookahead blocks. No row in either pass may see beyond the SWA window.
+        guard input.text.tokens.ndim == 1, input.text.tokens.size > 0,
+            input.text.mask == nil, prefilledPrefixTokens == 0,
+            parameters.temperature == 0, let limit = parameters.maxTokens, limit > 0,
+            limit <= slidingWindow - 2 * blockSize - input.text.tokens.size
+        else {
+            throw ModelFactoryError.invalidConfiguration(
+                "Ripple DFlash2 requires cold, greedy text and at most 992 prompt + output tokens")
+        }
+    }
+}
+
+extension RicursiveModel: DFlash2TargetModel, RestrictedDFlash2Target {
+    public var dflash2Geometry: DFlash2Geometry {
+        DFlash2Geometry(
+            layerCount: configuration.hiddenLayers, hiddenSize: configuration.hiddenSize,
+            vocabularySize: vocabularySize)
+    }
+
+    public var dflash2Embedding: Embedding { model.embedTokens }
+    public var dflash2Head: Linear? { lmHead }
+
+    /// Plain scratch rows for a bounded Ripple DFlash2 turn. Ordinary decoding keeps rotating KV.
+    public func rippleDFlashCache() throws -> [KVCache] {
+        guard configuration.supportsRippleDFlash else {
+            throw DFlash2SpeculationError.unsupportedTarget
+        }
+        try validateShardable(self)
+        return (0 ..< configuration.hiddenLayers).map { _ in KVCacheSimple() }
+    }
+
+    public func dflash2SupportsCache(_ cache: [KVCache]) -> Bool {
+        guard configuration.supportsRippleDFlash, cache.count == configuration.hiddenLayers,
+            cache.allSatisfy({ type(of: $0) == KVCacheSimple.self && $0.offset == 0 })
+        else { return false }
+        do {
+            try validateShardable(self)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    package func validateDFlash2(
+        drafter: any DFlash2DrafterModel, input: LMInput, prefilledPrefixTokens: Int,
+        parameters: GenerateParameters, blockSize: Int
+    ) throws {
+        guard let draft = drafter as? DFlash2DraftModel else {
+            throw DFlash2SpeculationError.unsupportedTarget
+        }
+        try configuration.validateRippleDFlash(
+            draft.config, input: input, prefilledPrefixTokens: prefilledPrefixTokens,
+            parameters: parameters, blockSize: blockSize)
+    }
+
+    public func dflash2Prefill(
+        _ tokens: MLXArray, cache: [KVCache], captureLayers: [Int]
+    ) -> (logits: MLXArray, hidden: [MLXArray]) {
+        let output = model.forward(tokens, cache: cache, captureLayers: captureLayers)
+        return (lmHead(output.hidden), output.captured)
+    }
+
+    public func dflash2Verify(
+        _ request: DFlash2VerifyRequest, cache: [KVCache]
+    ) -> DFlash2VerifyResult {
+        let output = model.forward(
+            request.tokens, cache: cache, captureLayers: request.captureLayers,
+            verification: request)
+        return DFlash2VerifyResult(
+            logits: lmHead(output.hidden), hidden: output.captured, recurrentCaptures: [])
     }
 }
