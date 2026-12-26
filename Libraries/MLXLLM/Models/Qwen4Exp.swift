@@ -111,8 +111,8 @@ extension Qwen4ExpModel: TensorParallelImageModel {
         logits(model.imageHiddenStates(tokens: tokens, input: input, cache: cache))
     }
 
-    /// Each rank keeps part of every expert's intermediate width. Attention, recurrent
-    /// and n-gram layers, embeddings, the router and the output head are replicated.
+    /// Each rank keeps output rows of the routed expert projections.
+    /// The shared expert and the rest of the language model are replicated.
     public func shard(group: MLXDistributed.Group) throws {
         try validateShardable(self)
         try model.shardExperts(group: group)

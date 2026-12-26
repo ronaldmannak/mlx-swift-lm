@@ -763,16 +763,18 @@ final class Qwen4MoETests: XCTestCase {
         }
     }
 
-    func testExpertShardingRequiresWholeQuantizationGroupsPerRank() throws {
+    func testExpertShardingKeepsQuantizationGroupsIntact() throws {
         let backbone = Qwen4ExpModelInner(try configuration().text.text)
-        try backbone.validateExpertSharding(size: 2)
         quantizeProjections(backbone)
-        try backbone.validateExpertSharding(size: 1)
-        XCTAssertThrowsError(try backbone.validateExpertSharding(size: 2)) { error in
-            XCTAssertEqual(
-                error as? ShardingError,
-                .quantizationGroup(inputDimensions: 32, groupSize: 32, across: 2))
-        }
+        // Down projections keep all 32 inputs, even with only 16 gate rows per rank.
+        try backbone.validateExpertSharding(size: 2)
+        XCTAssertThrowsError(try backbone.validateExpertSharding(size: 3))
+    }
+
+    func testExpertShardsJoinFeaturesWithinEachRoute() {
+        let rows = MLXArray(0 ..< 48).reshaped(2, 3, 1, 8)
+        let shards = stacked([rows[.ellipsis, ..<4], rows[.ellipsis, 4...]])
+        XCTAssertTrue(arrayEqual(qwen4JoinedFeatures(shards), rows).item(Bool.self))
     }
 
     // MARK: - Decoding speed paths

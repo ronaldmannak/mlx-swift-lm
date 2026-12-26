@@ -1583,6 +1583,15 @@ private final class Qwen4ExpGatedDeltaNet: Module {
 
 // MARK: - MoE
 
+/// All-gather stacks ranks first. Each rank owns consecutive features of every row.
+func qwen4JoinedFeatures(_ shards: MLXArray) -> MLXArray {
+    shards.movedAxis(source: 0, destination: -2).flattened(start: -2)
+}
+
+private func qwen4GatherFeatures(_ local: MLXArray, group: MLXDistributed.Group) -> MLXArray {
+    qwen4JoinedFeatures(MLXDistributed.allGather(local.expandedDimensions(axis: 0), group: group))
+}
+
 private final class Qwen4ExpMLP: Module, UnaryLayer {
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
@@ -1628,11 +1637,15 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
 
     private(set) var shardingGroup: MLXDistributed.Group?
 
+    private var outputRows: Range<Int>?
+
     func shard(group: MLXDistributed.Group) throws {
-        sharedProjection.invalidate()
         guard let switchMLP else { throw Qwen4ExpertPages.invalid("cannot shard streamed experts") }
-        try shardInPlace(switchMLP, predicate: expertSharding, group: group)
-        try shardInPlace(sharedExpert, predicate: expertSharding, group: group)
+        // Complete each dot product locally. Summing rounded partials changes later routes.
+        let width = try switchMLP.inputDims / group.size
+        let start = try group.rank * width
+        try shardInPlace(switchMLP, sharding: .allToSharded, group: group)
+        outputRows = start ..< start + width
         shardingGroup = group
     }
 
@@ -1698,27 +1711,35 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
             topLogits = takeAlong(logits, indices, axis: -1)
         }
         routeObserver?(indices)
-        let shared: MLXArray
+        // Keep the shared expert at its original width so its quantized matmuls round
+        // like the whole model. Each rank uses only the rows it combines locally.
+        let fullShared: MLXArray
         let sharedGate: MLXArray
         if decodeOrder {
             let a = qwen4Projection(sharedExpert.gateProj, x, decodeOrder: true)
             let b = qwen4Projection(sharedExpert.upProj, x, decodeOrder: true)
-            shared = qwen4Projection(sharedExpert.downProj, swiGLU(a, b), decodeOrder: true)
+            fullShared = qwen4Projection(sharedExpert.downProj, swiGLU(a, b), decodeOrder: true)
             sharedGate = qwen4Projection(sharedExpertGate, x, decodeOrder: true)
         } else if let projected = sharedProjection(x, sharedProjections) {
-            shared = sharedExpert.downProj(swiGLU(projected[0], projected[1]))
+            fullShared = sharedExpert.downProj(swiGLU(projected[0], projected[1]))
             sharedGate = projected[2]
         } else {
-            shared = sharedExpert(x)
+            fullShared = sharedExpert(x)
             sharedGate = sharedExpertGate(x)
         }
 
+        let shared = outputRows.map { fullShared[.ellipsis, $0] } ?? fullShared
         let sorted: (output: MLXArray, inverseOrder: MLXArray)?
         let routed: MLXArray
         if let pages {
             let result = pages.project(x, indices: indices)
             routed = result.output
             sorted = result.inverseOrder.map { (routed, $0) }
+        } else if let switchMLP, let shardingGroup {
+            sorted = nil
+            routed = switchMLP(x, indices) { local, _ in
+                qwen4GatherFeatures(local, group: shardingGroup)
+            }
         } else if let switchMLP {
             if let packed {
                 sorted = packed.project(x, using: switchMLP)
@@ -1764,8 +1785,8 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
                 } ?? routed
             y = combineExperts(unsorted, expandedDimensions(weights, axis: -1), sharedGate, shared)
         }
-        // Reduce the routed and shared partials before injecting the replicated residual.
-        let output = shardingGroup.map { MLXDistributed.allSum(y, group: $0) } ?? y
+        // Join the combined output rows before injecting the replicated residual.
+        let output = shardingGroup.map { qwen4GatherFeatures(y, group: $0) } ?? y
         guard let residual else { return output }
         return residual.connection.injectResidual(residual.hyper, output, residual.inject)
     }
@@ -2421,24 +2442,10 @@ package final class Qwen4ExpModelInner: Module {
 
     package func validateExpertSharding(size: Int) throws {
         let routedWidth = configuration.moeIntermediateSize
-        let sharedWidth = configuration.sharedExpertIntermediateSize
         try requireDivisible(
-            ["expert width": routedWidth, "shared expert width": sharedWidth], by: size)
-        // A down projection splits its packed input columns and their quantization groups.
-        func validate(_ projection: Module, width: Int) throws {
-            if let quantized = projection as? any Quantized,
-                !(width / size).isMultiple(of: quantized.groupSize)
-            {
-                throw ShardingError.quantizationGroup(
-                    inputDimensions: width, groupSize: quantized.groupSize, across: size)
-            }
-        }
-        for layer in layers {
-            guard let resident = layer.mlp.switchMLP else {
-                throw Qwen4ExpertPages.invalid("cannot shard streamed experts")
-            }
-            try validate(resident.downProj, width: routedWidth)
-            try validate(layer.mlp.sharedExpert.downProj, width: sharedWidth)
+            ["expert width": routedWidth, "hidden size": configuration.hiddenSize], by: size)
+        guard layers.allSatisfy({ $0.mlp.switchMLP != nil }) else {
+            throw Qwen4ExpertPages.invalid("cannot shard streamed experts")
         }
     }
 
