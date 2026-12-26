@@ -50,7 +50,8 @@ struct NemoImageProcessor: UserInputProcessor {
 
     func prepare(input: UserInput) async throws -> LMInput {
         guard input.videos.isEmpty, input.audios.isEmpty else {
-            throw VLMError.processing("Mistral 5 accepts images and text")
+            throw VLMError.processing(
+                "Mistral 5 accepts images and text, not video or audio")
         }
         guard !input.images.isEmpty else { return try await text.prepare(input: input) }
         let messages = Mistral3MessageGenerator().generate(

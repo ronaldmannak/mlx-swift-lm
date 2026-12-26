@@ -502,7 +502,9 @@ public struct Inkling2Processor: UserInputProcessor {
     }
 
     public func prepare(input: UserInput) async throws -> LMInput {
-        guard input.videos.isEmpty else { throw VLMError.singleMediaTypeAllowed }
+        guard input.videos.isEmpty else {
+            throw VLMError.processing("Inkling 2 accepts images and text, not video")
+        }
         let messages = Qwen2VLMessageGenerator().generate(
             from: input.removingSpecialTokenLabels(using: tokenizer))
         var tokens = try tokenizer.applyChatTemplate(

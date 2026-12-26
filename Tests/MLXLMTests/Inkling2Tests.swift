@@ -1491,4 +1491,23 @@ struct Inkling2VisionTests {
         let fill = (-1 / 255 - 0.5) / Float(0.5)
         #expect(abs(pixels[0..., 79, 119] - fill).max().item(Float.self) < 1e-5)
     }
+
+    @Test("A video is refused by name, with or without an image")
+    func refusesVideo() async throws {
+        let config = try JSONDecoder().decode(
+            Inkling2ProcessorConfiguration.self,
+            from: Data(
+                #"{"image_token": "<|unused_200054|>", "processor_class": "Inkling2Processor"}"#
+                    .utf8))
+        let processor = Inkling2Processor(config, tokenizer: InklingImageTokenizer())
+        let image = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 40, height: 40))
+        for images in [[], [UserInput.Image.ciImage(image)]] {
+            let error = await #expect(throws: VLMError.self) {
+                try await processor.prepare(
+                    input: UserInput(
+                        prompt: "What happens?", images: images, videos: [.frames([])]))
+            }
+            #expect(error?.errorDescription?.contains("Inkling 2 accepts images and text") == true)
+        }
+    }
 }

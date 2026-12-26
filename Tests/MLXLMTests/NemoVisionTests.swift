@@ -17,6 +17,19 @@ struct NemoVisionTests {
         #expect(throws: VLMError.self) { try NemoImageProcessor.grid(.zero) }
     }
 
+    @Test func refusesVideoByName() async throws {
+        let tokenizer = ReasoningOnlyTokenizer()
+        let processor = NemoImageProcessor(
+            tokenizer: tokenizer,
+            text: LLMUserInputProcessor(
+                tokenizer: tokenizer, messageGenerator: DefaultMessageGenerator()))
+        let error = await #expect(throws: VLMError.self) {
+            try await processor.prepare(
+                input: UserInput(prompt: "What happens?", videos: [.frames([])]))
+        }
+        #expect(error?.errorDescription?.contains("not video or audio") == true)
+    }
+
     @Test func projectedRowsSurviveChunkingAndBatching() throws {
         let model = try NemoChonkTests.makeModel()
         let tokens = MLXArray([Int32(3), 10, 10, 4, 5]).reshaped(1, 5)
