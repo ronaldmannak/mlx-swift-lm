@@ -61,15 +61,18 @@ final class HyV4FlashIndexer: Module {
     }
 
     /// The rotation covers only the last channels.
-    private func rotate(_ x: MLXArray, offset: RoPEOffset) -> MLXArray {
+    private func rotate(_ x: MLXArray, offset: RoPEOffset, rotation: HyV4FlashRotation?) -> MLXArray
+    {
         let fixed = headDim - ropeDim
-        let rotated = applyRotaryPosition(rope, to: x[.ellipsis, fixed...], offset: offset)
+        let input = x[.ellipsis, fixed...]
+        let rotated = rotation?(input) ?? applyRotaryPosition(rope, to: input, offset: offset)
         return fixed == 0 ? rotated : concatenated([x[.ellipsis, ..<fixed], rotated], axis: -1)
     }
 
     /// The pooled key of the `ratio` tokens that end at each new slot.
     private func pool(
-        _ tokens: MLXArray, previous: MLXArray?, slots: MLXArray, offset: RoPEOffset
+        _ tokens: MLXArray, previous: MLXArray?, slots: MLXArray, offset: RoPEOffset,
+        rotation: HyV4FlashRotation?
     ) -> MLXArray {
         let (batch, length, _) = tokens.shape3
         var parts = [tokens]
@@ -90,7 +93,7 @@ final class HyV4FlashIndexer: Module {
         // A group takes the position of its first token.
         let pooled = rotate(
             keyNorm(mixed).asType(tokens.dtype).expandedDimensions(axis: 1),
-            offset: offset + (1 - ratio))
+            offset: offset + (1 - ratio), rotation: rotation)
         let closes = (slots .>= ratio - 1) & (remainder(slots, ratio) .== ratio - 1)
         return MLX.where(
             closes[0..., .newAxis, 0..., .newAxis], pooled, MLXArray(0, dtype: tokens.dtype))
@@ -101,7 +104,8 @@ final class HyV4FlashIndexer: Module {
     ///
     /// - Parameter offset: the position of the first new token in each row
     func callAsFunction(
-        _ x: MLXArray, residual: MLXArray, cache: KVCache, offset: RoPEOffset
+        _ x: MLXArray, residual: MLXArray, cache: KVCache, offset: RoPEOffset,
+        rotations: HyV4FlashRotations? = nil
     ) -> MLXArray? {
         let (batch, length, _) = x.shape3
         // Before its first write a batch cache lists only per-row counters.
@@ -116,7 +120,9 @@ final class HyV4FlashIndexer: Module {
         let tokens = tokenKeyNorm(tokenKeyProjection(x))
         let (_, pooled) = cache.update(
             keys: tokens.expandedDimensions(axis: 1),
-            values: pool(tokens, previous: previous, slots: slots, offset: offset))
+            values: pool(
+                tokens, previous: previous, slots: slots, offset: offset,
+                rotation: rotations?.pooled))
         guard total > topk else { return nil }
 
         let count = total / ratio
@@ -132,7 +138,7 @@ final class HyV4FlashIndexer: Module {
         let keys = groups.asType(.float32).swappedAxes(-1, -2)
         let queries = rotate(
             queryProjection(residual).reshaped(batch, length, heads, headDim).swappedAxes(1, 2),
-            offset: offset
+            offset: offset, rotation: rotations?.sparse
         ).asType(.float32)
         let weights =
             headWeightProjection(x).asType(.float32).swappedAxes(1, 2).expandedDimensions(axis: -1)
@@ -266,13 +272,16 @@ final class HyV4FlashAttention: Module {
         let keyRope: MLXArray
     }
 
-    private func project(_ x: MLXArray, offset: RoPEOffset) -> Projections {
+    private func project(_ x: MLXArray, offset: RoPEOffset, rotation: HyV4FlashRotation? = nil)
+        -> Projections
+    {
         let residual = qANorm(HyV4FlashExact.project(qAProj, x))
         let q = HyV4FlashExact.project(qBProj, residual)
             .reshaped(x.dim(0), x.dim(1), heads.count, -1).swappedAxes(1, 2)
         let kv = HyV4FlashExact.project(kvAProj, x).expandedDimensions(axis: 1)
         // Exact verification must use the same position arithmetic as single-token decode.
         func rotate(_ input: MLXArray) -> MLXArray {
+            if let rotation { return rotation(input) }
             guard HyV4FlashExact.isOn, x.dim(1) > 1 else {
                 return applyRotaryPosition(rope, to: input, offset: offset)
             }
@@ -300,13 +309,16 @@ final class HyV4FlashAttention: Module {
     /// - Parameter share: receives the keys that the drafter reads.
     func callAsFunction(
         _ x: MLXArray, mask: MLXArray?, cache: KVCache, indexCache: KVCache?,
-        share: ((HyV4FlashHistory) -> Void)? = nil
+        rotations: HyV4FlashRotations? = nil, share: ((HyV4FlashHistory) -> Void)? = nil
     ) -> MLXArray {
         let length = x.dim(1)
         // Batch caches change their offsets in update.
         let offset = cache.ropeOffset
-        let new = project(x, offset: offset)
-        if HyV4FlashExact.isOn, length > 1, let cache = cache as? any RowOrderedKVCache {
+        let new = project(
+            x, offset: offset, rotation: indexer == nil ? rotations?.sliding : rotations?.sparse)
+        if rotations == nil, HyV4FlashExact.isOn, length > 1,
+            let cache = cache as? any RowOrderedKVCache
+        {
             let picks = indexer.flatMap { indexer in
                 indexCache.map {
                     indexer.eachToken(x, residual: new.residual, cache: $0, offset: offset)
@@ -316,7 +328,8 @@ final class HyV4FlashAttention: Module {
         }
         var picks: MLXArray?
         if let indexer, let indexCache {
-            picks = indexer(x, residual: new.residual, cache: indexCache, offset: offset)
+            picks = indexer(
+                x, residual: new.residual, cache: indexCache, offset: offset, rotations: rotations)
         }
         let (latent, keyRope) = cache.update(keys: new.latent, values: new.keyRope)
         let history = HyV4FlashHistory(latent: latent, rope: keyRope, picks: picks)

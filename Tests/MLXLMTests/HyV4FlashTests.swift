@@ -7,6 +7,7 @@ import Testing
 
 @testable import MLXLLM
 @testable import MLXLMCommon
+@testable import MLXVLM
 
 /// A small Hy4 Flash checkpoint with generated weights under the released tensor names.
 private struct TinyHyV4Flash {
@@ -324,6 +325,86 @@ struct HyV4FlashTests {
                         #expect(Swift.abs(actual[column] - value) < 1e-4, "\(row), \(column)")
                     }
                 }
+            }
+        }
+    }
+
+    @Test func projectedRowsPreserveEngramAndGroupPositions() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let decoder = try TinyHyV4Flash().model()
+            let ids = MLXArray(Self.tokens).reshaped(1, -1)
+            let text = broadcast(MLXArray(0 ..< ids.size)[0..., .newAxis], to: [ids.size, 3])
+            let original = decoder(ids, cache: nil)
+            let ordinary = decoder.mediaLogits(
+                ids, media: nil, positions: text[.newAxis], cache: [], lastOnly: false)
+            #expect(largestDifference(original, ordinary) < 1e-4)
+
+            let features = MLXArray(0 ..< 192).asType(.float32).reshaped(3, 64) / 192
+            let visual = TensorParallelImageInput(
+                features: features, indices: [21, 22, 40], positions: nil)
+            let positions = text + MLXArray([0, 1, 2])[.newAxis] * (text .== 40).asType(.int32)
+            let full = decoder.mediaLogits(
+                ids, media: visual, positions: positions[.newAxis], cache: [], lastOnly: false)
+            #expect(largestDifference(original, full) > 1e-3)
+
+            let cache = try decoder.newCache(parameters: nil)
+            for range in [0 ..< 22, 22 ..< 41, 41 ..< 43, 43 ..< 60] {
+                let part = decoder.mediaLogits(
+                    ids[0..., range], media: visual.slice(range),
+                    positions: positions[.newAxis, ..<range.upperBound], cache: cache,
+                    lastOnly: false)
+                #expect(largestDifference(part, full[0..., range]) < 1e-4)
+            }
+        }
+    }
+
+    @Test func mediaCacheContinuesAfterChunkedPrefill() throws {
+        try Device.withDefaultDevice(.cpu) {
+            var tiny = TinyHyV4Flash()
+            tiny.layers = 3
+            tiny.engramSizes = [:]
+            var config = try #require(
+                JSONSerialization.jsonObject(with: tiny.configuration) as? [String: Any])
+            var text = try #require(config["text_config"] as? [String: Any])
+            text["vocab_size"] = 120125
+            config["text_config"] = text
+            config["image_token_id"] = 120120
+            config["video_token_id"] = 120124
+            let decoder = HyV4FlashModel(
+                try JSONDecoder().decode(
+                    HyV4FlashConfiguration.self,
+                    from: JSONSerialization.data(withJSONObject: config)))
+            let model = HyV4FlashVisionModel(
+                decoder: decoder,
+                vision: HyV4FlashVision(
+                    width: 64, hiddenSize: 8, intermediateSize: 16, layers: 1, heads: 1, edge: 4))
+            let ids = try HyV4FlashProcessor.expand(
+                [1, 120118, 120120, 120119, 2], images: [THW(1, 4, 4)], videos: [])
+            let pixels = MLXArray.ones([16, 768])
+            let input = LMInput(
+                text: .init(tokens: MLXArray(ids)),
+                image: .init(pixels: pixels, frames: [THW(1, 4, 4)]))
+            let cache = try model.newCache(parameters: nil)
+            let full = try model.newCache(parameters: nil)
+            _ = try model.prepare(input, cache: cache, state: nil, prefill: .init(stepSize: 3))
+            _ = try model.prepare(input, cache: full, state: nil, prefill: .init(stepSize: 100))
+            let token = MLXArray([3]).reshaped(1, 1)
+            let following = model(token, cache: cache)
+            let expected = model(token, cache: full)
+            #expect(largestDifference(following, expected) < 1e-4)
+            let positions = try #require(cache.last?.state.first)
+            #expect(positions[0, 0, -1].asArray(Int.self) == [7, 7, 7])
+            let restored = cache.map { $0.copy() }
+            try model.validateGenerationCache(restored, configuration: nil)
+            #expect(
+                largestDifference(model(token, cache: restored), model(token, cache: cache)) < 1e-4)
+            #expect(throws: VLMError.self) {
+                try model.validateGenerationCache(Array(cache.dropLast()), configuration: nil)
+            }
+            let invalid = LMInput(
+                text: input.text, image: .init(pixels: pixels[..<15], frames: [THW(1, 4, 4)]))
+            #expect(throws: VLMError.self) {
+                try model.prepare(invalid, cache: cache, state: nil, prefill: .init())
             }
         }
     }

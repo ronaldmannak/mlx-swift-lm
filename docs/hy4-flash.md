@@ -7,7 +7,7 @@ the original releases, so no converted copy is needed:
   experts, FP8 attention projections. The FP8 weights are expanded to BF16 when loading.
 - The BF16 releases use the same tensor names and need far more memory.
 
-Only text is supported. The vision encoder in the files is skipped.
+The normal text loader skips the vision encoder. Media input is opt-in.
 
 Keep the complete checkpoint directory, including `model.safetensors.index.json`, and do
 not change the files while the model is in use. The four Engram tables (127 GB) stay on
@@ -21,6 +21,29 @@ evict weights between tokens, which makes generation many times slower.
 The KV cache cannot be bounded or compressed, because the sparse layers choose from every
 past key and read the cached arrays directly. `newCache` throws when the parameters ask for a
 maximum size or for KV quantization.
+
+## Images and video on Hy4.1 Flash
+
+Import `MLXVLM` and attach the vision tower to the context returned by
+`LLMModelFactory` before putting that context into a container.
+
+```swift
+try context.enableHyV4FlashVision(directory: directory)
+```
+
+Use the same directory that provided the text weights. It must include Tencent's
+`processor_config.json`, chat template, tokenizer and original `vit.*` weights.
+The vision tower adds about 890 MiB of BF16 weights. Each video frame runs
+through the tower separately. The processor accepts images and video in the same
+prompt and rejects audio. It limits each clip to 60,000 visual tokens.
+
+Use this context for one request at a time. Keep the default text context for
+batched requests or DFly. The media context adds a cache for three-axis positions
+and compressed key groups, so start a fresh cache when changing contexts.
+
+This path is experimental. The processor and decoder follow
+[Tencent’s Transformers implementation](https://github.com/huggingface/transformers/pull/50903).
+Full-checkpoint output quality still needs verification.
 
 ## Drafter
 
