@@ -10,7 +10,7 @@ import MLXNN
 
 // MARK: - Language
 
-private enum Language {
+enum GraniteDoclingLanguage {
 
     fileprivate class Attention: Module {
         let heads: Int
@@ -85,9 +85,9 @@ private enum Language {
         }
     }
 
-    fileprivate class TransformerBlock: Module {
-        @ModuleInfo(key: "self_attn") var attention: Attention
-        let mlp: MLP
+    class TransformerBlock: Module {
+        @ModuleInfo(key: "self_attn") fileprivate var attention: Attention
+        fileprivate let mlp: MLP
         @ModuleInfo(key: "input_layernorm") var inputLayerNorm: RMSNorm
         @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
 
@@ -165,10 +165,7 @@ private enum Language {
             self.logitsScaling = config.logitsScaling
         }
 
-        func callAsFunction(
-            inputEmbedding: MLXArray, deepStack: MLXArray? = nil, cache: [KVCache]? = nil
-        ) -> MLXArray {
-            let h = model(inputEmbedding, deepStack: deepStack, cache: cache)
+        func logits(_ h: MLXArray) -> MLXArray {
             let logits = lmHead.map { $0(h) } ?? model.embedTokens.asLinear(h)
             return logits / logitsScaling
         }
@@ -740,7 +737,8 @@ public struct GraniteDoclingProcessor: UserInputProcessor {
 /// The tags in the output are tokens, so decode with special tokens kept.
 public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
     @ModuleInfo(key: "vision_model") private var visionModel: Vision.VisionModel
-    @ModuleInfo(key: "language_model") private var languageModel: Language.LanguageModel
+    @ModuleInfo(key: "language_model") private var languageModel:
+        GraniteDoclingLanguage.LanguageModel
     @ModuleInfo(key: "density_router") private var densityRouter: DensityRouter?
 
     public let config: GraniteDoclingConfiguration
@@ -756,7 +754,8 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
     public init(_ config: GraniteDoclingConfiguration) {
         self.config = config
         self._visionModel.wrappedValue = Vision.VisionModel(config.visionConfiguration)
-        self._languageModel.wrappedValue = Language.LanguageModel(config.textConfiguration)
+        self._languageModel.wrappedValue = GraniteDoclingLanguage.LanguageModel(
+            config.textConfiguration)
         if let routerHiddenSize = config.densityRouterHiddenSize {
             self._densityRouter.wrappedValue = DensityRouter(
                 hiddenSize: config.visionConfiguration.hiddenSize,
@@ -918,18 +917,21 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
     }
 
     public func prepare(
-        _ input: LMInput, cache: [any KVCache], state _: LMOutput.State?, prefill: PrefillParameters
+        _ input: LMInput, cache: [any KVCache], state: LMOutput.State?, prefill: PrefillParameters
     ) throws -> PrepareResult {
-        try prepare(input, cache: cache, prefill: prefill, encodedTiles: nil)
+        try prepare(
+            input, cache: cache, prefill: prefill, encodedTiles: nil,
+            emitHidden: state?[mtpEmitFlagKey] == true)
     }
 
     private func prepare(
-        _ input: LMInput, cache: [KVCache], prefill: PrefillParameters, encodedTiles: MLXArray?
+        _ input: LMInput, cache: [KVCache], prefill: PrefillParameters, encodedTiles: MLXArray?,
+        emitHidden: Bool = false
     ) throws -> PrepareResult {
         var inputIds = input.text.tokens
         if inputIds.ndim == 1 { inputIds = inputIds.expandedDimensions(axis: 0) }
         guard inputIds.ndim == 2, inputIds.dim(1) > 0, input.text.masksNothing,
-            input.audio == nil, input.video == nil
+            !emitHidden || inputIds.dim(0) == 1, input.audio == nil, input.video == nil
         else {
             throw VLMError.processing(
                 "Granite Docling expects unpadded text and optional page images.")
@@ -940,24 +942,50 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
 
         // The DeepStack features belong to prompt positions, so slice them with the embeddings.
         func forward(_ range: Range<Int>) -> MLXArray {
-            languageModel(
-                inputEmbedding: embeddings[0..., range],
+            languageModel.model(
+                embeddings[0..., range],
                 deepStack: deepStack?[0..., range],
                 cache: cache)
         }
 
         let total = embeddings.dim(1)
+        var chunks = [MLXArray]()
         let processed = try prefill.forEachChunk(total: total) { range in
-            _ = forward(range)
-            eval(cache)
+            let hidden = forward(range)
+            if emitHidden {
+                chunks.append(hidden)
+                eval(cache, hidden)
+            } else {
+                eval(cache)
+            }
         }
-        let logits = forward(processed ..< total)
+        let last = forward(processed ..< total)
         prefill.progress?(total, total)
-        return .logits(LMOutput(logits: logits))
+        var state: LMOutput.State?
+        if emitHidden {
+            state = LMOutput.State()
+            state?[mtpLastHiddenStatesKey] =
+                chunks.isEmpty ? last : concatenated(chunks + [last], axis: 1)
+        }
+        return .logits(LMOutput(logits: languageModel.logits(last), state: state))
     }
 
+    var predictionEmbedding: Embedding { languageModel.model.embedTokens }
+
     public func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
-        languageModel(inputEmbedding: languageModel.model.embedTokens(inputs), cache: cache)
+        languageModel.logits(languageModel.model(predictionEmbedding(inputs), cache: cache))
+    }
+
+    public func callAsFunction(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        let hidden = languageModel.model(predictionEmbedding(input.tokens), cache: cache)
+        var next: LMOutput.State?
+        if state?[mtpEmitFlagKey] == true {
+            next = LMOutput.State()
+            next?[mtpLastHiddenStatesKey] = hidden
+        }
+        return LMOutput(logits: languageModel.logits(hidden), state: next)
     }
 
     public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
@@ -966,7 +994,7 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
 
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
         var rules: [CheckpointNameMapping.Rule] = [
-            // The multi-token prediction drafter is not ported.
+            // Load the prediction heads separately, only for speculative decoding.
             .excludePrefix("mtp"),
             .replacePrefix("model.text_model", with: "language_model.model"),
             .replacePrefix("model.vision_model", with: "vision_model"),
@@ -982,7 +1010,7 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
     }
 }
 
-extension GraniteDocling: BatchDecodableModel, GroupedImageEncoder {
+extension GraniteDocling: BatchDecodableModel, GroupedImageEncoder, MTPChunkedPromptPrefillModel {
     package func groupedImageFeatures(_ inputs: [LMInput]) throws -> [Int: MLXArray] {
         // Attention and learned positions restart at each tile. Bound the shared pass
         // to 8,192 patches and let larger requests run their usual tower pass.
@@ -1050,7 +1078,7 @@ extension GraniteDocling: PreparedInputSplitting {
 /// throws `ModelFactoryError.invalidConfiguration` for sizes that the model cannot use.
 public struct GraniteDoclingConfiguration: Codable, Sendable {
 
-    public struct TextConfiguration: Codable, Sendable {
+    public struct TextConfiguration: Codable, Sendable, Equatable {
         public let hiddenSize: Int
         public let intermediateSize: Int
         public let hiddenLayers: Int
