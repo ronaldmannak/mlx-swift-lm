@@ -616,8 +616,35 @@ public class LFM3ModelInner: Module {
 }
 
 extension LFM3ModelInner {
+    // LFM3-VL keeps the released BF16 weights. Its 4-bit checkpoint uses one
+    // 8-bit tied embedding and 4-bit linears, all in groups of 32.
+    private func validateVisionPrecision() throws {
+        let invalid = ModelFactoryError.invalidConfiguration(
+            "LFM3-VL sharding requires BF16, affine 8-bit groups of 64, or 4-bit groups of 32 with an 8-bit embedding"
+        )
+        let table = embedTokens as? QuantizedEmbedding
+        var packed = Set<String>()
+        if let table {
+            guard table.mode == .affine, table.bits == 8,
+                table.groupSize == 32 || table.groupSize == 64
+            else { throw invalid }
+            packed.insert("embed_tokens.weight")
+            for (path, module) in namedModules() where module is Linear {
+                guard let q = module as? QuantizedLinear, q.mode == .affine,
+                    q.groupSize == table.groupSize, q.bits == (table.groupSize == 32 ? 4 : 8)
+                else { throw invalid }
+                packed.insert(path + ".weight")
+            }
+        }
+        for (path, tensor) in parameters().flattened() {
+            guard tensor.dtype == (packed.contains(path) ? .uint32 : .bfloat16) else {
+                throw invalid
+            }
+        }
+    }
+
     /// Validate every split before replacing the first projection.
-    package func validateSharding(size: Int) throws {
+    package func validateSharding(size: Int, forVision: Bool = false) throws {
         guard size == 1 || size == 2, args.modelType == "lfm3", args.tieWordEmbeddings else {
             throw ModelFactoryError.invalidConfiguration(
                 "LFM3 sharding requires a tied text model on at most two ranks")
@@ -628,10 +655,14 @@ extension LFM3ModelInner {
                 "key-value heads": args.kvHeads,
                 "MLP width": args.intermediateSize,
             ], by: size)
-        for case let q as any Quantized in modules() {
-            guard q.mode == .affine, q.groupSize == 64, q.bits == 4 || q.bits == 8 else {
-                throw ModelFactoryError.invalidConfiguration(
-                    "LFM3 sharding supports affine 4-bit and 8-bit groups of 64")
+        if forVision {
+            try validateVisionPrecision()
+        } else {
+            for case let q as any Quantized in modules() {
+                guard q.mode == .affine, q.groupSize == 64, q.bits == 4 || q.bits == 8 else {
+                    throw ModelFactoryError.invalidConfiguration(
+                        "LFM3 sharding supports affine 4-bit and 8-bit groups of 64")
+                }
             }
         }
         func checkInput(_ projection: Linear) throws {
@@ -648,9 +679,9 @@ extension LFM3ModelInner {
         }
     }
 
-    package func shardText(group: MLXDistributed.Group) throws {
+    package func shardText(group: MLXDistributed.Group, forVision: Bool = false) throws {
         let size = try group.size
-        try validateSharding(size: size)
+        try validateSharding(size: size, forVision: forVision)
         for layer in layers {
             if let attention = layer.attention {
                 // Each gate follows its query head. The output sum precedes sandwich normalization.

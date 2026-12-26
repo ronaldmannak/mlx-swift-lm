@@ -102,22 +102,36 @@ public final class LFM3VL: Module, BatchDecodableModel, KVCacheDimensionProvider
     @ModuleInfo(key: "vision_tower") private var vision: LFM3VisionModel?
     @ModuleInfo(key: "multi_modal_projector") private var projector: LFM3VisionProjector?
     private let onDemandVision: OnDemandComponent<LFM3VLVision>
+    private let languageOnly: Bool
+    private var shardCount: Int?
 
     public var vocabularySize: Int { config.text.vocabularySize }
     public var kvHeads: [Int] {
-        config.text.layerTypes.map { $0 == .conv ? 0 : config.text.kvHeads }
+        let heads = config.text.kvHeads / (shardCount ?? 1)
+        return config.text.layerTypes.map { $0 == .conv ? 0 : heads }
     }
     public var kvCacheStart: KVCacheStart { .deferred }
     public var loraLayers: [Module] { languageModel.model.layers }
     public var toolCallFormat: ToolCallFormat? { .xmlFunction }
     public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
 
-    public init(_ c: LFM3VLConfiguration) {
+    public var excludedCheckpointNamespaces: [String] {
+        guard languageOnly else { return [] }
+        return ["vision_tower", "multi_modal_projector"].flatMap { [$0, "model." + $0] }
+    }
+
+    public convenience init(_ c: LFM3VLConfiguration) {
+        self.init(c, languageOnly: false)
+    }
+
+    /// A member keeps the same BF16 decoder as the host and receives projected rows.
+    public init(_ c: LFM3VLConfiguration, languageOnly: Bool) {
         config = c
+        self.languageOnly = languageOnly
         _languageModel.wrappedValue = LFM3VLLanguageModel(c.text)
-        let stack = LFM3VLVision(c)
-        _vision.wrappedValue = stack.tower
-        _projector.wrappedValue = stack.projector
+        let stack = languageOnly ? nil : LFM3VLVision(c)
+        _vision.wrappedValue = stack?.tower
+        _projector.wrappedValue = stack?.projector
         onDemandVision = OnDemandComponent(.vision) { LFM3VLVision(c) }
     }
 
@@ -152,29 +166,32 @@ public final class LFM3VL: Module, BatchDecodableModel, KVCacheDimensionProvider
             }
             patches += pixels.dim(0)
         }
-        let rows = patches / vision.mergeSize / vision.mergeSize
-        let tower = visionPassBytes(
-            patches: patches, hidden: vision.hiddenSize, intermediate: vision.intermediateSize,
-            blocksInFlight: vision.layerTypes.count)
-        // Allow FP32 projector intermediates and two copies of the projected rows.
-        return tower + rows * (config.projectorSize + 2 * config.text.hiddenSize)
-            * DType.float32.size
+        return workspace(patches: patches)
     }
 
-    public func prepare(
-        _ input: LMInput, cache: [KVCache], state: LMOutput.State?,
-        prefill: PrefillParameters
-    ) throws -> PrepareResult {
+    private func workspace(patches: Int) -> Int {
+        let vision = config.vision
+        let rows = patches / vision.mergeSize / vision.mergeSize
+        let tower = visionPassBytes(
+            patches: 1, hidden: vision.hiddenSize, intermediate: vision.intermediateSize,
+            blocksInFlight: vision.layerTypes.count)
+        // Allow FP32 projector intermediates and two copies of the projected rows.
+        let projection = (config.projectorSize + 2 * config.text.hiddenSize) * DType.float32.size
+        guard patches <= Int.max / tower, rows <= (Int.max - patches * tower) / projection else {
+            return Int.max
+        }
+        return patches * tower + rows * projection
+    }
+
+    private func prompt(_ input: LMInput) throws -> (tokens: MLXArray, ids: [Int]) {
         guard input.audio == nil else {
             throw VLMError.processing("LFM3-VL does not support audio input")
         }
         let tokens =
             input.text.tokens.ndim == 1
             ? input.text.tokens.expandedDimensions(axis: 0) : input.text.tokens
-        guard tokens.ndim == 2, tokens.dim(0) == 1, tokens.dim(1) > 0,
-            cache.count == config.text.hiddenLayers
-        else {
-            throw VLMError.processing("LFM3-VL expects one nonempty prompt and one cache per layer")
+        guard tokens.ndim == 2, tokens.dim(0) == 1, tokens.dim(1) > 0 else {
+            throw VLMError.processing("LFM3-VL expects one nonempty prompt")
         }
         if let mask = input.text.mask {
             guard mask.shape == tokens.shape, all(mask .!= 0).item(Bool.self) else {
@@ -185,8 +202,28 @@ public final class LFM3VL: Module, BatchDecodableModel, KVCacheDimensionProvider
         guard ids.allSatisfy({ $0 >= 0 && $0 < vocabularySize }) else {
             throw VLMError.processing("LFM3-VL token ID is outside the vocabulary")
         }
-        let embeddings = languageModel.model.embed(tokens)
-        func insert(pixels: MLXArray?, frames: [THW]?, token: Int) throws {
+        return (tokens, ids)
+    }
+
+    private func patchCount(_ frames: [THW]) -> Int? {
+        let merge = config.vision.mergeSize
+        var total = 0
+        for frame in frames {
+            guard frame.t > 0, frame.h > 0, frame.w > 0,
+                frame.h.isMultiple(of: merge), frame.w.isMultiple(of: merge),
+                frame.t <= (Int(Int32.max) - total) / frame.h / frame.w
+            else { return nil }
+            total += frame.product
+        }
+        return total
+    }
+
+    private func projectedMedia(_ input: LMInput, ids: [Int], dtype: DType) throws
+        -> TensorParallelImageInput?
+    {
+        // Validate both media streams before running either tower pass.
+        var parts = [(pixels: MLXArray, frames: [THW], indices: [Int])]()
+        func append(pixels: MLXArray?, frames: [THW]?, token: Int) throws {
             let indices = ids.indices.filter { ids[$0] == token }
             guard let pixels else {
                 guard indices.isEmpty else {
@@ -194,25 +231,44 @@ public final class LFM3VL: Module, BatchDecodableModel, KVCacheDimensionProvider
                 }
                 return
             }
-            guard let frames else { throw VLMError.processing("Missing LFM3-VL media grid") }
-            let stack: (tower: LFM3VisionModel, projector: LFM3VisionProjector)
-            if let vision, let projector {
-                stack = (vision, projector)
-            } else {
-                let loaded = try onDemandVision.load()
-                stack = (loaded.tower, loaded.projector)
+            guard !languageOnly, let frames, let count = patchCount(frames), count > 0,
+                pixels.shape == [count, config.vision.patchDimension],
+                indices.count == count / config.downsample / config.downsample
+            else {
+                throw VLMError.processing("Invalid LFM3-VL media grid, patches or placeholders")
             }
-            let features = try stack.projector(stack.tower(pixels, frames: frames))
-            guard indices.count == features.dim(0) else {
-                throw VLMError.processing(
-                    "LFM3-VL media token count does not match projected features")
-            }
-            embeddings[0, MLXArray(indices), 0...] = features.asType(embeddings.dtype)
+            parts.append((pixels, frames, indices))
         }
-        try insert(
+        try append(
             pixels: input.image?.pixels, frames: input.image?.frames, token: config.imageToken)
-        try insert(
+        try append(
             pixels: input.video?.pixels, frames: input.video?.frames, token: config.videoToken)
+        guard !parts.isEmpty else { return nil }
+        let stack: (tower: LFM3VisionModel, projector: LFM3VisionProjector)
+        if let vision, let projector {
+            stack = (vision, projector)
+        } else {
+            let loaded = try onDemandVision.load()
+            stack = (loaded.tower, loaded.projector)
+        }
+        let projected = try parts.map { part in
+            let features = try stack.projector(stack.tower(part.pixels, frames: part.frames))
+            return TensorParallelImageInput(
+                features: features.asType(dtype), indices: part.indices, positions: nil)
+        }
+        return .merging(projected, positions: nil)
+    }
+
+    public func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?,
+        prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        guard cache.count == config.text.hiddenLayers else {
+            throw VLMError.processing("LFM3-VL expects one cache per layer")
+        }
+        let (tokens, ids) = try prompt(input)
+        let embeddings = languageModel.model.embed(tokens)
+        try projectedMedia(input, ids: ids, dtype: embeddings.dtype)?.insert(into: embeddings)
         let total = tokens.dim(1)
         let consumed = try prefill.forEachChunk(total: total, reserving: 1) { range in
             let hidden = languageModel.model(
@@ -263,12 +319,62 @@ public final class LFM3VL: Module, BatchDecodableModel, KVCacheDimensionProvider
     }
 }
 
-extension LFM3VL: ModelComponentsProviding {
-    public var modelComponents: [ModelComponent: [CheckpointComponent]] {
-        [.vision: .modules("vision_tower", "multi_modal_projector")]
+extension LFM3VL: TensorParallelImageEncoder {
+    public func shard(group: MLXDistributed.Group) throws {
+        guard shardCount == nil else { throw TensorParallelError.alreadySharded }
+        try validateShardable(self)
+        let size = try group.size
+        if !languageOnly {
+            guard let vision, let projector,
+                vision.parameters().flattened().allSatisfy({ $0.1.dtype == .bfloat16 }),
+                projector.parameters().flattened().allSatisfy({ $0.1.dtype == .bfloat16 })
+            else {
+                throw ModelFactoryError.invalidConfiguration(
+                    "LFM3-VL sharding requires a resident BF16 vision tower and projector")
+            }
+        }
+        try languageModel.model.shardText(group: group, forVision: true)
+        shardCount = size
     }
 
-    public var onDemandComponents: [AnyOnDemandComponent] { [onDemandVision] }
+    public var imageFeatureWidth: Int { config.text.hiddenSize }
+    public var imagePositionWidth: Int { 0 }
+    public var imagePlaceholderID: Int { config.imageToken }
+    public var videoPlaceholderID: Int? { config.videoToken }
+
+    public func encodingBytes(images: [THW], video: [THW]) -> Int {
+        guard let stills = patchCount(images), let clips = patchCount(video) else {
+            return Int.max
+        }
+        return workspace(patches: stills + clips)
+    }
+
+    public func encodeImages(_ input: LMInput) throws -> TensorParallelImageInput {
+        let (tokens, ids) = try prompt(input)
+        let dtype = languageModel.model.embed(tokens[0..., ..<1]).dtype
+        guard let media = try projectedMedia(input, ids: ids, dtype: dtype) else {
+            throw VLMError.processing("Expected an LFM3-VL image or video")
+        }
+        return media
+    }
+
+    public func imageLogits(tokens: MLXArray, input: TensorParallelImageInput, cache: [KVCache])
+        -> MLXArray
+    {
+        let embeddings = languageModel.model.embed(tokens)
+        input.insert(into: embeddings)
+        let hidden = languageModel.model(embeddings: embeddings, cache: cache)
+        return nextTokenVocabularyProjection(
+            hidden, head: languageModel.head, embedding: languageModel.model.embedTokens)
+    }
+}
+
+extension LFM3VL: ModelComponentsProviding {
+    public var modelComponents: [ModelComponent: [CheckpointComponent]] {
+        languageOnly ? [:] : [.vision: .modules("vision_tower", "multi_modal_projector")]
+    }
+
+    public var onDemandComponents: [AnyOnDemandComponent] { languageOnly ? [] : [onDemandVision] }
 }
 
 extension LFM3VL: PreparedInputSplitting {
