@@ -158,7 +158,6 @@ package struct Inkling2ExpertPages {
         private var rows: Int
         private var decode: ExpertBank?
         private var prompt: ExpertBank?
-        private var lastOutput: MLXArray?
         /// Calls until MLX can give back a dropped bank.
         private var stale = 0
         private var requests = 0
@@ -227,8 +226,6 @@ package struct Inkling2ExpertPages {
                 }
             }
             return lock.withLock {
-                // A lazy down projection may still read any of the six arrays.
-                if let lastOutput { eval(lastOutput) }
                 // MLX keeps a dropped bank. It gets there shortly after the last output
                 // that read it is done, so return it one call later.
                 if stale > 0 {
@@ -270,7 +267,9 @@ package struct Inkling2ExpertPages {
                     grouped += unique.count
                     result = project(bank, x, indices, true)
                 }
-                lastOutput = result
+                // A concurrent request could otherwise evaluate the same lazy graph
+                // as its owner while preparing to reuse the bank.
+                eval(result)
                 return result
             }
         }
