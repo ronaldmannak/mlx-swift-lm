@@ -9,7 +9,7 @@ import MLXScriptedLM
 import MLXVLM
 import Testing
 
-@testable import MLXLMCommon
+@_spi(Pico) @testable import MLXLMCommon
 
 /// Batched generation must give every prompt the tokens it gets generated alone.
 @Suite(.serialized)
@@ -1275,6 +1275,69 @@ struct BatchTokenIteratorTests {
             #expect(steps[4].map(\.id) == [first[1], third[0]])
             #expect(iterator.ids.isEmpty)
         }
+    }
+
+    @Test("Projected media owns its prompt forwards, including the final token")
+    func projectedMediaPrefill() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = tinyLlama()
+            let prefill = PrefillParameters(stepSize: 4)
+            let prompt = Array(1 ... 10)
+            let projected = Array(11 ... 20)
+            var reference = BatchTokenIterator(model: model, maxTokens: 8, prefill: prefill)
+            let ordinary = reference.insert(prompt: prompt)
+            let replaced = reference.insert(prompt: projected)
+            let expected = try collect(&reference, uids: [ordinary, replaced])
+            var batch = BatchTokenIterator(model: model, maxTokens: 8, prefill: prefill)
+            let text = batch.insert(prompt: prompt)
+            var ranges = [Range<Int>]()
+            let media = try batch.insert(
+                prompt: prompt,
+                mediaForward: { range, cache in
+                    ranges.append(range)
+                    let tokens = MLXArray(projected[range].map(Int32.init))[.newAxis]
+                    return LMOutput(logits: model(tokens, cache: cache))
+                })
+            let actual = try collect(&batch, uids: [text, media])
+            #expect(actual == expected)
+            #expect(actual.map(\.count) == [8, 8])
+            #expect(ranges == [0 ..< 3, 3 ..< 6, 6 ..< 9, 9 ..< 10])
+        }
+    }
+
+    @Test("A cancelled projected row drops the rest of its prefill")
+    func removeProjectedMedia() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = tinyLlama()
+            var batch = BatchTokenIterator(model: model, maxTokens: 2, prefill: .init(stepSize: 2))
+            var calls = 0
+            let id = try batch.insert(
+                prompt: [1, 2, 3, 4, 5],
+                mediaForward: { range, cache in
+                    calls += 1
+                    let tokens = MLXArray.ones([1, range.count], dtype: .int32)
+                    return LMOutput(logits: model(tokens, cache: cache))
+                })
+            _ = try batch.next()
+            batch.remove([id])
+            let peer = batch.insert(prompt: [3])
+            let generated = try collect(&batch, uids: [peer])
+            #expect(generated.first?.count == 2)
+            #expect(calls == 1)
+        }
+    }
+
+    @Test("An unsupported model cannot silently prefill projected media as text")
+    func rejectProjectedMedia() throws {
+        var batch = BatchTokenIterator(model: BatchTextOnlyModel(preparation: .tokens))
+        #expect(throws: KVCacheError.self) {
+            try batch.insert(
+                prompt: [1],
+                mediaForward: { _, _ in
+                    LMOutput(logits: MLXArray.zeros([1, 1, 2]))
+                })
+        }
+        #expect(batch.ids.isEmpty)
     }
 
     @Test("A resumable model prefills one chunk per step while other rows decode")
