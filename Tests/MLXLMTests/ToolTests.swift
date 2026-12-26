@@ -2110,6 +2110,7 @@ struct ToolTests {
         #expect(ToolCallFormat.glm4.rawValue == "glm4")
         #expect(ToolCallFormat.gemma.rawValue == "gemma")
         #expect(ToolCallFormat.kimiK2.rawValue == "kimi_k2")
+        #expect(ToolCallFormat.hyV4.rawValue == "hy_v4")
         #expect(ToolCallFormat.minimaxM2.rawValue == "minimax_m2")
         #expect(ToolCallFormat.miniCPM5.rawValue == "minicpm5")
         #expect(ToolCallFormat.atem.rawValue == "atem")

@@ -18,6 +18,8 @@ struct ToolCallFormatInferenceTests {
             (#"<|tool_call>call:{{ name }}{...}<tool_call|>"#, .gemma4),
             ("<start_function_call>call:{{ name }}<end_function_call>", .gemma),
             ("<arg_key>{{ key }}</arg_key><arg_value>{{ value }}</arg_value>", .glm4),
+            ("<arg_key:opensource>{{ key }}</arg_key:opensource>", .hyV4),
+            ("{% set t = ':opensource' %}{% set k = '<arg_key{}>'.format(t) %}", .hyV4),
             ("<|tool_list_start|>[{{ tools }}]<|tool_list_end|>", .lfm2),
             ("<tool_call>\n<function={{ name }}>", .xmlFunction),
             ("<|tool_calls_section_begin|>functions.{{ name }}", .kimiK2),

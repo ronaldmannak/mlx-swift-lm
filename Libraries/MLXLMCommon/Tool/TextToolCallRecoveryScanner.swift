@@ -750,15 +750,17 @@ struct TextToolCallRecoveryScanner: Sendable {
 
     /// Retry a complete payload rejected by the selected native parser.
     mutating func recoverCompletePayload(_ raw: String) -> ToolCall? {
-        guard primaryFormat != .dsmlV41 else { return nil }
+        guard primaryFormat != .dsmlV41, primaryFormat != .hyV4 else { return nil }
         return recoverCompletePayload(raw, atEOS: false)
     }
 
     /// Retry each EOS-delimited native segment independently. This primarily
     /// heals Mistral's observed `[TOOL_CALLS]name{json}` variant.
     mutating func recoverEOSPayloads(_ raw: String) -> [ToolCall] {
-        // A broken DSML block can carry arbitrary alternate syntax inside raw strings.
-        guard primaryFormat != .dsmlV41, policy != .disabled else { return [] }
+        // A broken DSML or Hy4 block can carry arbitrary alternate syntax inside raw strings.
+        guard primaryFormat != .dsmlV41, primaryFormat != .hyV4, policy != .disabled else {
+            return []
+        }
         if let firstMarker = raw.range(of: "[TOOL_CALLS]") {
             // Only text that actually followed a `[TOOL_CALLS]` marker may be
             // re-framed as a Mistral call. Re-prefixing the prose before the
