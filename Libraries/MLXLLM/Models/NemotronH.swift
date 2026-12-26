@@ -502,22 +502,26 @@ private class NemotronHMoE: Module, UnaryLayer, NemotronHMixer {
     var rankGroup: MLXDistributed.Group?
 
     @ModuleInfo(key: "gate") var gate: NemotronHMoEGate
-    @ModuleInfo(key: "switch_mlp") var switchMLP: NemotronHSwitchMLP
+    @ModuleInfo(key: "switch_mlp") var switchMLP: NemotronHSwitchMLP?
+    let pages: NemotronHExpertPages.Layer?
     @ModuleInfo(key: "shared_experts") var sharedExperts: NemotronHMLP?
     @ModuleInfo(key: "fc1_latent_proj") var fc1LatentProj: Linear?
     @ModuleInfo(key: "fc2_latent_proj") var fc2LatentProj: Linear?
 
-    init(_ args: NemotronHConfiguration) {
+    init(_ args: NemotronHConfiguration, pages: NemotronHExpertPages.Layer?) {
+        self.pages = pages
         self.numExpertsPerTok = args.numExpertsPerTok
         self.hasSharedExperts = args.nSharedExperts != nil && args.nSharedExperts! > 0
 
         self._gate.wrappedValue = NemotronHMoEGate(args)
         // With a latent size, routed experts run in the smaller latent space.
-        self._switchMLP.wrappedValue = NemotronHSwitchMLP(
-            inputDims: args.moeLatentSize ?? args.hiddenSize,
-            hiddenDims: args.moeIntermediateSize,
-            numExperts: args.nRoutedExperts
-        )
+        if pages == nil {
+            self._switchMLP.wrappedValue = NemotronHSwitchMLP(
+                inputDims: args.moeLatentSize ?? args.hiddenSize,
+                hiddenDims: args.moeIntermediateSize,
+                numExperts: args.nRoutedExperts
+            )
+        }
 
         if let latent = args.moeLatentSize {
             self._fc1LatentProj.wrappedValue = Linear(args.hiddenSize, latent, bias: args.mlpBias)
@@ -537,7 +541,8 @@ private class NemotronHMoE: Module, UnaryLayer, NemotronHMixer {
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let (inds, scores) = gate(x)
         let expertInput = fc1LatentProj.map { $0(x) } ?? x
-        var y = switchMLP(expertInput, inds)
+        var y =
+            pages?(expertInput, indices: inds, activation: relu2) ?? switchMLP!(expertInput, inds)
         y = weightedExpertSum(y, scores).asType(y.dtype)
         // Reduce only the routed output. The latent bias and shared path apply once.
         if let rankGroup { y = MLXDistributed.allSum(y, group: rankGroup) }
@@ -574,7 +579,7 @@ private class NemotronHBlock: Module {
     // This pattern is used by Jamba for feedForward: Module
     @ModuleInfo(key: "mixer") var mixer: Module
 
-    init(_ args: NemotronHConfiguration, blockType: Character) {
+    init(_ args: NemotronHConfiguration, blockType: Character, pages: NemotronHExpertPages.Layer?) {
         self.blockType = NemotronHBlockType(from: blockType)
 
         self._norm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.layerNormEpsilon)
@@ -588,7 +593,7 @@ private class NemotronHBlock: Module {
         case .mlp:
             _mixer.wrappedValue = NemotronHMLP(args)
         case .moe:
-            _mixer.wrappedValue = NemotronHMoE(args)
+            _mixer.wrappedValue = NemotronHMoE(args, pages: pages)
         }
 
         super.init()
@@ -625,7 +630,7 @@ private class NemotronHBackbone: Module {
     let firstAttentionCacheIndex: Int?
     let firstMambaCacheIndex: Int?
 
-    init(_ args: NemotronHConfiguration) {
+    init(_ args: NemotronHConfiguration, pages: NemotronHExpertPages?) {
         self.args = args
         precondition(args.vocabSize > 0)
 
@@ -634,7 +639,8 @@ private class NemotronHBackbone: Module {
 
         let pattern = Array(args.hybridOverridePattern)
         self._layers.wrappedValue = pattern.enumerated().map { index, blockType in
-            NemotronHBlock(args.layerConfiguration(index), blockType: blockType)
+            NemotronHBlock(
+                args.layerConfiguration(index), blockType: blockType, pages: pages?.layers[index])
         }
 
         self._normF.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.layerNormEpsilon)
@@ -726,7 +732,14 @@ public class NemotronHModel: Module, LLMModel, KVCacheDimensionProvider, LoRAMod
         backbone.layers
     }
 
-    public init(_ args: NemotronHConfiguration) {
+    private let expertNamespaces: [String]
+
+    public convenience init(_ args: NemotronHConfiguration) {
+        self.init(args, pages: nil)
+    }
+
+    private init(_ args: NemotronHConfiguration, pages: NemotronHExpertPages?) {
+        self.expertNamespaces = pages?.namespaces ?? []
         self.configuration = args
         self.vocabularySize = args.vocabSize
 
@@ -740,7 +753,7 @@ public class NemotronHModel: Module, LLMModel, KVCacheDimensionProvider, LoRAMod
             return nil
         }
 
-        self._backbone.wrappedValue = NemotronHBackbone(args)
+        self._backbone.wrappedValue = NemotronHBackbone(args, pages: pages)
 
         if !args.tieWordEmbeddings {
             self._lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabSize, bias: false)
@@ -807,13 +820,54 @@ public class NemotronHModel: Module, LLMModel, KVCacheDimensionProvider, LoRAMod
         return sanitized
     }
 
-    public var excludedCheckpointNamespaces: [String] { ["mtp"] }
+    public var excludedCheckpointNamespaces: [String] { ["mtp"] + expertNamespaces }
 
     /// Predicate for casting: some parameters should stay in float32
     public var castPredicate: ((String) -> Bool)? {
         { key in
             !key.contains("e_score_correction_bias") && !key.contains("A_log")
         }
+    }
+}
+
+extension NemotronHModel {
+    private static func expertPages(directory: URL, cacheBytes: Int) throws -> (
+        NemotronHConfiguration, BaseConfiguration.PerLayerQuantization, NemotronHExpertPages
+    ) {
+        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+        let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
+        let args = try JSONDecoder().decode(NemotronHConfiguration.self, from: data)
+        guard base.modelType == "nemotron_h", let quantization = base.perLayerQuantization,
+            args.hybridOverridePattern.count == args.numHiddenLayers,
+            args.hybridOverridePattern.allSatisfy({ "ME*-".contains($0) })
+        else { throw ModelFactoryError.invalidConfiguration("Expected quantized Nemotron-H") }
+        let pattern = args.hybridOverridePattern.enumerated().filter { $0.element == "E" }
+        let pages = try NemotronHExpertPages(
+            directory: directory, quantization: quantization,
+            layouts: pattern.map { index, _ in
+                let layer = args.layerConfiguration(index)
+                return (
+                    index, layer.moeLatentSize ?? layer.hiddenSize, layer.moeIntermediateSize,
+                    layer.nRoutedExperts, layer.numExpertsPerTok
+                )
+            }, cacheBytes: cacheBytes)
+        return (args, quantization, pages)
+    }
+
+    /// Validate the local expert layout and count offloaded bytes without allocating a cache.
+    public static func streamedExpertBytes(directory: URL) throws -> Int {
+        try expertPages(directory: directory, cacheBytes: .max).2.byteCount
+    }
+
+    /// Stream stacked 4-bit affine expert weights on macOS. Keep the checkpoint immutable
+    /// while the model is alive. Each layer gets an equal share of the cache budget.
+    public static func streaming(directory: URL, cacheBytes: Int) throws -> NemotronHModel {
+        let (args, quantization, pages) = try expertPages(
+            directory: directory, cacheBytes: cacheBytes)
+        let model = NemotronHModel(args, pages: pages)
+        try loadWeights(
+            modelDirectory: directory, model: model, perLayerQuantization: quantization)
+        return model
     }
 }
 
@@ -831,14 +885,16 @@ extension NemotronHModel: TensorParallelModel {
         let rank = try group.rank
         let slices = try layers.map { layer in
             guard layer.rankGroup == nil else { throw TensorParallelError.alreadySharded }
-            let experts = layer.switchMLP
+            guard let experts = layer.switchMLP else {
+                throw ModelFactoryError.invalidConfiguration("Streamed experts require one rank")
+            }
             return try nemotronHExpertShard(
                 experts.parameters(), width: experts.hiddenDims,
                 groupSize: (experts.fc2 as? any Quantized)?.groupSize ?? 1,
                 rank: rank, size: size)
         }
         for (layer, slice) in zip(layers, slices) {
-            layer.switchMLP.update(parameters: slice)
+            layer.switchMLP?.update(parameters: slice)
             layer.rankGroup = group
         }
     }
