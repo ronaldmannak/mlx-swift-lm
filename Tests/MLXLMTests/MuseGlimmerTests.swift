@@ -2692,10 +2692,11 @@ struct MuseGlimmerVideoTests {
         }
     }
 
-    private static func logits(_ model: MuseGlimmer, _ input: LMInput) throws -> MLXArray {
+    private static func logits(
+        _ model: MuseGlimmer, _ input: LMInput, prefill: PrefillParameters = .init()
+    ) throws -> MLXArray {
         let result = try model.prepare(
-            input, cache: try model.newCache(parameters: nil), state: nil,
-            prefill: PrefillParameters())
+            input, cache: try model.newCache(parameters: nil), state: nil, prefill: prefill)
         guard case .logits(let output) = result else {
             throw VLMError.processing("expected logits")
         }
@@ -2812,32 +2813,58 @@ struct MuseGlimmerVideoTests {
         #expect(bytes() == 0)
     }
 
-    @Test("A cluster host's media rows give the same logits as one Mac")
-    func distributedRows() throws {
-        let model = try Self.model(compressionRatio: 4)
-        let ids: [Int32] = [1, 8, 2, 8, 3, 7, 4, 8, 5]
-        let input = withRandomState(MLXRandom.RandomState(seed: 1)) {
+    /// Three video groups and an image. Its 9 tokens are one more than the sliding window.
+    private static func mediaPrompt() -> LMInput {
+        withRandomState(MLXRandom.RandomState(seed: 1)) {
             LMInput(
-                text: Self.tokens(ids),
+                text: tokens([1, 8, 2, 8, 3, 7, 4, 8, 5]),
                 image: .init(
                     pixels: MLXRandom.normal([4, 2 * 3 * 14 * 14]), frames: [THW(1, 2, 2)]),
                 video: .init(
                     pixels: MLXRandom.normal([48, 2 * 3 * 14 * 14]),
                     frames: [THW(2, 4, 4), THW(1, 4, 4)]))
         }
+    }
+
+    @Test("A cluster host's media rows give the same logits as one Mac")
+    func distributedRows() throws {
+        let model = try Self.model(compressionRatio: 4)
+        let input = Self.mediaPrompt()
         #expect(model.videoPlaceholderID == 8)
         let rows = try model.encodeImages(input)
         #expect(rows.indices == [1, 3, 5, 7])
         #expect(rows.positions == nil)
-        let cache = try model.newCache(parameters: nil)
-        var logits = MLXArray(0)
-        for range in [0 ..< 4, 4 ..< 6, 6 ..< 9] {
-            logits = model.imageLogits(
-                tokens: input.text.tokens[0..., range], input: rows.slice(range), cache: cache)
-            eval(logits)
+        func host(_ rows: TensorParallelImageInput, _ prefill: PrefillParameters) throws -> MLXArray
+        {
+            let cache = try model.newCache(parameters: nil)
+            let chunks = prefill.chunkRanges(total: 9)
+            for range in chunks {
+                eval(
+                    model.imageLogits(
+                        tokens: input.text.tokens[0..., range], input: rows.slice(range),
+                        cache: cache))
+            }
+            let last = (chunks.last?.upperBound ?? 0) ..< 9
+            return model.imageLogits(
+                tokens: input.text.tokens[0..., last], input: rows.slice(last), cache: cache)[0, -1]
         }
-        let expected = try Self.logits(model, input)
-        #expect(allClose(logits[0, -1], expected[0, -1], atol: 1e-4).item(Bool.self))
+        // Both sides need the same passes. MLX can multiply one float32 row at full precision and
+        // several at a reduced one, so a last token on its own rounds differently.
+        let prefills =
+            [PrefillParameters(chunking: .unchunked), PrefillParameters()]
+            + [2, 3, 4].map { PrefillParameters(stepSize: $0) }
+        for prefill in prefills {
+            let expected = try Self.logits(model, input, prefill: prefill)[0, -1]
+            let actual = try host(rows, prefill)
+            #expect(
+                abs(actual - expected).max().item(Float.self) < 1e-6,
+                "\(prefill.chunkRanges(total: 9))")
+        }
+        let otherRows = TensorParallelImageInput(
+            features: rows.features * -1, indices: rows.indices, positions: nil)
+        #expect(
+            !allClose(try host(rows, .init()), try host(otherRows, .init()), atol: 1e-3)
+                .item(Bool.self))
 
         let onlyVideo = try model.encodeImages(
             LMInput(

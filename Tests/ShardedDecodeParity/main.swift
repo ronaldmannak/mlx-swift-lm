@@ -143,14 +143,15 @@ func museParity(group: MLXDistributed.Group, quantized: Bool) throws -> [String:
     let reference = make()
     let model = try make(member: group.rank != 0)
     try model.shard(group: group)
-    // A clip with two temporal groups on either side of an image.
+    // A clip with two different temporal groups on either side of an image.
     let tokens = MLXArray([Int32(1), 8, 7, 8, 4]).reshaped(1, -1)
     let input = LMInput(
         text: .init(tokens: tokens),
         image: .init(
             pixels: .ones([4, 2 * 3 * 14 * 14]), frames: [THW(1, 2, 2)]),
         video: .init(
-            pixels: MLXArray.ones([32, 2 * 3 * 14 * 14]) * -0.5, frames: [THW(2, 4, 4)]))
+            pixels: MLXRandom.normal([32, 2 * 3 * 14 * 14], key: MLXRandom.key(3)),
+            frames: [THW(2, 4, 4)]))
     let cache = try reference.newCache(parameters: nil)
     guard
         case .logits(let result) = try reference.prepare(
