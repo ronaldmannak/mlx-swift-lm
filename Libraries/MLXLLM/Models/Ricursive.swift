@@ -56,6 +56,11 @@ public struct RicursiveConfiguration: Codable, Sendable {
         hiddenSize = try c.decodeIfPresent(Int.self, forKey: .hiddenSize) ?? 3072
         intermediateSize = try c.decodeIfPresent(Int.self, forKey: .intermediateSize) ?? 24576
         let layers = try c.decodeIfPresent(Int.self, forKey: .hiddenLayers) ?? 50
+        guard layers > 0 else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .hiddenLayers, in: c,
+                debugDescription: "num_hidden_layers must be positive")
+        }
         hiddenLayers = layers
         attentionHeads = try c.decodeIfPresent(Int.self, forKey: .attentionHeads) ?? 48
         kvHeads = try c.decodeIfPresent(Int.self, forKey: .kvHeads) ?? 8
@@ -538,6 +543,20 @@ extension RicursiveConfiguration {
             && layerTypes == (0 ..< 80).map { $0 % 5 == 4 ? "full_attention" : "sliding_attention" }
     }
 
+    func supportsRippleDFlashCache(_ cache: [KVCache]) -> Bool {
+        guard supportsRippleDFlash, cache.count == hiddenLayers else { return false }
+        // Each layer writes independently. A trimmed cache can still hold incompatible buffers.
+        var seen = Set<ObjectIdentifier>()
+        for layer in cache {
+            guard let entry = layer as? KVCacheSimple, type(of: entry) == KVCacheSimple.self,
+                entry.offset == 0, entry.innerState().isEmpty,
+                (1 ... slidingWindow).contains(entry.step),
+                seen.insert(ObjectIdentifier(entry)).inserted
+            else { return false }
+        }
+        return true
+    }
+
     func validateRippleDFlash(
         _ draft: DFlash2Configuration, input: LMInput, prefilledPrefixTokens: Int,
         parameters: GenerateParameters, blockSize: Int
@@ -581,9 +600,7 @@ extension RicursiveModel: DFlash2TargetModel, RestrictedDFlash2Target {
     }
 
     public func dflash2SupportsCache(_ cache: [KVCache]) -> Bool {
-        guard configuration.supportsRippleDFlash, cache.count == configuration.hiddenLayers,
-            cache.allSatisfy({ type(of: $0) == KVCacheSimple.self && $0.offset == 0 })
-        else { return false }
+        guard configuration.supportsRippleDFlashCache(cache) else { return false }
         do {
             try validateShardable(self)
             return true
