@@ -26,10 +26,14 @@ public struct HyV4FlashConfiguration: Decodable, Sendable {
     private struct RoPEParameters: Decodable {
         let ropeTheta: Float
         let ropeType: String?
+        let sections: [Int]?
+        let interleaved: Bool?
 
         enum CodingKeys: String, CodingKey {
             case ropeTheta = "rope_theta"
             case ropeType = "rope_type"
+            case sections = "mrope_section"
+            case interleaved = "mrope_interleaved"
         }
     }
 
@@ -51,6 +55,7 @@ public struct HyV4FlashConfiguration: Decodable, Sendable {
     let slidingHeads: Heads
     let sparseRopeTheta: Float
     let slidingRopeTheta: Float
+    let hasVisionRoPE: Bool
     let slidingWindow: Int
     let qLoraRank: Int
     let kvLoraRank: Int
@@ -189,6 +194,10 @@ public struct HyV4FlashConfiguration: Decodable, Sendable {
             try c.decodeIfPresent([String: RoPEParameters].self, forKey: .ropeParameters) ?? [:]
         sparseRopeTheta = rope[AttentionKind.sparse.rawValue]?.ropeTheta ?? 1e7
         slidingRopeTheta = rope[AttentionKind.sliding.rawValue]?.ropeTheta ?? 1e4
+        hasVisionRoPE = [AttentionKind.sparse, .sliding].allSatisfy {
+            let parameters = rope[$0.rawValue]
+            return parameters?.interleaved == true && parameters?.sections == [12, 10, 10]
+        }
         slidingWindow = try int(.slidingWindow)
         qLoraRank = try int(.qLoraRank)
         kvLoraRank = try int(.kvLoraRank)

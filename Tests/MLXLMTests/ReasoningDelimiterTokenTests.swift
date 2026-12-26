@@ -107,6 +107,25 @@ struct ReasoningDelimiterTokenTests {
 
     private var qwen: ReasoningConfig { QwenReasoningProtocol.tagged }
 
+    @Test("Hy4 passes literal reasoning delimiters through a raw tool argument")
+    func hy4LiteralDelimiters() {
+        let config = ReasoningConfig(
+            startDelimiter: "<think:opensource>", endDelimiter: "</think:opensource>",
+            promptStrategy: .none, isSpecialToken: true,
+            implicitEndDelimiters: ["<tool_calls:opensource>"])
+        let result = run(
+            [
+                "<tool_calls:opensource><tool_call:opensource>write",
+                "<arg_key:opensource>text</arg_key:opensource><arg_value:opensource>",
+                .open, "literal content", .close,
+                "</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+            ], config: config, format: .hyV4)
+        #expect(result.reasoningText.isEmpty)
+        #expect(
+            result.toolCalls.first?.function.arguments["text"]
+                == .string("<think:opensource>literal content</think:opensource>"))
+    }
+
     // MARK: - Resolution
 
     @Test("Delimiters resolve only when each is one token that decodes to itself")

@@ -116,6 +116,10 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
     /// DeepSeek-V4.1's DSML frame with one or more typed invocations.
     case dsmlV41 = "dsml_v41"
 
+    /// Tencent Hy4's frame with one or more calls and `:opensource` tags.
+    /// Example: `<tool_calls:opensource><tool_call:opensource>func<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`
+    case hyV4 = "hy_v4"
+
     /// MiniMax M2 format with invoke/parameter tags.
     /// Example: `<invoke name="f"><parameter name="k">v</parameter></invoke>`
     case minimaxM2 = "minimax_m2"
@@ -178,6 +182,8 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
             return KimiK2ToolCallParser()
         case .dsmlV41:
             return DeepseekV41ToolCallParser()
+        case .hyV4:
+            return HyV4ToolCallParser()
         case .minimaxM2:
             return MiniMaxM2ToolCallParser()
         case .miniCPM5:
@@ -199,6 +205,7 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
     /// Native parsing and cross-dialect recovery must agree on the boundary.
     func nativeFrameEnd(in text: String, endTag: String) -> String.Index? {
         if self == .dsmlV41 { return DeepseekV41ToolCallParser.frameEnd(in: text) }
+        if self == .hyV4 { return HyV4ToolCallParser.frameEnd(in: text) }
         if endTag == ToolCallFrameScanner.endTag {
             return ToolCallFrameScanner.frameEnd(in: text)
         }
@@ -261,7 +268,7 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
                 toolCallPolicy: toolCallPolicy)
 
         case .json, .lfm2, .xmlFunction, .qwen35, .glm4, .gemma, .gemma4, .kimiK2, .minimaxM2,
-            .miniCPM5, .dsmlV41, .mistral, .llama3:
+            .miniCPM5, .dsmlV41, .hyV4, .mistral, .llama3:
             return nil
         }
     }
@@ -285,7 +292,7 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
         case .inkling:
             return []
         case .json, .lfm2, .xmlFunction, .qwen35, .glm4, .gemma, .gemma4, .kimiK2, .minimaxM2,
-            .miniCPM5, .dsmlV41, .mistral,
+            .miniCPM5, .dsmlV41, .hyV4, .mistral,
             .llama3:
             return []
         }
@@ -308,7 +315,7 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
                 }
             }
         case .json, .lfm2, .xmlFunction, .qwen35, .glm4, .gemma, .gemma4, .kimiK2, .minimaxM2,
-            .miniCPM5, .dsmlV41, .mistral, .llama3:
+            .miniCPM5, .dsmlV41, .hyV4, .mistral, .llama3:
             0
         }
     }
