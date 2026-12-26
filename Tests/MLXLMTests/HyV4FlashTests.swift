@@ -586,6 +586,102 @@ struct HyV4FlashTests {
         }
     }
 
+    #if os(macOS)
+    @Test func streamedExpertsMatchResidentThroughEviction() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HyV4Flash-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tiny = TinyHyV4Flash(
+            layers: 2, latent: 128, moeWidth: 256, engramSizes: [2: [[101, 103], [107, 109]]])
+        let args = try tiny.write(to: directory) { weights in
+            for projection in ["gate_up_proj", "down_proj"] {
+                let name = "model.layers.1.mlp.experts." + projection
+                let p = pack(weights.removeValue(forKey: name)!, groupSize: 128)
+                weights[name + "_packed"] = p.words
+                weights[name + "_scale"] = p.scale
+            }
+        }
+        let whole = HyV4FlashModel(args)
+        try await loadWeights(modelDirectory: directory, model: whole)
+        let expected = try shardingLogits(whole)
+        let batch = MLXArray(Array(Self.tokens.prefix(16))).reshaped(2, 8)
+        let expectedBatch = whole(batch, cache: nil)
+        // The second grant fits just three experts, the number selected by one token.
+        for budget in [0, 160 << 10] {
+            let plan = try HyV4FlashExpertPlan.prepare(in: directory, cacheBytes: budget)
+            let resident = whole.parameters().flattened().filter { $0.0.contains(".mlp.experts.") }
+            #expect(plan.offloadedBytes == resident.reduce(0) { $0 + $1.1.nbytes })
+            #expect(plan.bufferBytes == plan.offloadedBytes + (1 << 20) + budget)
+            var configuration = ModelConfiguration(directory: directory)
+            configuration.hyV4FlashExpertPlan = plan
+            var resolved = configuration.resolved(
+                modelDirectory: directory, tokenizerDirectory: directory)
+            let context = try await LLMModelFactory.shared._load(
+                configuration: resolved, tokenizerLoader: TestTokenizerLoader())
+            let model = try #require(context.model as? HyV4FlashModel)
+            #expect(context.configuration.hyV4FlashExpertPlan == plan)
+            #expect(!model.parameters().flattened().contains { $0.0.contains(".mlp.experts.") })
+            let actual = try shardingLogits(model)
+            for (a, b) in zip(actual, expected) {
+                #expect(largestDifference(a, b) < 1e-4)
+            }
+            #expect(largestDifference(model(batch, cache: nil), expectedBatch) < 1e-4)
+            #expect(model.generationFailure == nil)
+            let group = try MLXDistributed.initialize()
+            #expect(throws: HyV4FlashError.self) { try model.shard(group: group) }
+            resolved.tensorParallelGroup = group
+            #expect(throws: ModelFactoryError.self) {
+                _ = try plan.open(
+                    resolved,
+                    data: Data(contentsOf: directory.appendingPathComponent("config.json")))
+            }
+        }
+    }
+
+    @Test func streamedExpertsRejectWrongLayoutAndShortReads() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HyV4Flash-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tiny = TinyHyV4Flash(layers: 2, latent: 128, moeWidth: 128, engramSizes: [:])
+        func write(groupSize: Int) throws {
+            _ = try tiny.write(to: directory) { weights in
+                for projection in ["gate_up_proj", "down_proj"] {
+                    let name = "model.layers.1.mlp.experts." + projection
+                    let p = pack(weights.removeValue(forKey: name)!, groupSize: groupSize)
+                    weights[name + "_packed"] = p.words
+                    weights[name + "_scale"] = p.scale
+                }
+            }
+        }
+        try write(groupSize: 32)
+        #expect(throws: ModelFactoryError.self) {
+            _ = try HyV4FlashExpertPlan.prepare(in: directory, cacheBytes: 0)
+        }
+        try write(groupSize: 128)
+        let plan = try HyV4FlashExpertPlan.prepare(in: directory, cacheBytes: 0)
+        var resolved = ResolvedModelConfiguration(directory: directory)
+        resolved.hyV4FlashExpertPlan = plan
+        let context = try await LLMModelFactory.shared._load(
+            configuration: resolved, tokenizerLoader: TestTokenizerLoader())
+        let model = try #require(context.model as? HyV4FlashModel)
+        let file = directory.appendingPathComponent("model-00001-of-00001.safetensors")
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: 0)
+        #expect(throws: ModelFactoryError.self) {
+            _ = try plan.open(
+                resolved, data: Data(contentsOf: directory.appendingPathComponent("config.json")))
+        }
+        #expect(throws: HyV4FlashError.self) {
+            _ = try TokenIterator(
+                input: LMInput(tokens: MLXArray([7, 8])), model: model, parameters: .init())
+        }
+        #expect(model.generationFailure != nil)
+    }
+    #endif
+
     @Test func blockScaledFP8() throws {
         try Device.withDefaultDevice(.cpu) {
             let codes = toFP8(MLXRandom.uniform(low: -4, high: 4, [256, 384]))

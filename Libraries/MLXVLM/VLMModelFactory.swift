@@ -442,6 +442,10 @@ public final class VLMModelFactory: GenericModelFactory {
         configuration: ResolvedModelConfiguration,
         tokenizerLoader: any TokenizerLoader
     ) async throws -> sending ModelContext {
+        guard configuration.hyV4FlashExpertPlan == nil else {
+            throw ModelFactoryError.invalidConfiguration(
+                "Hy4 expert streaming requires the text factory")
+        }
         let modelDirectory = configuration.modelDirectory
 
         // Load config.json once and decode for both base config and model-specific config

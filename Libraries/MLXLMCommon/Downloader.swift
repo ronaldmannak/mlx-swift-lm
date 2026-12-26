@@ -96,6 +96,9 @@ public struct ResolvedModelConfiguration: Sendable {
     /// File-backed Inkling 2 Mini oQ3e experts for local inference.
     public var inkling2ExpertPlan: Inkling2ExpertPlan?
 
+    /// Local, file-backed Hy4 Flash INT4 experts for text inference.
+    public var hyV4FlashExpertPlan: HyV4FlashExpertPlan?
+
     /// Components to load the model without.
     ///
     /// ## See Also
@@ -126,6 +129,7 @@ public struct ResolvedModelConfiguration: Sendable {
         qwen4NGramPolicy: Qwen4NGramPolicy = .automatic,
         qwen4ExpertPlan: Qwen4ExpertPlan? = nil,
         inkling2ExpertPlan: Inkling2ExpertPlan? = nil,
+        hyV4FlashExpertPlan: HyV4FlashExpertPlan? = nil,
         excludedComponents: Set<ModelComponent> = [],
         tensorParallelGroup: MLXDistributed.Group? = nil,
         inkling2RecurrentKVCacheMode: Inkling2RecurrentKVCacheMode? = nil,
@@ -146,6 +150,7 @@ public struct ResolvedModelConfiguration: Sendable {
         self.qwen4NGramPolicy = qwen4NGramPolicy
         self.qwen4ExpertPlan = qwen4ExpertPlan
         self.inkling2ExpertPlan = inkling2ExpertPlan
+        self.hyV4FlashExpertPlan = hyV4FlashExpertPlan
         self.excludedComponents = excludedComponents
         self.embeddingStorage = embeddingStorage
         self.tensorParallelGroup = tensorParallelGroup
