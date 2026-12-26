@@ -313,6 +313,17 @@ public final class HyV4FlashModel: Module, LLMModel, KVCacheDimensionProvider,
 
     public var loraLayers: [Module] { model.layers }
 
+    public var toolCallFormat: ToolCallFormat? { .hyV4 }
+
+    /// The template sets thinking with `reasoning_effort`, `high` or `no_think`, and ignores
+    /// `enable_thinking`.
+    public var reasoningConfig: ReasoningConfig? {
+        ReasoningConfig(
+            startDelimiter: "<think:opensource>", endDelimiter: "</think:opensource>",
+            promptStrategy: .none, isSpecialToken: true,
+            implicitEndDelimiters: ["<tool_calls:opensource>"])
+    }
+
     public init(_ args: HyV4FlashConfiguration) {
         configuration = args
         vocabularySize = args.vocabSize

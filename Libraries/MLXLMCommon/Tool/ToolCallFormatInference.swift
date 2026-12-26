@@ -38,6 +38,9 @@ extension ToolCallFormat {
     /// would reroute the whole response protocol rather than one payload shape.
     private static let signatures: [Signature] = [
         Signature(.dsmlV41, allOf: "<｜DSML｜ calls>"),
+        // The released template builds its tags with `'<arg_key{}>'.format(':opensource')`.
+        Signature(
+            .hyV4, anyOf: [["<arg_key:opensource>"], ["<arg_key{}>", ":opensource"]]),
         Signature(.minimaxM2, allOf: "<minimax:tool_call>"),
         Signature(.miniCPM5, allOf: "<function name=\"", "<param name=\""),
         Signature(.gemma4, allOf: "<|tool_call>", "<tool_call|>"),
@@ -66,6 +69,7 @@ extension ToolCallFormat {
     public init?(toolParserType name: String) {
         switch name.lowercased() {
         case "dsml_v41", "deepseek_v41": self = .dsmlV41
+        case "hy_v4": self = .hyV4
         case "minimax_m2": self = .minimaxM2
         case "minicpm5": self = .miniCPM5
         case "gemma4": self = .gemma4
