@@ -209,9 +209,8 @@ func runParity() async throws {
                     """.utf8))
             let model = NemotronHModel(args)
             if packed {
-                quantize(
-                    model: model, groupSize: 32, bits: 4,
-                    filter: { path, _ in path.contains(".switch_mlp.") })
+                // Like Cascade, quantize every block so MLXNN receives a dense layer array.
+                quantize(model: model, groupSize: 32, bits: 4)
             }
             eval(model)
             if split { try model.shard(group: group) }
