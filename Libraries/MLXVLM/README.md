@@ -158,8 +158,14 @@ the coarse layout unless `additionalContext` sets `GraniteDoclingProcessor.fineR
 to `true`, or to a `[Bool]` with one value for each page. The route changes the prompt
 length, so to follow the router, prepare the input, call
 `GraniteDocling.predictFineRoutes(_:)`, and prepare the input again with the routes that
-it returns. The 2B checkpoint has no fine path. The multi-token prediction drafter of
-the checkpoints is not used.
+it returns. The 2B checkpoint has no fine path.
+
+For opt-in speculative conversion, load the checkpoint's `mtp` subdirectory
+with `MTPDrafterModelFactory.shared`. Pass that drafter and the corresponding
+page model to `MTPSpeculativeTokenIterator` with temperature zero and a block
+size of four. The three prediction heads propose up to three tokens per step.
+The page model verifies them. Each iterator starts with a fresh prompt and
+keeps its own head caches. Ordinary conversion does not load the heads.
 
 For concurrent conversions, pass each prepared prompt as a separate row to
 `BatchTokenIterator.insert(inputs:)`. Both checkpoints can share a vision pass
