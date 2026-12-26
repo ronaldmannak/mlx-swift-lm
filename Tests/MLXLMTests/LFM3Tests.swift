@@ -799,7 +799,7 @@ final class LFM3Tests: XCTestCase {
             let config = try tinyConfiguration(
                 fullRope: "{\"rope_theta\": 1000000, \"partial_rotary_factor\": \(factor)}")
             let attention = try XCTUnwrap(try tinyModel(config).model.layers[2].attention)
-            for offset in [0, 257, 4096, 16384, 32768] {
+            for offset in [0, 257, 4096, 16384, 32768, 131072] {
                 let angles = Int(factor * Float(headDim)) / 2
                 let invFreq = MLXArray(
                     (0 ..< headDim / 2).map { j in
@@ -815,8 +815,26 @@ final class LFM3Tests: XCTestCase {
                 XCTAssertLessThan(
                     abs(actual - expected).max().item(Float.self), 1e-3,
                     "factor \(factor), offset \(offset)")
+                let batch = applyRotaryPosition(
+                    attention.rope, to: x, offset: .batch(MLXArray([Int32(offset)])))
+                XCTAssertLessThan(abs(batch - expected).max().item(Float.self), 1e-3)
             }
         }
+    }
+
+    func testLongContextDraftRotatesAdjacentPairs() throws {
+        let x = MLXArray((0 ..< 96).map { Float($0 % 17 - 8) / 8 })
+            .reshaped(2, 1, 3, 16).asType(.float16)
+        let positions = MLXArray([Int32(32_768), 120_000])
+        let target = LFM3RoPE(headDim: 16, base: 1_000_000)
+        let draft = LFM3RoPE(headDim: 16, base: 1_000_000, interleaved: true)
+        func adjacent(_ x: MLXArray) -> MLXArray {
+            stacked(split(x, parts: 2, axis: -1), axis: -1).reshaped(x.shape)
+        }
+        let expected = adjacent(target(x, offset: positions))
+        let actual = draft(adjacent(x), offset: positions)
+        XCTAssertEqual(actual.dtype, .float16)
+        XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self))
     }
 
     func testConvolutionRollbackKeepsOnlyAcceptedRows() throws {
