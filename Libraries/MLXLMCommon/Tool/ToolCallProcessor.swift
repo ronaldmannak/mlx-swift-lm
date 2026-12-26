@@ -789,9 +789,9 @@ public class ToolCallProcessor {
                 let bufferedToolCall = String(toolCallBuffer[..<frameEnd])
                 let trailingToken = String(toolCallBuffer[frameEnd...])
 
-                // DSML groups parallel invocations in one atomic frame.
+                // DSML and Hy4 group parallel invocations in one atomic frame.
                 let calls =
-                    format == .dsmlV41
+                    format == .dsmlV41 || format == .hyV4
                     ? parser.parseEOS(bufferedToolCall, tools: tools)
                     : parser.parse(content: bufferedToolCall, tools: tools).map { [$0] } ?? []
                 if !calls.isEmpty {
