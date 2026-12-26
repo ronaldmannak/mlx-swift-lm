@@ -474,6 +474,10 @@ final class DFlash2Attention: Module {
         let queries = qNorm(qProj(x).reshaped(b, l, numHeads, headDim)).transposed(0, 2, 1, 3)
         let keys = kNorm(kProj(x).reshaped(b, l, numKVHeads, headDim)).transposed(0, 2, 1, 3)
         let values = vProj(x).reshaped(b, l, numKVHeads, headDim).transposed(0, 2, 1, 3)
+        if let rope = rope as? LFM3RoPE {
+            let rotate = rope.rotation(length: l, offset: .batch(position))
+            return (rotate(queries), rotate(keys), values)
+        }
         return (
             applyRotaryPosition(rope, to: queries, offset: .batch(position)),
             applyRotaryPosition(rope, to: keys, offset: .batch(position)),
@@ -767,12 +771,16 @@ public final class DFlash2DraftModel: Module, DFlash2DrafterModel {
         if config.isDFlash2 {
             _candidateSelector.wrappedValue = DFlash2CandidateSelector(config)
         }
-        rope = initializeRope(
-            dims: config.headDim,
-            base: config.ropeTheta,
-            traditional: config.interleavedRoPE,
-            scalingConfig: config.ropeScaling,
-            maxPositionEmbeddings: config.maxPositionEmbeddings)
+        if config.interleavedRoPE {
+            rope = LFM3RoPE(headDim: config.headDim, base: config.ropeTheta, interleaved: true)
+        } else {
+            rope = initializeRope(
+                dims: config.headDim,
+                base: config.ropeTheta,
+                traditional: false,
+                scalingConfig: config.ropeScaling,
+                maxPositionEmbeddings: config.maxPositionEmbeddings)
+        }
         super.init()
     }
 
