@@ -3,6 +3,7 @@
 // port of https://github.com/Blaizzy/mlx-vlm/tree/main/mlx_vlm/models/qwen3_vl
 
 import CoreImage
+import CoreMedia
 import Foundation
 import MLX
 import MLXLMCommon
@@ -154,16 +155,16 @@ public struct Qwen3VLProcessor: UserInputProcessor {
 
         var processedVideo: LMInput.ProcessedVideo?
         if !input.videos.isEmpty {
-            var accumulatedFrames: [ProcessedFrames] = []
+            var clips: [(pixels: MLXArray, grid: THW, timestamps: [CMTime])] = []
 
             for video in input.videos {
                 var resizedSize: CGSize = .zero
-                let sequence = try await MediaProcessing.asProcessedSequence(
+                let clip = try await MediaProcessing.asPatchedSequence(
                     video,
                     processing: input.processing.video,
                     // Two frames per second, and at least four frames, as in the reference.
                     targetFPS: { max(2, 4 / max($0.seconds, 0.001)) },
-                    maxFrames: 768
+                    maxFrames: 768, temporalPatchSize: config.temporalPatchSize
                 ) { frame, count in
                     let processed = MediaProcessing.apply(
                         try frame.image.asCIImage(), processing: input.processing)
@@ -186,30 +187,29 @@ public struct Qwen3VLProcessor: UserInputProcessor {
                     }
                     let finalImage = preprocess(image: processed, resizedSize: resizedSize)
                     return VideoFrame(image: .ciImage(finalImage), timeStamp: frame.timeStamp)
+                } patchify: {
+                    try QwenVL.patchify(
+                        images: $0,
+                        mergeSize: config.mergeSize,
+                        patchSize: config.patchSize,
+                        temporalPatchSize: config.temporalPatchSize)
                 }
-                accumulatedFrames.append(sequence)
+                clips.append(clip)
             }
 
-            let videoFrames = try accumulatedFrames.map {
-                try QwenVL.patchify(
-                    images: $0.frames,
-                    mergeSize: config.mergeSize,
-                    patchSize: config.patchSize,
-                    temporalPatchSize: config.temporalPatchSize)
-            }
+            processedVideo = .init(
+                pixels: try await MediaProcessing.joinedClips(clips.map(\.pixels)),
+                frames: clips.map(\.grid))
 
-            let concatenated = concatenated(videoFrames.map { $0.0 })
-            processedVideo = .init(pixels: concatenated, frames: videoFrames.map { $0.1 })
-
-            let spans = zip(videoFrames, accumulatedFrames).map { video, sampled in
+            let spans = clips.map { clip in
                 // A group shows the time halfway between its first and last frame.
-                let seconds = sampled.timestamps.map(\.seconds)
+                let seconds = clip.timestamps.map(\.seconds)
                 let times = stride(from: 0, to: seconds.count, by: config.temporalPatchSize).map {
                     (seconds[$0]
                         + seconds[min($0 + config.temporalPatchSize, seconds.count) - 1]) / 2
                 }
                 return QwenVL.timedVideoSpans(
-                    frames: video.1, times: times, paddingToken: "<|video_pad|>",
+                    frames: clip.grid, times: times, paddingToken: "<|video_pad|>",
                     mergeSize: config.mergeSize)
             }
             promptTokens = try QwenVL.replacePaddingTokens(

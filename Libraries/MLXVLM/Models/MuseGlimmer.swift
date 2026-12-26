@@ -1996,7 +1996,7 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
         let mean = videoConfig.imageMean
         let std = videoConfig.imageStd
         var size: CGSize?
-        let sampled = try await MediaProcessing.asProcessedSequence(
+        let (patches, grid, timestamps) = try await MediaProcessing.asPatchedSequence(
             video, processing: processing.video,
             targetFPS: { duration in
                 // Whole groups of frames, as in the reference.
@@ -2004,8 +2004,8 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
                 let groups = max(1, Int(seconds * videoConfig.fps) / temporal)
                 return Double(groups * temporal) / seconds
             },
-            maxFrames: videoConfig.numFrames,
-            frameProcessing: { frame in
+            maxFrames: videoConfig.numFrames, temporalPatchSize: temporal,
+            frameProcessing: { frame, _ in
                 let image = try frame.image.asCIImage()
                 // Every frame of a clip uses the first frame's grid.
                 let factor = patchSize * config.imageProcessor.mergeSize * poolSide
@@ -2021,19 +2021,18 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
                             image, size: target, mean: (mean[0], mean[1], mean[2]),
                             std: (std[0], std[1], std[2]), processing: processing)),
                     timeStamp: frame.timeStamp)
+            },
+            patchify: { frames in
+                let (gridH, gridW) = (frames[0].dim(2) / patchSize, frames[0].dim(3) / patchSize)
+                let patches = museGlimmerPatchify(
+                    frames: frames, gridH: gridH, gridW: gridW, patchSize: patchSize,
+                    temporalPatchSize: temporal)
+                return (patches, THW(1, gridH, gridW))
             })
-        guard let first = sampled.frames.first else {
-            throw VLMError.processing("The video has no readable frames")
+        let times = stride(from: 0, to: timestamps.count, by: temporal).map {
+            timestamps[$0].seconds
         }
-        let gridH = first.dim(2) / patchSize
-        let gridW = first.dim(3) / patchSize
-        let patches = museGlimmerPatchify(
-            frames: sampled.frames, gridH: gridH, gridW: gridW, patchSize: patchSize,
-            temporalPatchSize: temporal)
-        let times = stride(from: 0, to: sampled.timestamps.count, by: temporal).map {
-            sampled.timestamps[$0].seconds
-        }
-        return (patches, THW(times.count, gridH, gridW), times)
+        return (patches, grid, times)
     }
 
     private func tokenId(_ token: String, default fallback: Int) -> Int {
@@ -2125,13 +2124,13 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
         promptTokens = expanded
 
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
+        let videoPixels =
+            videos.isEmpty ? nil : try await MediaProcessing.joinedClips(videos.map { $0.0 })
         return LMInput(
             text: .init(tokens: promptArray),
             image: processed.isEmpty
                 ? nil : .init(pixels: concatenated(processed.map { $0.0 }), frames: frames),
-            video: videos.isEmpty
-                ? nil
-                : .init(pixels: concatenated(videos.map { $0.0 }), frames: videos.map { $0.1 }))
+            video: videoPixels.map { .init(pixels: $0, frames: videos.map { $0.1 }) })
     }
 
     /// `<|vid_start|>`, then a time label and the tokens of each group, with a separator between
