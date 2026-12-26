@@ -5,18 +5,28 @@ import Foundation
 import MLX
 import MLXLLM
 import MLXLMCommon
+import MLXVLM
 
-/// Decodes the same tokenized chat on a whole model or one rank of a distributed group.
-/// The prompt comes from the checkpoint's chat template with thinking disabled.
+/// Decodes the same tokenized chats, one of text and one with an image and a clip, on a whole
+/// model or one rank of a distributed group. As in a cluster, only the host loads the vision
+/// tower. The text prompt comes from the checkpoint's chat template with thinking disabled.
 func reportQwen4Checkpoint(at directory: URL) async throws {
     let group =
         ProcessInfo.processInfo.environment["MLX_RANK"] == nil
         ? nil : try MLXDistributed.initialize(backend: .ring, strict: true)
     var configuration = ResolvedModelConfiguration(directory: directory)
     configuration.tensorParallelGroup = group
-    let context = try await LLMModelFactory.shared._load(
-        configuration: configuration, tokenizerLoader: NoOpTokenizerLoader())
-    guard let model = context.model as? Qwen4ExpModel else {
+    let host = try group?.rank ?? 0 == 0
+    let context =
+        if host {
+            try await VLMModelFactory.shared._load(
+                configuration: configuration, tokenizerLoader: NoOpTokenizerLoader())
+        } else {
+            try await LLMModelFactory.shared._load(
+                configuration: configuration, tokenizerLoader: NoOpTokenizerLoader())
+        }
+    let model = context.model
+    guard host ? model is Qwen4MoE : model is Qwen4ExpModel else {
         throw ModelFactoryError.invalidConfiguration("Expected a Qwen4 MoE checkpoint")
     }
 
@@ -47,11 +57,26 @@ func reportQwen4Checkpoint(at directory: URL) async throws {
         if context.configuration.eosTokenIds.contains(next) { break }
         tokens = [Int32(next)]
     }
-    let report: [String: Any] = try [
+    var report: [String: Any] = try [
         "rank": group?.rank ?? 0, "size": group?.size ?? 1, "expertWidth": gate.1.dim(1),
         "parameterBytes": bytes, "tokens": generated,
         "endedOnEOS": generated.last.map(context.configuration.eosTokenIds.contains) ?? false,
     ]
+
+    // “Describe the image and the video.” Each temporal group has its own vision markers.
+    func vision(_ token: Int32) -> [Int32] {
+        [248053] + [Int32](repeating: token, count: 4) + [248054]
+    }
+    let user: [Int32] = [248045, 846, 198]
+    let question: [Int32] = [72240, 279, 2099, 321, 279, 2678, 13, 248046, 198]
+    let assistant: [Int32] = [248045, 74455, 198, 248068, 248069]
+    let ids =
+        user + vision(248056) + vision(248057) + vision(248057) + question + assistant
+    try report.merge(
+        mediaReport(
+            model: model, ids: ids, media: [248056, 248057], image: THW(1, 4, 4),
+            video: THW(2, 4, 4), patchWidth: 2 * 3 * 16 * 16, stepSize: 8, group: group)
+    ) { $1 }
     let data = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
     print(String(decoding: data, as: UTF8.self))
 }

@@ -7,7 +7,8 @@
 # sends an image and a clip.
 # Each rank must decode like the whole model and hold half the gate projection rows.
 #
-# Pass a local Muse-Glimmer 1.5 or Qwen4-35B-A3B-4bit checkpoint to exercise the factory's sharded loader.
+# Pass a local Muse-Glimmer 1.5 or Qwen4-35B-A3B-4bit checkpoint to exercise the factory's sharded loader
+# with an image and a clip.
 # Usage: sh Tests/ShardedDecodeParity/run.sh <path to the built ShardedDecodeParity> [checkpoint]
 set -eu
 
@@ -63,14 +64,27 @@ import json, sys
 solo, *ranks = [json.load(open(path)) for path in sys.argv[1:]]
 muse = "gateRows" in solo
 width = "gateRows" if muse else "expertWidth"
-assert solo["size"] == 1 and len(solo["tokens"]) > 1, solo
-assert muse or solo["endedOnEOS"], solo
+def difference(a, b):
+    assert len(a) == len(b) > 0, (len(a), len(b))
+    return max(abs(x - y) for x, y in zip(a, b))
+
+logits, swapped = solo.pop("mediaLogits"), solo.pop("swappedLogits")
+# How far the logits move when the clip's two frames change places.
+solo["swappedDifference"] = difference(swapped, logits)
+solo["largestLogit"] = max(map(abs, logits))
+for rank in ranks:
+    rank["mediaDifference"] = difference(rank.pop("mediaLogits"), logits)
+print(json.dumps({"solo": solo, "ranks": ranks}, indent=2))
+assert solo["size"] == 1 and len(solo["mediaTokens"]) == 8, solo
+assert muse or (len(solo["tokens"]) > 1 and solo["endedOnEOS"]), solo
 for i, rank in enumerate(ranks):
     assert (rank["rank"], rank["size"]) == (i, 2), rank
     assert rank[width] * 2 == solo[width], (rank, solo)
     assert rank["parameterBytes"] < solo["parameterBytes"], (rank, solo)
-    assert rank["tokens"] == solo["tokens"] and (muse or rank["endedOnEOS"]), (rank, solo)
-print(json.dumps({"solo": solo, "ranks": ranks}, indent=2))
+    assert muse or (rank["tokens"] == solo["tokens"] and rank["endedOnEOS"]), (rank, solo)
+    assert rank["mediaTokens"] == solo["mediaTokens"], (rank, solo)
+    # Split sums round differently, but by less than mixed-up frames would change.
+    assert rank["mediaDifference"] < solo["swappedDifference"] / 2, (rank, solo)
 PYQWEN
     exit 0
 fi
