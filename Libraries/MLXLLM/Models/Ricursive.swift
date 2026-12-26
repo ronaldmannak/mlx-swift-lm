@@ -178,8 +178,8 @@ private struct RicursiveForwardState {
 }
 
 private final class RicursiveAttention: Module {
-    let nHeads: Int
-    let nKVHeads: Int
+    var nHeads: Int
+    var nKVHeads: Int
     let headDim: Int
     let scale: Float
     let isSliding: Bool
@@ -391,6 +391,7 @@ public final class RicursiveModel: Module, LLMModel, InputOnlyEmbeddingsProvidin
     public let vocabularySize: Int
     public var inputOnlyEmbeddings: [Embedding] { [model.embedTokens] }
     public let configuration: RicursiveConfiguration
+    public private(set) var isSharded = false
 
     @ModuleInfo fileprivate var model: RicursiveBackbone
     @ModuleInfo(key: "lm_head") var lmHead: Linear
@@ -431,6 +432,67 @@ public final class RicursiveModel: Module, LLMModel, InputOnlyEmbeddingsProvidin
             }
             return cache
         }
+    }
+}
+
+extension RicursiveModel: TensorParallelModel, KVCacheDimensionProvider {
+    public var kvHeads: [Int] { model.layers.map { $0.selfAttention.nKVHeads } }
+    public var kvCacheStart: KVCacheStart { .deferred }
+
+    /// Check every packed input boundary before replacing the first projection.
+    func validateSharding(size: Int) throws {
+        guard !isSharded else { throw TensorParallelError.alreadySharded }
+        try validateShardable(self)
+        let args = configuration
+        try args.validateModelConfiguration()
+        guard (1 ... 2).contains(size), args.modelType == "ricursive",
+            args.attentionHeads > 0, args.headDim > 0, args.intermediateSize > 0
+        else {
+            throw ModelFactoryError.invalidConfiguration(
+                "Ripple sharding requires a Ricursive text model on one or two ranks")
+        }
+        try requireDivisible(
+            [
+                "attention heads": args.attentionHeads,
+                "key-value heads": args.kvHeads,
+                "MLP width": args.intermediateSize,
+            ], by: size)
+        for case let q as any Quantized in modules() {
+            guard q.mode == .affine, [32, 64, 128].contains(q.groupSize), q.bits == 4 || q.bits == 8
+            else {
+                throw ModelFactoryError.invalidConfiguration(
+                    "Ripple sharding supports affine 4-bit and 8-bit weights in groups of 32, 64 or 128"
+                )
+            }
+        }
+        for layer in model.layers {
+            for case let q as QuantizedLinear in [
+                layer.selfAttention.outputProj, layer.mlp.downProj,
+            ]
+            where !(q.shape.1 / size).isMultiple(of: q.groupSize) {
+                throw ShardingError.quantizationGroup(
+                    inputDimensions: q.shape.1, groupSize: q.groupSize, across: size)
+            }
+        }
+    }
+
+    /// Each attention gate follows its query head. Sum both output projections
+    /// before the block applies its post-attention and post-MLP norms.
+    public func shard(group: MLXDistributed.Group) throws {
+        let size = try group.size
+        try validateSharding(size: size)
+        for layer in model.layers {
+            let attention = layer.selfAttention
+            var projections = ["q_proj", "k_proj", "v_proj"]
+            if attention.gateProj != nil { projections.append("g_proj") }
+            try attention.shardLinears(
+                allToSharded: projections, shardedToAll: ["o_proj"], group: group)
+            attention.nHeads /= size
+            attention.nKVHeads /= size
+            try layer.mlp.shardLinears(
+                allToSharded: ["gate_proj", "up_proj"], shardedToAll: ["down_proj"], group: group)
+        }
+        isSharded = true
     }
 }
 
