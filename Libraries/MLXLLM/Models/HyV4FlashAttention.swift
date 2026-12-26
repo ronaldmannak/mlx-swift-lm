@@ -9,10 +9,10 @@ import MLXLMCommon
 import MLXNN
 
 extension RoPEOffset {
-    fileprivate static func - (offset: RoPEOffset, count: Int) -> RoPEOffset {
+    fileprivate static func + (offset: RoPEOffset, count: Int) -> RoPEOffset {
         switch offset {
-        case .scalar(let value): .scalar(value - count)
-        case .batch(let values): .batch(values - Int32(count))
+        case .scalar(let value): .scalar(value + count)
+        case .batch(let values): .batch(values + Int32(count))
         }
     }
 }
@@ -90,7 +90,7 @@ final class HyV4FlashIndexer: Module {
         // A group takes the position of its first token.
         let pooled = rotate(
             keyNorm(mixed).asType(tokens.dtype).expandedDimensions(axis: 1),
-            offset: offset - (ratio - 1))
+            offset: offset + (1 - ratio))
         let closes = (slots .>= ratio - 1) & (remainder(slots, ratio) .== ratio - 1)
         return MLX.where(
             closes[0..., .newAxis, 0..., .newAxis], pooled, MLXArray(0, dtype: tokens.dtype))
@@ -162,6 +162,48 @@ final class HyV4FlashIndexer: Module {
         let expanded = firsts.expandedDimensions(axis: -1) + MLXArray(Int32(0) ..< Int32(ratio))
         return expanded.reshaped(batch, 1, length, -1)
     }
+
+    /// The picks of each token of a block, computed as in one-token decode.
+    func eachToken(
+        _ x: MLXArray, residual: MLXArray, cache: KVCache, offset: RoPEOffset
+    ) -> [MLXArray?] {
+        (0 ..< x.dim(1)).map { row in
+            self(
+                x[0..., row ..< row + 1], residual: residual[0..., row ..< row + 1], cache: cache,
+                offset: offset + row)
+        }
+    }
+}
+
+/// The cached keys of an attention layer, and the slots that each new query picked.
+struct HyV4FlashHistory {
+    let latent: MLXArray
+    let rope: MLXArray
+    /// `[batch, 1, length, topk]`, or `nil` when the queries see every slot. Slots past the last
+    /// key are unused.
+    let picks: MLXArray?
+
+    /// The picked keys with one row per query, `[batch * length, 1, topk, _]`, and a mask of the
+    /// used ones. Without picks, all keys and the same mask.
+    ///
+    /// - Parameter mask: the slots that each query may see, `[length, slots]` or with batch axes
+    func selected(mask: MLXArray?) -> (latent: MLXArray, rope: MLXArray, mask: MLXArray?) {
+        guard let picks else { return (latent, rope, mask) }
+        let (batch, length, count) = (picks.dim(0), picks.dim(2), picks.dim(3))
+        let total = latent.dim(2)
+        var valid = picks .< total
+        let slots = minimum(picks, total - 1)
+        if let mask {
+            let visible = broadcast(mask, to: [batch, 1, length, total])
+            valid = valid & takeAlong(visible, slots, axis: -1)
+        }
+        let rows = slots.reshaped(batch, 1, length * count, 1)
+        func gather(_ x: MLXArray) -> MLXArray {
+            takeAlong(x, broadcast(rows, to: [batch, 1, length * count, x.dim(-1)]), axis: 2)
+                .reshaped(batch * length, 1, count, -1)
+        }
+        return (gather(latent), gather(rope), valid.reshaped(batch * length, 1, 1, count))
+    }
 }
 
 /// Multi-head latent attention with an output gate and one learned sink per head.
@@ -187,9 +229,11 @@ final class HyV4FlashAttention: Module {
     private let scale: Float
     private let rope: RoPE
 
-    init(_ args: HyV4FlashConfiguration, layer: Int) {
-        let sparse = args.layerTypes[layer] == .sparse
-        heads = args.heads(layer)
+    /// - Parameter indexed: the drafter's sparse layers have no indexer of their own.
+    init(_ args: HyV4FlashConfiguration, kind: HyV4FlashConfiguration.AttentionKind, indexed: Bool)
+    {
+        let sparse = kind == .sparse
+        heads = args.heads(kind)
         rank = args.kvLoraRank
         scale = 1 / sqrt(Float(heads.nope + heads.rope))
         rope = RoPE(
@@ -209,62 +253,158 @@ final class HyV4FlashAttention: Module {
         _gateProj.wrappedValue = Linear(width, heads.count * heads.value, bias: false)
         _oProj.wrappedValue = Linear(heads.count * heads.value, width, bias: false)
         _postNorm.wrappedValue = RMSNorm(dimensions: width, eps: eps)
-        _indexer.wrappedValue = sparse ? HyV4FlashIndexer(args) : nil
+        _indexer.wrappedValue = indexed ? HyV4FlashIndexer(args) : nil
         _sinks.wrappedValue = MLXArray.zeros([heads.count])
         super.init()
     }
 
-    func callAsFunction(
-        _ x: MLXArray, mask: MLXArray?, cache: KVCache, indexCache: KVCache?
-    ) -> MLXArray {
-        let (batch, length, _) = x.shape3
-        // Batch caches change their offsets in update.
-        let offset = cache.ropeOffset
-        let residual = qANorm(qAProj(x))
-        let q = qBProj(residual).reshaped(batch, length, heads.count, -1).swappedAxes(1, 2)
-        let queries = q[.ellipsis, ..<heads.nope]
-        let queryRope = applyRotaryPosition(rope, to: q[.ellipsis, heads.nope...], offset: offset)
-        let kv = kvAProj(x).expandedDimensions(axis: 1)
-        let newRope = applyRotaryPosition(rope, to: kv[.ellipsis, rank...], offset: offset)
-
-        var picks: MLXArray?
-        if let indexer, let indexCache {
-            picks = indexer(x, residual: residual, cache: indexCache, offset: offset)
-        }
-        let (latent, keyRope) = cache.update(
-            keys: kvANorm(kv[.ellipsis, ..<rank]), values: newRope)
-
-        let attended =
-            length == 1
-            ? decode(queries, queryRope, latent, keyRope, picks: picks, mask: mask)
-            : prefill(queries, queryRope, latent, keyRope, picks: picks, mask: mask)
-        let gate = sigmoid(gateProj(x)).reshaped(batch, length, heads.count, heads.value)
-        let gated = attended.swappedAxes(1, 2) * gate
-        return postNorm(oProj(gated.reshaped(batch, length, -1)))
+    private struct Projections {
+        let residual: MLXArray
+        let queries: MLXArray
+        let queryRope: MLXArray
+        let latent: MLXArray
+        let keyRope: MLXArray
     }
 
-    /// One query per row. Project the query into the latent space, so that all heads share the
-    /// cached keys and only the attended latents are projected to values.
-    private func decode(
-        _ queries: MLXArray, _ queryRope: MLXArray, _ latent: MLXArray, _ keyRope: MLXArray,
-        picks: MLXArray?, mask: MLXArray?
-    ) -> MLXArray {
-        var (latent, keyRope, mask) = (latent, keyRope, mask)
-        if let picks {
-            let (batch, total) = (latent.dim(0), latent.dim(2))
-            var valid = picks .< total
-            let slots = minimum(picks, total - 1)
-            if let full = mask {
-                valid =
-                    valid
-                    & takeAlong(broadcast(full, to: [batch, 1, 1, total]), slots, axis: -1)
+    private func project(_ x: MLXArray, offset: RoPEOffset) -> Projections {
+        let residual = qANorm(HyV4FlashExact.project(qAProj, x))
+        let q = HyV4FlashExact.project(qBProj, residual)
+            .reshaped(x.dim(0), x.dim(1), heads.count, -1).swappedAxes(1, 2)
+        let kv = HyV4FlashExact.project(kvAProj, x).expandedDimensions(axis: 1)
+        // Exact verification must use the same position arithmetic as single-token decode.
+        func rotate(_ input: MLXArray) -> MLXArray {
+            guard HyV4FlashExact.isOn, x.dim(1) > 1 else {
+                return applyRotaryPosition(rope, to: input, offset: offset)
             }
-            let rows = slots.swappedAxes(-1, -2)
-            func gather(_ x: MLXArray) -> MLXArray {
-                takeAlong(x, broadcast(rows, to: rows.shape.dropLast() + [x.dim(-1)]), axis: 2)
-            }
-            (latent, keyRope, mask) = (gather(latent), gather(keyRope), valid)
+            return concatenated(
+                (0 ..< x.dim(1)).map { row in
+                    applyRotaryPosition(
+                        rope, to: input[0..., 0..., row ..< row + 1, 0...], offset: offset + row)
+                }, axis: 2)
         }
+        return Projections(
+            residual: residual, queries: q[.ellipsis, ..<heads.nope],
+            queryRope: rotate(q[.ellipsis, heads.nope...]),
+            latent: kvANorm(kv[.ellipsis, ..<rank]),
+            keyRope: rotate(kv[.ellipsis, rank...]))
+    }
+
+    private func output(_ x: MLXArray, _ attended: MLXArray) -> MLXArray {
+        let (batch, length, _) = x.shape3
+        let gate = sigmoid(HyV4FlashExact.project(gateProj, x))
+            .reshaped(batch, length, heads.count, heads.value)
+        let gated = attended.swappedAxes(1, 2) * gate
+        return postNorm(HyV4FlashExact.project(oProj, gated.reshaped(batch, length, -1)))
+    }
+
+    /// - Parameter share: receives the keys that the drafter reads.
+    func callAsFunction(
+        _ x: MLXArray, mask: MLXArray?, cache: KVCache, indexCache: KVCache?,
+        share: ((HyV4FlashHistory) -> Void)? = nil
+    ) -> MLXArray {
+        let length = x.dim(1)
+        // Batch caches change their offsets in update.
+        let offset = cache.ropeOffset
+        let new = project(x, offset: offset)
+        if HyV4FlashExact.isOn, length > 1, let cache = cache as? any RowOrderedKVCache {
+            let picks = indexer.flatMap { indexer in
+                indexCache.map {
+                    indexer.eachToken(x, residual: new.residual, cache: $0, offset: offset)
+                }
+            }
+            return output(x, attendRows(new, picks: picks, cache: cache, share: share))
+        }
+        var picks: MLXArray?
+        if let indexer, let indexCache {
+            picks = indexer(x, residual: new.residual, cache: indexCache, offset: offset)
+        }
+        let (latent, keyRope) = cache.update(keys: new.latent, values: new.keyRope)
+        let history = HyV4FlashHistory(latent: latent, rope: keyRope, picks: picks)
+        share?(history)
+
+        var mask = mask
+        if length > 1, mask == nil {
+            mask = createCausalMask(n: length, offset: latent.dim(2) - length)
+        }
+        // Projecting every cached key only pays off for long inputs.
+        let attended =
+            length <= 8
+            ? decode(new.queries, new.queryRope, history, mask: mask)
+            : prefill(new.queries, new.queryRope, history, mask: mask!)
+        return output(x, attended)
+    }
+
+    /// A block of draft positions, which attends to the picked keys of a target layer and,
+    /// causally, to itself.
+    func draft(_ x: MLXArray, history: HyV4FlashHistory, offset: Int) -> MLXArray {
+        let length = x.dim(1)
+        let new = project(x, offset: .scalar(offset))
+        let (latent, keyRope, valid) = history.selected(mask: nil)
+        var mask = createCausalMask(n: length, offset: latent.dim(2))
+        if let valid {
+            mask =
+                mask
+                & concatenated([valid, MLXArray.ones([1, 1, 1, length], dtype: .bool)], axis: -1)
+        }
+        return output(
+            x,
+            attend(
+                new.queries, new.queryRope, concatenated([latent, new.latent], axis: 2),
+                concatenated([keyRope, new.keyRope], axis: 2), mask: mask))
+    }
+
+    /// Each query of a block attends to the keys, in the order, of one-token decode.
+    ///
+    /// - Parameter picks: the slots of each query, for a layer with an indexer
+    private func attendRows(
+        _ new: Projections, picks: [MLXArray?]?, cache: any RowOrderedKVCache,
+        share: ((HyV4FlashHistory) -> Void)?
+    ) -> MLXArray {
+        let views = cache.updateRows(keys: new.latent, values: new.keyRope)
+        let (latent, keyRope) = views.last!
+        if let share {
+            // A query that sees every slot gets them as picks when others have picks.
+            let count = picks?.compactMap { $0?.dim(3) }.first
+            let slots = count.map { count in
+                let all = MLXArray(Int32(0) ..< Int32(count)).reshaped(1, 1, 1, count)
+                return concatenated(picks!.map { $0 ?? all }, axis: 2)
+            }
+            share(HyV4FlashHistory(latent: latent, rope: keyRope, picks: slots))
+        }
+        // MLX picks other kernels for several queries, so each one gets a pass of its own.
+        let attended = views.enumerated().map { row, view in
+            let keys = HyV4FlashHistory(latent: view.0, rope: view.1, picks: picks?[row])
+                .selected(mask: nil)
+            return attend(
+                new.queries[0..., 0..., row ..< row + 1, 0...],
+                new.queryRope[0..., 0..., row ..< row + 1, 0...],
+                keys.latent, keys.rope, mask: keys.mask)
+        }
+        return concatenated(attended, axis: 2)
+    }
+
+    /// A few queries, each with its own picks.
+    private func decode(
+        _ queries: MLXArray, _ queryRope: MLXArray, _ history: HyV4FlashHistory, mask: MLXArray?
+    ) -> MLXArray {
+        let (latent, keyRope, mask) = history.selected(mask: mask)
+        guard history.picks != nil else {
+            return attend(queries, queryRope, latent, keyRope, mask: mask)
+        }
+        // Every query becomes a row, because its keys differ from those of the others.
+        func rows(_ x: MLXArray) -> MLXArray {
+            x.swappedAxes(1, 2).reshaped(-1, heads.count, 1, x.dim(-1))
+        }
+        return attend(rows(queries), rows(queryRope), latent, keyRope, mask: mask)
+            .reshaped(queries.dim(0), queries.dim(2), heads.count, -1).swappedAxes(1, 2)
+    }
+
+    /// Project the queries into the latent space, so that all heads share the cached keys and
+    /// only the attended latents are projected to values.
+    private func attend(
+        _ queries: MLXArray, _ queryRope: MLXArray, _ latent: MLXArray, _ keyRope: MLXArray,
+        mask: MLXArray?
+    ) -> MLXArray {
         // The rotary part of the scores enters as an additive mask.
         var scores = matmul(queryRope * scale, keyRope.swappedAxes(-1, -2))
         if let mask {
@@ -277,12 +417,12 @@ final class HyV4FlashAttention: Module {
     }
 
     private func prefill(
-        _ queries: MLXArray, _ queryRope: MLXArray, _ latent: MLXArray, _ keyRope: MLXArray,
-        picks: MLXArray?, mask: MLXArray?
+        _ queries: MLXArray, _ queryRope: MLXArray, _ history: HyV4FlashHistory, mask: MLXArray
     ) -> MLXArray {
+        let (latent, keyRope) = (history.latent, history.rope)
         let (batch, total) = (latent.dim(0), latent.dim(2))
-        var mask = mask ?? createCausalMask(n: queries.dim(2), offset: total - queries.dim(2))
-        if let picks {
+        var mask = mask
+        if let picks = history.picks {
             // Unused picks land in a spare column.
             let hits = MLXArray.zeros([batch, 1, queries.dim(2), total + 1], dtype: .bool)
             mask =

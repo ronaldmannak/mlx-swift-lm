@@ -62,7 +62,58 @@ extension HyV4FlashNgramTable {
     }
 }
 
+extension ModelCheckpoint {
+    /// Expand Tencent's block-scaled FP8 weights to the type of their scales, and give the packed
+    /// 4-bit ones MLX's layout.
+    func convertingHyV4FlashFormats() throws -> ModelCheckpoint {
+        var result = self
+        for (name, scale) in weights where name.hasSuffix(".weight_scale") {
+            let path = String(name.dropLast("_scale".count))
+            guard let codes = weights[path], codes.dtype == .uint8 else { continue }
+            result.weights[path] = try HyV4FlashModel.dequantizedFP8(
+                codes, scale: scale, name: path)
+            result.weights[name] = nil
+        }
+        // The codes are signed: a stored 0 stands for -8.
+        for (name, codes) in weights where name.hasSuffix(".weight_packed") {
+            let path = name.dropLast("_packed".count)
+            guard let scale = weights[path + "_scale"] else { continue }
+            result.weights[name] = codes.view(dtype: .uint8)
+            result.weights[path + "_min"] = scale * -8
+        }
+        return result.convertingPackedQ4()
+    }
+}
+
+extension HyV4FlashConfiguration {
+    /// The latent's key and value projections share one matrix per head.
+    func splitKeyValueProjection(
+        _ weights: inout [String: MLXArray], _ path: String, heads: Heads
+    ) throws {
+        guard let weight = weights.removeValue(forKey: path + "kv_b_proj.weight") else { return }
+        guard weight.shape == [heads.count * (heads.nope + heads.value), kvLoraRank] else {
+            throw HyV4FlashError("Unexpected shape of \(path)kv_b_proj")
+        }
+        let perHead = weight.reshaped(heads.count, heads.nope + heads.value, kvLoraRank)
+        weights[path + "k_b_proj.weight"] = perHead[0..., ..<heads.nope]
+        weights[path + "v_b_proj.weight"] = perHead[0..., heads.nope...]
+    }
+}
+
 extension HyV4FlashModel {
+    /// E4M3 codes with one scale per 128 x 128 block.
+    static func dequantizedFP8(_ codes: MLXArray, scale: MLXArray, name: String) throws -> MLXArray
+    {
+        let block = 128
+        guard codes.ndim == 2, codes.shape == scale.shape.map({ $0 * block }) else {
+            throw HyV4FlashError("Unexpected FP8 blocks in \(name)")
+        }
+        let (rows, columns) = scale.shape2
+        let blocks = fromFP8(codes, dtype: .float32).reshaped(rows, block, columns, block)
+        return (blocks * scale.asType(.float32).reshaped(rows, 1, columns, 1))
+            .reshaped(codes.shape).asType(scale.dtype)
+    }
+
     /// The vision encoder and the drafter are not part of the text model. The Engram tables are
     /// read from their files.
     public var excludedCheckpointNamespaces: [String] {
@@ -89,25 +140,15 @@ extension HyV4FlashModel {
             }
             return name
         }
-        for (name, scale) in result.weights where name.hasSuffix(".weight_scale") {
-            let path = String(name.dropLast("_scale".count))
-            guard let codes = result.weights[path], codes.dtype == .uint8 else { continue }
-            result.weights[path] = try Self.dequantizedFP8(codes, scale: scale, name: path)
-            result.weights[name] = nil
-        }
-        // The codes are signed: a stored 0 stands for -8.
-        for (name, codes) in result.weights where name.hasSuffix(".weight_packed") {
-            let path = name.dropLast("_packed".count)
-            guard let scale = result.weights[path + "_scale"] else { continue }
-            result.weights[name] = codes.view(dtype: .uint8)
-            result.weights[path + "_min"] = scale * -8
-        }
-        result = result.convertingPackedQ4()
+        result = try result.convertingHyV4FlashFormats()
         quantizeLayers(for: result)
 
         for layer in 0 ..< configuration.numHiddenLayers {
             let path = "model.layers.\(layer)."
-            try splitKeyValueProjection(&result.weights, path + "self_attn.", layer: layer)
+            try configuration.splitKeyValueProjection(
+                &result.weights, path + "self_attn.",
+                heads: configuration.heads(
+                    configuration.layerTypes[layer]))
             if configuration.engramLayer(at: layer) != nil {
                 try joinEngram(&result.weights, path + "engram_layer.")
             }
@@ -116,34 +157,6 @@ extension HyV4FlashModel {
             result.weights["lm_head.weight"] = weight.asType(.float32)
         }
         return result
-    }
-
-    /// E4M3 codes with one scale per 128 x 128 block.
-    static func dequantizedFP8(_ codes: MLXArray, scale: MLXArray, name: String) throws -> MLXArray
-    {
-        let block = 128
-        guard codes.ndim == 2, codes.shape == scale.shape.map({ $0 * block }) else {
-            throw HyV4FlashError("Unexpected FP8 blocks in \(name)")
-        }
-        let (rows, columns) = scale.shape2
-        let blocks = fromFP8(codes, dtype: .float32).reshaped(rows, block, columns, block)
-        return (blocks * scale.asType(.float32).reshaped(rows, 1, columns, 1))
-            .reshaped(codes.shape).asType(scale.dtype)
-    }
-
-    /// The latent's key and value projections share one matrix per head.
-    private func splitKeyValueProjection(
-        _ weights: inout [String: MLXArray], _ path: String, layer: Int
-    ) throws {
-        guard let weight = weights.removeValue(forKey: path + "kv_b_proj.weight") else { return }
-        let heads = configuration.heads(layer)
-        let rank = configuration.kvLoraRank
-        guard weight.shape == [heads.count * (heads.nope + heads.value), rank] else {
-            throw HyV4FlashError("Unexpected shape of \(path)kv_b_proj")
-        }
-        let perHead = weight.reshaped(heads.count, heads.nope + heads.value, rank)
-        weights[path + "k_b_proj.weight"] = perHead[0..., ..<heads.nope]
-        weights[path + "v_b_proj.weight"] = perHead[0..., heads.nope...]
     }
 
     private func joinEngram(_ weights: inout [String: MLXArray], _ path: String) throws {

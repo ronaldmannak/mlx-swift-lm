@@ -175,6 +175,15 @@ final class HyV4FlashEngram: Module {
     ///   - keep: `[batch, length]`, false where a token has no n-gram memory
     func callAsFunction(_ streams: MLXArray, rows: MLXArray, keep: MLXArray) -> MLXArray {
         let (batch, length, count, width) = streams.shape4
+        if HyV4FlashExact.isOn, length > 1 {
+            let heads = rows.dim(0) / length
+            return concatenated(
+                (0 ..< length).map {
+                    self(
+                        streams[0..., $0 ..< $0 + 1], rows: rows[$0 * heads ..< ($0 + 1) * heads],
+                        keep: keep[0..., $0 ..< $0 + 1])
+                }, axis: 1)
+        }
         let dtype = streams.dtype
         let embeddings = (normalized(rows).reshaped(batch, length, -1, rows.dim(-1)) * headNorm)
             .asType(dtype)
