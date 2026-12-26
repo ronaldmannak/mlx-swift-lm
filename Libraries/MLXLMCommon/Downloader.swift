@@ -93,7 +93,7 @@ public struct ResolvedModelConfiguration: Sendable {
     public var qwen4NGramPolicy: Qwen4NGramPolicy
     public var qwen4ExpertPlan: Qwen4ExpertPlan?
 
-    /// File-backed Inkling 2 Mini oQ3e experts for local text inference.
+    /// File-backed Inkling 2 Mini oQ3e experts for local inference.
     public var inkling2ExpertPlan: Inkling2ExpertPlan?
 
     /// Components to load the model without.

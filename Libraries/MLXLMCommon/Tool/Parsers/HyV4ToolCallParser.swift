@@ -52,9 +52,12 @@ public struct HyV4ToolCallParser: ToolCallParser {
                 guard !key.isEmpty, arguments[key] == nil else { return [] }
                 if isStringType(funcName: name, argName: key, tools: tools) {
                     arguments[key] = text
+                } else if let value = try? JSONSerialization.jsonObject(
+                    with: Data(text.utf8), options: .fragmentsAllowed)
+                {
+                    arguments[key] = asSendable(value)
                 } else {
-                    arguments[key] =
-                        tryParseJSON(text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? text
+                    arguments[key] = text
                 }
             }
             guard consume(Self.endCall, from: &input) else { return [] }

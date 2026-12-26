@@ -389,7 +389,11 @@ public final class HyV4FlashModel: Module, LLMModel, KVCacheDimensionProvider,
     /// - Throws: `KVCacheConfigurationError` for a bounded or compressed KV cache: the indexer
     ///   needs every past key, and the attention reads the cached arrays itself.
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-        let configuration = try parameters?.resolvedKVCacheConfiguration()
+        try validateConfiguration(parameters?.resolvedKVCacheConfiguration())
+        return model.newCache()
+    }
+
+    private func validateConfiguration(_ configuration: KVCacheConfiguration?) throws {
         if let capacity = configuration?.capacity {
             throw KVCacheConfigurationError.incompatibleCapacity(
                 expected: capacity.maxTokens, count: model.layers.count)
@@ -397,7 +401,6 @@ public final class HyV4FlashModel: Module, LLMModel, KVCacheDimensionProvider,
         if let strategy = configuration?.strategy, strategy != .fullPrecision {
             throw KVCacheConfigurationError.noCompatibleLayers(strategy: strategy.identifier)
         }
-        return model.newCache()
     }
 
     /// Give the layers that have scales in `checkpoint` their quantized modules.
@@ -417,5 +420,43 @@ public final class HyV4FlashModel: Module, LLMModel, KVCacheDimensionProvider,
 
     package func loadCheckpointSidecars(directory: URL) throws {
         model.tables = try HyV4FlashNgramTable.load(configuration, directory: directory)
+    }
+}
+
+extension HyV4FlashModel: CheckedGenerationModel {
+    /// Direct callers of the nonthrowing forward must discard output on a read failure.
+    public var generationFailure: (any Error)? {
+        model.tables.values.contains(where: { $0.readFailed })
+            ? HyV4FlashError("Cannot read the Engram table. Reload the checkpoint.") : nil
+    }
+
+    package func validateGenerationCache(_ cache: [KVCache], configuration: KVCacheConfiguration?)
+        throws
+    {
+        try validateConfiguration(configuration)
+        guard cache.count == model.layers.count else {
+            throw HyV4FlashError("Expected one cache per layer")
+        }
+        for (index, kind) in model.args.layerTypes.enumerated() {
+            switch kind {
+            case .sliding:
+                guard let window = cache[index] as? RotatingKVCache,
+                    window.maxSize == model.args.slidingWindow
+                else {
+                    throw HyV4FlashError("Invalid sliding cache at layer \(index)")
+                }
+            case .sparse:
+                let count = index == 0 && !model.args.engramLayerIds.isEmpty ? 3 : 2
+                guard let list = cache[index] as? CacheList, list.children.count == count,
+                    list.children.allSatisfy({ $0 is KVCacheSimple })
+                else {
+                    throw HyV4FlashError("Invalid sparse cache at layer \(index)")
+                }
+            }
+        }
+        guard model.tables.count == model.args.engramLayerIds.count else {
+            throw HyV4FlashError("Load the Engram tables before generation")
+        }
+        try checkGeneration()
     }
 }

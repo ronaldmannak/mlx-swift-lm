@@ -3,7 +3,7 @@
 import Foundation
 
 /// A validated local oQ3e Mini checkpoint. Keep its shards immutable through generation.
-/// Each text load creates a private bank of expert rows shared by all loop passes.
+/// Each load creates a private bank of expert rows shared by all loop passes.
 public struct Inkling2ExpertPlan: Sendable, Equatable {
     /// Decode storage for all 128 experts in 24 physical layers.
     public static let maximumCacheBytes = 10206 << 20

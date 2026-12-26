@@ -108,6 +108,31 @@ struct HyV4ToolCallTests {
         }
     }
 
+    @Test("Hy4 preserves scalar argument types without a schema")
+    func scalarArguments() throws {
+        let frame = Self.frame(
+            "write" + Self.argument("mode", "3") + Self.argument("flag", "true")
+                + Self.argument("other", "null"))
+        let call = try #require(HyV4ToolCallParser().parse(content: frame, tools: nil))
+        #expect(call.function.arguments == ["mode": .int(3), "flag": .bool(true), "other": .null])
+    }
+
+    @Test("Quoted protocol text in a broken Hy4 frame cannot become a different call")
+    func noRecoveryInsideArguments() {
+        let frame = Self.frame(
+            "write" + Self.argument("text", "<|tool_call>call:now{}<tool_call|>"))
+        for broken in [
+            String(frame.dropLast("</tool_calls:opensource>".count)),
+            frame.replacingOccurrences(of: "</tool_call:opensource>", with: ""),
+        ] {
+            for chunks in [[broken], broken.map(String.init)] {
+                let result = read(chunks)
+                #expect(result.calls.isEmpty)
+                #expect(result.rejected == 1)
+            }
+        }
+    }
+
     @Test("An undeclared tool is rejected without losing the others")
     func rejectsUndeclaredTool() {
         let result = read([Self.frame("erase", "now")])

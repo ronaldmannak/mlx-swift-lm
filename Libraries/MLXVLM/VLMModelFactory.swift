@@ -442,10 +442,6 @@ public final class VLMModelFactory: GenericModelFactory {
         configuration: ResolvedModelConfiguration,
         tokenizerLoader: any TokenizerLoader
     ) async throws -> sending ModelContext {
-        guard configuration.qwen4ExpertPlan == nil, configuration.inkling2ExpertPlan == nil else {
-            throw ModelFactoryError.invalidConfiguration(
-                "Expert streaming requires the text factory")
-        }
         let modelDirectory = configuration.modelDirectory
 
         // Load config.json once and decode for both base config and model-specific config
@@ -469,8 +465,21 @@ public final class VLMModelFactory: GenericModelFactory {
         do {
             let modelConfigData = try configuration.applyingInkling2CacheMode(
                 to: configData, modelType: baseConfig.modelType)
-            model = try await typeRegistry.createModel(
-                configuration: modelConfigData, modelType: baseConfig.modelType)
+            if let plan = configuration.qwen4ExpertPlan {
+                let pages = try plan.open(configuration, data: modelConfigData)
+                let args = try JSONDecoder.json5().decode(
+                    Qwen4MoEConfiguration.self, from: modelConfigData)
+                try args.validateModelConfiguration()
+                model = Qwen4MoE(args, pages: pages)
+            } else if let plan = configuration.inkling2ExpertPlan {
+                let pages = try plan.open(configuration, data: configData)
+                let args = try JSONDecoder.json5().decode(
+                    Inkling2Configuration.self, from: modelConfigData)
+                model = Inkling2VLM(args, pages: pages)
+            } else {
+                model = try await typeRegistry.createModel(
+                    configuration: modelConfigData, modelType: baseConfig.modelType)
+            }
         } catch ModelFactoryError.unsupportedModelType
             where configuration.tensorParallelGroup != nil
         {
@@ -549,8 +558,11 @@ public final class VLMModelFactory: GenericModelFactory {
                     "\(baseConfig.modelType) requires a shardable model with an image encoder")
             }
         }
+        if let plan = configuration.qwen4ExpertPlan {
+            mutableConfiguration.qwen4NGramPolicy = .fileBacked(plan.ngrams)
+        }
         try await loadModelWeights(
-            model: model, configuration: configuration, baseConfig: baseConfig)
+            model: model, configuration: mutableConfiguration, baseConfig: baseConfig)
 
         let tokenizer = try await tokenizerTask
         try model.validate(tokenizer: tokenizer)
@@ -611,6 +623,7 @@ public final class VLMModelFactory: GenericModelFactory {
             inkling2RecurrentKVCacheMode: mutableConfiguration.inkling2RecurrentKVCacheMode,
             embeddingStorage: configuration.embeddingStorage)
         modelConfig.tensorParallelGroup = configuration.tensorParallelGroup
+        modelConfig.inkling2ExpertPlan = configuration.inkling2ExpertPlan
 
         return .init(
             configuration: modelConfig, model: model, processor: processor,

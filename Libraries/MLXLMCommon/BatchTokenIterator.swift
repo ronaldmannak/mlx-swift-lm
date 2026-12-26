@@ -1274,6 +1274,8 @@ public struct BatchTokenIterator {
         }
         // The configured capacity, strategy and compatibility policy, as TokenIterator checks
         // them, before the prefill: a row whose cache cannot satisfy them fails alone.
+        try (model as? any CheckedGenerationModel)?.validateGenerationCache(
+            rowCache, configuration: cachePlan.configuration)
         return try cachePlan.validated(rowCache)
     }
 
@@ -1285,6 +1287,7 @@ public struct BatchTokenIterator {
         _ item: Pending, cache rowCache: [KVCache], output: LMOutput, joining admitted: [Prefilled],
         capturingPrompt: Bool, continuation: Qwen4SharedPrefix? = nil
     ) throws -> (Prefilled, LMOutput.State?) {
+        try model.checkGeneration()
         let rowState = output.state?.isEmpty == false ? output.state : nil
         if rowState != nil, stateModel == nil, !rows.isEmpty || !admitted.isEmpty {
             throw StateError.modelStateRequiresSingleRow
@@ -1364,6 +1367,7 @@ public struct BatchTokenIterator {
         }
         state = output.state
         do {
+            try model.checkGeneration()
             nextTokens = try sampleNext(
                 output.logits[0..., -1, 0...], operations: decodeBufferOperations)
         } catch {
