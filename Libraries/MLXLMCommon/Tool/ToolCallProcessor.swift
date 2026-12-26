@@ -131,8 +131,8 @@ public class ToolCallProcessor {
 
     // MARK: - Computed Properties
 
-    var collectingDSML: Bool {
-        format == .dsmlV41
+    var collectingRawFrame: Bool {
+        (format == .dsmlV41 || format == .hyV4)
             && (state == .collectingToolCall || recoveryScanner?.collectingNativeFrame == true)
     }
 

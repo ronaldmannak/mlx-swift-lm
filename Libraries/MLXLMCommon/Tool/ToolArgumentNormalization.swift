@@ -107,6 +107,27 @@ enum ToolArgumentNormalization {
         }
     }
 
+    /// A dialect with verbatim strings must decide before decoding a JSON fragment.
+    static func admitsString(
+        function: String, argument: String, tools: [[String: any Sendable]]?
+    ) -> Bool {
+        guard let tools,
+            let parameters = ToolSchemaValidator.parametersSchema(ofToolNamed: function, in: tools),
+            let properties = parameters["properties"] as? [String: any Sendable],
+            var schema = properties[argument] as? [String: any Sendable]
+        else { return false }
+        let defs = parameters["$defs"] as? [String: any Sendable]
+        var visited = Set<String>()
+        while let ref = schema["$ref"] as? String, ref.hasPrefix("#/$defs/") {
+            guard visited.insert(ref).inserted,
+                let target = defs?[String(ref.dropFirst("#/$defs/".count))]
+                    as? [String: any Sendable]
+            else { return false }
+            schema = target
+        }
+        return declaredTypes(schema, depth: 0)?.contains("string") == true
+    }
+
     /// Returns only interpretations every branch describes. Unknown branches
     /// (notably references) prevent coercion rather than being silently ignored.
     private static func declaredTypes(_ schema: [String: any Sendable], depth: Int) -> Set<String>?

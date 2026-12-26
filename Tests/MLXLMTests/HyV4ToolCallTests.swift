@@ -117,6 +117,31 @@ struct HyV4ToolCallTests {
         #expect(call.function.arguments == ["mode": .int(3), "flag": .bool(true), "other": .null])
     }
 
+    @Test("Raw strings remain verbatim through nullable, union and local reference schemas")
+    func compositeStrings() throws {
+        let properties: [String: any Sendable] = [
+            "a": ["type": ["string", "null"]],
+            "b": ["anyOf": [["type": "integer"], ["type": "string"]]],
+            "c": ["$ref": "#/$defs/Message"],
+            "d": ["anyOf": [["type": "integer"], ["type": "boolean"]]],
+        ]
+        let parameters: [String: any Sendable] = [
+            "type": "object", "properties": properties, "$defs": ["Message": ["type": "string"]],
+        ]
+        let tool: ToolSpec = [
+            "type": "function",
+            "function": ["name": "write", "parameters": parameters] as [String: any Sendable],
+        ]
+        let frame = Self.frame(
+            "write" + Self.argument("a", "true") + Self.argument("b", "42")
+                + Self.argument("c", "null") + Self.argument("d", "true"))
+        let call = try #require(HyV4ToolCallParser().parse(content: frame, tools: [tool]))
+        #expect(
+            call.function.arguments == [
+                "a": .string("true"), "b": .string("42"), "c": .string("null"), "d": .bool(true),
+            ])
+    }
+
     @Test("Quoted protocol text in a broken Hy4 frame cannot become a different call")
     func noRecoveryInsideArguments() {
         let frame = Self.frame(

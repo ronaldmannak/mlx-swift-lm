@@ -50,7 +50,9 @@ public struct HyV4ToolCallParser: ToolCallParser {
                 else { return [] }
                 let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !key.isEmpty, arguments[key] == nil else { return [] }
-                if isStringType(funcName: name, argName: key, tools: tools) {
+                if ToolArgumentNormalization.admitsString(
+                    function: name, argument: key, tools: tools)
+                {
                     arguments[key] = text
                 } else if let value = try? JSONSerialization.jsonObject(
                     with: Data(text.utf8), options: .fragmentsAllowed)
