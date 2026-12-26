@@ -460,6 +460,35 @@ struct HyV4FlashTests {
         }
     }
 
+    @Test func truncatedEngramFailsGeneration() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let tiny = TinyHyV4Flash()
+            let model = try tiny.model()
+            // Open the tables separately so truncation cannot touch mapped model weights.
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+                UUID().uuidString)
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let tables = tiny.weights.filter { $0.key.contains(".engram_layer.") }
+            let file = directory.appendingPathComponent("tables.safetensors")
+            try save(arrays: tables, url: file)
+            try JSONSerialization.data(withJSONObject: [
+                "weight_map": tables.mapValues { _ in file.lastPathComponent }
+            ])
+            .write(to: directory.appendingPathComponent("model.safetensors.index.json"))
+            try model.loadCheckpointSidecars(directory: directory)
+            let handle = try FileHandle(forWritingTo: file)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: 0)
+            #expect(throws: HyV4FlashError.self) {
+                _ = try TokenIterator(
+                    input: LMInput(tokens: MLXArray([7, 8])), model: model, parameters: .init())
+            }
+            #expect(model.generationFailure != nil)
+        }
+    }
+
     @Test func registryAndLimits() async throws {
         let configuration = try TinyHyV4Flash().configuration
         let model = try await LLMTypeRegistry.shared.createModel(
@@ -478,6 +507,12 @@ struct HyV4FlashTests {
                 throws: KVCacheConfigurationError.noCompatibleLayers(strategy: strategy.identifier)
             ) {
                 try model.newCache(parameters: parameters)
+            }
+            let cache = try model.newCache(parameters: nil)
+            #expect(throws: KVCacheConfigurationError.self) {
+                _ = try TokenIterator(
+                    input: LMInput(tokens: MLXArray([3])), model: model, cache: cache,
+                    parameters: parameters)
             }
         }
         #expect(try model.newCache(parameters: .init(temperature: 0)).count == 12)

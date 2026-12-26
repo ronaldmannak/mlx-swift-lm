@@ -742,3 +742,15 @@ public protocol DecodeCommandBufferProviding {
     /// Positive operation count, or nil to keep the usual limits.
     var decodeBufferOperations: Int32? { get }
 }
+
+/// Models with constraints on restored caches or fallible storage in a nonthrowing forward.
+package protocol CheckedGenerationModel {
+    func validateGenerationCache(_ cache: [KVCache], configuration: KVCacheConfiguration?) throws
+    var generationFailure: (any Error)? { get }
+}
+
+extension LanguageModel {
+    package func checkGeneration() throws {
+        if let error = (self as? any CheckedGenerationModel)?.generationFailure { throw error }
+    }
+}

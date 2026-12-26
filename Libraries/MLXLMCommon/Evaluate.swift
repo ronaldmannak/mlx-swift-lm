@@ -1372,6 +1372,8 @@ public struct TokenIterator: TokenIteratorProtocol {
         checkpointsBeforeRemainder: Bool = false
     ) throws {
         let kvCachePlan = cacheStorage.plan
+        try (model as? any CheckedGenerationModel)?.validateGenerationCache(
+            cacheStorage.cache, configuration: kvCachePlan.configuration)
         let cacheStorage = try kvCachePlan.validated(cacheStorage)
 
         self.model = model
@@ -1434,6 +1436,8 @@ public struct TokenIterator: TokenIteratorProtocol {
         self.y = input.text
         self.cacheStorage = KVCacheStorage(
             try cache ?? model.newCache(parameters: nil), plan: .disabled)
+        try (model as? any CheckedGenerationModel)?.validateGenerationCache(
+            self.cacheStorage.cache, configuration: nil)
 
         self.processor = processor
         self.sampler = sampler
@@ -1609,6 +1613,7 @@ public struct TokenIterator: TokenIteratorProtocol {
     private mutating func evaluateTokenAndLogProbabilities(
         _ token: MLXArray, cacheState: [MLXArray] = [], operations: Int32? = nil
     ) throws {
+        try model.checkGeneration()
         var evaluationState = [token] + cacheState
         if let pendingRawLogits {
             evaluationState.append(pendingRawLogits)

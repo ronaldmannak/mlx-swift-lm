@@ -356,6 +356,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             )
         }
         let kvCachePlan = mainCacheStorage.plan
+        try (mainModel as? any CheckedGenerationModel)?.validateGenerationCache(
+            mainCacheStorage.cache, configuration: kvCachePlan.configuration)
         let mainCacheStorage = try kvCachePlan.validated(mainCacheStorage)
         let mainCache = mainCacheStorage.cache
         self.y = input.text
@@ -760,6 +762,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             )
         }
 
+        try mainModel.checkGeneration()
         try kvCachePlan.applyAndValidate(to: mainCacheStorage)
     }
 
@@ -1374,7 +1377,16 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         return step.token
     }
 
+    public private(set) var failure: (any Error)?
+
     public mutating func next() -> Int? {
+        guard failure == nil else { return nil }
+        let token = nextUnchecked()
+        failure = (mainModel as? any CheckedGenerationModel)?.generationFailure
+        return failure == nil ? token : nil
+    }
+
+    private mutating func nextUnchecked() -> Int? {
         generationStreams.capture()
         if let maxTokens, tokenCount >= maxTokens {
             return nil
