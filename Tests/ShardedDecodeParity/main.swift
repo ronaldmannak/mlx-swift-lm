@@ -193,6 +193,37 @@ func runParity() async throws {
         report["noema, \(packed ? "4-bit" : "float")"] = try parityReport(
             whole: whole, sharded: decode(sharded, batched: true), gateRows: rows)
     }
+    for packed in [false, true] {
+        func cascade(_ split: Bool) throws -> NemotronHModel {
+            MLXRandom.seed(11)
+            let args = try JSONDecoder().decode(
+                NemotronHConfiguration.self,
+                from: Data(
+                    """
+                    {"model_type":"nemotron_h","vocab_size":128,"hidden_size":64,
+                     "num_attention_heads":4,"num_key_value_heads":1,"head_dim":16,
+                     "hybrid_override_pattern":"ME*E","mamba_num_heads":4,"mamba_head_dim":16,
+                     "ssm_state_size":16,"conv_kernel":4,"n_groups":2,
+                     "moe_intermediate_size":96,"moe_shared_expert_intermediate_size":64,
+                     "n_routed_experts":4,"num_experts_per_tok":2,"n_shared_experts":1}
+                    """.utf8))
+            let model = NemotronHModel(args)
+            if packed {
+                quantize(
+                    model: model, groupSize: 32, bits: 4,
+                    filter: { path, _ in path.contains(".switch_mlp.") })
+            }
+            eval(model)
+            if split { try model.shard(group: group) }
+            return model
+        }
+        let whole = try decode(cascade(false), batched: false)
+        let sharded = try cascade(true)
+        let key = "backbone.layers.1.mixer.switch_mlp.fc1.weight"
+        let rows = sharded.parameters().flattened().first { $0.0 == key }?.1.dim(1) ?? 0
+        report["cascade, \(packed ? "4-bit" : "float")"] = try parityReport(
+            whole: whole, sharded: decode(sharded, batched: false), gateRows: rows)
+    }
     for architecture in ["dense", "moe", "deepseek_v41"] {
         let deepseek = architecture == "deepseek_v41"
         let dense = architecture == "dense"

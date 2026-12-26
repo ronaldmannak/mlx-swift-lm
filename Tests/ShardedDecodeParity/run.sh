@@ -97,6 +97,9 @@ expected_rows = {"dense": 64, "moe": 32, "deepseek_v41": 32, "muse_glimmer": 32,
 failures = []
 for report in reports:
     assert report["size"] == 2, report
+    for precision, rows in [("float", 48), ("4-bit", 64 if report["rank"] == 0 else 32)]:
+        cascade = report[f"cascade, {precision}"]
+        assert len(cascade["tokens"]) == 9 and cascade["gateRows"] == rows, report
     for precision in ('float', '4-bit'):
         assert len(report[f'muse_glimmer, {precision}']['tokens']) == 9, report
     for precision in ("float", "4-bit", "mixed 4/8-bit", "oMLX MXFP4/8"):
@@ -114,6 +117,8 @@ for report in reports:
         if result["tokens"] != result["wholeTokens"]:
             failures.append(f"{label}: sharded tokens differ from the whole model's")
         architecture = key.split(",")[0]
+        if architecture == "cascade":
+            continue
         if result["gateRows"] != (64 if architecture == "noema" else expected_rows[architecture]):
             failures.append(f"{label}: holds {result['gateRows']} gate rows")
 for key in reports[0]:
