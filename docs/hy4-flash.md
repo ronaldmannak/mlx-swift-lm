@@ -1,0 +1,26 @@
+# Hy4 Flash
+
+`MLXLLM` registers `hy_v4_flash` for Tencent's Hy4-flash and Hy4.1-flash. It loads
+the original releases, so no converted copy is needed:
+
+- [Hy4.1-flash-INT4](https://huggingface.co/tencent/Hy4.1-flash-INT4): 4-bit routed
+  experts, FP8 attention projections. The FP8 weights are expanded to BF16 when loading.
+- The BF16 releases use the same tensor names and need far more memory.
+
+Only text is supported. The vision encoder and the DFly drafter in the files are skipped.
+
+Keep the complete checkpoint directory, including `model.safetensors.index.json`, and do
+not change the files while the model is in use. The four Engram tables (127 GB) stay on
+disk, and each token reads its rows from them. They are not part of `model.parameters()`,
+so saving just the parameters omits part of the model.
+
+The INT4 release uses about 94 GB of memory. On a Mac with 128 GB, generate with a
+`WiredMemoryTicket`: without one, macOS can compress or evict weights between tokens,
+which makes generation many times slower.
+
+The KV cache cannot be bounded or compressed, because the sparse layers choose from every
+past key and read the cached arrays directly. `newCache` throws when the parameters ask for a
+maximum size or for KV quantization.
+
+The decoder is a port of [oMLX's](https://github.com/jundot/omlx/tree/main/omlx/patches/hy_v4),
+and the tests compare with its logits.

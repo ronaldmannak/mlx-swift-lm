@@ -47,6 +47,7 @@ Currently supported model types are:
 - [DeepSeek V4.1 Flash](../../docs/deepseek-v41-flash.md) (text, affine and 1214 oMLX weights)
 - Gemma
 - Gemma2
+- [Hy4 Flash](../../docs/hy4-flash.md) (text, original Tencent weights)
 - InternLM2
 - Llama / Mistral
 - MiniCPM (v1/v2/v4; v3 uses a different architecture)

@@ -1,0 +1,504 @@
+// Copyright © 2026 Apple Inc.
+
+import Foundation
+import MLX
+import Testing
+
+@testable import MLXLLM
+@testable import MLXLMCommon
+
+/// A small Hy4 Flash checkpoint with generated weights under the released tensor names.
+private struct TinyHyV4Flash {
+    var layers = 12
+    var window = 8
+    var indexTopk = 16
+    var latent = 48
+    var engramSizes = [2: [[101, 103], [107, 109]], 12: [[113, 127], [131, 137]]]
+
+    private let hidden = 64
+    private let experts = 8
+
+    private func isSparse(_ layer: Int) -> Bool { [0, 1, 5, 9].contains(layer) }
+
+    var configuration: Data {
+        get throws {
+            let kinds = (0 ..< layers).map {
+                isSparse($0) ? "deepseek_sparse_attention" : "sliding_attention"
+            }
+            let text: [String: Any] = [
+                "vocab_size": 320, "hidden_size": hidden, "intermediate_size": 96,
+                "moe_intermediate_size": 32, "routed_expert_hidden_size": latent,
+                "n_routed_experts": experts, "num_experts_per_tok": 3,
+                "routed_scaling_factor": 2.5, "swiglu_limit": 0.5,
+                "num_hidden_layers": layers, "first_k_dense_replace": 1, "layer_types": kinds,
+                "num_attention_heads": 4, "qk_nope_head_dim": 24, "qk_rope_head_dim": 8,
+                "v_head_dim": 32, "swa_num_attention_heads": 8, "sliding_window": window,
+                "q_lora_rank": 48, "kv_lora_rank": 40, "hc_mult": 4,
+                "compressed_indexer_num_attention_heads": 16, "compressed_indexer_head_dim": 32,
+                "compressed_indexer_compress_ratio": 4, "index_topk": indexTopk,
+                "rope_parameters": [
+                    "deepseek_sparse_attention": ["rope_type": "default", "rope_theta": 1e7],
+                    "sliding_attention": ["rope_type": "default", "rope_theta": 1e4],
+                ],
+                "engram_layer_ids": engramSizes.keys.sorted(), "engram_n_head_per_ngram": 2,
+                "engram_n_embed_per_ngram": 16, "engram_pad_id": 2,
+                "engram_fp8_embedding": false,
+                "engram_layer_head_vocab_sizes": Dictionary(
+                    uniqueKeysWithValues: engramSizes.map { (String($0), $1) }),
+            ]
+            return try JSONSerialization.data(withJSONObject: [
+                "model_type": "hy_v4_flash", "image_token_id": 310, "video_token_id": 311,
+                "text_config": text,
+            ])
+        }
+    }
+
+    private var shapes: [String: [Int]] {
+        let d = hidden
+        var shapes = [
+            "model.embed_tokens.weight": [320, d], "lm_head.weight": [320, d],
+            "model.norm.weight": [d],
+        ]
+        func add(_ prefix: String, _ entries: [String: [Int]]) {
+            for (name, shape) in entries { shapes[prefix + name] = shape }
+        }
+        func connection(_ prefix: String, sides: Int) {
+            add(
+                prefix,
+                ["fn": [4 * sides, 4 * d], "base": [4 * sides], "scale": [sides]])
+        }
+        func mlp(_ prefix: String, _ width: Int) {
+            add(
+                prefix,
+                [
+                    "gate_proj.weight": [width, d], "up_proj.weight": [width, d],
+                    "down_proj.weight": [d, width],
+                ])
+        }
+        connection("model.hc_head.hc_head_", sides: 1)
+        for layer in 0 ..< layers {
+            let path = "model.layers.\(layer)."
+            let heads = isSparse(layer) ? 4 : 8
+            add(path, ["input_layernorm.weight": [d], "post_attention_layernorm.weight": [d]])
+            connection(path + "hc_attn_layer.hc_pre.hc_", sides: 2)
+            connection(path + "hc_mlp_layer.hc_pre.hc_", sides: 2)
+            add(
+                path + "self_attn.",
+                [
+                    "q_a_proj.weight": [48, d], "q_a_layernorm.weight": [48],
+                    "q_b_proj.weight": [heads * 32, 48], "kv_a_proj_with_mqa.weight": [48, d],
+                    "kv_a_layernorm.weight": [40], "kv_b_proj.weight": [heads * 56, 40],
+                    "linear_gate.weight": [heads * 32, d], "o_proj.weight": [d, heads * 32],
+                    "post_proj_norm.weight": [d], "learnable_sink_param": [heads],
+                ])
+            if isSparse(layer) {
+                add(
+                    path + "self_attn.compressed_indexer.",
+                    [
+                        "query_projection.weight": [512, 48],
+                        "head_weight_projection.weight": [16, d],
+                        "token_key_projection.weight": [32, d], "token_key_norm.weight": [32],
+                        "key_value_projection.weight": [32, 32],
+                        "key_gate_projection.weight": [32, 32], "key_norm.weight": [32],
+                        "intra_group_ape": [4, 32],
+                    ])
+            }
+            if layer == 0 {
+                mlp(path + "mlp.", 96)
+                add(path, ["mlp.post_fc2_norm.weight": [d]])
+            } else {
+                mlp(path + "mlp.shared_experts.", 32)
+                add(
+                    path + "mlp.",
+                    [
+                        "gate.weight": [experts, d], "gate.e_score_correction_bias": [experts],
+                        "experts.gate_up_proj": [experts, 64, latent],
+                        "experts.down_proj": [experts, latent, 32],
+                        "routed_expert_down_proj.weight": [latent, d],
+                        "routed_expert_up_proj.weight": [d, latent],
+                        "combine_output_norm.weight": [d],
+                    ])
+            }
+            if let sizes = engramSizes[layer + 1] {
+                let path = path + "engram_layer."
+                let rows = sizes.flatMap { $0 }.reduce(0, +)
+                add(
+                    path,
+                    [
+                        "multi_head_embedding.embedding.weight": [rows, 8],
+                        "value_proj.weight": [d, 32], "value_proj.bias": [d],
+                        "unified_pre_gamma": [d],
+                    ])
+                for i in 0 ..< 4 {
+                    add(
+                        path,
+                        [
+                            "lookup_per_head_norms.\(i).weight": [8],
+                            "key_projs.\(i).weight": [d, 32], "key_projs.\(i).bias": [d],
+                            "norm_key.\(i).weight": [d], "norm_query.\(i).weight": [d],
+                            "unified_per_hc_scales.\(i)": [d],
+                        ])
+                }
+            }
+        }
+        return shapes
+    }
+
+    /// Uniform noise from an integer hash. The reference script makes the same values.
+    private func tensor(_ name: String, _ shape: [Int]) -> MLXArray {
+        let seed = name.utf8.reduce(UInt32(2_166_136_261)) { ($0 ^ UInt32($1)) &* 16_777_619 }
+        var x = MLXArray(0 ..< Int32(shape.reduce(1, *))).asType(.uint32) + MLXArray(seed)
+        for (shift, multiplier) in [(16, 0x7FEB_352D), (15, 0x846C_A68B)] as [(UInt32, UInt32)] {
+            x = (x ^ (x >> MLXArray(shift))) * MLXArray(multiplier)
+        }
+        x = ((x ^ (x >> MLXArray(UInt32(16)))) >> MLXArray(UInt32(8))).asType(.float32)
+        x = x / 8_388_608 - 1
+        let nearOne = name.contains("norm") || name.contains("gamma") || name.hasSuffix("_scale")
+        let scale = shape.count > 1 ? 1.7 / Float(shape.last!).squareRoot() : 0.3
+        return (x * scale + (nearOne ? 1 : 0)).reshaped(shape)
+    }
+
+    var weights: [String: MLXArray] {
+        var weights = [String: MLXArray]()
+        for (name, shape) in shapes { weights[name] = tensor(name, shape) }
+        for layer in engramSizes.keys {
+            let path = "model.layers.\(layer - 1).engram_layer."
+            let table = path + "multi_head_embedding.embedding.weight"
+            weights[table] = weights[table]!.asType(.bfloat16)
+            weights[path + "lookup_table"] = MLXArray(
+                (0 ..< 299).map { Int32($0 * 7919 % 92620) } + [92619])
+        }
+        return weights
+    }
+
+    /// Write a checkpoint and load it as any other model.
+    func model(_ change: (inout [String: MLXArray]) throws -> Void = { _ in }) throws
+        -> HyV4FlashModel
+    {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HyV4Flash-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // The model keeps its tables open.
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var weights = weights
+        // Not part of the text model.
+        weights["vit.perceive.proj.weight"] = MLXArray.zeros([2])
+        weights["model.dfly_layers.0.self_attn.q_a_proj.weight"] = MLXArray.zeros([2])
+        try change(&weights)
+        let file = "model-00001-of-00001.safetensors"
+        try save(arrays: weights, url: directory.appendingPathComponent(file))
+        try JSONSerialization.data(withJSONObject: ["weight_map": weights.mapValues { _ in file }])
+            .write(to: directory.appendingPathComponent("model.safetensors.index.json"))
+        let model = HyV4FlashModel(
+            try JSONDecoder().decode(HyV4FlashConfiguration.self, from: configuration))
+        try loadWeights(modelDirectory: directory, model: model)
+        return model
+    }
+}
+
+private func largestDifference(_ a: MLXArray, _ b: MLXArray) -> Float {
+    abs(a - b).max().item(Float.self)
+}
+
+@Suite(.serialized)
+struct HyV4FlashTests {
+    /// The sequence passes the sliding window and the indexer's top-k. It has a padding token,
+    /// two media tokens, and an id past the n-gram token map.
+    private static let tokens: [Int32] = {
+        var tokens = (0 ..< 60).map { (i: Int) -> Int32 in
+            let value = i * i * 37 + i * 11 + 13
+            return Int32(value % 297 + 3)
+        }
+        (tokens[6], tokens[21], tokens[22], tokens[40]) = (2, 310, 311, 305)
+        return tokens
+    }()
+
+    private func logits(
+        _ model: HyV4FlashModel, _ tokens: [Int32], chunks: [Int], cache: [KVCache]? = nil
+    ) throws -> MLXArray {
+        let cache = try cache ?? model.newCache(parameters: nil)
+        var start = 0
+        let parts = chunks.map { count in
+            let part = model(MLXArray(tokens[start ..< start + count])[.newAxis], cache: cache)
+            eval(part)
+            start += count
+            return part
+        }
+        return concatenated(parts, axis: 1)[0]
+    }
+
+    // oMLX dca25f1 hy_v4_flash, MLX 0.33.0 FP32 with MLX_ENABLE_TF32=0, on the same weights.
+    private static let referenceColumns = [0, 77, 154, 231, 319]
+    private static let referenceRows: [Int: [Float]] = [
+        0: [0.70531, -0.14626, -1.14685, 0.12748, -0.80831],
+        1: [-1.45030, -0.89491, -1.11894, -1.01744, -0.43445],
+        6: [0.40256, 0.92242, -1.04338, -0.29362, 1.27161],
+        15: [1.17238, -0.22047, -0.84548, 1.01328, 1.75489],
+        17: [0.01798, -0.66793, -0.29665, 0.90876, 2.29219],
+        22: [0.72236, 0.06385, -0.17686, -0.21744, 0.59708],
+        40: [-0.83121, -0.79283, 1.21496, 0.41675, 0.83103],
+        59: [0.00477, -0.69468, 0.63744, -1.65917, 0.15282],
+    ]
+    private static let referenceTokens = [
+        38, 200, 249, 43, 197, 198, 206, 249, 20, 117, 95, 40, 101, 311, 116, 69, 228,
+        249, 156, 238, 108, 29, 246, 24, 228, 184, 148, 29, 128, 276, 141, 275, 122, 2,
+        228, 95, 292, 82, 304, 128, 128, 75, 128, 249, 292, 218, 108, 292, 108, 306, 139,
+        281, 249, 161, 133, 108, 314, 272, 48, 177,
+    ]
+
+    @Test func matchesReference() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try TinyHyV4Flash().model()
+            for chunks in [[60], [23] + Array(repeating: 1, count: 37), [5, 30, 1, 24]] {
+                let logits = try logits(model, Self.tokens, chunks: chunks)
+                #expect(argMax(logits, axis: -1).asArray(Int.self) == Self.referenceTokens)
+                for (row, expected) in Self.referenceRows {
+                    let actual = logits[row].asArray(Float.self)
+                    for (column, value) in zip(Self.referenceColumns, expected) {
+                        #expect(Swift.abs(actual[column] - value) < 1e-4, "\(row), \(column)")
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func batchedRowsMatchSingleRows() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try TinyHyV4Flash().model()
+            // Three rows with different padding, one of them shorter than the indexer's top-k
+            // and one that starts a token group where the others do not.
+            let prompts = [26, 9, 19]
+            let rows = prompts.map { Array(Self.tokens[(30 - $0)...]) }
+            let expected = try zip(rows, prompts).map { tokens, prompt in
+                try logits(model, tokens, chunks: [prompt, tokens.count - prompt])[prompt...]
+            }
+            let caches = try zip(rows, prompts).map { tokens, prompt in
+                let cache = try model.newCache(parameters: nil)
+                _ = try logits(model, tokens, chunks: [prompt], cache: cache)
+                return cache
+            }
+            let batch: [any KVCache] = try caches[0].indices.map { layer in
+                try mergeCaches(caches.map { $0[layer] })
+            }
+            var position = 0
+            for count in [1, 1, 3, 1, 6, 1, 1] {
+                let inputs = zip(rows, prompts).flatMap { tokens, prompt in
+                    tokens[prompt + position ..< prompt + position + count]
+                }
+                let output = model(MLXArray(inputs, [rows.count, count]), cache: batch)
+                for (row, expected) in expected.enumerated() {
+                    let expected = expected[position ..< position + count]
+                    #expect(
+                        largestDifference(output[row], expected) < 1e-4,
+                        "row \(row), position \(position)")
+                }
+                position += count
+            }
+        }
+    }
+
+    @Test func continuousBatchingMatchesSingleRequests() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try TinyHyV4Flash().model()
+            let prompts = [(0, 7), (3, 24), (20, 17)].map { start, count in
+                Self.tokens[start ..< start + count].map(Int.init)
+            }
+            func run(_ inputs: [[Int]]) throws -> [[Int]] {
+                var iterator = BatchTokenIterator(
+                    model: model, maxTokens: 12, prefill: .init(stepSize: 5))
+                var ids = iterator.insert(prompts: [inputs[0]])
+                var generated: [Int: [Int]] = [:]
+                var step = 0
+                while let events = try iterator.next() {
+                    for event in events {
+                        switch event {
+                        case .token(let id, let token): generated[id, default: []].append(token)
+                        case .failed(_, let error): throw error
+                        default: break
+                        }
+                    }
+                    step += 1
+                    if step == 2 && inputs.count > 1 {
+                        ids += iterator.insert(prompts: Array(inputs.dropFirst()))
+                    }
+                }
+                return ids.map { generated[$0] ?? [] }
+            }
+            let batch = try run(prompts)
+            #expect(batch.map(\.count) == [12, 12, 12])
+            #expect(try batch == prompts.map { try run([$0])[0] })
+        }
+    }
+
+    /// Dropping tokens reopens the token group that they closed.
+    @Test(arguments: [1, 2, 3, 4, 7]) func trimmedCacheContinues(count: Int) throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try TinyHyV4Flash(layers: 2, window: 64, engramSizes: [:]).model()
+            let cache = try model.newCache(parameters: nil)
+            let whole = try logits(model, Self.tokens, chunks: [60])
+            _ = try logits(
+                model, Array(Self.tokens[..<(34 - count)]), chunks: [34 - count], cache: cache)
+            _ = try logits(
+                model, [250, 90, 17, 201, 33, 150, 8].suffix(count), chunks: [count], cache: cache)
+            for cache in cache { #expect(cache.trim(count) == count) }
+            let rest = try logits(
+                model, Array(Self.tokens[(34 - count)...]), chunks: [2, 24 + count], cache: cache)
+            #expect(largestDifference(rest, whole[(34 - count)...]) < 1e-4)
+        }
+    }
+
+    /// Tencent's INT4 release packs eight signed codes into each word, lowest bits first.
+    @Test func packedExpertsMatchTheirValues() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let tiny = TinyHyV4Flash(layers: 2, latent: 64, engramSizes: [:])
+            let names = ["gate_up_proj", "down_proj"].map { "model.layers.1.mlp.experts." + $0 }
+            var values = [String: MLXArray]()
+            let packed = try tiny.model { weights in
+                for name in names {
+                    let weight = weights.removeValue(forKey: name)!
+                    let groups = weight.reshaped(weight.dim(0), weight.dim(1), -1, 32)
+                    let scale = (abs(groups).max(axis: -1) / 7).asType(.bfloat16)
+                    let codes = clip(
+                        round(groups / scale.expandedDimensions(axis: -1)), min: -8, max: 7)
+                    values[name] =
+                        (codes * scale.expandedDimensions(axis: -1).asType(.float32))
+                        .reshaped(weight.shape)
+                    let nibbles = (codes + 8).asType(.uint32)
+                        .reshaped(weight.dim(0), weight.dim(1), -1, 8)
+                    let shifts = MLXArray((0 ..< 8).map { UInt32($0 * 4) })
+                    weights[name + "_packed"] = (nibbles << shifts).sum(axis: -1)
+                        .asType(.uint32).view(dtype: .int32)
+                    weights[name + "_scale"] = scale
+                }
+            }
+            let plain = try tiny.model { weights in
+                for name in names { weights[name] = values[name] }
+            }
+            let kinds = packed.leafModules().flattened().map { $0.1 }
+            #expect(kinds.filter { $0 is QuantizedSwitchLinear }.count == 2)
+            let chunks = [40, 1, 19]
+            #expect(
+                try largestDifference(
+                    logits(packed, Self.tokens, chunks: chunks),
+                    logits(plain, Self.tokens, chunks: chunks)) < 1e-4)
+        }
+    }
+
+    @Test func blockScaledFP8() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let codes = toFP8(MLXRandom.uniform(low: -4, high: 4, [256, 384]))
+            let scale = MLXArray([0.5, 1, 2, 0.25, 4, 8] as [Float], [2, 3]).asType(.bfloat16)
+            let weight = try HyV4FlashModel.dequantizedFP8(codes, scale: scale, name: "test")
+            let values = fromFP8(codes, dtype: .float32)
+            #expect(weight.dtype == .bfloat16)
+            for (row, column, factor) in [
+                (0, 0, 0.5), (127, 383, 2), (128, 127, 0.25), (255, 128, 4),
+            ]
+                as [(Int, Int, Float)]
+            {
+                let expected = (values[row, column] * factor).item(Float.self)
+                #expect(weight[row, column].item(Float.self) == expected)
+            }
+            #expect(throws: HyV4FlashError.self) {
+                try HyV4FlashModel.dequantizedFP8(codes, scale: scale[0..., ..<2], name: "test")
+            }
+        }
+    }
+
+    @Test func truncatedEngramFailsGeneration() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let tiny = TinyHyV4Flash()
+            let model = try tiny.model()
+            // Open the tables separately so truncation cannot touch mapped model weights.
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+                UUID().uuidString)
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let tables = tiny.weights.filter { $0.key.contains(".engram_layer.") }
+            let file = directory.appendingPathComponent("tables.safetensors")
+            try save(arrays: tables, url: file)
+            try JSONSerialization.data(withJSONObject: [
+                "weight_map": tables.mapValues { _ in file.lastPathComponent }
+            ])
+            .write(to: directory.appendingPathComponent("model.safetensors.index.json"))
+            try model.loadCheckpointSidecars(directory: directory)
+            let handle = try FileHandle(forWritingTo: file)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: 0)
+            #expect(throws: HyV4FlashError.self) {
+                _ = try TokenIterator(
+                    input: LMInput(tokens: MLXArray([7, 8])), model: model, parameters: .init())
+            }
+            #expect(model.generationFailure != nil)
+        }
+    }
+
+    @Test func registryAndLimits() async throws {
+        let configuration = try TinyHyV4Flash().configuration
+        let model = try await LLMTypeRegistry.shared.createModel(
+            configuration: configuration, modelType: "hy_v4_flash")
+        #expect(model is HyV4FlashModel)
+        #expect(throws: (any Error).self) {
+            try model.newCache(parameters: .init(maxKVSize: 1024))
+        }
+        // The attention reads the cached arrays, so a compressed cache would stop the process.
+        for parameters in [
+            GenerateParameters(kvBits: 4), GenerateParameters(kvBits: 8, quantizedKVStart: 512),
+            GenerateParameters(kvScheme: "turbo4"),
+        ] {
+            let strategy = try #require(parameters.kvCachePlan().configuration?.strategy)
+            #expect(
+                throws: KVCacheConfigurationError.noCompatibleLayers(strategy: strategy.identifier)
+            ) {
+                try model.newCache(parameters: parameters)
+            }
+            let cache = try model.newCache(parameters: nil)
+            let draftCache = try model.newCache(parameters: nil)
+            #expect(
+                throws: KVCacheConfigurationError.noCompatibleLayers(strategy: strategy.identifier)
+            ) {
+                _ = try SpeculativeTokenIterator(
+                    input: LMInput(tokens: MLXArray([3])), mainModel: model, draftModel: model,
+                    mainCache: cache, draftCache: draftCache, parameters: parameters,
+                    numDraftTokens: 2)
+            }
+            #expect(throws: KVCacheConfigurationError.self) {
+                _ = try TokenIterator(
+                    input: LMInput(tokens: MLXArray([3])), model: model, cache: cache,
+                    parameters: parameters)
+            }
+        }
+        #expect(try model.newCache(parameters: .init(temperature: 0)).count == 12)
+        let text = String(decoding: configuration, as: UTF8.self)
+        for (key, value) in [
+            ("tie_word_embeddings", "true"), ("attention_bias", "true"), ("engram_seed", "1"),
+            ("n_group", "2"),
+        ] {
+            let changed = text.replacingOccurrences(
+                of: "\"text_config\":{", with: "\"text_config\":{\"\(key)\":\(value),")
+            #expect(changed != text)
+            #expect(throws: HyV4FlashError.self) {
+                try JSONDecoder().decode(HyV4FlashConfiguration.self, from: Data(changed.utf8))
+            }
+        }
+        // The reference rounds the tables to FP8 when the key is missing.
+        for value in ["\"engram_fp8_embedding\":true", "\"unknown\":false"] {
+            let changed = text.replacingOccurrences(
+                of: "\"engram_fp8_embedding\":false", with: value)
+            #expect(changed != text)
+            #expect(throws: HyV4FlashError.self) {
+                try JSONDecoder().decode(HyV4FlashConfiguration.self, from: Data(changed.utf8))
+            }
+        }
+    }
+
+    @Test func rejectsAnUnknownTokenMap() throws {
+        #expect(throws: HyV4FlashError.self) {
+            _ = try TinyHyV4Flash().model { weights in
+                weights["model.layers.1.engram_layer.lookup_table"] =
+                    MLXArray((0 ..< 300).map { Int32($0) })
+            }
+        }
+    }
+}

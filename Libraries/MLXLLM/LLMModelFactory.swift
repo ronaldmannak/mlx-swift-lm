@@ -5,7 +5,7 @@ import MLX
 import MLXLMCommon
 
 /// Creates a function that decodes configuration data and instantiates a model with the proper configuration
-private func create<C: Codable, M>(
+private func create<C: Decodable, M>(
     _ configurationType: C.Type, _ modelInit: @escaping (C) -> M
 ) -> (Data) throws -> M {
     { data in
@@ -85,6 +85,8 @@ public enum LLMTypeRegistry {
             "mistral_large5": { try NemoChonkModel(mlxConfiguration: $0) },
             "deepseek_v41": create(DeepseekV41Configuration.self, DeepseekV41Model.init),
             "deepseek_v41_text": create(DeepseekV41Configuration.self, DeepseekV41Model.init),
+            "hy_v4_flash": create(HyV4FlashConfiguration.self, HyV4FlashModel.init),
+            "hy_v4_flash_text": create(HyV4FlashConfiguration.self, HyV4FlashModel.init),
             "minimax_m2": create(MiniMaxConfiguration.self, MiniMaxModel.init),
             "inkling2": create(Inkling2Configuration.self, Inkling2Model.init),
             "inkling2_loop": create(Inkling2Configuration.self, Inkling2Model.init),

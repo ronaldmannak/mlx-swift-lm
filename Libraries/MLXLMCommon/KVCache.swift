@@ -2729,7 +2729,7 @@ public class CacheList: BaseKVCache {
     }
 
     /// Internal accessor for child caches (used by serialization and policy reporting).
-    internal var children: [KVCache] { caches }
+    package var children: [KVCache] { caches }
 
     // MARK: - Serialization
 
