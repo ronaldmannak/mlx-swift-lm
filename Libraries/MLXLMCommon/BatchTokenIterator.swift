@@ -217,6 +217,8 @@ public struct BatchTokenIterator {
         var resume: Resume?
         /// The full model input, such as a prompt with images, when the row was queued with one.
         var input: LMInput? = nil
+        var mediaForward: ((Range<Int>, [KVCache]) -> LMOutput)?
+        var isText: Bool { input == nil && mediaForward == nil }
         var memoryHeld = false
         /// A grouped forward is ready, but this row hasn't joined or sampled yet.
         var prepared: (cache: [KVCache], logits: MLXArray, prefix: Int)?
@@ -474,6 +476,25 @@ public struct BatchTokenIterator {
         insert(
             prompts: [prompt], maxTokens: maxTokens.map { [$0] }, caches: [cache],
             samplers: [sampler], processors: [processor])[0]
+    }
+
+    /// Queue a prompt with projected media already on this rank. The row owns
+    /// its forward through the last prompt position or until removal.
+    @_spi(Pico)
+    @discardableResult
+    public mutating func insert(
+        prompt: [Int], mediaForward: @escaping (Range<Int>, [KVCache]) -> LMOutput,
+        maxTokens: Int? = nil, sampler: LogitSampler? = nil, processor: LogitProcessor? = nil
+    ) throws -> Int {
+        guard resumableModel != nil, !prompt.isEmpty, (maxTokens ?? self.maxTokens) > 0,
+            prompt.allSatisfy({ Int32(exactly: $0) != nil })
+        else {
+            throw KVCacheError(message: "Projected media requires a valid resumable prompt")
+        }
+        let id = insert(
+            prompt: prompt, maxTokens: maxTokens, sampler: sampler, processor: processor)
+        pending[pending.count - 1].mediaForward = mediaForward
+        return id
     }
 
     /// Drops rows, queued or decoding, and finalizes their processors now
@@ -771,8 +792,15 @@ public struct BatchTokenIterator {
                 let rowCache = try rowCache(for: item, joining: [], admittedState: nil)
                 item.row.promptPositionCount = promptPositionCount(for: item, cache: rowCache)
                 let prompt = LMInput.Text(tokens: MLXArray(item.prompt.map { Int32($0) }))
-                let media = try (model as? any ResumableMediaPrefillModel)?.mediaPrefill(
-                    item.input ?? LMInput(text: prompt), prefill: rowPrefill)
+                let media: MediaPrefill?
+                if let forward = item.mediaForward {
+                    media = MediaPrefill(
+                        chunks: model.prefillChunks(for: prompt, prefill: rowPrefill),
+                        forward: forward)
+                } else {
+                    media = try (model as? any ResumableMediaPrefillModel)?.mediaPrefill(
+                        item.input ?? LMInput(text: prompt), prefill: rowPrefill)
+                }
                 resume = Resume(
                     prefill: rowPrefill, cache: rowCache, prompt: prompt,
                     chunks: media?.chunks
@@ -928,7 +956,7 @@ public struct BatchTokenIterator {
         }
         var group = Qwen4PrefillGroup()
         return pending.prefix(Qwen4PrefillGroup.minRows).allSatisfy { item in
-            item.prepared == nil && item.resume == nil && item.input == nil
+            item.prepared == nil && item.resume == nil && item.isText
                 && item.prompt.count <= prefill.resolvedStepSize()
                 && group.append(prompt: item.prompt, cache: item.cache, model: model)
         }
@@ -976,7 +1004,7 @@ public struct BatchTokenIterator {
             }
             if grouping {
                 grouping =
-                    item.prepared == nil && item.resume == nil && item.input == nil
+                    item.prepared == nil && item.resume == nil && item.isText
                     && item.prompt.count <= limit
                     && group.append(prompt: item.prompt, cache: item.cache, model: model)
                 if !grouping, resumableModel != nil || group.count >= Qwen4PrefillGroup.minRows {
@@ -1206,7 +1234,7 @@ public struct BatchTokenIterator {
             for: item, cache: rowCache)
         let prepared: PrepareResult
         var continuation: Qwen4SharedPrefix?
-        if shareQwen4PromptCaches, capturingPrompt, item.cache != nil, item.input == nil,
+        if shareQwen4PromptCaches, capturingPrompt, item.cache != nil, item.isText,
             let qwen = model as? any Qwen4ChunkedPrefill
         {
             let total = item.prompt.count
@@ -1332,19 +1360,19 @@ public struct BatchTokenIterator {
                 processedPositionCount: item.row.promptPositionCount) : nil
         var continuation = continuation
         if continuation == nil, shareQwen4PromptCaches, capturingPrompt, rowState == nil,
-            item.cache != nil, item.input == nil, item.prompt.count <= prefill.resolvedStepSize()
+            item.cache != nil, item.isText, item.prompt.count <= prefill.resolvedStepSize()
         {
             let total = item.prompt.count
             continuation = Qwen4SharedPrefix.continuation(
                 cache: rowCache, start: item.row.promptPositionCount - total,
                 processed: total, total: total, prefill: prefill)
         }
-        if shareQwen4PromptCaches, capturingPrompt, rowState == nil, item.input == nil,
+        if shareQwen4PromptCaches, capturingPrompt, rowState == nil, item.isText,
             let continuation
         {
             try checkedEval(continuation.makeCache())
             promptSnapshot?.qwen4Continuation = continuation
-        } else if shareQwen4PromptCaches, capturingPrompt, rowState == nil, item.input == nil,
+        } else if shareQwen4PromptCaches, capturingPrompt, rowState == nil, item.isText,
             item.row.promptPositionCount >= Qwen4SharedPrefix.recommendedTokenCount,
             let prefix = Qwen4SharedPrefix(
                 cache: rowCache, tokenCount: item.row.promptPositionCount)
