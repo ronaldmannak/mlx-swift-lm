@@ -1201,7 +1201,13 @@ struct GraniteDoclingTests {
             #expect(try prepare(nil, chunks).state == nil)
             let whole = try #require(
                 try prepare(emission, .init(chunking: .unchunked)).state?[mtpLastHiddenStatesKey])
-            let split = try #require(try prepare(emission, chunks).state?[mtpLastHiddenStatesKey])
+            let prompt = try prepare(emission, chunks)
+            #expect(prompt.state?[mtpSharedKVSourceIndicesKey]?.isEmpty == true)
+            let verify = target(
+                LMInput.Text(tokens: MLXArray([1, 2]).reshaped(1, 2)),
+                cache: try target.newCache(parameters: nil), state: emission)
+            #expect(verify.state?[mtpSharedKVSourceIndicesKey]?.isEmpty == true)
+            let split = try #require(prompt.state?[mtpLastHiddenStatesKey])
             #expect(split.shape == [1, page.text.tokens.size, 16])
             #expect(maxAbsDiff(whole, split) < 1e-4)
 

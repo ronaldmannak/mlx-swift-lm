@@ -963,11 +963,18 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
         prefill.progress?(total, total)
         var state: LMOutput.State?
         if emitHidden {
-            state = LMOutput.State()
-            state?[mtpLastHiddenStatesKey] =
-                chunks.isEmpty ? last : concatenated(chunks + [last], axis: 1)
+            state = predictionState(chunks.isEmpty ? last : concatenated(chunks + [last], axis: 1))
         }
         return .logits(LMOutput(logits: languageModel.logits(last), state: state))
+    }
+
+    /// These heads own their KV caches. They consume hidden rows without
+    /// borrowing any target cache leaves, including during verification.
+    private func predictionState(_ hidden: MLXArray) -> LMOutput.State {
+        var state = LMOutput.State()
+        state[mtpLastHiddenStatesKey] = hidden
+        state[mtpSharedKVSourceIndicesKey] = [:]
+        return state
     }
 
     var predictionEmbedding: Embedding { languageModel.model.embedTokens }
@@ -982,8 +989,7 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
         let hidden = languageModel.model(predictionEmbedding(input.tokens), cache: cache)
         var next: LMOutput.State?
         if state?[mtpEmitFlagKey] == true {
-            next = LMOutput.State()
-            next?[mtpLastHiddenStatesKey] = hidden
+            next = predictionState(hidden)
         }
         return LMOutput(logits: languageModel.logits(hidden), state: next)
     }
