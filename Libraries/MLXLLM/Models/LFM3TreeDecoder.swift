@@ -56,6 +56,7 @@ public struct LFM3TreeDecoder {
         target: LFM3Model, drafter: DFlash2DraftModel, nodes: Int = 15, chain: Bool = false,
         temperature: Float = 0, randomState: MLXRandom.RandomState = .init()
     ) throws {
+        try target.validateDraftTarget()
         guard let selector = drafter.candidateSelector else {
             throw ModelFactoryError.invalidConfiguration("A draft tree needs a DFlash2 selector")
         }

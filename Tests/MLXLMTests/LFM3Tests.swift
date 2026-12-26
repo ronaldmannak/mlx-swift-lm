@@ -305,6 +305,38 @@ final class LFM3Tests: XCTestCase {
         }
     }
 
+    func testTextShardingKeepsCachesAndRefusesDrafting() throws {
+        let model = try tinyModel()
+        let reference = try shardingLogits(model)
+        let group = try MLXDistributed.initialize()
+        try model.shard(group: group)
+        XCTAssertEqual(model.kvHeads, [0, 2, 2, 0, 2, 2])
+        assertClose(try shardingLogits(model), reference, tolerance: 1e-4, "LFM3")
+        XCTAssertThrowsError(try LFM3DFlash2Replay.liveCache(model, parameters: nil))
+        XCTAssertThrowsError(try model.shard(group: group)) { error in
+            XCTAssertEqual(error as? TensorParallelError, .alreadySharded)
+        }
+    }
+
+    func testTextShardingValidatesEveryGroupBeforeSplitting() throws {
+        let config = try decode(
+            """
+            {"model_type":"lfm3","hidden_size":128,"intermediate_size":192,"vocab_size":128,
+             "num_hidden_layers":3,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32}
+            """)
+        let model = LFM3Model(config)
+        quantize(model: model, groupSize: 64, bits: 4)
+        XCTAssertThrowsError(try model.model.validateSharding(size: 2)) { error in
+            XCTAssertEqual(
+                error as? ShardingError,
+                .quantizationGroup(
+                    inputDimensions: 192, groupSize: 64, across: 2))
+        }
+        XCTAssertThrowsError(try model.model.validateSharding(size: 3))
+        let untied = LFM3Model(try tinyConfiguration(tieWordEmbeddings: false))
+        XCTAssertThrowsError(try untied.shard(group: MLXDistributed.initialize()))
+    }
+
     func testCacheTypesPerLayer() throws {
         let model = try tinyModel()
 

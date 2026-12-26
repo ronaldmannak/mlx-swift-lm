@@ -199,8 +199,8 @@ public struct LFM3Configuration: Codable, Sendable {
 }
 
 class LFM3Attention: Module {
-    let attentionHeads: Int
-    let kvHeads: Int
+    var attentionHeads: Int
+    var kvHeads: Int
     let headDim: Int
     let scale: Float
 
@@ -541,6 +541,55 @@ public class LFM3ModelInner: Module {
 }
 
 extension LFM3ModelInner {
+    /// Validate every split before replacing the first projection.
+    package func validateSharding(size: Int) throws {
+        guard size == 1 || size == 2, args.modelType == "lfm3", args.tieWordEmbeddings else {
+            throw ModelFactoryError.invalidConfiguration(
+                "LFM3 sharding requires a tied text model on at most two ranks")
+        }
+        try requireDivisible(
+            [
+                "attention heads": args.attentionHeads,
+                "key-value heads": args.kvHeads,
+                "MLP width": args.intermediateSize,
+            ], by: size)
+        for case let q as any Quantized in modules() {
+            guard q.mode == .affine, q.groupSize == 64, q.bits == 4 || q.bits == 8 else {
+                throw ModelFactoryError.invalidConfiguration(
+                    "LFM3 sharding supports affine 4-bit and 8-bit groups of 64")
+            }
+        }
+        func checkInput(_ projection: Linear) throws {
+            if let q = projection as? QuantizedLinear,
+                !(q.shape.1 / size).isMultiple(of: q.groupSize)
+            {
+                throw ShardingError.quantizationGroup(
+                    inputDimensions: q.shape.1, groupSize: q.groupSize, across: size)
+            }
+        }
+        for layer in layers {
+            try checkInput(layer.feedForward.w2)
+            if let attention = layer.attention { try checkInput(attention.oProj) }
+        }
+    }
+
+    package func shardText(group: MLXDistributed.Group) throws {
+        let size = try group.size
+        try validateSharding(size: size)
+        for layer in layers {
+            if let attention = layer.attention {
+                // Each gate follows its query head. The output sum precedes sandwich normalization.
+                try attention.shardLinears(
+                    allToSharded: ["q_proj", "k_proj", "v_proj", "gate_proj"],
+                    shardedToAll: ["o_proj"], group: group)
+                attention.attentionHeads /= size
+                attention.kvHeads /= size
+            }
+            try layer.feedForward.shardLinears(
+                allToSharded: ["w1", "w3"], shardedToAll: ["w2"], group: group)
+        }
+    }
+
     package static func validate(tokenizer: any Tokenizer) throws {
         guard tokenizer.convertTokenToId("<|startoftext|>") == 124894,
             tokenizer.convertTokenToId(".reduce") == 96744

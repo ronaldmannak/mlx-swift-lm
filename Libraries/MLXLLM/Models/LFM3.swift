@@ -14,7 +14,8 @@ import MLXNN
 
 public class LFM3Model: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
-    public let kvHeads: [Int]
+    public private(set) var kvHeads: [Int]
+    private(set) var isSharded = false
     public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: LFM3ModelInner
@@ -90,6 +91,26 @@ public class LFM3Model: Module, LLMModel, KVCacheDimensionProvider {
 
     public func validate(tokenizer: any Tokenizer) throws {
         try LFM3ModelInner.validate(tokenizer: tokenizer)
+    }
+}
+
+extension LFM3Model: TensorParallelModel {
+    /// Split the feed-forward channels and gated attention heads. The tied embedding and
+    /// convolution projections, kernels and recurrent state stay whole on each rank.
+    public func shard(group: MLXDistributed.Group) throws {
+        guard !isSharded else { throw TensorParallelError.alreadySharded }
+        try validateShardable(self)
+        let size = try group.size
+        try model.shardText(group: group)
+        kvHeads = kvHeads.map { $0 / size }
+        isSharded = true
+    }
+
+    func validateDraftTarget() throws {
+        guard !isSharded else {
+            throw ModelFactoryError.invalidConfiguration(
+                "LFM3 drafting requires an unsharded target")
+        }
     }
 }
 

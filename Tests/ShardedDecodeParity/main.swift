@@ -183,9 +183,52 @@ func museParity(group: MLXDistributed.Group, quantized: Bool) throws -> [String:
     return parityReport(whole: whole, sharded: sharded, gateRows: rows)
 }
 
+/// Mix full and sliding attention with short convolutions, including a sliding-window rollover.
+func lfm3Parity(group: MLXDistributed.Group, packed: Bool) throws -> [String: Any] {
+    let args = try JSONDecoder().decode(
+        LFM3Configuration.self,
+        from: Data(
+            """
+            {"model_type":"lfm3","vocab_size":128,"hidden_size":128,"intermediate_size":256,
+             "num_hidden_layers":4,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,
+             "conv_L_cache":7,"sliding_window":8,"tie_word_embeddings":true,
+             "layer_types":["conv","sliding_attention","conv","full_attention"]}
+            """.utf8))
+    MLXRandom.seed(17)
+    let model = LFM3Model(args)
+    model.train(false)
+    if packed {
+        // OptiQ uses affine groups of 64 and an 8-bit tied embedding.
+        quantize(model: model) { path, layer in
+            let wide = layer is Embedding || path.hasSuffix(".w2") || path.hasSuffix(".o_proj")
+            return (64, wide ? 8 : 4, .affine)
+        }
+    }
+    eval(model)
+    let whole = try decode(model, batched: false)
+    let original = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+    try model.shard(group: group)
+    let shard = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+    guard model.kvHeads == [0, 1, 0, 1], shard.count == original.count else {
+        throw ModelFactoryError.invalidConfiguration("Unexpected LFM3 shard layout")
+    }
+    for (name, weight) in original {
+        let split =
+            name.contains(".feed_forward.")
+            || (name.contains(".self_attn.") && name.contains("_proj."))
+        guard shard[name]?.nbytes == weight.nbytes / (split ? 2 : 1) else {
+            throw ModelFactoryError.invalidConfiguration("Unexpected LFM3 shard size for \(name)")
+        }
+    }
+    let rows = shard["model.layers.0.feed_forward.w1.weight"]?.dim(0) ?? 0
+    return try parityReport(whole: whole, sharded: decode(model, batched: false), gateRows: rows)
+}
+
 func runParity() async throws {
     var report: [String: Any] = try ["rank": group.rank, "size": group.size]
     for packed in [false, true] {
+        report["lfm3, \(packed ? "mixed 4/8-bit" : "float")"] = try lfm3Parity(
+            group: group, packed: packed)
         let whole = try await decode(makeNoema(packed: packed, split: false), batched: true)
         let sharded = try await makeNoema(packed: packed, split: true)
         let key = "language_model.model.layers.0.mlp.gate_proj.weight"
