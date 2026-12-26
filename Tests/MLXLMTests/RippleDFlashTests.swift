@@ -48,13 +48,48 @@ final class RippleDFlashTests: XCTestCase {
         }
     }
 
-    func testColdGreedyBoundReservesTwoBlocks() throws {
+    private func rippleConfiguration() throws -> RicursiveConfiguration {
         let json = """
             {"model_type":"ricursive","hidden_size":5120,"intermediate_size":40960,
              "num_hidden_layers":80,"num_attention_heads":80,"use_valres":true,
              "ffn_clamp_threshold":20.0,"embed_scale":71.55417527999327}
             """
-        var target = try JSONDecoder().decode(RicursiveConfiguration.self, from: Data(json.utf8))
+        return try JSONDecoder().decode(RicursiveConfiguration.self, from: Data(json.utf8))
+    }
+
+    func testInvalidCountsThrowBeforeInferringLayerTypesOrHeadWidth() {
+        let heads = #"{"num_attention_heads":0}"#
+        let layers = #"{"model_type":"ricursive","num_hidden_layers":-1}"#
+        XCTAssertThrowsError(try decode(heads))
+        XCTAssertThrowsError(try decode(layers))
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(RicursiveConfiguration.self, from: Data(layers.utf8)))
+    }
+
+    func testScratchCacheRequiresIndependentUnallocatedLayers() throws {
+        let target = try rippleConfiguration()
+        var layers = (0 ..< target.hiddenLayers).map { _ in KVCacheSimple() }
+        XCTAssertTrue(target.supportsRippleDFlashCache(layers))
+        XCTAssertFalse(target.supportsRippleDFlashCache(Array(layers.dropLast())))
+        layers[1] = layers[0]
+        XCTAssertFalse(target.supportsRippleDFlashCache(layers))
+        layers[1] = KVCacheSimple()
+        for step in [0, -1, Int.max] {
+            layers[1].step = step
+            XCTAssertFalse(target.supportsRippleDFlashCache(layers))
+        }
+        layers[1].step = target.slidingWindow
+        XCTAssertTrue(target.supportsRippleDFlashCache(layers))
+        let row = MLXArray.zeros([1, 1, 1, 8])
+        layers[1].state = [row, row]
+        XCTAssertFalse(target.supportsRippleDFlashCache(layers))
+        XCTAssertEqual(layers[1].trim(1), 1)
+        XCTAssertEqual(layers[1].offset, 0)
+        XCTAssertFalse(target.supportsRippleDFlashCache(layers))
+    }
+
+    func testColdGreedyBoundReservesTwoBlocks() throws {
+        var target = try rippleConfiguration()
         let config = try decode(draft)
         func check(
             limit: Int? = 32, prompt: Int = 960, temperature: Float = 0, prefix: Int = 0,

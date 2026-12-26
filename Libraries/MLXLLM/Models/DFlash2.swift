@@ -271,6 +271,16 @@ public struct DFlash2Configuration: Decodable, Sendable {
         hiddenSize = try container.decodeIfPresent(Int.self, forKey: .hiddenSize) ?? 5120
         hiddenLayers = try container.decodeIfPresent(Int.self, forKey: .hiddenLayers) ?? 5
         attentionHeads = try container.decodeIfPresent(Int.self, forKey: .attentionHeads) ?? 32
+        guard hiddenLayers > 0 else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .hiddenLayers, in: container,
+                debugDescription: "num_hidden_layers must be positive")
+        }
+        guard attentionHeads > 0 else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .attentionHeads, in: container,
+                debugDescription: "num_attention_heads must be positive")
+        }
         kvHeads = try container.decodeIfPresent(Int.self, forKey: .kvHeads) ?? 8
         headDim =
             try container.decodeIfPresent(Int.self, forKey: .headDim)
