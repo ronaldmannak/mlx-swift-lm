@@ -48,9 +48,29 @@ public final class DeepseekV41VLM: Module, VLMModel, KVCacheDimensionProvider,
     public var kvHeads: [Int] { languageModel.kvHeads }
     public var loraLayers: [Module] { languageModel.loraLayers }
 
-    public init(_ config: DeepseekV41VLMConfiguration) {
+    public convenience init(_ config: DeepseekV41VLMConfiguration) {
+        self.init(config, languageModel: DeepseekV41Model(config.text))
+    }
+
+    /// Stream routed experts from the same directory passed to loadWeights.
+    /// Keep the checkpoint intact while the model is in use.
+    public convenience init(
+        _ config: DeepseekV41VLMConfiguration, streamingExpertsAt directory: URL,
+        expertCacheBytes: Int, prefill: DeepseekV41Model.StreamingPrefill = .serial
+    ) throws {
+        let decoder = try DeepseekV41Model(
+            config.text, streamingExpertsAt: directory, expertCacheBytes: expertCacheBytes,
+            prefill: prefill)
+        self.init(config, languageModel: decoder)
+    }
+
+    public var streamedExpertLookups: (hits: Int, misses: Int)? {
+        languageModel.streamedExpertLookups
+    }
+
+    private init(_ config: DeepseekV41VLMConfiguration, languageModel: DeepseekV41Model) {
         self.config = config
-        _languageModel.wrappedValue = DeepseekV41Model(config.text)
+        _languageModel.wrappedValue = languageModel
         vision = DeepseekV41VisionEncoder(config.vision)
         let width = config.text.hiddenSize
         aligner = DeepseekV41Aligner(config.vision, textHiddenSize: width)
@@ -62,7 +82,7 @@ public final class DeepseekV41VLM: Module, VLMModel, KVCacheDimensionProvider,
 
     public var excludedCheckpointNamespaces: [String] {
         languageModel.excludedCheckpointNamespaces.filter { name in
-            name.contains(".engram.embed")
+            name.contains(".engram.embed") || name.hasSuffix(".ffn.experts")
                 || ["mtp", "dspark"].contains(String(name.split(separator: ".").last ?? ""))
         }
     }

@@ -127,6 +127,56 @@ final class DeepseekV41VLMTests: XCTestCase {
         }
     }
 
+    func testStreamedExpertsMatchResidentForTextAndImages() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var root = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        var layout = [String: Any]()
+        var tensors = [String: MLXArray]()
+        for layer in 0 ..< 2 {
+            for projection in 1 ... 3 {
+                let key = "language_model.layers.\(layer).ffn.experts.w\(projection)"
+                layout[key] = ["bits": 2, "mode": "affine", "group_size": 64]
+                let values = (MLXArray(0 ..< 4 * 64 * 64) % 23).asType(.float32)
+                let matrix = ((values - 11) / 64).reshaped(4, 64, 64).asType(.bfloat16)
+                let (w, s, b) = MLX.quantized(matrix, groupSize: 64, bits: 2)
+                tensors[key + ".weight"] = w
+                tensors[key + ".scales"] = s
+                tensors[key + ".biases"] = try XCTUnwrap(b)
+            }
+        }
+        let shard = "experts.safetensors"
+        try MLX.save(arrays: tensors, url: directory.appendingPathComponent(shard))
+        let index = directory.appendingPathComponent("model.safetensors.index.json")
+        try JSONEncoder().encode(["weight_map": tensors.mapValues { _ in shard }]).write(to: index)
+        root["omlx_deepseek_v41"] = ["version": 1, "quantized_modules": layout]
+        let config = try JSONDecoder().decode(
+            DeepseekV41VLMConfiguration.self, from: JSONSerialization.data(withJSONObject: root))
+        let streamed = try DeepseekV41VLM(
+            config, streamingExpertsAt: directory, expertCacheBytes: 0)
+        let resident = DeepseekV41VLM(config)
+        let experts = "language_model.layers.0.ffn.experts"
+        XCTAssertTrue(streamed.excludedCheckpointNamespaces.contains(experts))
+        XCTAssertFalse(resident.excludedCheckpointNamespaces.contains(experts))
+        let dense = Dictionary(uniqueKeysWithValues: streamed.parameters().flattened())
+        try MLX.save(arrays: dense, url: directory.appendingPathComponent("dense.safetensors"))
+        for model in [streamed, resident] {
+            try loadWeights(modelDirectory: directory, model: model)
+            model.train(false)
+        }
+        XCTAssertNil(resident.streamedExpertLookups)
+        for input in [LMInput(tokens: MLXArray([1, 2, 3])), prompt()] {
+            let before = try XCTUnwrap(streamed.streamedExpertLookups).misses
+            let actual = try logits(streamed, input, step: 3)
+            let expected = try logits(resident, input, step: 3)
+            XCTAssertLessThan(abs(actual - expected).max().item(Float.self), 0.001)
+            XCTAssertGreaterThan(try XCTUnwrap(streamed.streamedExpertLookups).misses, before)
+        }
+    }
+
     func testVisionCheckpointAndRouterBias() throws {
         let model = try makeModel()
         let key = "language_model.layers.0.ffn.gate.bias_vl"
