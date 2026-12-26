@@ -89,6 +89,77 @@ public class NemotronHTests: XCTestCase {
         }
     }
 
+    #if os(macOS)
+    private func expertCheckpoint(omit: String? = nil) throws -> (URL, NemotronHModel, Int) {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        let data = Data(
+            """
+            {"model_type":"nemotron_h","vocab_size":128,"hidden_size":64,
+             "num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,
+             "hybrid_override_pattern":"E","mamba_num_heads":4,"mamba_head_dim":16,
+             "ssm_state_size":16,"conv_kernel":4,"n_groups":2,
+             "moe_intermediate_size":192,"moe_shared_expert_intermediate_size":64,
+             "n_routed_experts":4,"num_experts_per_tok":2,"n_shared_experts":1,
+             "quantization":{"group_size":64,"bits":4,"mode":"affine"}}
+            """.utf8)
+        try data.write(to: directory.appendingPathComponent("config.json"))
+        MLXRandom.seed(17)
+        let args = try JSONDecoder().decode(NemotronHConfiguration.self, from: data)
+        let model = NemotronHModel(args)
+        var checkpoint = [String: MLXArray]()
+        var bytes = 0
+        for (name, value) in model.parameters().flattened() {
+            if name.contains(".switch_mlp.") {
+                let (w, s, b) = quantized(value.asType(.bfloat16), groupSize: 64, bits: 4)
+                let prefix = String(name.dropLast("weight".count))
+                checkpoint[name] = w
+                checkpoint[prefix + "scales"] = s
+                checkpoint[prefix + "biases"] = b
+                bytes += w.nbytes + s.nbytes + (b?.nbytes ?? 0)
+            } else if name.hasSuffix(".gate.weight") {
+                checkpoint[name] = MLXRandom.normal(value.shape).asType(.bfloat16)
+            } else {
+                checkpoint[name] = value.asType(.bfloat16)
+            }
+        }
+        if let omit { checkpoint.removeValue(forKey: omit) }
+        try save(arrays: checkpoint, url: directory.appendingPathComponent("model.safetensors"))
+        return (directory, model, bytes)
+    }
+
+    func testStreamedExpertsMatchResidentAfterEviction() throws {
+        let (directory, resident, bytes) = try expertCheckpoint()
+        XCTAssertEqual(try NemotronHModel.streamedExpertBytes(directory: directory), bytes)
+        // Two rows fit. A longer prompt must reuse rows within the same forward pass.
+        XCTAssertThrowsError(
+            try NemotronHModel.streaming(directory: directory, cacheBytes: bytes / 2 - 1))
+        let streamed = try NemotronHModel.streaming(directory: directory, cacheBytes: bytes / 2)
+        XCTAssertFalse(streamed.parameters().flattened().contains { $0.0.contains(".switch_mlp.") })
+        XCTAssertThrowsError(try streamed.shard(group: MLXDistributed.initialize()))
+        try loadWeights(
+            modelDirectory: directory, model: resident, quantization: .init(groupSize: 64, bits: 4))
+        let prompts = [
+            MLXArray(1 ..< 41).reshaped(1, 40), MLXArray([Int32(25)]).reshaped(1, 1),
+            MLXArray(30 ..< 34).reshaped(4, 1), MLXArray([Int32(1)]).reshaped(1, 1),
+        ]
+        let whole = prompts.map { resident($0, cache: nil).asType(.float32) }
+        // Keep all outputs lazy while the cache is reused.
+        let actual = prompts.map { streamed($0, cache: nil).asType(.float32) }
+        assertClose(actual, whole, tolerance: 0.03, "streamed Nemotron-H")
+    }
+
+    func testStreamedExpertsRequireEveryPlane() throws {
+        let (directory, _, _) = try expertCheckpoint(
+            omit: "backbone.layers.0.mixer.switch_mlp.fc2.biases")
+        XCTAssertThrowsError(try NemotronHModel.streamedExpertBytes(directory: directory))
+        XCTAssertThrowsError(
+            try NemotronHModel.streaming(directory: directory, cacheBytes: 1 << 20))
+    }
+    #endif
+
     // MARK: - Configuration Decoding Tests
 
     func testConfigurationDecodingFromJSON() throws {
