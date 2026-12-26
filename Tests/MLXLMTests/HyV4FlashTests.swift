@@ -489,6 +489,21 @@ struct HyV4FlashTests {
         }
     }
 
+    @Test func exactVerificationNeedsOrderedRows() throws {
+        let tiny = TinyHyV4Flash()
+        let (model, _) = try tiny.load()
+        var cache = try model.newCache(parameters: nil)
+        let index = try #require(cache.firstIndex { $0 is RotatingKVCache })
+        var state = LMOutput.State()
+        state[mtpLastHiddenStatesKey] = MLXArray.zeros([1, 1, 64])
+        let tokens = MLXArray([1, 2]).reshaped(1, 2)
+        RepeatableDecode.$isOn.withValue(true) {
+            #expect(model.checksDrafts(tokens, cache: cache, state: state))
+            cache[index] = RotatingKVCache(maxSize: tiny.window, keep: 1)
+            #expect(!model.checksDrafts(tokens, cache: cache, state: state))
+        }
+    }
+
     @Test func registryAndLimits() async throws {
         let configuration = try TinyHyV4Flash().configuration
         let model = try await LLMTypeRegistry.shared.createModel(

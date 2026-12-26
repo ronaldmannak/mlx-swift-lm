@@ -271,11 +271,22 @@ final class HyV4FlashAttention: Module {
         let q = HyV4FlashExact.project(qBProj, residual)
             .reshaped(x.dim(0), x.dim(1), heads.count, -1).swappedAxes(1, 2)
         let kv = HyV4FlashExact.project(kvAProj, x).expandedDimensions(axis: 1)
+        // Exact verification must use the same position arithmetic as single-token decode.
+        func rotate(_ input: MLXArray) -> MLXArray {
+            guard HyV4FlashExact.isOn, x.dim(1) > 1 else {
+                return applyRotaryPosition(rope, to: input, offset: offset)
+            }
+            return concatenated(
+                (0 ..< x.dim(1)).map { row in
+                    applyRotaryPosition(
+                        rope, to: input[0..., 0..., row ..< row + 1, 0...], offset: offset + row)
+                }, axis: 2)
+        }
         return Projections(
             residual: residual, queries: q[.ellipsis, ..<heads.nope],
-            queryRope: applyRotaryPosition(rope, to: q[.ellipsis, heads.nope...], offset: offset),
+            queryRope: rotate(q[.ellipsis, heads.nope...]),
             latent: kvANorm(kv[.ellipsis, ..<rank]),
-            keyRope: applyRotaryPosition(rope, to: kv[.ellipsis, rank...], offset: offset))
+            keyRope: rotate(kv[.ellipsis, rank...]))
     }
 
     private func output(_ x: MLXArray, _ attended: MLXArray) -> MLXArray {

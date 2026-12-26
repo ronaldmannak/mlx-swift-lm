@@ -357,14 +357,15 @@ public final class HyV4FlashModel: Module, LLMModel, KVCacheDimensionProvider,
     }
 
     /// Whether a pass checks drafts of a request that must get the same text without them.
-    private func checksDrafts(
+    func checksDrafts(
         _ tokens: MLXArray, cache: [KVCache]?, state: LMOutput.State
     ) -> Bool {
         // Hidden rows from an earlier pass mean that this one checks drafts, not a prompt.
         RepeatableDecode.isOn && state[mtpLastHiddenStatesKey] != nil && tokens.dim(0) == 1
             && (2 ... 8).contains(tokens.dim(1))
             && (cache ?? []).allSatisfy {
-                (($0 as? CacheList)?[0] ?? $0) is any RowOrderedKVCache
+                let attention = ($0 as? CacheList)?.children.first ?? $0
+                return (attention as? any RowOrderedKVCache)?.canOrderRows == true
             }
     }
 
