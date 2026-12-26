@@ -1007,6 +1007,12 @@ final class Qwen35DecoderLayer: Module {
         selfAttn!.projectPreRope(inputLayerNorm(x))
     }
 
+    func dflash2SupportsCache(_ entry: KVCache) -> Bool {
+        isLinear
+            ? type(of: entry) == MambaCache.self
+            : type(of: entry) == KVCacheSimple.self && usesPlainAttentionCacheRoute(entry)
+    }
+
     /// `linearLayerBody` for a DFlash2 verify pass: the recurrent state comes
     /// back as a capture.
     func linearLayerDFlashBody(x: MLXArray, convState: MLXArray, recState: MLXArray) -> (
@@ -1045,6 +1051,36 @@ final class Qwen35DecoderLayer: Module {
             return moe.forward(x)
         }
         return (mlp as! UnaryLayer)(x)
+    }
+}
+
+/// Qwen and LoopRes use the same scratch attention rows and per-row positions.
+struct Qwen35DFlashAttention {
+    private let position: MLXArray
+    private let visibleLength: Int
+    private let mask: MLXArray
+
+    init(_ request: DFlash2VerifyRequest) {
+        let length = request.tokens.dim(1)
+        position = request.position
+        visibleLength = request.positionUpperBound + length
+        // Row `i` sees columns up to its own position, `position + i`.
+        let columns = MLXArray(Int32(0) ..< Int32(visibleLength)).reshaped(1, 1, 1, -1)
+        let rows =
+            (request.position.asType(.int32).reshaped(-1, 1)
+            + MLXArray(Int32(0) ..< Int32(length)).reshaped(1, -1))
+            .reshaped(request.tokens.dim(0), 1, length, 1)
+        mask = (columns .< (rows + 1))
+    }
+
+    func callAsFunction(
+        queries: MLXArray, keys: MLXArray, values: MLXArray,
+        cache: KVCacheSimple, scale: Float
+    ) -> MLXArray {
+        let (k, v) = cache.writeRows(
+            keys: keys, values: values, position: position, visibleLength: visibleLength)
+        return MLXFast.scaledDotProductAttention(
+            queries: queries, keys: k, values: v, scale: scale, mask: .array(mask))
     }
 }
 
@@ -1513,16 +1549,9 @@ public class Qwen35TextModelInner: Module {
     ) -> (hidden: MLXArray, captured: [MLXArray], recurrentCaptures: [GatedDeltaCapture]) {
         precondition(cache.count == layers.count, "one cache entry per layer")
         let length = request.tokens.dim(1)
-        let visibleLength = request.positionUpperBound + length
         let captureLayers = request.captureLayers
 
-        // Row `i` sees columns up to its own position, `position + i`.
-        let columns = MLXArray(Int32(0) ..< Int32(visibleLength)).reshaped(1, 1, 1, -1)
-        let rows =
-            (request.position.asType(.int32).reshaped(-1, 1)
-            + MLXArray(Int32(0) ..< Int32(length)).reshaped(1, -1))
-            .reshaped(request.tokens.dim(0), 1, length, 1)
-        let mask = columns .< (rows + 1)
+        let attentionStep = Qwen35DFlashAttention(request)
 
         var carry = request.tokens
         var pendingAttention: [MLXArray] = []
@@ -1578,12 +1607,9 @@ public class Qwen35TextModelInner: Module {
             pendingAttention = []
             if let pre = segment.attentionPreLayer {
                 let kvCache = cache[pre] as! KVCacheSimple
-                let (keys, values) = kvCache.writeRows(
-                    keys: outputs[next + 2], values: outputs[next + 3],
-                    position: request.position, visibleLength: visibleLength)
-                let attention = MLXFast.scaledDotProductAttention(
-                    queries: outputs[next], keys: keys, values: values,
-                    scale: layers[pre].selfAttn!.scale, mask: .array(mask))
+                let attention = attentionStep(
+                    queries: outputs[next], keys: outputs[next + 2], values: outputs[next + 3],
+                    cache: kvCache, scale: layers[pre].selfAttn!.scale)
                 pendingAttention = [attention, outputs[next + 1]]
             }
         }
@@ -1803,9 +1829,7 @@ extension Qwen35TextModel: DFlash2TargetModel {
         guard !model.isSharded else { return false }
         return cache.count == model.layers.count
             && zip(model.layers, cache).allSatisfy { layer, entry in
-                layer.isLinear
-                    ? type(of: entry) == MambaCache.self
-                    : type(of: entry) == KVCacheSimple.self && usesPlainAttentionCacheRoute(entry)
+                layer.dflash2SupportsCache(entry)
             }
     }
 

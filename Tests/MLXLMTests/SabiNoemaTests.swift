@@ -30,10 +30,20 @@ struct SabiNoemaTests {
         let model = try await LLMTypeRegistry.shared.createModel(
             configuration: Data(Self.config.utf8), modelType: "qwen3_5")
         try #require(model is SabiNoemaModel)
+        let target = try #require(model as? any DFlash2TargetModel)
+        #expect(
+            target.dflash2Geometry
+                == DFlash2Geometry(
+                    layerCount: 64, hiddenSize: 64, vocabularySize: 128))
         #expect(model.toolCallFormat == .qwen35)
         #expect(model.reasoningConfig == QwenReasoningProtocol.qwen35)
         let cache = try model.newCache(parameters: nil)
         try #require(cache.count == 96)
+        #expect(target.dflash2SupportsCache(cache))
+        #expect(!target.dflash2SupportsCache(Array(cache.prefix(64))))
+        var wrong = cache
+        wrong[79] = MambaCache()
+        #expect(!target.dflash2SupportsCache(wrong))
         #expect(cache.filter { $0 is MambaCache }.count == 72)
         for i in 16 ..< 48 {
             #expect(
@@ -117,5 +127,93 @@ extension SabiNoemaTests {
         let resumed = merged.map { $0.extract(1) }
         let next = MLXArray([Int32(11)]).reshaped(1, 1)
         compare(model(next, cache: resumed), model(next, cache: rows[1]))
+    }
+}
+
+extension SabiNoemaTests {
+    @Test func dflashCapturesPhysicalLayersOnFinalPass() throws {
+        let model = try withRandomState(MLXRandom.RandomState(seed: 11)) { try Self.model() }
+        // Send pass two to the first banked block at site zero, and to
+        // the prelude everywhere else, including the exit router.
+        model.router.bias[0, 0..., 9] = MLXArray(Float(80))
+        model.router.bias[1..., 0..., 0] = MLXArray(Float(80))
+        let tokens = MLXArray([Int32(5), 7, 23]).reshaped(1, -1)
+        let layers = [61, 19, 47, 5, 33]
+        let result = model.dflash2Prefill(
+            tokens, cache: try model.newCache(parameters: nil), captureLayers: layers)
+        try #require(result.hidden.count == layers.count)
+
+        // Reconstruct the five taps independently in the requested order.
+        let backbone = model.languageModel.model
+        func run(_ range: ClosedRange<Int>, from x: MLXArray) -> MLXArray {
+            range.reduce(x) { value, index in
+                let layer = backbone.layers[index]
+                return layer(
+                    value, attentionMask: layer.isLinear ? .none : .causal, ssmMask: nil, cache: nil
+                )
+            }
+        }
+        let early = run(0 ... 5, from: backbone.embedTokens(tokens))
+        let prelude = run(6 ... 15, from: early)
+        let first = run(16 ... 19, from: prelude)
+        let expected = [
+            run(48 ... 61, from: prelude), run(16 ... 19, from: first),
+            prelude, early, run(32 ... 33, from: prelude),
+        ]
+        for (tap, reference) in zip(result.hidden, expected) {
+            #expect(abs(tap - reference).max().item(Float.self) < MatmulPrecision.splitTolerance)
+        }
+    }
+
+    @Test func dflashReplaysOnlyTheAcceptedPrefixAcrossBothPasses() throws {
+        let model = try withRandomState(MLXRandom.RandomState(seed: 11)) { try Self.model() }
+        quantize(model: model, groupSize: 32, bits: 4)
+        try model.prepare()
+        eval(model)
+        let prompt: [Int32] = [3, 17, 42, 8]
+        let block: [Int32] = [29, 51, 7, 18]
+        let layers = [5, 19, 33, 47, 61]
+        let cache = try model.newCache(parameters: nil)
+        _ = model.dflash2Prefill(
+            MLXArray(prompt).reshaped(1, -1), cache: cache, captureLayers: layers)
+        let offsets = cache.map(\.offset)
+        let verified = model.dflash2Verify(
+            .init(
+                tokens: MLXArray(block).reshaped(1, -1), position: MLXArray([Int32(prompt.count)]),
+                positionUpperBound: prompt.count + 2, captureLayers: layers),
+            cache: cache)
+        #expect(cache.map(\.offset) == offsets)
+        try #require(verified.recurrentCaptures.count == 72)
+        try #require(verified.hidden.count == layers.count)
+
+        let reference = model.dflash2Prefill(
+            MLXArray(prompt + block).reshaped(1, -1), cache: try model.newCache(parameters: nil),
+            captureLayers: layers)
+        func compare(_ actual: MLXArray, _ expected: MLXArray) {
+            let scale = max(1, abs(expected).max().item(Float.self))
+            #expect(
+                abs(actual - expected).max().item(Float.self) < scale
+                    * MatmulPrecision.splitTolerance)
+        }
+        compare(verified.logits, reference.logits[0..., prompt.count...])
+        for (tap, expected) in zip(verified.hidden, reference.hidden) {
+            compare(tap, expected[0..., prompt.count...])
+        }
+
+        let valid = 2
+        let committed = prompt.count + valid
+        for (entry, capture) in zip(
+            cache.compactMap { $0 as? MambaCache }, verified.recurrentCaptures)
+        {
+            let replayed = capture.replay(validCount: MLXArray(Int32(valid)))
+            entry[0] = replayed.conv
+            entry[1] = replayed.recurrent
+            entry.offset = committed
+        }
+        for case let attention as KVCacheSimple in cache {
+            attention.commitRows(count: committed)
+        }
+        let next = model(MLXArray([block[valid]]).reshaped(1, 1), cache: cache)
+        compare(next[0, 0], reference.logits[0, committed])
     }
 }

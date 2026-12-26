@@ -126,43 +126,60 @@ public final class SabiNoemaModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        forward(inputs, cache: cache, lastOnly: false)
+        forward(inputs, cache: cache, lastOnly: false).logits
     }
 
     public func nextTokenLogits(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?)
         -> LMOutput
     {
-        .init(logits: forward(input.tokens, cache: cache, lastOnly: true))
+        .init(logits: forward(input.tokens, cache: cache, lastOnly: true).logits)
     }
 
     private func forward(
         _ inputs: MLXArray, cache: [KVCache]?, lastOnly: Bool,
-        image: TensorParallelImageInput? = nil
-    ) -> MLXArray {
-        let model = languageModel.model
-        var x = model.embedTokens(inputs)
+        image: TensorParallelImageInput? = nil, captureLayers: [Int] = []
+    ) -> (logits: MLXArray, hidden: [MLXArray]) {
+        let x = languageModel.model.embedTokens(inputs)
         image?.insert(into: x)
         let media = image?.positions.map { (mediaRoPE, $0[.newAxis]) }
         let mask: MLXFast.ScaledDotProductAttentionMaskMode = createAttentionMask(
             h: x, cache: cache?[3])
         let recurrent = createSSMMask(h: x, cache: cache?[0] as? MambaCache)
+        return runVisits(x, captureLayers: captureLayers, lastOnly: lastOnly) { layer, x, visit in
+            layer(
+                x, attentionMask: layer.isLinear ? .none : mask,
+                ssmMask: layer.isLinear ? recurrent : nil, cache: cache?[visit], media: media)
+        }
+    }
+
+    private func runVisits(
+        _ input: MLXArray, captureLayers: [Int], lastOnly: Bool = false,
+        step: (Qwen35DecoderLayer, MLXArray, Int) -> MLXArray
+    ) -> (logits: MLXArray, hidden: [MLXArray]) {
+        let model = languageModel.model
+        var x = input
         var bank = [MLXArray]()
         var normalized = [MLXArray]()
+        var captured = [Int: MLXArray]()
         for (visit, physical) in Self.visits.enumerated() {
             if visit >= 16 && visit <= 80 && visit.isMultiple(of: 4) {
                 bank.append(x)
                 normalized.append(router.normalized(x))
                 if visit >= 48 { x = router.route(bank, normalized, site: (visit - 48) / 4) }
+                // Sabi's vllm-loopres reports layer 47 after the exit router.
+                if visit == 80 && captureLayers.contains(47) { captured[47] = x }
             }
-            let layer = model.layers[physical]
-            x = layer(
-                x, attentionMask: layer.isLinear ? .none : mask,
-                ssmMask: layer.isLinear ? recurrent : nil, cache: cache?[visit], media: media)
+            x = step(model.layers[physical], x, visit)
+            // The drafter sees physical layers on their final pass only.
+            if (visit < 16 || visit >= 48) && physical != 47 && captureLayers.contains(physical) {
+                captured[physical] = x
+            }
         }
         let head = languageModel.lmHead!
         let hidden = model.norm(x)
-        return head(
+        let logits = head(
             lastOnly ? quantizedVocabularyProjectionInput(hidden, projection: head) : hidden)
+        return (logits, captureLayers.map { captured[$0]! })
     }
 
     public func prepareCheckpoint(_ source: ModelCheckpoint) throws -> ModelCheckpoint {
@@ -202,12 +219,58 @@ extension SabiNoemaModel: BatchDecodableModel, ResumablePrefillModel, TensorPara
     public func imageLogits(tokens: MLXArray, input: TensorParallelImageInput, cache: [KVCache])
         -> MLXArray
     {
-        forward(tokens, cache: cache.isEmpty ? nil : cache, lastOnly: true, image: input)
+        forward(tokens, cache: cache.isEmpty ? nil : cache, lastOnly: true, image: input).logits
     }
 
     /// Shard the physical blocks exactly once. Each rank sees the reduced hidden
     /// states at all nine routing sites, so the depth mixer stays replicated.
     public func shard(group: MLXDistributed.Group) throws {
         try languageModel.shard(group: group)
+    }
+}
+
+extension SabiNoemaModel: DFlash2TargetModel {
+    // The drafter targets 64 physical blocks. Cache state follows all 96 visits.
+    public var dflash2Geometry: DFlash2Geometry { languageModel.dflash2Geometry }
+    public var dflash2Embedding: Embedding { languageModel.dflash2Embedding }
+    public var dflash2Head: Linear? { languageModel.dflash2Head }
+
+    public func dflash2SupportsCache(_ cache: [KVCache]) -> Bool {
+        let model = languageModel.model
+        guard !model.isSharded, cache.count == Self.visits.count else { return false }
+        return zip(Self.visits, cache).allSatisfy { physical, entry in
+            model.layers[physical].dflash2SupportsCache(entry)
+        }
+    }
+
+    public func dflash2Prefill(
+        _ tokens: MLXArray, cache: [KVCache], captureLayers: [Int]
+    ) -> (logits: MLXArray, hidden: [MLXArray]) {
+        forward(tokens, cache: cache, lastOnly: false, captureLayers: captureLayers)
+    }
+
+    public func dflash2Verify(
+        _ request: DFlash2VerifyRequest, cache: [KVCache]
+    ) -> DFlash2VerifyResult {
+        let attention = Qwen35DFlashAttention(request)
+        let input = dflash2Embedding(request.tokens)
+        var captures = [GatedDeltaCapture]()
+        let result = runVisits(input, captureLayers: request.captureLayers) { layer, x, visit in
+            if layer.isLinear {
+                let state = cache[visit] as! MambaCache
+                let step = layer.linearLayerDFlashBody(
+                    x: x, convState: state[0]!, recState: state[1]!)
+                captures.append(step.capture)
+                return step.out
+            }
+            let (queries, gate, keys, values) = layer.verifyAttentionPreBody(
+                x: x, position: request.position)
+            let output = attention(
+                queries: queries, keys: keys, values: values,
+                cache: cache[visit] as! KVCacheSimple, scale: layer.selfAttn!.scale)
+            return layer.attentionPostBody(x: x, attention: output, gate: gate)
+        }
+        return DFlash2VerifyResult(
+            logits: result.logits, hidden: result.hidden, recurrentCaptures: captures)
     }
 }
