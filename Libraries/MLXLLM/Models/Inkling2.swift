@@ -128,6 +128,15 @@ extension Inkling2Model: MTPChunkedPromptPrefillModel {
     public var supportsChunkedPromptPrefill: Bool { inkling2TextModel.orderedPromptPrefill }
 }
 
+extension Inkling2Model {
+    /// Makes a speculative round reproduce one-token decoding bit for bit, so greedy output keeps
+    /// its tokens. Set it on an idle model. `MLX_INKLING2_DECODE_ORDER=1` is the process default.
+    public var orderedVerification: Bool {
+        get { inkling2TextModel.orderedVerification }
+        set { inkling2TextModel.orderedVerification = newValue }
+    }
+}
+
 extension Inkling2Model: Inkling2LanguageModel {
     package var inkling2TextModel: Inkling2TextModel { model.languageModel }
     package var inkling2Head: Linear { lmHead }

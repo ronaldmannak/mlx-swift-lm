@@ -12,15 +12,15 @@ import Testing
 
 /// Inkling 2 Mini at the size of `Inkling2Tests`' models, 14 layer visits, with a draft whose
 /// local layers see 4 context positions and whose block proposes 3 tokens.
-private func dsparkConfigJSON(targetLayers: [Int] = [1, 4, 9, 14]) -> String {
+private func dsparkConfigJSON(targetLayers: [Int] = [1, 4, 9, 14], headDim: Int = 16) -> String {
     """
     {
         "model_type": "inkling2_loop", "image_token_id": 127,
         "text_config": {
             "hidden_size": 64, "num_hidden_layers": 8, "vocab_size": 128,
             "unpadded_vocab_size": 120, "num_attention_heads": 4,
-            "num_key_value_heads": 2, "head_dim": 16, "swa_num_attention_heads": 4,
-            "swa_num_key_value_heads": 2, "swa_head_dim": 16, "sliding_window_size": 8,
+            "num_key_value_heads": 2, "head_dim": \(headDim), "swa_num_attention_heads": 4,
+            "swa_num_key_value_heads": 2, "swa_head_dim": \(headDim), "sliding_window_size": 8,
             "local_layer_ids": [0, 1, 2, 3, 4, 6], "d_rel": 4, "rel_extent": 8,
             "log_scaling_n_floor": 4, "log_scaling_alpha": 0.1, "rms_norm_eps": 1e-6,
             "qk_l2_clip_threshold": 3.0, "rel_l2_clip_threshold": 2.0,
@@ -178,6 +178,42 @@ struct Inkling2DSparkTests {
             #expect(arrayEqual(logits, candidate).item(Bool.self))
             #expect(sharedVerificationProjection(q, x, bits: 6) == nil)
             #expect(sharedVerificationProjection(q, x.asType(.float32), bits: 8) == nil)
+        }
+    }
+
+    @Test("The model selects ordered verification, which keeps every bit of one-token decoding")
+    func orderedVerificationIsAModelSetting() throws {
+        try Device.withDefaultDevice(.gpu) {
+            let config = try JSONDecoder().decode(
+                Inkling2DSparkConfiguration.self, from: Data(dsparkConfigJSON(headDim: 128).utf8))
+            let model = Inkling2Model(config.target)
+            randomize(model, seed: 0)
+            model.apply { $0.dtype.isFloatingPoint ? $0.asType(.bfloat16) : $0 }
+            model.train(false)
+            #expect(!model.orderedVerification && !model.supportsChunkedPromptPrefill)
+            model.orderedVerification = true
+            #expect(model.supportsChunkedPromptPrefill)
+
+            // Past the 8-position window, so a sliding layer's ring has wrapped.
+            let cache = try model.newCache(parameters: speculative(maxTokens: 8))
+            eval(model(prompt(21).text[text: .newAxis], cache: cache, state: nil).logits, cache)
+            let tokens = MLXArray([Int32(11), 5, 90, 42])
+            let single = cache.map { $0.copy() }
+            let rows = (0 ..< 4).map { i -> MLXArray in
+                let row = model(
+                    LMInput.Text(tokens: tokens[.newAxis, i ..< i + 1]), cache: single, state: nil
+                ).logits
+                eval(row, single)
+                return row
+            }
+            var state = LMOutput.State()
+            state[mtpEmitFlagKey] = true
+            let storage = KVCacheStorage(cache, plan: .disabled)
+            let round = try #require(storage.beginRound(maximumPositions: 4))
+            let verified = model(
+                LMInput.Text(tokens: tokens[.newAxis, 0...]), cache: round.caches, state: state)
+            #expect(
+                arrayEqual(verified.logits, concatenated(rows, axis: 1)).item(Bool.self))
         }
     }
 

@@ -18,8 +18,10 @@ separately, since acceptance can make it faster on extraction.
 
 Set `parameters.usePromptLookup = true` on a fresh, greedy, single text
 request with the bundled DSpark drafter. Use block size 4 and a rewind
-window of at least 4. The flag is off by default. The ordered verification
-path is independently selected by `MLX_INKLING2_DECODE_ORDER=1`.
+window of at least 4. The flag is off by default. Set
+`model.orderedVerification = true` on the idle model to select the ordered
+verification path. `MLX_INKLING2_DECODE_ORDER=1` selects it for every model
+in the process.
 
 A six-token suffix match with at least two available source tokens can skip
 the drafter. The target checks every proposed token and supplies the
