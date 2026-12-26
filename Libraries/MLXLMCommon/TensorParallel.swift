@@ -20,7 +20,7 @@ public protocol TensorParallelModel {
     func shard(group: MLXDistributed.Group) throws
 }
 
-/// The image rows and token positions for a single prompt or one chunk of it.
+/// The image and video rows and token positions for a single prompt or one chunk of it.
 public struct TensorParallelImageInput {
     /// One row per placeholder, in the text embedding dtype, shaped [N, hidden].
     public let features: MLXArray
@@ -64,6 +64,21 @@ extension TensorParallelImageInput {
             features: features[rows], indices: indices[rows].map { $0 - range.lowerBound },
             positions: positions?[range])
     }
+
+    /// One prompt's rows from several kinds of media, in placeholder order.
+    package static func merging(_ parts: [TensorParallelImageInput], positions: MLXArray?)
+        -> TensorParallelImageInput
+    {
+        if parts.count == 1 {
+            return .init(
+                features: parts[0].features, indices: parts[0].indices, positions: positions)
+        }
+        let indices = parts.flatMap(\.indices)
+        let order = indices.indices.sorted { indices[$0] < indices[$1] }
+        return .init(
+            features: concatenated(parts.map(\.features), axis: 0)[MLXArray(order)],
+            indices: order.map { indices[$0] }, positions: positions)
+    }
 }
 
 /// A language shard that can prefill image features computed by the host.
@@ -81,8 +96,21 @@ public protocol TensorParallelImageModel: TensorParallelModel {
 
 /// The host holds the full vision tower alongside its language shard.
 public protocol TensorParallelImageEncoder: TensorParallelImageModel {
-    /// Encode a complete unpadded image prompt starting from an empty cache.
+    /// The token that each video row replaces, or nil when the model does not take video here.
+    var videoPlaceholderID: Int? { get }
+
+    /// Encode a complete unpadded prompt with images, video or both, starting from an empty cache.
+    /// The members place the rows by index, so they need no video support of their own.
     func encodeImages(_ input: LMInput) throws -> TensorParallelImageInput
+
+    /// The bytes ``encodeImages(_:)`` works in for media with these patch grids, besides its
+    /// input and its rows, for a host to reserve first. Zero when the model has no estimate.
+    func encodingBytes(images: [THW], video: [THW]) -> Int
+}
+
+extension TensorParallelImageEncoder {
+    public var videoPlaceholderID: Int? { nil }
+    public func encodingBytes(images: [THW], video: [THW]) -> Int { 0 }
 }
 
 /// Why a model cannot be sharded.

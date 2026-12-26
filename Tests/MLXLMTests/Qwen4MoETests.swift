@@ -689,6 +689,70 @@ final class Qwen4MoETests: XCTestCase {
         }
     }
 
+    /// An image between two clips. The first clip has two temporal groups, each in its own run
+    /// of placeholders.
+    private func mixedMediaInput() -> LMInput {
+        let ids: [Int32] = [
+            5, 98, 96, 96, 97, 6, 98, 96, 96, 97, 98, 99, 99, 99, 99, 99, 99, 97, 98, 96, 97, 4,
+        ]
+        MLXRandom.seed(23)
+        return LMInput(
+            text: .init(tokens: MLXArray(ids).reshaped(1, -1)), image: image,
+            video: .init(
+                pixels: MLXRandom.normal([20, 3 * 2 * 16 * 16]),
+                frames: [THW(2, 2, 4), THW(1, 2, 2)]))
+    }
+
+    func testShardedVideoPrefillMatchesStandalone() async throws {
+        try await Device.withDefaultDevice(.cpu) {
+            let processor = Qwen3VLProcessorConfiguration(
+                qwen35VisionConfiguration: try configuration().vision)
+            let input = mixedMediaInput()
+            let encoded = try await assertShardedImageParity(
+                config: configurationData, processor: JSONEncoder().encode(processor),
+                input: input, videoToken: 96
+            ) {
+                (try referenceModel(), referenceCheckpoint())
+            }
+            XCTAssertEqual(encoded.indices, [2, 3, 7, 8] + Array(11 ..< 17) + [19])
+            XCTAssertEqual(encoded.features.shape, [11, 64])
+            XCTAssertEqual(encoded.positions?.shape, [22, 3])
+        }
+    }
+
+    func testEncodingBytesGrowWithTheClip() throws {
+        let configuration = try configuration()
+        let clip = configuration.encodingBytes(images: [], video: [THW(1, 48, 64)])
+        XCTAssertGreaterThan(clip, 0)
+        // The tower takes a whole clip in one pass, and images in a pass of their own.
+        XCTAssertEqual(
+            configuration.encodingBytes(images: [THW(1, 48, 64)], video: [THW(16, 48, 64)]),
+            16 * clip)
+        XCTAssertEqual(configuration.encodingBytes(images: [], video: []), 0)
+    }
+
+    func testDistributedVideoRejectsAMismatchedGrid() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try referenceModel()
+            let input = mixedMediaInput()
+            let video = try XCTUnwrap(input.video)
+            func encode(_ frames: [THW]?) throws {
+                _ = try model.encodeImages(
+                    LMInput(
+                        text: input.text, image: input.image,
+                        video: frames.map { .init(pixels: video.pixels, frames: $0) }))
+            }
+            // The placeholders are split between the two groups, the pixels run out, and a grid
+            // without time or without video at all.
+            for frames in [
+                [THW(1, 2, 8), THW(1, 2, 2)], [THW(3, 2, 4), THW(1, 2, 2)],
+                [THW(0, 2, 4), THW(1, 2, 2)], nil,
+            ] {
+                XCTAssertThrowsError(try encode(frames))
+            }
+        }
+    }
+
     func testExpertShardingMatchesWholeModelInFloatAndFourBit() throws {
         try assertShardingKeepsTheModel { quantized in
             let model = Qwen4ExpModel(try self.configuration().text)
