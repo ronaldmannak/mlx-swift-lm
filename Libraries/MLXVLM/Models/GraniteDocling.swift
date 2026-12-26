@@ -849,9 +849,9 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
 
     /// Token embeddings with the image features written over the image tokens, and the
     /// DeepStack features as `[1, length, layers, hidden]` with zeros at text positions.
-    private func inputEmbeddings(inputIds: MLXArray, pixelValues: MLXArray?) throws
-        -> (MLXArray, MLXArray?)
-    {
+    private func inputEmbeddings(
+        inputIds: MLXArray, pixelValues: MLXArray?, encodedTiles: MLXArray?
+    ) throws -> (MLXArray, MLXArray?) {
         let embeddings = languageModel.model.embedTokens(inputIds)
         guard let pixelValues else {
             return (embeddings, nil)
@@ -880,7 +880,14 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
         let paths = try connectorPaths(tiles: pixelValues.dim(0), runs: runs)
         let positions = MLXArray(runs.flatMap { Array($0) })
 
-        let (hiddenStates, deepStackHiddenStates) = visionModel.encode(pixelValues)
+        let hiddenStates: MLXArray
+        let deepStackHiddenStates: [MLXArray]
+        if let encodedTiles {
+            hiddenStates = encodedTiles[0..., 0]
+            deepStackHiddenStates = (1 ..< encodedTiles.dim(1)).map { encodedTiles[0..., $0] }
+        } else {
+            (hiddenStates, deepStackHiddenStates) = visionModel.encode(pixelValues)
+        }
 
         // Consecutive tiles on the same path go through the connector together.
         var imageFeatures = [MLXArray]()
@@ -913,11 +920,23 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
     public func prepare(
         _ input: LMInput, cache: [any KVCache], state _: LMOutput.State?, prefill: PrefillParameters
     ) throws -> PrepareResult {
+        try prepare(input, cache: cache, prefill: prefill, encodedTiles: nil)
+    }
+
+    private func prepare(
+        _ input: LMInput, cache: [KVCache], prefill: PrefillParameters, encodedTiles: MLXArray?
+    ) throws -> PrepareResult {
         var inputIds = input.text.tokens
         if inputIds.ndim == 1 { inputIds = inputIds.expandedDimensions(axis: 0) }
+        guard inputIds.ndim == 2, inputIds.dim(1) > 0, input.text.masksNothing,
+            input.audio == nil, input.video == nil
+        else {
+            throw VLMError.processing(
+                "Granite Docling expects unpadded text and optional page images.")
+        }
 
         let (embeddings, deepStack) = try inputEmbeddings(
-            inputIds: inputIds, pixelValues: input.image?.pixels)
+            inputIds: inputIds, pixelValues: input.image?.pixels, encodedTiles: encodedTiles)
 
         // The DeepStack features belong to prompt positions, so slice them with the embeddings.
         func forward(_ range: Range<Int>) -> MLXArray {
@@ -960,6 +979,43 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
         var checkpoint = try checkpoint.mapNames(using: CheckpointNameMapping(rules))
         checkpoint.weights = visionModel.sanitize(weights: checkpoint.weights)
         return checkpoint
+    }
+}
+
+extension GraniteDocling: BatchDecodableModel, GroupedImageEncoder {
+    package func groupedImageFeatures(_ inputs: [LMInput]) throws -> [Int: MLXArray] {
+        // Attention and learned positions restart at each tile. Bound the shared pass
+        // to 8,192 patches and let larger requests run their usual tower pass.
+        let vision = config.visionConfiguration
+        let side = vision.imageSize / vision.patchSize
+        let limit = 8192 / side / side
+        var pixels = [MLXArray]()
+        var slices = [Int: Range<Int>]()
+        var start = 0
+        for (index, input) in inputs.enumerated() {
+            guard let image = input.image, input.audio == nil, input.video == nil,
+                (try? validateTiles(image.pixels)) != nil, image.pixels.dim(0) <= limit - start
+            else { continue }
+            pixels.append(image.pixels.asType(visionModel.embeddings.patchEmbedding.weight.dtype))
+            let end = start + image.pixels.dim(0)
+            slices[index] = start ..< end
+            start = end
+        }
+        guard pixels.count > 1 else { return [:] }
+
+        // Keep the DeepStack taps with their tile. Each prompt still selects its
+        // own connector paths and places features at its own image-token runs.
+        let (hidden, taps) = visionModel.encode(concatenated(pixels))
+        let encoded = stacked([hidden] + taps, axis: 1)
+        try MLX.checkedEval(encoded)
+        return slices.mapValues { encoded[$0] }
+    }
+
+    package func prepare(
+        _ input: LMInput, cache: [KVCache], prefill: PrefillParameters,
+        imageFeatures: MLXArray
+    ) throws -> PrepareResult {
+        try prepare(input, cache: cache, prefill: prefill, encodedTiles: imageFeatures)
     }
 }
 
