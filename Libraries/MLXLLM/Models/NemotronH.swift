@@ -499,6 +499,7 @@ private class NemotronHSwitchMLP: Module {
 private class NemotronHMoE: Module, UnaryLayer, NemotronHMixer {
     let numExpertsPerTok: Int
     let hasSharedExperts: Bool
+    var rankGroup: MLXDistributed.Group?
 
     @ModuleInfo(key: "gate") var gate: NemotronHMoEGate
     @ModuleInfo(key: "switch_mlp") var switchMLP: NemotronHSwitchMLP
@@ -538,6 +539,8 @@ private class NemotronHMoE: Module, UnaryLayer, NemotronHMixer {
         let expertInput = fc1LatentProj.map { $0(x) } ?? x
         var y = switchMLP(expertInput, inds)
         y = weightedExpertSum(y, scores).asType(y.dtype)
+        // Reduce only the routed output. The latent bias and shared path apply once.
+        if let rankGroup { y = MLXDistributed.allSum(y, group: rankGroup) }
         if let fc2LatentProj {
             y = fc2LatentProj(y)
         }
@@ -812,6 +815,63 @@ public class NemotronHModel: Module, LLMModel, KVCacheDimensionProvider, LoRAMod
             !key.contains("e_score_correction_bias") && !key.contains("A_log")
         }
     }
+}
+
+extension NemotronHModel: TensorParallelModel {
+    /// Split the inner width of each routed expert. Mamba, attention and KV state
+    /// stay whole on every rank, including models with just one KV head.
+    public func shard(group: MLXDistributed.Group) throws {
+        try validateShardable(self)
+        let layers = backbone.layers.compactMap { $0.mixer as? NemotronHMoE }
+        guard !layers.isEmpty else {
+            throw ModelFactoryError.invalidConfiguration(
+                "Nemotron-H tensor parallelism requires routed experts")
+        }
+        let size = try group.size
+        let rank = try group.rank
+        let slices = try layers.map { layer in
+            guard layer.rankGroup == nil else { throw TensorParallelError.alreadySharded }
+            let experts = layer.switchMLP
+            return try nemotronHExpertShard(
+                experts.parameters(), width: experts.hiddenDims,
+                groupSize: (experts.fc2 as? any Quantized)?.groupSize ?? 1,
+                rank: rank, size: size)
+        }
+        for (layer, slice) in zip(layers, slices) {
+            layer.switchMLP.update(parameters: slice)
+            layer.rankGroup = group
+        }
+    }
+}
+
+/// Cascade 3 has 29 groups of 64, so two ranks keep 15 and 14 complete groups.
+func nemotronHExpertShard(
+    _ parameters: ModuleParameters, width: Int, groupSize: Int, rank: Int, size: Int
+) throws -> ModuleParameters {
+    guard groupSize > 0, width.isMultiple(of: groupSize), width / groupSize >= size else {
+        throw ShardingError.quantizationGroup(
+            inputDimensions: width, groupSize: groupSize, across: size)
+    }
+    if size == 1 { return parameters }
+    let groups = width / groupSize
+    let base = groups / size
+    let extra = groups % size
+    let start = rank * base + min(rank, extra)
+    let end = start + base + (rank < extra ? 1 : 0)
+
+    return try ModuleParameters.unflattened(
+        parameters.flattened().map { path, value -> (String, MLXArray) in
+            let up = path.hasPrefix("fc1.")
+            let axis = up ? 1 : 2
+            guard value.ndim == 3, value.dim(axis).isMultiple(of: groups) else {
+                throw ModelFactoryError.invalidConfiguration("Invalid Nemotron-H tensor \(path)")
+            }
+            // Packed words, scales and biases store different widths per group.
+            let stride = value.dim(axis) / groups
+            let range = start * stride ..< end * stride
+            let slice = up ? value[0..., range, 0...] : value[0..., 0..., range]
+            return (path, slice.contiguous())
+        })
 }
 
 // MARK: - Configuration
