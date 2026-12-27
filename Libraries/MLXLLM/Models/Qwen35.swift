@@ -1695,7 +1695,7 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider,
     public func nextTokenLogits(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
-        forward(input, cache: cache, state: state, lastTokenOnly: true)
+        forward(input, cache: cache, state: state, lastTokenOnly: state?[mtpEmitFlagKey] != true)
     }
 
     private func forward(
@@ -1716,7 +1716,7 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider,
 
         let projection: Module = lmHead ?? model.embedTokens
         let projectionInput =
-            lastTokenOnly && !emitDrafterState
+            lastTokenOnly
             ? quantizedVocabularyProjectionInput(hiddenStates, projection: projection)
             : hiddenStates
         let logits: MLXArray
@@ -1740,7 +1740,8 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider,
             model.faIdx.map {
                 ["full_attention": $0]
             } ?? [:]
-        return LMOutput(logits: logits, state: outState)
+        return LMOutput(
+            logits: lastTokenOnly ? logits[0..., (-1)..., 0...] : logits, state: outState)
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
@@ -1930,6 +1931,50 @@ extension Qwen35TextModel: ModelComponentsProviding {
     }
 }
 
+extension Qwen35TextModel: MTPChunkedPromptPrefillModel {
+    public func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        guard state?[mtpEmitFlagKey] == true else {
+            return try prepareInChunks(input, cache: cache, state: state, prefill: prefill)
+        }
+
+        // Match ordinary prefill, including a short prompt or a multi-token remainder.
+        // The shifted predictor needs normalized rows from each chunk, but no vocabulary scores.
+        let tokens = normalizedMTPTokenBatch(input.text.tokens)
+        let total = tokens.dim(1)
+        let ranges =
+            tokens.dim(0) == 1 && !cache.isEmpty
+            ? prefillChunks(for: input.text, prefill: prefill) : []
+        var chunks = [MLXArray]()
+        var processed = 0
+        if !ranges.isEmpty {
+            try withPreparedCache(cache, lengths: input.text.sequenceLengths) {
+                processed = try prefill.forEachChunk(in: ranges, total: total) { range in
+                    let hidden = model(tokens[0..., range], cache: cache)
+                    chunks.append(hidden)
+                    asyncEval(hidden, cache)
+                }
+                eval(cache)
+            }
+        }
+
+        let tail = processed == 0 ? input.text : input.text[.ellipsis, processed...]
+        let result = withPreparedCache(cache, lengths: tail.sequenceLengths) {
+            forward(
+                .init(tokens: normalizedMTPTokenBatch(tail.tokens)),
+                cache: cache.isEmpty ? nil : cache, state: state,
+                lastTokenOnly: prefill.mtpLastLogitOnly)
+        }
+        prefill.progress?(total, total)
+        guard !chunks.isEmpty, var finalState = result.state,
+            let hidden = finalState[mtpLastHiddenStatesKey]
+        else { return .logits(result) }
+        finalState[mtpLastHiddenStatesKey] = concatenated(chunks + [hidden], axis: 1)
+        return .logits(.init(logits: result.logits, state: finalState))
+    }
+}
+
 extension Qwen35TextModel: SpeculativeCacheRewindModel {
     public var maximumNativeTargetCacheRewind: Int { 1 }
 }
@@ -1997,6 +2042,14 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyE
             .init(weights: weights), layout: .wrappedText,
             tiedWordEmbeddings: languageModel.configuration.tieWordEmbeddings)
         return languageModel.sanitize(weights: checkpoint.weights)
+    }
+}
+
+extension Qwen35Model: MTPChunkedPromptPrefillModel {
+    public func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        try languageModel.prepare(input, cache: cache, state: state, prefill: prefill)
     }
 }
 

@@ -1535,19 +1535,19 @@ public enum Qwen35Language {
             }
 
             let emitDrafterState = state[mtpEmitFlagKey] ?? false
-            let preNormHidden = model(
+            // MTP consumes the normalized hidden rows. Keep the ordinary model path for
+            // the one-token tail, including the same compiled decode when eligible.
+            let hiddenStates = model(
                 inputs,
                 inputsEmbeds: inputsEmbeds,
                 cache: cache,
                 positionIds: positionIds,
-                applyFinalNorm: !emitDrafterState,
                 checkpointAfter: state[mtpCacheCheckpointIndexKey]
             )
-            let hiddenStates = emitDrafterState ? model.norm(preNormHidden) : preNormHidden
 
             let projection: Module = lmHead ?? model.embedTokens
             var out =
-                lastTokenOnly && !emitDrafterState
+                lastTokenOnly
                 ? quantizedVocabularyProjectionInput(hiddenStates, projection: projection)
                 : hiddenStates
             if let lmHead {
@@ -1557,6 +1557,7 @@ public enum Qwen35Language {
             }
 
             if emitDrafterState {
+                if lastTokenOnly { out = out[0..., (-1)..., 0...] }
                 state[mtpLastHiddenStatesKey] = hiddenStates
                 state[mtpSharedKVStatesKey] = qwen35VLMSharedKVState(
                     cache: cache, fullAttentionIndex: model.faIdx)
@@ -1829,7 +1830,7 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
                 pixelValues: pixelValues,
                 imageGridTHW: imageFrames,
                 videoGridTHW: videoFrames,
-                lastTokenOnly: true
+                lastTokenOnly: state?[mtpEmitFlagKey] != true || prefill.mtpLastLogitOnly
             )
         }
 
@@ -1901,14 +1902,8 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
             positionOffset: positionOffset
         )
 
-        // Chunk the forward. Each window forwards `chunk` query tokens against
-        // the growing cache, so the full-attention scratch stays `[heads,
-        // chunk, L]`. Chunk logits are dropped un-evaluated (only the cache is
-        // realized between windows) and the logits the iterator samples come
-        // from the reserved final position, so `lm_head` materializes
-        // `[1, 1, vocab]`, never `[1, L, vocab]`. `asyncEval` bounds the
-        // un-evaluated graph while letting the GPU run window i as the CPU
-        // builds window i+1 (same shape as the sibling chunked prefills).
+        // Materialize only the cache and any requested hidden rows between windows.
+        // The final window supplies the logits for sampling.
         let typedCache = castCache(cache)
         let emitDrafterState = state?[mtpEmitFlagKey] ?? false
         var emittedHiddenStates: [MLXArray] = []
@@ -1926,7 +1921,8 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
                 // anchor and restarts positions at zero.
                 pixelValues: nil,
                 imageGridTHW: nil,
-                videoGridTHW: nil
+                videoGridTHW: nil,
+                lastTokenOnly: range.upperBound == remainderLength && prefill.mtpLastLogitOnly
             )
             if emitDrafterState, let hidden = output.state?[mtpLastHiddenStatesKey] {
                 emittedHiddenStates.append(hidden)
@@ -1935,8 +1931,12 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
         }
 
         let processed = try prefill.forEachChunk(total: remainderLength) { range in
-            _ = forward(range)
-            if let typedCache {
+            let chunk = forward(range)
+            if emitDrafterState, let hidden = chunk.state?[mtpLastHiddenStatesKey] {
+                // Realize the captured rows along with the cache so they cannot retain
+                // the full vision and recurrent computation until the final window.
+                asyncEval(hidden, cache)
+            } else if let typedCache {
                 asyncEval(typedCache)
             }
         }
@@ -2118,7 +2118,7 @@ extension Qwen35 {
 
 // `Qwen35MoE` inherits this conformance. Merging keeps the rope deltas only: the precomputed
 // prefill positions are not used once the cache holds the prompt.
-extension Qwen35: BatchedGenerationStateProviding {
+extension Qwen35: BatchedGenerationStateProviding, MTPChunkedPromptPrefillModel {
     public func mergeGenerationStates(_ states: [LMOutput.State], rowCounts: [Int])
         -> LMOutput.State
     {

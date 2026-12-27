@@ -461,6 +461,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         let prefillStart = Date.timeIntervalSinceReferenceDate
         var mtpPrefill = parameters.prefill
+        mtpPrefill.mtpLastLogitOnly = true
         let preservesChunking =
             (mainModel as? any MTPChunkedPromptPrefillModel)?.supportsChunkedPromptPrefill ?? false
         if ((drafter.requiresPromptPrefill && !(drafter is any WindowedMTPDrafterModel))
