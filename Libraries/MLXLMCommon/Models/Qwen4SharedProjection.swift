@@ -95,9 +95,13 @@ private func sharedProjection(_ q: QuantizedLinear, _ hidden: MLXArray, tile: In
         k <= Int(Int32.max) / v, q.weight.dim(1) == (k / 32) * q.bits,
         q.scales.shape == [v, k / 64], biases.shape == q.scales.shape
     else { return nil }
-    // Native Qwen4 chat verifies the anchor plus one or two predictions. Its
-    // 2,048-column projections use four complete 512-column Q4 steps.
-    if q.bits == 4, k != 2048 || !(2 ... 3).contains(rows) { return nil }
+    if q.bits == 4 {
+        // The 35B-A3B attention and DeltaNet outputs use eight 512-value qmv_fast
+        // steps. The shared expert down projection uses one. Neither has a tail.
+        let sharedOutput = v == 2048 && (k == 4096 || k == 512) && Qwen4Verification.expandedQ4
+        guard (2 ... 3).contains(rows), k == 2048 || sharedOutput else { return nil }
+        if sharedOutput { Qwen4Verification.observeOutput?(k) }
+    }
     return sharedVerificationHead(
         [hidden, q.weight, q.scales, biases],
         template: [("Bits", q.bits), ("K", k), ("V", v), ("Rows", tile), ("T", hidden.dtype)],
@@ -110,6 +114,8 @@ private func sharedProjection(_ q: QuantizedLinear, _ hidden: MLXArray, tile: In
 package enum Qwen4Verification {
     @TaskLocal package static var shareWeights = false
     @TaskLocal package static var chatQ4 = false
+    @TaskLocal package static var expandedQ4 = false
+    @TaskLocal package static var observeOutput: (@Sendable (Int) -> Void)?
 }
 
 package func qwen4Projection(_ layer: Linear, _ x: MLXArray, decodeOrder: Bool, bits: Int = 8)
