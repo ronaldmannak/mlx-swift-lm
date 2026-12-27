@@ -235,6 +235,10 @@ extension Qwen4MTPHead: VariableMTPDrafter {
         }
         var stream = state.seedHidden!
         let limit = proposals?.threshold == nil ? min(blockSize, 8) : min(blockSize, 3)
+        // One chat proposal reads the seed without forking or advancing the head's KV.
+        if limit == 2, proposals == nil {
+            return argMax(model.mtpProjection(mix(stream)), axis: -1).asType(.int32)
+        }
         let history = draftHistory(state.cache[0] as! CacheList, scratch: true)
         var tokens = [MLXArray]()
         for i in 1 ..< limit {

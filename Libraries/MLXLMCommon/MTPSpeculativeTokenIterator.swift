@@ -108,6 +108,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     /// Target-only steps after a Qwen4 edit proposal fell below its confidence threshold.
     @_spi(Pico) public private(set) var qwen4EditPlainSteps = 0
 
+    private enum ChatPlan { case fixed, earlyExit }
+    private var qwen4ChatPlan: ChatPlan?
+    /// True when low acceptance retired the chat head before the end of the reply.
+    @_spi(Pico) public private(set) var qwen4ChatStoppedEarly = false
+
     /// Rounds that used a copied proposal and tokens accepted from those proposals.
     public var promptLookupRounds: Int { promptLookup?.copyRounds ?? qwen4CopyRounds }
     public var promptLookupAccepted: Int { promptLookup?.copyAccepted ?? qwen4CopyAccepted }
@@ -312,6 +317,15 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         try drafter.validateCompatibility(with: mainModel)
 
         let kvCachePlan = try parameters.kvCachePlan()
+        let head = drafter as? Qwen4MTPHead
+        let plainChat =
+            head != nil && head?.proposals == nil && mainCache == nil
+            && !parameters.usePromptLookup && blockSizing == .fixed
+            && parameters.temperature == 0 && (2 ... 3).contains(blockSize)
+            && input.image == nil && input.video == nil && input.audio == nil
+            && input.text.mask == nil && input.text.tokens.ndim == 1
+        let count = parameters.qwen4ChatDraftCount ?? 0
+        let capped = plainChat && (1 ... 2).contains(count)
         try self.init(
             input: input,
             mainModel: mainModel,
@@ -319,9 +333,14 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             mainCacheStorage: KVCacheStorage(
                 mainCache ?? (try mainModel.newCache(parameters: parameters)), plan: kvCachePlan),
             parameters: parameters,
-            blockSize: blockSize,
+            blockSize: capped ? Swift.min(blockSize, count + 1) : blockSize,
             blockSizing: blockSizing,
             components: components)
+        if plainChat && parameters.qwen4ChatEarlyExit {
+            qwen4ChatPlan = .earlyExit
+        } else if capped {
+            qwen4ChatPlan = .fixed
+        }
     }
 
     package init(
@@ -1107,7 +1126,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             draftModelCalls: copy == nil && copiesBefore == qwen4CopyRounds ? 1 : 0
         )
 
-        if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
+        // A single remaining output needs no further head update.
+        let lastDraft = qwen4ChatPlan != nil && remaining <= accepted + 2
+        let retireHead = qwen4ChatPlan == .earlyExit && !lastDraft && shouldStopQwen4ChatDrafts
+        if !retireHead, !lastDraft, let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
             var currentDrafterState = drafterState
         {
             proposalSampler?.discardProposals()
@@ -1169,6 +1191,23 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         }
 
         y = .init(tokens: emittedFinalToken)
+        if retireHead || lastDraft {
+            // Keep the staged commit rewindable until the queued tokens have drained.
+            qwen4ChatStoppedEarly = retireHead
+            passthrough = true
+            mainState = persistentTargetState(from: mainState)
+            drafterState = nil
+            targetBoundaryHidden = nil
+            lastVerifyHidden = nil
+        }
+    }
+
+    // A two-draft round cost about 2.55 ordinary steps on the Studio. Allow some margin
+    // and use a lower floor for one draft. Timing never changes the verification shape.
+    private var shouldStopQwen4ChatDrafts: Bool {
+        guard proposedCount >= 16 else { return false }
+        return blockSize == 3
+            ? acceptedCount * 4 < proposedCount * 3 : acceptedCount * 2 < proposedCount
     }
 
     /// Keeps each draft with the probability-ratio rule and queues the kept drafts and the token
@@ -1402,8 +1441,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // sitting here, already committed to the cache (`y` is the token
         // after it). Short-circuiting to `passthroughStep()` would drop it and
         // start the stream one position ahead of an equivalent autoregressive
-        // run. Rounds that flip passthrough mid-stream always clear the buffer
-        // first, so this reordering is a no-op for them.
+        // run. A chat head can also retire with its last verified block queued.
         if pendingIndex < pendingTokens.count {
             return dequeuePendingToken()
         }
