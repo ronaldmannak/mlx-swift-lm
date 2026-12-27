@@ -51,8 +51,8 @@ struct MTPBlockSizer {
     /// Recent round times, indexed by the number of drafted tokens.
     private var roundTimes: [[Duration]]
 
-    // Start wide for parallel drafts. Measure plain steps when the
-    // estimated probability of keeping a draft falls to half or less.
+    // Start wide for parallel drafts. Switch to measured costs after
+    // pricing the smallest parallel block or when acceptance drops.
     private let parallelDraft: Bool
 
     init(maximumBlockSize: Int, parallelDraft: Bool = false) {
@@ -97,6 +97,11 @@ struct MTPBlockSizer {
                     break
                 }
                 width = half
+            }
+            // One success and one rejection per round keep the estimate just
+            // above half. Price a single draft and plain steps at the width floor.
+            if width == 4 && roundTimes[width - 1].count >= Self.minimumTimedRounds {
+                return roundTimes[1].count < Self.minimumTimedRounds ? 2 : 1
             }
             return width
         }

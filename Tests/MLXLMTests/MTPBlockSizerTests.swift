@@ -34,6 +34,30 @@ struct MTPBlockSizerTests {
         #expect(blockSizes == [1, 1, 9])
     }
 
+    @Test func expensiveShortPrefixNeedsPlainProbe() {
+        var parallel = MTPBlockSizer(maximumBlockSize: 16, parallelDraft: true)
+        var plain = MTPBlockSizer(maximumBlockSize: 16)
+        func simulate(_ sizer: inout MTPBlockSizer, singleDraft: Int = 40) -> [Int] {
+            (0 ..< 256).map { _ in
+                let width = sizer.blockSize
+                sizer.record(
+                    drafted: width - 1, accepted: min(1, width - 1),
+                    duration: .milliseconds(width == 1 ? 10 : width == 2 ? singleDraft : 40))
+                return width
+            }
+        }
+        let control = simulate(&plain)
+        let widths = simulate(&parallel)
+        #expect(control.suffix(32).contains(1))
+        #expect(widths.prefix(8).contains(1))
+        #expect(widths.filter { $0 == 1 }.count >= 240)
+
+        var cheapDraft = MTPBlockSizer(maximumBlockSize: 16, parallelDraft: true)
+        let narrow = simulate(&cheapDraft, singleDraft: 12)
+        #expect(narrow.prefix(8).contains(1))
+        #expect(narrow.filter { $0 == 2 }.count >= 192)
+    }
+
     @Test func parallelDraftUsesPrefixSurvivalBeforePlainSteps() {
         var sizer = MTPBlockSizer(maximumBlockSize: 16, parallelDraft: true)
         let widths = Self.run(6, on: &sizer) { $0 }
