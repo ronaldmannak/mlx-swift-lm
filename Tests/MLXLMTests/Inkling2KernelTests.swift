@@ -10,14 +10,14 @@ import Testing
 
 /// A small text configuration with `Hq` query and `Hkv` key-value heads of `D` dimensions.
 private func textConfiguration(
-    Hq: Int = 8, Hkv: Int = 2, D: Int = 128, R: Int = 24, window: Int = 0,
+    hiddenSize: Int = 64, Hq: Int = 8, Hkv: Int = 2, D: Int = 128, R: Int = 24, window: Int = 0,
     experts: Int = 2, topK: Int = 1, routeScale: Float = 1
 ) throws -> Inkling2TextConfiguration {
     try JSONDecoder().decode(
         Inkling2TextConfiguration.self,
         from: Data(
             """
-            {"hidden_size": 64, "num_hidden_layers": 1, "vocab_size": 8,
+            {"hidden_size": \(hiddenSize), "num_hidden_layers": 1, "vocab_size": 8,
              "num_attention_heads": \(Hq), "num_key_value_heads": \(Hkv), "head_dim": \(D),
              "swa_num_attention_heads": \(Hq), "swa_num_key_value_heads": \(Hkv),
              "swa_head_dim": \(D), "sliding_window_size": \(max(window, 1)),
@@ -432,6 +432,51 @@ struct Inkling2KernelTests {
             }
             #expect(ring.trim(reject) == reject)
             #expect(positions.trim(reject) == reject)
+        }
+    }
+
+    @Test("Ordered fused attention gates preserve single-row vocabulary logits")
+    func orderedGateLogits() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 11)) {
+            // Match Inkling 2 Mini's gate dimensions and affine 8-bit weights.
+            let config = try textConfiguration(hiddenSize: 2304, Hq: 24, window: 128)
+            let attention = Inkling2Attention(config, sliding: true)
+            attention.apply { $0.asType(.bfloat16) }
+            quantize(model: attention, groupSize: 64, bits: 8) { path, _ in path == "gate_proj" }
+            attention.train(false)
+            try #require(attention.gateProjection is QuantizedLinear)
+            let head = Linear(config.hiddenSize, config.vocabularySize, bias: false)
+            head.apply { $0.asType(.bfloat16) }
+
+            // Hold the attention result fixed to isolate the gate's reduction order.
+            let input = MLXRandom.normal([8, 1, config.hiddenSize], key: MLXRandom.key(212)).asType(
+                .bfloat16)
+            let attended = MLXRandom.normal(
+                [8, 1, attention.heads, attention.headDim], key: MLXRandom.key(25)
+            ).asType(.bfloat16)
+
+            func logits(_ rows: Range<Int>) throws -> MLXArray {
+                let x = input[rows]
+                let state = MLXArray.zeros(
+                    [rows.count, config.convKernelSize - 1, attention.kvHeads * attention.headDim],
+                    dtype: .float32)
+                let ordered = rows.count > 1
+                let fused = try #require(
+                    attention.fusedDecodePrologue(
+                        query: x, key: x, value: x, states: (state, state), mask: nil,
+                        lengths: nil, orderRows: ordered))
+                let hidden = attention.output(
+                    attended[rows], gate: fused.gate, decodeOrder: ordered)
+                return inkling2Logits(
+                    hidden, lmHead: head, configuration: config, decodeOrder: ordered)
+            }
+            let solo = try concatenated((0 ..< 8).map { try logits($0 ..< $0 + 1) })
+            for width in [2, 8] {
+                let batch = try logits(0 ..< width)
+                let expected = solo[0 ..< width]
+                let maximum = maxDifference(batch, expected)
+                #expect(sameBits(batch, expected), "Width \(width), max difference \(maximum)")
+            }
         }
     }
 
