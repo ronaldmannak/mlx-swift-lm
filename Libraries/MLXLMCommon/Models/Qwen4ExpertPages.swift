@@ -260,7 +260,8 @@ package struct Qwen4ExpertPages {
         private let lock = NSLock()
         private var idle = [Buffer]()
         private let persistent: Bool
-        private let decodeLock = NSLock()
+        private let decodeLock = NSCondition()
+        private var busy = false
         private var bank: ExpertBank?
         /// Zero keeps no experts between calls.
         let capacity: Int
@@ -323,36 +324,45 @@ package struct Qwen4ExpertPages {
         }
 
         func decode(
-            _ expanded: MLXArray, indices: MLXArray, tensors: [Tensor], cache: AdaptiveCache? = nil
+            _ expanded: MLXArray, indices: MLXArray, tensors: [Tensor], cache: AdaptiveCache? = nil,
+            forward: ExpertForward? = nil
         ) -> MLXArray {
             let ids = indices.asArray(Int32.self).map { Int($0) }
+            forward?.finish()
             guard persistent else {
                 return project(expanded, indices: indices, weights: stage(tensors, ids: ids))
             }
             let routes = indices.dim(-1)
             let groups = expertRowGroups(ids, rows: ids.count / routes, capacity: capacity)
             if groups.count == 1 {
-                return decode(expanded, indices: indices, ids: ids, tensors: tensors, cache: cache)
+                return decode(
+                    expanded, indices: indices, ids: ids, tensors: tensors, cache: cache,
+                    forward: forward)
             }
             return concatenated(
                 groups.map { rows in
                     decode(
                         expanded[rows], indices: indices[rows],
                         ids: Array(ids[rows.lowerBound * routes ..< rows.upperBound * routes]),
-                        tensors: tensors, cache: cache)
+                        tensors: tensors, cache: cache, forward: rows == groups.last ? forward : nil
+                    )
                 }, axis: 0)
+        }
+
+        private func releaseBank() {
+            decodeLock.withLock {
+                busy = false
+                decodeLock.broadcast()
+            }
         }
 
         /// One group of rows. Without a cache it is a single row.
         private func decode(
             _ expanded: MLXArray, indices: MLXArray, ids: [Int], tensors: [Tensor],
-            cache: AdaptiveCache?
+            cache: AdaptiveCache?, forward: ExpertForward?
         ) -> MLXArray {
             let (result, hits) = decodeLock.withLock {
-                // The down projection depends on all three weight groups. Finish it
-                // before overwriting any bytes, including for an unevaluated caller.
-                if let previous = bank?.previous { eval(previous) }
-                bank?.previous = nil
+                while busy { decodeLock.wait() }
                 let rows = capacity > 0 ? capacity : ids.count
                 if bank?.capacity != rows {
                     bank = ExpertBank(capacity: rows, planes: tensors.map(\.plane))
@@ -372,7 +382,13 @@ package struct Qwen4ExpertPages {
                 }
                 let result = project(
                     expanded, indices: indices, weights: bank.weights, rows: selection?.rows)
-                bank.previous = result
+                // Only the final group can defer completion to its own next route read.
+                if let forward {
+                    busy = true
+                    forward.hold(result, release: releaseBank)
+                } else {
+                    eval(result)
+                }
                 return (result, ids.count - (selection?.loaded ?? ids.count))
             }
             // The cache takes this pool's lock while resizing, so never call it with the lock held.
@@ -407,7 +423,7 @@ package struct Qwen4ExpertPages {
         var cache: AdaptiveCache?
         var layer = 0
 
-        func project(_ x: MLXArray, indices: MLXArray) -> (
+        func project(_ x: MLXArray, indices: MLXArray, forward: ExpertForward? = nil) -> (
             output: MLXArray, inverseOrder: MLXArray?
         ) {
             let expanded = MLX.expandedDimensions(x, axes: [-2, -3])
@@ -416,7 +432,9 @@ package struct Qwen4ExpertPages {
                 let tensors = [gate, up, down].flatMap { [$0.weight, $0.scales, $0.biases] }
                 let selected = cache?.pool(for: layer) ?? pool
                 return (
-                    selected.decode(expanded, indices: indices, tensors: tensors, cache: cache), nil
+                    selected.decode(
+                        expanded, indices: indices, tensors: tensors, cache: cache, forward: forward
+                    ), nil
                 )
             }
             let sorted = shouldSortExpertRoutes(routeCount: indices.size, quantized: true)

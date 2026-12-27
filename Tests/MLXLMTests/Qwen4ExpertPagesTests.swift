@@ -1,6 +1,7 @@
 // Copyright © 2026 PicoMLX. All rights reserved.
 
 #if os(macOS)
+import Cmlx
 import Foundation
 import MLX
 import XCTest
@@ -176,6 +177,35 @@ final class Qwen4ExpertPagesTests: XCTestCase {
         XCTAssertNil(released)
         for i in outputs.indices.reversed() {
             XCTAssertEqual(outputs[i].asData().data, expected[i])
+        }
+    }
+
+    func testPersistentPoolNeverEvaluatesAnotherRequestsGraph() throws {
+        let projection = try projection(file())
+        let shared = Pages.DecodePool(persistent: true, slots: 8)
+        @Sendable func run(_ index: Int, pool: Pages.DecodePool?, forward: ExpertForward?) -> [Data]
+        {
+            let layer = Pages.Layer(gate: projection, up: projection, down: projection, pool: pool)
+            var outputs = [MLXArray]()
+            for step in 0 ..< 8 {
+                let batch = 1 + step % 2
+                let x = MLXArray.ones([batch, 1, 128], dtype: .bfloat16)
+                let routes = (0 ..< batch * 8).map { Int32(($0 + step * 8 + index * 3) % 65) }
+                let ids = MLXArray(routes).reshaped(batch, 1, 8)
+                let output = layer.project(x, indices: ids, forward: forward).output
+                if batch == 2, let previous = outputs.last, forward != nil {
+                    var ready = false
+                    XCTAssertEqual(_mlx_array_is_available(&ready, previous.ctx), 0)
+                    XCTAssertTrue(ready)
+                }
+                outputs.append(output)
+            }
+            forward?.finish()
+            return outputs.map { $0.asData().data }
+        }
+        let expected = (0 ..< 3).map { run($0, pool: Pages.DecodePool(), forward: nil) }
+        DispatchQueue.concurrentPerform(iterations: 3) { index in
+            XCTAssertEqual(run(index, pool: shared, forward: ExpertForward()), expected[index])
         }
     }
 
