@@ -198,6 +198,93 @@ public struct LFM3Configuration: Codable, Sendable {
     }
 }
 
+/// The fused Metal kernel uses fast sine and cosine. At large positions their angle
+/// reduction loses precision even for the unscaled first frequency.
+package final class LFM3RoPE: ProportionalRoPE {
+    private let _steps: MLXArray
+    private let full: RoPE?
+    private let fusedLimit: Int
+
+    package init(
+        headDim: Int, base: Float, partial: Float = 1, factor: Float = 1,
+        interleaved: Bool = false
+    ) {
+        // Keep the fast kernel for short contexts with frequencies at most one.
+        fusedLimit = base >= 1 && factor >= 1 ? 8192 : 0
+        let count = Int(partial * Float(headDim)) / 2
+        _steps = MLXArray(
+            (0 ..< headDim / 2).map { j in
+                j < count ? pow(base, -Float(2 * j) / Float(headDim)) / factor : 0
+            })
+        full =
+            partial == 1 && factor == 1
+            ? RoPE(dimensions: headDim, traditional: interleaved, base: base) : nil
+        super.init(
+            dims: headDim, traditional: interleaved, base: base,
+            scalingConfig: [
+                "partial_rotary_factor": .float(partial), "factor": .float(factor),
+            ])
+    }
+
+    private func fused(_ x: MLXArray, offset: Int) -> MLXArray {
+        if let full { return full(x, offset: offset) }
+        return super.callAsFunction(x, offset: offset)
+    }
+
+    private func fused(_ x: MLXArray, offset: MLXArray) -> MLXArray {
+        if let full { return full(x, offset: offset) }
+        return super.callAsFunction(x, offset: offset)
+    }
+
+    /// Queries and keys with different head counts share the same angles. Never read a
+    /// device offset back to the host to select a kernel.
+    package func rotation(length: Int, offset: RoPEOffset?, upperBound: Int? = nil)
+        -> (MLXArray) -> MLXArray
+    {
+        guard rotatedDims > 0 else { return { $0 } }
+        let start: MLXArray
+        switch offset ?? .scalar(0) {
+        case .scalar(let position):
+            if position >= 0, position <= fusedLimit - length {
+                return { self.fused($0, offset: position) }
+            }
+            start = MLXArray(Float(position))
+        case .batch(let positions):
+            if let upperBound, upperBound <= fusedLimit - length {
+                return { self.fused($0, offset: positions) }
+            }
+            start = positions
+        }
+        let positions =
+            start.asType(.float32).reshaped(-1, 1) + MLXArray.arange(length, dtype: .float32)
+        let angles = positions.reshaped(-1, 1, length, 1) * _steps
+        let c = cos(angles)
+        let s = sin(angles)
+        return { [traditional] x in
+            let input = x.asType(.float32)
+            if traditional {
+                let pairs = input.reshaped(Array(x.shape.dropLast()) + [-1, 2])
+                let a = pairs[.ellipsis, 0]
+                let b = pairs[.ellipsis, 1]
+                return stacked([a * c - b * s, a * s + b * c], axis: -1)
+                    .reshaped(x.shape).asType(x.dtype)
+            }
+            let halves = split(input, parts: 2, axis: -1)
+            let a = halves[0]
+            let b = halves[1]
+            return concatenated([a * c - b * s, a * s + b * c], axis: -1).asType(x.dtype)
+        }
+    }
+
+    public override func callAsFunction(_ x: MLXArray, offset: Int = 0) -> MLXArray {
+        rotation(length: x.dim(-2), offset: .scalar(offset))(x)
+    }
+
+    public override func callAsFunction(_ x: MLXArray, offset: MLXArray) -> MLXArray {
+        rotation(length: x.dim(-2), offset: .batch(offset))(x)
+    }
+}
+
 class LFM3Attention: Module {
     var attentionHeads: Int
     var kvHeads: Int
@@ -213,7 +300,7 @@ class LFM3Attention: Module {
     @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
     @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
 
-    let rope: RoPELayer
+    let rope: LFM3RoPE
 
     init(_ args: LFM3Configuration, layerType: LFM3Configuration.LayerType) {
         self.attentionHeads = args.attentionHeads
@@ -231,23 +318,11 @@ class LFM3Attention: Module {
         _qNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: args.normEps)
         _kNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: args.normEps)
 
-        // Partial RoPE rotates the first dimensions of each half of the head with the
-        // full-head frequencies, which is what ProportionalRoPE does. RoPE(dimensions:)
-        // would rotate a contiguous prefix with different frequencies instead.
+        // A partial rotation uses the first frequencies in each half of the full head.
         let rope = args.ropeParameters[layerType.rawValue]!
-        // As in the reference, "default" + partial rotates like transformers' "proportional".
-        if rope.ropeType == "proportional" || rope.partialRotaryFactor < 1 {
-            self.rope = initializeRope(
-                dims: headDim, base: rope.ropeTheta, traditional: false,
-                scalingConfig: [
-                    "type": .string("proportional"),
-                    "partial_rotary_factor": .float(rope.partialRotaryFactor),
-                    "factor": .float(rope.factor),
-                ],
-                maxPositionEmbeddings: nil)
-        } else {
-            self.rope = RoPE(dimensions: headDim, traditional: false, base: rope.ropeTheta)
-        }
+        self.rope = LFM3RoPE(
+            headDim: headDim, base: rope.ropeTheta,
+            partial: rope.partialRotaryFactor, factor: rope.factor)
     }
 
     func callAsFunction(
@@ -259,9 +334,9 @@ class LFM3Attention: Module {
         var keys = kNorm(kProj(x).reshaped(B, L, kvHeads, -1)).transposed(0, 2, 1, 3)
         let values = vProj(x).reshaped(B, L, kvHeads, -1).transposed(0, 2, 1, 3)
 
-        let offset = cache?.ropeOffset
-        queries = applyRotaryPosition(rope, to: queries, offset: offset)
-        keys = applyRotaryPosition(rope, to: keys, offset: offset)
+        let rotate = rope.rotation(length: L, offset: cache?.ropeOffset)
+        queries = rotate(queries)
+        keys = rotate(keys)
 
         let output = attentionWithCacheUpdate(
             queries: queries,

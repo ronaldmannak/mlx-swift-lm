@@ -194,7 +194,8 @@ package struct LFM3TreeState {
                 let attention = layer.attention!
                 let first = cache.firstVisible(from: bounds.lowerBound)
                 cache.reserve(end: scratch + count, position: bounds.lowerBound)
-                let (queries, keys, values) = attention.treeRows(input, at: positions)
+                let (queries, keys, values) = attention.treeRows(
+                    input, at: positions, upperBound: bounds.upperBound + count)
                 cache.write(keys: keys, values: values, at: scratch)
                 let rowMask: MLXArray
                 if let window = cache.window {
@@ -231,13 +232,13 @@ package struct LFM3TreeState {
 extension LFM3Attention {
     /// Queries, keys and values for `[1, L, hidden]` rows at `[L]` positions, heads first.
     fileprivate func treeRows(
-        _ x: MLXArray, at positions: MLXArray
+        _ x: MLXArray, at positions: MLXArray, upperBound: Int
     ) -> (queries: MLXArray, keys: MLXArray, values: MLXArray) {
         // RoPE takes one offset per batch entry, so each row becomes a batch of one token.
+        let rotate = rope.rotation(length: 1, offset: .batch(positions), upperBound: upperBound)
         func rotated(_ rows: MLXArray, norm: RMSNorm, heads: Int) -> MLXArray {
             let split = norm(rows.reshaped(-1, heads, 1, headDim))
-            return applyRotaryPosition(rope, to: split, offset: .batch(positions))
-                .transposed(2, 1, 0, 3)
+            return rotate(split).transposed(2, 1, 0, 3)
         }
         return (
             rotated(qProj(x), norm: qNorm, heads: attentionHeads),
