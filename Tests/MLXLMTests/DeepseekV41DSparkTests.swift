@@ -362,6 +362,51 @@ final class DeepseekV41DSparkTests: XCTestCase {
         }
     }
 
+    #if os(macOS)
+    func testInstalledStreamedDSparkMatchesEveryGreedyToken() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let path = environment["MLX_TEST_DEEPSEEK_DSPARK"] else {
+            throw XCTSkip("Set MLX_TEST_DEEPSEEK_DSPARK to an installed 1214 oQ2e checkpoint")
+        }
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        let config = try JSONDecoder().decode(
+            DeepseekV41Configuration.self,
+            from: Data(contentsOf: directory.appendingPathComponent("config.json")))
+        let target = try DeepseekV41Model(
+            config, streamingExpertsAt: directory, expertCacheBytes: 8 << 30)
+        try loadWeights(modelDirectory: directory, model: target)
+        target.train(false)
+        let draft = try DeepseekV41DSparkDraftModel.loadBundled(for: target)
+        let ids: [Int32]
+        if let fixture = environment["PICO_DEEPSEEK_PROMPT_IDS"] {
+            ids = try JSONDecoder().decode(
+                [Int32].self, from: Data(contentsOf: URL(fileURLWithPath: fixture)))
+        } else {
+            ids = Array(repeating: 372, count: 127)
+        }
+        guard !ids.isEmpty, ids.allSatisfy({ (0 ..< target.vocabularySize).contains(Int($0)) })
+        else { return XCTFail("Invalid DeepSeek prompt IDs") }
+        let input = LMInput(tokens: MLXArray(ids))
+        let parameters = GenerateParameters(maxTokens: 64, temperature: 0)
+        var plain = try TokenIterator(input: input, model: target, parameters: parameters)
+        var expected = [Int]()
+        while let token = plain.next() { expected.append(token) }
+        plain.synchronizeGeneration()
+        XCTAssertEqual(expected.count, 64)
+
+        var speculative = try MTPSpeculativeTokenIterator(
+            input: input, mainModel: target, drafter: draft, parameters: parameters, blockSize: 6)
+        var actual = [Int]()
+        while let token = speculative.next() { actual.append(token) }
+        speculative.synchronizeGeneration()
+        XCTAssertNil(speculative.passthroughReason)
+        XCTAssertGreaterThan(speculative.proposedCount, 0)
+        XCTAssertGreaterThan(speculative.acceptedCount, 0)
+        XCTAssertGreaterThan(try XCTUnwrap(target.streamedExpertLookups?.misses), 0)
+        XCTAssertEqual(actual, expected)
+    }
+    #endif
+
     func testIteratorMatchesGreedyWithChunkedPrefillAndRejections() throws {
         try Device.withDefaultDevice(.cpu) {
             let (target, draft) = try models()

@@ -229,11 +229,18 @@ iterator.synchronizeGeneration()
 ```
 
 Check `iterator.proposedCount`, `iterator.acceptedCount` and
-`iterator.passthroughReason` when benchmarking. A grouped verification pass
-can choose a different token from serial greedy decoding on the quantized
-checkpoint. Use ordinary decoding if you require serial token reproducibility.
-Keep this experimental path to single-request greedy text decoding. Use the
-ordinary decoder for images, continuous batches and distributed generation.
+`iterator.passthroughReason` when benchmarking. Grouped oQ2e verification can
+change the greedy token. Streamed targets verify each greedy proposal at the
+ordinary one-token width, keeping a single rollback point for the block.
+This can cost throughput. Keep this experimental path to single-request
+greedy text. Use ordinary decoding for images, batches and distributed generation.
+
+Set `MLX_TEST_DEEPSEEK_DSPARK` to an installed 1214 oQ2e directory to run
+`DeepseekV41DSparkTests/testInstalledStreamedDSparkMatchesEveryGreedyToken`
+on macOS. The test reserves an 8 GiB expert cache and compares 64 greedy
+tokens with and without the bundled draft. It requires real draft proposals
+and acceptances. To replay a particular prompt, set `PICO_DEEPSEEK_PROMPT_IDS`
+to a JSON file of integer token IDs.
 
 ## Verification
 
