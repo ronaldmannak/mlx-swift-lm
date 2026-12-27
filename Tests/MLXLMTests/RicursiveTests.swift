@@ -500,6 +500,28 @@ final class RicursiveTests: XCTestCase {
             let anchor = model(tokens[0..., 3 ..< 4], cache: ordinary)
             XCTAssertTrue(arrayEqual(first.logits[0..., ..<1], anchor).item(Bool.self))
             XCTAssertTrue(scratch.allSatisfy { $0.offset == 3 })
+            // Rejection at the first or second prediction must leave the
+            // correction logits available without running the rejected suffix.
+            let firstID = argMax(anchor, axis: -1).item(Int32.self)
+            let startID = tokens[0, 3].item(Int32.self)
+            let matched = verify(MLXArray([startID, firstID]).reshaped(1, 2), start: 3, upper: 6)
+            let secondID = argMax(matched.logits[0, 1], axis: -1).item(Int32.self)
+            for prefix in 0 ... 1 {
+                let wrong = (prefix == 0 ? firstID : secondID) == 0 ? Int32(1) : Int32(0)
+                let ids = [startID] + (prefix == 0 ? [] : [firstID]) + [wrong, wrong]
+                let result = model.verifyInOrder(
+                    .init(
+                        tokens: MLXArray(ids).reshaped(1, -1), position: MLXArray([Int32(3)]),
+                        positionUpperBound: 6, captureLayers: [0, 4]),
+                    cache: scratch, stopAtRejection: true)
+                XCTAssertEqual(result.logits.dim(1), prefix + 1)
+                XCTAssertTrue(
+                    arrayEqual(result.logits, matched.logits[0..., ..<(prefix + 1)]).item(Bool.self)
+                )
+                XCTAssertTrue(result.hidden.allSatisfy { $0.dim(1) == prefix + 1 })
+                XCTAssertTrue(scratch.allSatisfy { $0.offset == 3 })
+            }
+
             let next = verify(tokens[0..., 4...], start: 4, upper: 6)
             XCTAssertTrue(scratch.allSatisfy { $0.offset == 3 })
             for i in 4 ..< 7 {
