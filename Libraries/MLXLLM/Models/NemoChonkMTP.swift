@@ -274,6 +274,7 @@ struct NemoDraftController {
         elapsed += Double(nanoseconds)
         guard rounds == 8 else { return }
         let cost = elapsed / Double(positions)
+        let anyAccepted = positions > rounds
         let highAcceptance = (positions - rounds) * 4 >= 3 * rounds * depth
         costs[depth] = cost
         rounds = 0
@@ -284,9 +285,11 @@ struct NemoDraftController {
         // Require a 5% saving to pay for probing and catching up. Back off
         // for three additional windows before retrying an expensive depth.
         if depth > 0 && cost >= costs[0] * 0.95 {
-            depth = 0
+            // If the first draft often succeeds, try a shorter window before
+            // paying for another 32 ordinary steps. Full rejection stops now.
+            depth = resident && depth > 1 && anyAccepted ? depth - 1 : 0
             cooldown = 3
-        } else if draftWindows >= (resident && depth >= 2 ? 16 : 4) {
+        } else if draftWindows >= (resident ? 16 : 4) {
             // Refresh the reference when cache warmth or system load changes.
             depth = 0
             cooldown = 0
@@ -297,7 +300,7 @@ struct NemoDraftController {
             cooldown -= 1
         } else if depth == 0 {
             // For a resident model, try two drafts while the first costs are
-            // still unknown. A bad window backs off to the plain target above.
+            // still unknown. Measure a shorter proposal if the pair loses.
             warmup = true
             depth = resident ? min(2, limit) : 1
         } else if depth < limit && highAcceptance {

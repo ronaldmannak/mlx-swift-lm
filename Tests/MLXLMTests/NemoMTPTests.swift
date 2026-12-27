@@ -274,6 +274,15 @@ struct NemoMTPTests {
         #expect(controller.depth == 0)
     }
 
+    @Test func residentTriesShorterDraftBeforePausing() {
+        var controller = NemoDraftController(limit: 3, resident: true)
+        for _ in 0 ..< 9 { controller.observe(kept: 1, nanoseconds: 100) }
+        for _ in 0 ..< 9 { controller.observe(kept: 2, nanoseconds: 225) }
+        #expect(controller.depth == 1)
+        for _ in 0 ..< 8 { controller.observe(kept: 1, nanoseconds: 130) }
+        #expect(controller.depth == 0)
+    }
+
     @Test func refreshGreedyCost() {
         var controller = NemoDraftController(limit: 1)
         for _ in 0 ..< 9 { controller.observe(kept: 1, nanoseconds: 100) }
