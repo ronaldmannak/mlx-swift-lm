@@ -144,7 +144,8 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
     }
 
     package func project(
-        _ input: MLXArray, indices: MLXArray, layer: Int, forward: ExpertForward? = nil,
+        _ input: MLXArray, indices: MLXArray, layer: Int, decoding: Bool,
+        forward: ExpertForward? = nil,
         activate: (MLXArray, MLXArray) -> MLXArray
     ) -> MLXArray {
         let ids = indices.asArray(Int.self)
@@ -173,7 +174,12 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
             while busy { lock.wait() }
             let bank: ExpertBank
             let routes: MLXArray
-            if indices.dim(0) == 1 && decodeRows >= ids.count {
+            // Route rows flatten batch and length. Cache a complete decode batch
+            // only when all of its distinct experts fit without eviction mid-call.
+            // A smaller bank must not change MLX's sorted kernel at four routes per expert.
+            if decoding, ids.count < 4 * decodeRows,
+                ids.count <= decodeRows || Set(ids).count <= decodeRows
+            {
                 bank = decode[layer] ?? ExpertBank(capacity: decodeRows, planes: planes)
                 decode[layer] = bank
                 let selected = bank.select(ids, group: 2, read: read)
