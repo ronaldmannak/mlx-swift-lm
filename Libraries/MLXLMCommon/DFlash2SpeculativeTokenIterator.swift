@@ -425,7 +425,7 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             orderedTarget?.verifyDFlashV1InOrder(request, cache: cache)
             ?? orderedV2?.verifyInOrder(request, cache: cache, stopAtRejection: processor == nil)
             ?? target.dflash2Verify(request, cache: cache)
-        asyncEval(verify.logits)
+        if verify.orderedAcceptance == nil { asyncEval(verify.logits) }
         let rows = verify.logits.dim(1)
         telemetry.recordRound(
             drafted: drafts, accepted: 0, targetVerified: rows,
@@ -456,42 +456,41 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         inFlight = nil
         let gamma = round.width - 1
 
-        // Accept, lazily. Drafts feed a copy of the processor row by row.
-        let logits = processedRows(round.verify.logits[0], drafts: round.drafts)
-        let acceptance: Acceptance
-        if orderedV2 != nil, logits.dim(0) < round.width {
-            // The verifier already compared each unfiltered greedy prediction.
-            // Retain all proposed IDs in the packed buffer for the normal drain path.
-            let accepted = MLXArray(Int32(logits.dim(0) - 1))
-            let bonus = argMax(logits[-1], axis: -1).asType(.int32).reshaped([1])
-            acceptance = Acceptance(
-                accepted: accepted, bonus: bonus,
-                packed: concatenated([round.drafts, accepted.reshaped([1]), bonus]))
-        } else if greedy {
-            acceptance = Self.greedyAcceptance(drafts: round.drafts, logits: logits)
-        } else {
-            acceptance = sampledAcceptance(round: round, logits: logits)
-        }
-        asyncEval(acceptance.packed)
-
         let remaining = maxTokens.map { $0 - producedTokens } ?? Int.max
-        // Ordered DFlash2 needs a concrete prefix length. Resolve acceptance once before
-        // the next round and avoid verifying any rows after a terminal token.
         let overlap = remaining > round.width && orderedV2 == nil
         var appendedRows = 0
-        if overlap {
-            let validCount = acceptance.accepted + 1
-            commitRecurrentState(round.verify.recurrentCaptures, validCount: validCount)
-            appendedRows = buildNextRound(
-                after: round, bonus: acceptance.bonus, validCount: validCount)
+        let tokens: [Int32]
+        let accepted: Int
+        let bonus: MLXArray
+        let bonusID: Int32
+        if let ordered = round.verify.orderedAcceptance {
+            // The one-row forwards already resolved all winners. Leave the concatenated
+            // vocabulary logits lazy and skip the packed acceptance readback.
+            tokens = ordered.tokens
+            accepted = tokens.count - 1
+            bonusID = tokens[accepted]
+            bonus = MLXArray([bonusID])
+        } else {
+            // Drafts feed a copy of the processor row by row.
+            let logits = processedRows(round.verify.logits[0], drafts: round.drafts)
+            let acceptance =
+                greedy
+                ? Self.greedyAcceptance(drafts: round.drafts, logits: logits)
+                : sampledAcceptance(round: round, logits: logits)
+            asyncEval(acceptance.packed)
+            bonus = acceptance.bonus
+            if overlap {
+                let validCount = acceptance.accepted + 1
+                commitRecurrentState(round.verify.recurrentCaptures, validCount: validCount)
+                appendedRows = buildNextRound(after: round, bonus: bonus, validCount: validCount)
+            }
+            tokens = acceptance.packed.asArray(Int32.self)
+            accepted = Int(tokens[gamma])
+            bonusID = tokens[gamma + 1]
         }
-
-        // Ordered v1 verification may already have resolved the next position.
-        let packed = acceptance.packed.asArray(Int32.self)
-        let accepted = Int(packed[gamma])
         var reachedEOS = false
         for index in 0 ..< Swift.min(accepted + 1, remaining) {
-            let token = Int(packed[index < accepted ? index : gamma + 1])
+            let token = Int(index < accepted ? tokens[index] : bonusID)
             pendingTokens.append(token)
             if eosTokenIds.contains(token) {
                 reachedEOS = true
@@ -504,10 +503,21 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             // Without lookahead, replay exactly the retained prefix once. An early EOS may
             // instead need to rewind a longer prefix already used for lookahead.
             let validCount = MLXArray(Int32(kept + 1))
-            commitRecurrentState(round.verify.recurrentCaptures, validCount: validCount)
+            if let ordered = round.verify.orderedAcceptance, kept == accepted {
+                // Prior rows already advanced Noema's scratch state. Finish just the
+                // last row, retaining the full captures for cancellation below.
+                precondition(ordered.lastRow.count == recurrentCaches.count)
+                for (cache, capture) in zip(recurrentCaches, ordered.lastRow) {
+                    let state = capture.replayInOrder(count: 1)
+                    cache[0] = state.conv
+                    cache[1] = state.recurrent
+                }
+            } else {
+                commitRecurrentState(round.verify.recurrentCaptures, validCount: validCount)
+            }
             if !reachedEOS && pendingTokens.count < remaining {
                 appendedRows = buildNextRound(
-                    after: round, bonus: acceptance.bonus, validCount: validCount)
+                    after: round, bonus: bonus, validCount: validCount)
             }
         }
         if reachedEOS { inFlight = nil }

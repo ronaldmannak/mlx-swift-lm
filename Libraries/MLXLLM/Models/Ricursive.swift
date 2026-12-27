@@ -645,6 +645,7 @@ extension RicursiveModel: DFlash2TargetModel, RestrictedDFlash2Target, OrderedDF
 
         // Ripple's admission bound keeps all writes inside the sliding window.
         // Leave the rows in the scratch buffers for the iterator to commit.
+        var acceptance = stopAtRejection ? OrderedDFlash2Acceptance() : nil
         var logits = [MLXArray]()
         var taps = request.captureLayers.map { _ in [MLXArray]() }
         for i in 0 ..< request.tokens.dim(1) {
@@ -654,15 +655,12 @@ extension RicursiveModel: DFlash2TargetModel, RestrictedDFlash2Target, OrderedDF
             let prediction = lmHead(output.hidden)
             logits.append(prediction)
             for layer in taps.indices { taps[layer].append(output.captured[layer]) }
-            if stopAtRejection, i + 1 < request.tokens.dim(1),
-                argMax(prediction, axis: -1).item(Int.self)
-                    != request.tokens[0, i + 1].item(Int.self)
-            {
-                break
-            }
+            if acceptance?.advance(prediction, request: request) == false { break }
         }
-        return DFlash2VerifyResult(
+        var result = DFlash2VerifyResult(
             logits: concatenated(logits, axis: 1),
             hidden: taps.map { concatenated($0, axis: 1) }, recurrentCaptures: [])
+        result.orderedAcceptance = acceptance
+        return result
     }
 }
