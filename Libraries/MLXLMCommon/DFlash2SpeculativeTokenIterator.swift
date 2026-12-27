@@ -475,7 +475,7 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         asyncEval(acceptance.packed)
 
         let remaining = maxTokens.map { $0 - producedTokens } ?? Int.max
-        // Ripple needs a concrete prefix length. Resolve acceptance once before
+        // Ordered DFlash2 needs a concrete prefix length. Resolve acceptance once before
         // the next round and avoid verifying any rows after a terminal token.
         let overlap = remaining > round.width && orderedV2 == nil
         var appendedRows = 0
