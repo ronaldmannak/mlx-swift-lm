@@ -38,7 +38,9 @@ Use `default` to test the public streaming loader. For Nano it enables `share+pa
 - `rows` evaluates affine quantized layers as independent rows sharing the same weights.
 - `share` and `wide` replace `rows` with a shared Q8 reduction for eligible projections, in groups of up to four and eight rows respectively. Other affine projections use the row path.
 
-Only the benchmark accepts overrides. The streaming loader selects these defaults for Nano on a single device. Resident models and Flash keep their existing behavior. Projection changes apply to multi-row, single-token decode and preserve the original vocabulary head for long prompts. The parity fixtures cover greedy text generation with unquantized KV caches.
+Only the benchmark accepts overrides. The streaming loader selects these defaults for Nano on a single device. Resident Nano uses `share`, `dense` and `padding` during repeatable decode. It keeps its own prefill policy. Flash is unchanged.
+
+The shared path reuses affine Q8 weights across two to sixteen single-token rows with BF16 activations, group size 64 and compatible dimensions. Each row has its own reduction. Other eligible affine projections retain independent row evaluation. Check both admission orders against serial token IDs, including the transition back to one row. The fixtures cover greedy text generation with unquantized KV caches. Long contexts across the sparse cutoff and quantized caches need separate checks.
 
 ## Verified lookup with Mistral 5
 

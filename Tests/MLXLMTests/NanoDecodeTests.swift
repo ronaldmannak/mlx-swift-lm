@@ -9,24 +9,30 @@ import Testing
 @testable import MLXLLM
 
 struct NanoDecodeTests {
-    @Test("Resident Nano scopes independent rows to repeatable decoding")
-    func streamingDefaults() throws {
+    private func nanoFields() throws -> [String: Any] {
         var fields = try #require(
             JSONSerialization.jsonObject(with: Data(NemoChonkTests.configJSON.utf8))
                 as? [String: Any])
-        func config() throws -> NemoChonkConfiguration {
-            try JSONDecoder().decode(
-                NemoChonkConfiguration.self, from: JSONSerialization.data(withJSONObject: fields))
-        }
         fields["hidden_size"] = 3072
         fields["num_attention_heads"] = 16
         fields["head_dim"] = 256
         var moe = try #require(fields["moe"] as? [String: Any])
         moe["expert_latent_dim"] = 768
         fields["moe"] = moe
-        let nano = try config()
+        return fields
+    }
+
+    private func config(_ fields: [String: Any]) throws -> NemoChonkConfiguration {
+        try JSONDecoder().decode(
+            NemoChonkConfiguration.self, from: JSONSerialization.data(withJSONObject: fields))
+    }
+
+    @Test("Resident Nano scopes independent rows to repeatable decoding")
+    func streamingDefaults() throws {
+        var fields = try nanoFields()
+        let nano = try config(fields)
         let resident = NanoDecode.resident(nano)
-        #expect(resident.quantized == .rows && resident.dense && !resident.reusePrefill)
+        #expect(resident.quantized == .share && resident.dense && !resident.reusePrefill)
         RepeatableDecode.$isOn.withValue(false) { #expect(!resident.padding) }
         RepeatableDecode.$isOn.withValue(true) { #expect(resident.padding) }
         let selected = try NanoDecode.streaming(nano, override: nil)
@@ -36,7 +42,7 @@ struct NanoDecodeTests {
         for field in ["hidden_size", "num_attention_heads", "head_dim"] {
             let saved = fields[field]
             fields[field] = 128
-            let other = try config()
+            let other = try config(fields)
             #expect(NanoDecode.resident(other) == .stock)
             #expect(try NanoDecode.streaming(other, override: nil) == .stock)
             #expect(throws: (any Error).self) {
@@ -44,9 +50,10 @@ struct NanoDecodeTests {
             }
             fields[field] = saved
         }
+        var moe = try #require(fields["moe"] as? [String: Any])
         moe["expert_latent_dim"] = 1536
         fields["moe"] = moe
-        let flashExperts = try config()
+        let flashExperts = try config(fields)
         #expect(NanoDecode.resident(flashExperts) == .stock)
         #expect(try NanoDecode.streaming(flashExperts, override: nil) == .stock)
     }
@@ -54,7 +61,7 @@ struct NanoDecodeTests {
     @Test(
         "Default projections preserve serial rows and leave prefill and biased layers alone",
         .enabled(if: Device.defaultDevice().deviceType == .gpu))
-    func projections() {
+    func projections() throws {
         let w = MLXRandom.normal([256, 1024], key: MLXRandom.key(72)).asType(.bfloat16)
         let x = MLXRandom.normal([7, 1, 1024], key: MLXRandom.key(12)).asType(.bfloat16)
         let layers: [Linear] = [
@@ -63,11 +70,10 @@ struct NanoDecodeTests {
             QuantizedLinear(weight: w, bias: nil, groupSize: 64, bits: 8),
         ]
         let decode = NanoDecode.standard
+        let resident = NanoDecode.resident(try config(nanoFields()))
         for layer in layers {
             let expected = concatenated((0 ..< 7).map { layer(x[$0 ..< ($0 + 1)]) }, axis: 0)
             #expect(arrayEqual(expected, decode.project(layer, x)).item(Bool.self))
-            let resident = NanoDecode(
-                quantized: .rows, dense: true, padding: true, repeatableOnly: true)
             RepeatableDecode.$isOn.withValue(true) {
                 #expect(arrayEqual(expected, resident.project(layer, x)).item(Bool.self))
             }
@@ -81,6 +87,31 @@ struct NanoDecodeTests {
         }
         let biased = Linear(weight: w, bias: MLXArray.ones([256], dtype: .bfloat16))
         #expect(arrayEqual(biased(x), decode.project(biased, x)).item(Bool.self))
+    }
+
+    @Test(
+        "Resident Nano preserves every serial Q8 logit as peers join, reorder and leave",
+        .enabled(if: Device.defaultDevice().deviceType == .gpu))
+    func residentPeers() throws {
+        let resident = NanoDecode.resident(try config(nanoFields()))
+        let w = MLXRandom.normal([256, 3072], key: MLXRandom.key(93)).asType(.bfloat16)
+        let layer = QuantizedLinear(weight: w, bias: nil, groupSize: 64, bits: 8)
+        let x = MLXRandom.normal([17, 1, 3072], key: MLXRandom.key(94)).asType(.bfloat16)
+        let serial = (0 ..< 17).map { layer(x[$0 ..< ($0 + 1)]) }
+        try RepeatableDecode.$isOn.withValue(true) {
+            for order in [[0, 1], [1, 0], Array(0 ..< 17), [1]] {
+                let input = concatenated(order.map { x[$0 ..< ($0 + 1)] }, axis: 0)
+                let expected = concatenated(order.map { serial[$0] }, axis: 0)
+                let shared = nemoSharedDecodeProjection(layer, input)
+                if order.count == 2 {
+                    let projection = try #require(shared)
+                    #expect(arrayEqual(expected, projection).item(Bool.self))
+                } else {
+                    #expect(shared == nil)
+                }
+                #expect(arrayEqual(expected, resident.project(layer, input)).item(Bool.self))
+            }
+        }
     }
 
     @Test(
