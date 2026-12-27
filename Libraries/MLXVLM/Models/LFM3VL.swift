@@ -5,7 +5,7 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-struct LFM3VLConfiguration: Decodable, Sendable {
+public struct LFM3VLConfiguration: Decodable, Sendable {
     let text: LFM3Configuration
     let vision: LFM3VisionConfiguration
     let imageToken: Int
@@ -27,7 +27,7 @@ struct LFM3VLConfiguration: Decodable, Sendable {
         case activation = "projector_hidden_act"
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         text = try c.decode(LFM3Configuration.self, forKey: .text)
         vision = try c.decode(LFM3VisionConfiguration.self, forKey: .vision)
@@ -94,21 +94,25 @@ final class LFM3VLVision: Module {
     }
 }
 
-final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
+/// Each image or video prompt prefills its own cache before the iterator merges
+/// rows. The shared text decoder gets rotary positions from each row's cache.
+public final class LFM3VL: Module, BatchDecodableModel, KVCacheDimensionProvider, LoRAModel {
     let config: LFM3VLConfiguration
     @ModuleInfo(key: "language_model") var languageModel: LFM3VLLanguageModel
     @ModuleInfo(key: "vision_tower") private var vision: LFM3VisionModel?
     @ModuleInfo(key: "multi_modal_projector") private var projector: LFM3VisionProjector?
     private let onDemandVision: OnDemandComponent<LFM3VLVision>
 
-    var vocabularySize: Int { config.text.vocabularySize }
-    var kvHeads: [Int] { config.text.layerTypes.map { $0 == .conv ? 0 : config.text.kvHeads } }
-    var kvCacheStart: KVCacheStart { .deferred }
-    var loraLayers: [Module] { languageModel.model.layers }
-    var toolCallFormat: ToolCallFormat? { .xmlFunction }
-    var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
+    public var vocabularySize: Int { config.text.vocabularySize }
+    public var kvHeads: [Int] {
+        config.text.layerTypes.map { $0 == .conv ? 0 : config.text.kvHeads }
+    }
+    public var kvCacheStart: KVCacheStart { .deferred }
+    public var loraLayers: [Module] { languageModel.model.layers }
+    public var toolCallFormat: ToolCallFormat? { .xmlFunction }
+    public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
 
-    init(_ c: LFM3VLConfiguration) {
+    public init(_ c: LFM3VLConfiguration) {
         config = c
         _languageModel.wrappedValue = LFM3VLLanguageModel(c.text)
         let stack = LFM3VLVision(c)
@@ -117,7 +121,7 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
         onDemandVision = OnDemandComponent(.vision) { LFM3VLVision(c) }
     }
 
-    func validate(tokenizer: any Tokenizer) throws {
+    public func validate(tokenizer: any Tokenizer) throws {
         try LFM3ModelInner.validate(tokenizer: tokenizer)
         for (token, id) in [("<|image|>", config.imageToken), ("<|video|>", config.videoToken)] {
             guard tokenizer.convertTokenToId(token) == id,
@@ -129,15 +133,35 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
         }
     }
 
-    func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
         try languageModel.model.newCache(parameters: parameters)
     }
 
-    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         languageModel.logits(languageModel.model(inputs, cache: cache))
     }
 
-    func prepare(
+    /// Estimate vision workspace for one prompt, excluding the input pixel buffers.
+    /// Both media streams can be live until the decoder consumes their embeddings.
+    public func mediaWorkingBytes(_ input: LMInput) throws -> Int {
+        let vision = config.vision
+        var patches = 0
+        for pixels in [input.image?.pixels, input.video?.pixels].compactMap({ $0 }) {
+            guard pixels.ndim == 2, pixels.dim(1) == vision.patchDimension else {
+                throw VLMError.imageProcessingFailure("Invalid LFM3 patch shape")
+            }
+            patches += pixels.dim(0)
+        }
+        let rows = patches / vision.mergeSize / vision.mergeSize
+        let tower = visionPassBytes(
+            patches: patches, hidden: vision.hiddenSize, intermediate: vision.intermediateSize,
+            blocksInFlight: vision.layerTypes.count)
+        // Allow FP32 projector intermediates and two copies of the projected rows.
+        return tower + rows * (config.projectorSize + 2 * config.text.hiddenSize)
+            * DType.float32.size
+    }
+
+    public func prepare(
         _ input: LMInput, cache: [KVCache], state: LMOutput.State?,
         prefill: PrefillParameters
     ) throws -> PrepareResult {
@@ -204,7 +228,7 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
         return .logits(.init(logits: logits))
     }
 
-    func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
         var checkpoint = try checkpoint.mapNames { name in
             var name = name.hasPrefix("model.") ? String(name.dropFirst(6)) : name
             if name.hasPrefix("language_model."), name != "language_model.model",
@@ -221,7 +245,7 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
         return checkpoint
     }
 
-    func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var result = weights
         if config.text.tieWordEmbeddings {
             for key in result.keys where key.hasPrefix("language_model.lm_head.") {
@@ -240,11 +264,11 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
 }
 
 extension LFM3VL: ModelComponentsProviding {
-    var modelComponents: [ModelComponent: [CheckpointComponent]] {
+    public var modelComponents: [ModelComponent: [CheckpointComponent]] {
         [.vision: .modules("vision_tower", "multi_modal_projector")]
     }
 
-    var onDemandComponents: [AnyOnDemandComponent] { [onDemandVision] }
+    public var onDemandComponents: [AnyOnDemandComponent] { [onDemandVision] }
 }
 
 extension LFM3VL: PreparedInputSplitting {
@@ -252,7 +276,9 @@ extension LFM3VL: PreparedInputSplitting {
     /// Keep the images whose placeholders fall in the suffix. The vision tower encodes
     /// each frame on its own, so dropping cached images leaves the rest unchanged.
     /// Positions come from the cache offset, so the suffix continues where the cache ends.
-    func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int) -> LMInput? {
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
         QwenVL.splitPreparedInput(
             input,
             droppingFirst: prefixTokenCount,
