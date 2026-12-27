@@ -127,11 +127,18 @@ private let compiledValueBlend: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXA
 
 /// float32 cos and sin of the RoPE angles for `length` positions from `offset`, shared by every
 /// sliding layer of one forward pass; bfloat16 positions are inexact past 256.
-func ricursiveRoPETables(offset: Int, length: Int, inverseFrequencies: MLXArray) -> (
+func ricursiveRoPETables(offset: RoPEOffset, length: Int, inverseFrequencies: MLXArray) -> (
     cosine: MLXArray, sine: MLXArray
 ) {
-    let positions = MLXArray(Int32(offset) ..< Int32(offset + length)).asType(.float32)
-    let frequencies = positions[0..., .newAxis] * inverseFrequencies[.newAxis, 0...]
+    let positions: MLXArray
+    switch offset {
+    case .scalar(let start):
+        positions = MLXArray(Int32(start) ..< Int32(start + length))
+    case .batch(let starts):
+        // [B, 1, T] broadcasts across both query and KV heads.
+        positions = starts.reshaped(-1, 1, 1) + MLXArray(Int32(0) ..< Int32(length))
+    }
+    let frequencies = positions.asType(.float32)[.ellipsis, .newAxis] * inverseFrequencies
     let angles = concatenated([frequencies, frequencies], axis: -1)
     return (cos(angles), sin(angles))
 }
@@ -362,7 +369,7 @@ private final class RicursiveBackbone: Module {
         // Every sliding cache holds the same positions, so the first one gives the offset.
         if let firstSliding {
             shared.rope = ricursiveRoPETables(
-                offset: cache?[firstSliding].offset ?? 0, length: h.dim(1),
+                offset: cache?[firstSliding].ropeOffset ?? .scalar(0), length: h.dim(1),
                 inverseFrequencies: _inverseFrequencies)
         }
 
@@ -427,7 +434,7 @@ public final class RicursiveModel: Module, LLMModel, InputOnlyEmbeddingsProvidin
     }
 }
 
-extension RicursiveModel: HiddenStateLanguageModel {
+extension RicursiveModel: HiddenStateLanguageModel, BatchDecodableModel {
     package func hiddenStates(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         model(inputs, cache: cache)
     }
