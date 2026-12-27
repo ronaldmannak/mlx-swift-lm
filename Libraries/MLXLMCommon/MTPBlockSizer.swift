@@ -13,9 +13,8 @@ public enum MTPBlockSizing: Sendable, Hashable {
     ///
     /// The blocks follow measured round times, so two runs can verify different blocks. When the
     /// target's results depend on the number of verified rows, as with quantized weights, the
-    /// outputs of two runs can differ. At a nonzero temperature the random draws depend on the
-    /// blocks too, so a fixed `seed` does not reproduce the output. The tokens still follow the
-    /// target's sampling distribution: each block is chosen before its round draws.
+    /// outputs of two runs can differ. A seed aligns target sampler draws but cannot
+    /// compensate for differences in the target logits.
     case adaptive
 }
 
