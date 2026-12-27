@@ -1214,18 +1214,58 @@ struct GraniteDoclingTests {
 
             var parameters = GenerateParameters(maxTokens: 11, temperature: 0)
             parameters.prefill = chunks
-            let ordinary = Array(
-                IteratorSequence(
-                    try TokenIterator(
-                        input: page, model: target, parameters: parameters)))
+            let ordinaryCache = try target.newCache(parameters: parameters)
+            var plain = try TokenIterator(
+                input: page, model: target, cache: ordinaryCache, parameters: parameters)
+            var ordinary = [Int]()
+            while let token = plain.next() { ordinary.append(token) }
+            plain.synchronizeGeneration()
+            let assistedCache = try target.newCache(parameters: parameters)
             var assisted = try MTPSpeculativeTokenIterator(
-                input: page, mainModel: target, drafter: draft, parameters: parameters, blockSize: 4
-            )
+                input: page, mainModel: target, drafter: draft, mainCache: assistedCache,
+                parameters: parameters, blockSize: 4)
             defer { assisted.synchronizeGeneration() }
             var actual = [Int]()
             while let token = assisted.next() { actual.append(token) }
             #expect(assisted.passthroughReason == nil)
             #expect(assisted.proposedDraftTokens > 0)
+            #expect(actual == ordinary)
+            let stats = try #require(assisted.speculativeDecodingTelemetry)
+            #expect(stats.targetModelCallCount == stats.targetVerifiedTokenCount)
+            #expect(stats.targetModelCallCount > stats.roundCount)
+            #expect(stats.draftModelCallCount == stats.roundCount)
+
+            // Ordinary decoding has already forwarded the final output token.
+            let retained = page.text.tokens.size + actual.count - 1
+            for (expected, observed) in zip(ordinaryCache, assistedCache) {
+                #expect(observed.offset == retained)
+                for (full, kept) in zip(expected.state, observed.state) {
+                    #expect(arrayEqual(full[.ellipsis, ..<retained, 0...], kept).item(Bool.self))
+                }
+            }
+        }
+    }
+
+    @Test("Docling avoids multiple one-token writes into a staged rotating cache")
+    func mtpRotatingCache() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let target = try tinyModel()
+            let draft = try GraniteDoclingMTPDraftModel(
+                modelType: "granite_docling_mtp", configuration: draftConfig(target))
+            let prompt = LMInput(tokens: MLXArray([1, 2, 3, 4, 5, 6]))
+            var parameters = GenerateParameters(maxTokens: 8, temperature: 0)
+            parameters.maxKVSize = 8
+            let ordinary = Array(
+                IteratorSequence(
+                    try TokenIterator(input: prompt, model: target, parameters: parameters)))
+            var assisted = try MTPSpeculativeTokenIterator(
+                input: prompt, mainModel: target, drafter: draft, parameters: parameters,
+                blockSize: 4)
+            defer { assisted.synchronizeGeneration() }
+            var actual = [Int]()
+            while let token = assisted.next() { actual.append(token) }
+            #expect(assisted.passthroughReason != nil)
+            #expect(assisted.proposedDraftTokens == 0)
             #expect(actual == ordinary)
         }
     }

@@ -103,6 +103,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     private var promptLookup: VerifiedPromptLookup?
     private let shareInklingHead: Bool
     private let orderInklingVerification: Bool
+    private let singleTokenVerification: Bool
     private var minimumDSparkConfidence: Float?
     @_spi(Pico) public private(set) var dsparkEditPlainSteps = 0
     @_spi(Pico) public private(set) var dsparkEditShortenedRounds = 0
@@ -382,6 +383,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         self.y = input.text
         self.mainModel = mainModel
         self.drafter = drafter
+        self.singleTokenVerification = drafter is any SingleTokenVerificationDrafter
 
         self.mainCacheStorage = mainCacheStorage
         self.mainState = mainState
@@ -438,6 +440,16 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         }
         if matchSeededSamples, let fallback = drafter as? any MTPSeededSamplingFallback {
             switchToPassthrough(reason: fallback.seededSamplingFallbackReason)
+        }
+
+        // Rotating staging can expose expired keys on subsequent one-token
+        // writes, and compression can change the cache halfway through a round.
+        if singleTokenVerification,
+            (kvCachePlan.configuration?.strategy ?? .fullPrecision) != .fullPrecision
+                || !mainCache.allSatisfy({ type(of: $0) == KVCacheSimple.self })
+        {
+            switchToPassthrough(
+                reason: "one-token verification requires full-precision append-only KV")
         }
 
         // Probe by opening a round at the width rounds will actually use and discarding it,
@@ -849,6 +861,27 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         }
     }
 
+    /// Keep one lazy graph and one acceptance readback while matching the
+    /// shape and visible KV prefix of each ordinary decode step.
+    private func verifySingleTokens(
+        _ input: LMInput.Text, cache: [KVCache], state: LMOutput.State
+    ) -> LMOutput? {
+        var logits = [MLXArray]()
+        var hidden = [MLXArray]()
+        var output: LMOutput.State?
+        for index in 0 ..< input.tokens.size {
+            let row = callTarget(input[index ..< (index + 1)], cache: cache, state: state)
+            output = row.state
+            guard let features = output?[mtpLastHiddenStatesKey], features.dim(1) == 1 else {
+                return nil
+            }
+            logits.append(row.logits)
+            hidden.append(features)
+        }
+        output?[mtpLastHiddenStatesKey] = concatenated(hidden, axis: 1)
+        return LMOutput(logits: concatenated(logits, axis: 1), state: output)
+    }
+
     /// Single round: draft `blockSize - 1` tokens, verify with main, accept
     /// the longest matching prefix, emit the bonus correction.
     mutating func speculateRound(verified: VerifiedWindowRow? = nil) {
@@ -1023,8 +1056,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             return
         }
 
-        // Verify pass: main model evaluates [bonus, draft_1, ..., draft_numDraft]
-        // in one forward call, emitting state for next round.
+        // Verify [bonus, draft_1, ..., draft_numDraft] and retain the hidden rows.
         var verifyState = state
         verifyState[mtpEmitFlagKey] = true
         verifyState[mtpTargetLayerIdsKey] = drafter.targetLayerIds
@@ -1039,6 +1071,15 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 _ = cache.update(keys: write.0, values: write.1)
             }
             mainResult = verified.output
+        } else if singleTokenVerification {
+            guard
+                let result = verifySingleTokens(verifyInput, cache: verifyCache, state: verifyState)
+            else {
+                if let round { mainCacheStorage.rollback(round) }
+                switchToPassthrough(reason: "target did not emit a verification row")
+                return
+            }
+            mainResult = result
         } else if shareInklingHead {
             mainResult = Inkling2Verification.$shareHead.withValue(true) {
                 callTarget(verifyInput, cache: verifyCache, state: verifyState)
@@ -1155,6 +1196,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             drafted: numDraft,
             accepted: accepted,
             targetVerified: numDraft + 1,
+            targetModelCalls: singleTokenVerification ? numDraft + 1 : 1,
             draftModelCalls: copy == nil && copiesBefore == qwen4CopyRounds ? 1 : 0
         )
 

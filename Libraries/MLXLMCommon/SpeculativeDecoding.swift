@@ -39,8 +39,8 @@ public struct SpeculativeDecodingTelemetry: Sendable, Equatable {
     /// Number of draft tokens accepted by the target model.
     public private(set) var acceptedDraftTokenCount: Int
 
-    /// Number of target-model calls after the prompt: one per round, and one per plain decoding
-    /// step taken without drafts.
+    /// Number of target-model calls after the prompt, including each forward
+    /// in a round that verifies one token at a time and every plain step.
     public private(set) var targetModelCallCount: Int
 
     /// Number of draft-model calls.
@@ -99,12 +99,13 @@ public struct SpeculativeDecodingTelemetry: Sendable, Equatable {
         drafted: Int,
         accepted: Int,
         targetVerified: Int,
+        targetModelCalls: Int = 1,
         draftModelCalls: Int? = nil
     ) {
         roundCount += 1
         draftTokenCount += drafted
         acceptedDraftTokenCount += accepted
-        targetModelCallCount += 1
+        targetModelCallCount += targetModelCalls
         draftModelCallCount += draftModelCalls ?? drafted
         targetVerifiedTokenCount += targetVerified
     }
