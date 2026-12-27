@@ -105,7 +105,8 @@ public enum LFM3DFlash2Replay {
     package static func liveCache(_ target: LFM3Model, parameters: GenerateParameters?) throws
         -> [KVCache]
     {
-        try target.newCache(parameters: parameters).map { cache in
+        try target.validateDraftTarget()
+        return try target.newCache(parameters: parameters).map { cache in
             guard cache is MambaCache else { return cache }
             return ConvolutionStatesCache(
                 slots: 1, stateLength: target.configuration.convLCache - 1, maximumRewind: 16)
@@ -115,6 +116,7 @@ public enum LFM3DFlash2Replay {
     package static func load(
         directory: URL, bits: Int?, target: LFM3Model
     ) throws -> DFlash2DraftModel {
+        try target.validateDraftTarget()
         let draft = try load(directory: directory, bits: bits)
         let config = draft.config
         let text = target.configuration

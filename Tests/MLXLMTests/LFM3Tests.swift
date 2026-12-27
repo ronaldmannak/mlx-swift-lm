@@ -305,6 +305,38 @@ final class LFM3Tests: XCTestCase {
         }
     }
 
+    func testTextShardingKeepsCachesAndRefusesDrafting() throws {
+        let model = try tinyModel()
+        let reference = try shardingLogits(model)
+        let group = try MLXDistributed.initialize()
+        try model.shard(group: group)
+        XCTAssertEqual(model.kvHeads, [0, 2, 2, 0, 2, 2])
+        assertClose(try shardingLogits(model), reference, tolerance: 1e-4, "LFM3")
+        XCTAssertThrowsError(try LFM3DFlash2Replay.liveCache(model, parameters: nil))
+        XCTAssertThrowsError(try model.shard(group: group)) { error in
+            XCTAssertEqual(error as? TensorParallelError, .alreadySharded)
+        }
+    }
+
+    func testTextShardingValidatesEveryGroupBeforeSplitting() throws {
+        let config = try decode(
+            """
+            {"model_type":"lfm3","hidden_size":128,"intermediate_size":192,"vocab_size":128,
+             "num_hidden_layers":3,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32}
+            """)
+        let model = LFM3Model(config)
+        quantize(model: model, groupSize: 64, bits: 4)
+        XCTAssertThrowsError(try model.model.validateSharding(size: 2)) { error in
+            XCTAssertEqual(
+                error as? ShardingError,
+                .quantizationGroup(
+                    inputDimensions: 192, groupSize: 64, across: 2))
+        }
+        XCTAssertThrowsError(try model.model.validateSharding(size: 3))
+        let untied = LFM3Model(try tinyConfiguration(tieWordEmbeddings: false))
+        XCTAssertThrowsError(try untied.shard(group: MLXDistributed.initialize()))
+    }
+
     func testCacheTypesPerLayer() throws {
         let model = try tinyModel()
 
@@ -767,7 +799,7 @@ final class LFM3Tests: XCTestCase {
             let config = try tinyConfiguration(
                 fullRope: "{\"rope_theta\": 1000000, \"partial_rotary_factor\": \(factor)}")
             let attention = try XCTUnwrap(try tinyModel(config).model.layers[2].attention)
-            for offset in [0, 257, 4096, 16384, 32768] {
+            for offset in [0, 257, 4096, 16384, 32768, 131072] {
                 let angles = Int(factor * Float(headDim)) / 2
                 let invFreq = MLXArray(
                     (0 ..< headDim / 2).map { j in
@@ -783,8 +815,26 @@ final class LFM3Tests: XCTestCase {
                 XCTAssertLessThan(
                     abs(actual - expected).max().item(Float.self), 1e-3,
                     "factor \(factor), offset \(offset)")
+                let batch = applyRotaryPosition(
+                    attention.rope, to: x, offset: .batch(MLXArray([Int32(offset)])))
+                XCTAssertLessThan(abs(batch - expected).max().item(Float.self), 1e-3)
             }
         }
+    }
+
+    func testLongContextDraftRotatesAdjacentPairs() throws {
+        let x = MLXArray((0 ..< 96).map { Float($0 % 17 - 8) / 8 })
+            .reshaped(2, 1, 3, 16).asType(.float16)
+        let positions = MLXArray([Int32(32_768), 120_000])
+        let target = LFM3RoPE(headDim: 16, base: 1_000_000)
+        let draft = LFM3RoPE(headDim: 16, base: 1_000_000, interleaved: true)
+        func adjacent(_ x: MLXArray) -> MLXArray {
+            stacked(split(x, parts: 2, axis: -1), axis: -1).reshaped(x.shape)
+        }
+        let expected = adjacent(target(x, offset: positions))
+        let actual = draft(adjacent(x), offset: positions)
+        XCTAssertEqual(actual.dtype, .float16)
+        XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self))
     }
 
     func testConvolutionRollbackKeepsOnlyAcceptedRows() throws {
