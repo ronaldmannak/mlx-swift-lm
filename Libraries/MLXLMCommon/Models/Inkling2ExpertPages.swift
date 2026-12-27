@@ -277,11 +277,18 @@ package struct Inkling2ExpertPages {
                 if prefill && pressure == .normal { resize(maximum) }
                 // A long prompt touches most experts. Load each layer once if the
                 // grant covers the entire model. Never allocate both kinds of bank.
-                if fits, pressure == .normal, rows == maximum, decode == nil,
+                if fits, pressure == .normal, rows == maximum,
                     !complete.isEmpty || (prefill && indices.size >= 4 * experts)
                 {
                     if let bank = complete[layer] { return projectComplete(bank) }
-                    let bank = ExpertBank(capacity: experts, planes: planes)
+                    // No forward still owns the mutable banks. Release the decode
+                    // allocation before filling layers and reuse any prompt scratch.
+                    if decode != nil {
+                        decode = nil
+                        Memory.clearCache()
+                    }
+                    let bank = prompt ?? ExpertBank(capacity: experts, planes: planes)
+                    prompt = nil
                     bank.fill((0 ..< experts).map { ($0, $0) }, group: 3, read: read)
                     grouped += experts
                     complete[layer] = bank
