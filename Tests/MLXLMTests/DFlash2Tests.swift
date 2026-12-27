@@ -1653,6 +1653,39 @@ private final class PrefillReports: @unchecked Sendable {
 }
 
 @Test
+func testDFlash2NoemaMatchesShortPromptPrefill() throws {
+    let model = try withRandomState(MLXRandom.RandomState(seed: 11)) { try SabiNoemaTests.model() }
+    quantize(model: model, groupSize: 32, bits: 4)
+    try model.prepare()
+    eval(model)
+    let drafter = MockDrafter()
+    drafter.geometry = model.dflash2Geometry
+    // The quantized head can trim the first 64 positions, but the drafter needs all taps.
+    let tokens = MLXArray((0 ..< 97).map(Int32.init))
+    let reports = PrefillReports()
+    var parameters = GenerateParameters(maxTokens: 1, temperature: 0)
+    parameters.prefill.stepSize = tokens.size
+    parameters.prefill.progress = { reports.progress.append([$0, $1]) }
+    let ordinary = try model.newCache(parameters: parameters)
+    let expected = model.nextTokenLogits(
+        .init(tokens: tokens.reshaped(1, -1)), cache: ordinary, state: nil)
+    let cache = try model.newCache(parameters: parameters)
+    var iterator = try DFlash2SpeculativeTokenIterator(
+        input: LMInput(tokens: tokens), mainModel: model, drafter: drafter, mainCache: cache,
+        parameters: parameters)
+    defer { iterator.synchronizeGeneration() }
+    let token = iterator.next()
+    #expect(token == argMax(expected.logits[0, -1], axis: -1).item(Int.self))
+    #expect(reports.progress == [[tokens.size, tokens.size]])
+    #expect(cache.map(\.offset) == ordinary.map(\.offset))
+    for layer in [0, 3, 47, 80, 95] {
+        for (lhs, rhs) in zip(cache[layer].state, ordinary[layer].state) {
+            #expect(arrayEqual(lhs, rhs).item(Bool.self))
+        }
+    }
+}
+
+@Test
 func testDFlash2IteratorReportsPrefixAndProgress() throws {
     let reports = PrefillReports()
     var parameters = GenerateParameters(maxTokens: 4)

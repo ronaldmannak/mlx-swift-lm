@@ -229,7 +229,7 @@ extension SabiNoemaModel: BatchDecodableModel, ResumablePrefillModel, TensorPara
     }
 }
 
-extension SabiNoemaModel: DFlash2TargetModel {
+extension SabiNoemaModel: DFlash2TargetModel, DFlash2NextTokenTarget {
     // The drafter targets 64 physical blocks. Cache state follows all 96 visits.
     public var dflash2Geometry: DFlash2Geometry { languageModel.dflash2Geometry }
     public var dflash2Embedding: Embedding { languageModel.dflash2Embedding }
@@ -247,6 +247,12 @@ extension SabiNoemaModel: DFlash2TargetModel {
         _ tokens: MLXArray, cache: [KVCache], captureLayers: [Int]
     ) -> (logits: MLXArray, hidden: [MLXArray]) {
         forward(tokens, cache: cache, lastOnly: false, captureLayers: captureLayers)
+    }
+
+    package func dflash2NextTokenPrefill(
+        _ tokens: MLXArray, cache: [KVCache], captureLayers: [Int]
+    ) -> (logits: MLXArray, hidden: [MLXArray]) {
+        forward(tokens, cache: cache, lastOnly: true, captureLayers: captureLayers)
     }
 
     public func dflash2Verify(

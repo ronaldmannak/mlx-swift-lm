@@ -33,6 +33,13 @@ package protocol RestrictedDFlash2Target {
     ) throws
 }
 
+/// Keep the ordinary prompt schedule and next-token projection while collecting every hidden row.
+package protocol DFlash2NextTokenTarget {
+    func dflash2NextTokenPrefill(
+        _ tokens: MLXArray, cache: [KVCache], captureLayers: [Int]
+    ) -> (logits: MLXArray, hidden: [MLXArray])
+}
+
 /// A DFlash2 target that follows ordinary prompt chunking and verifies one row per forward.
 package protocol OrderedDFlash2Target {}
 
@@ -289,11 +296,15 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
 
         let window = drafter.contextWindow
         let captureLayers = drafter.targetLayerIds
+        let nextTokenTarget = greedy ? target as? any DFlash2NextTokenTarget : nil
         var hiddenWindow: MLXArray? = nil
         var hiddenOffset = cached
         func forward(_ range: Range<Int>) -> MLXArray {
             let chunk = promptTokens[range].expandedDimensions(axis: 0)
-            let result = target.dflash2Prefill(chunk, cache: cache, captureLayers: captureLayers)
+            let result =
+                nextTokenTarget?.dflash2NextTokenPrefill(
+                    chunk, cache: cache, captureLayers: captureLayers)
+                ?? target.dflash2Prefill(chunk, cache: cache, captureLayers: captureLayers)
             var hidden = concatenatedHidden(result.hidden)
             if let existing = hiddenWindow {
                 hidden = concatenated([existing, hidden], axis: 1)
@@ -308,11 +319,12 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         }
 
         let total = promptLength - prefilledPrefixTokens
-        // Match LLMModel.prepare for ordered verifiers. Splitting off the last token of a short
+        // Match LLMModel.prepare for these targets. Splitting off the last token of a short
         // prompt changes the target state before the first proposal.
         let step = prefill.resolvedStepSize()
         let reservation =
-            verifiesInOrder && (total <= step || prefill.chunking == .remainder)
+            (verifiesInOrder || nextTokenTarget != nil)
+                && (total <= step || prefill.chunking == .remainder)
             ? Swift.min(total, step) : 1
         let processed = try prefill.forEachChunk(total: total, reserving: reservation) { range in
             _ = forward(range.shifted(by: prefilledPrefixTokens))

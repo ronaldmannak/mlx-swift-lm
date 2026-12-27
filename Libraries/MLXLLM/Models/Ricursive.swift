@@ -565,7 +565,9 @@ extension RicursiveConfiguration {
     }
 }
 
-extension RicursiveModel: DFlash2TargetModel, RestrictedDFlash2Target, OrderedDFlash2Target {
+extension RicursiveModel: DFlash2TargetModel, RestrictedDFlash2Target, OrderedDFlash2Target,
+    DFlash2NextTokenTarget
+{
     public var dflash2Geometry: DFlash2Geometry {
         DFlash2Geometry(
             layerCount: configuration.hiddenLayers, hiddenSize: configuration.hiddenSize,
@@ -607,6 +609,13 @@ extension RicursiveModel: DFlash2TargetModel, RestrictedDFlash2Target, OrderedDF
     }
 
     public func dflash2Prefill(
+        _ tokens: MLXArray, cache: [KVCache], captureLayers: [Int]
+    ) -> (logits: MLXArray, hidden: [MLXArray]) {
+        let output = model.forward(tokens, cache: cache, captureLayers: captureLayers)
+        return (lmHead(output.hidden), output.captured)
+    }
+
+    package func dflash2NextTokenPrefill(
         _ tokens: MLXArray, cache: [KVCache], captureLayers: [Int]
     ) -> (logits: MLXArray, hidden: [MLXArray]) {
         let output = model.forward(tokens, cache: cache, captureLayers: captureLayers)
