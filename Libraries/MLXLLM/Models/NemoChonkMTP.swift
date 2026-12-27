@@ -256,8 +256,10 @@ struct NemoDraftController {
     private var elapsed = 0.0
     private var cooldown = 0
     private var draftWindows = 0
+    private let resident: Bool
 
-    init(limit: Int) {
+    init(limit: Int, resident: Bool = false) {
+        self.resident = resident
         self.limit = min(max(limit, 1), 3)
     }
 
@@ -284,17 +286,21 @@ struct NemoDraftController {
         if depth > 0 && cost >= costs[0] * 0.95 {
             depth = 0
             cooldown = 3
-        } else if draftWindows == 4 {
+        } else if draftWindows >= (resident && depth >= 2 ? 16 : 4) {
             // Refresh the reference when cache warmth or system load changes.
             depth = 0
             cooldown = 0
-        } else if depth > 1 && cost >= costs[depth - 1] * 0.95 {
+        } else if depth > 1 && costs[depth - 1] > 0 && cost >= costs[depth - 1] * 0.95 {
             depth -= 1
             cooldown = 3
         } else if cooldown > 0 {
             cooldown -= 1
-        } else if depth < limit && (depth == 0 || highAcceptance) {
-            warmup = depth == 0
+        } else if depth == 0 {
+            // For a resident model, try two drafts while the first costs are
+            // still unknown. A bad window backs off to the plain target above.
+            warmup = true
+            depth = resident ? min(2, limit) : 1
+        } else if depth < limit && highAcceptance {
             depth += 1
         }
     }
@@ -390,7 +396,11 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
                     "Adaptive draft depth requires one rank")
             }
             fixedDepth = 0
-            controller = NemoDraftController(limit: target.configuration.mtp?.depth ?? 3)
+            controller = NemoDraftController(
+                limit: target.configuration.mtp?.depth ?? 3,
+                resident: target.pages == nil && prompts.count == 1
+                    && target.configuration.mtp?.shortcutMoE == true
+                    && !usePromptLookup && samplingParameters == nil)
         }
         guard (1 ... 2).contains(prompts.count),
             let first = prompts.first, !first.isEmpty,
