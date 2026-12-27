@@ -219,6 +219,40 @@ final class Inkling2ExpertPagesTests: XCTestCase {
         XCTAssertEqual(pool.statistics["decodeMisses"], 12)
     }
 
+    func testCompleteLayerSkipsRouteReadbackAndSurvivesPressure() throws {
+        let (tensors, _) = try fixture(0)
+        let stride = tensors.reduce(0) { $0 + $1.stride }
+        let pool = Pages.Pool(layout: tensors, cacheBytes: 16 * stride, layerCount: 1)
+        let small = Pages.Pool(layout: tensors, cacheBytes: 8 * stride, layerCount: 1)
+        func layer(_ pool: Pages.Pool) -> Pages.Layer {
+            Pages.Layer(index: 0, tensors: tensors, pool: pool, gateCap: 4, upCap: 25)
+        }
+        let prompt = MLXArray.ones([1, 8, 128], dtype: .bfloat16)
+        let routes = MLXArray((0 ..< 64).map { Int32($0 % 8) }).reshaped(1, 8, 8)
+        let reference = layer(small)(prompt, indices: routes).asData().data
+        for _ in 0 ..< 3 {
+            XCTAssertEqual(layer(pool)(prompt, indices: routes).asData().data, reference)
+        }
+        XCTAssertEqual(pool.statistics["groupedBytes"], 16 * stride)
+
+        let x = MLXRandom.normal([2, 1, 128]).asType(.bfloat16)
+        let ids = MLXArray(0 ..< 16).reshaped(2, 1, 8)
+        let expected = layer(small)(x, indices: ids, orderRows: true).asData().data
+        let lazy = ids + 0
+        let forward = Pages.Forward()
+        let pending = layer(pool)(x, indices: lazy, orderRows: true, forward: forward)
+        var ready = false
+        XCTAssertEqual(_mlx_array_is_available(&ready, lazy.ctx), 0)
+        XCTAssertFalse(ready)
+        XCTAssertEqual(pool.statistics["decodeMisses"], 0)
+        pool.adjust(to: .critical)
+        let trimmed = layer(pool)(x, indices: ids, orderRows: true)
+        XCTAssertEqual(pool.statistics["capacityBytes"], 8 * stride)
+        XCTAssertEqual(pool.statistics["decodeMisses"], 16)
+        XCTAssertEqual(trimmed.asData().data, expected)
+        XCTAssertEqual(pending.asData().data, expected)
+    }
+
     func testPressureShrinksDecodeStorageUntilTheNextPrompt() throws {
         let (tensors, _) = try fixture(0)
         let row = tensors.reduce(0) { $0 + $1.stride }
