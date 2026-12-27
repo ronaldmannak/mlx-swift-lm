@@ -119,6 +119,35 @@ func testGemma4AssistantRejectsNonGemmaTarget() {
 
 @Suite
 struct Gemma4AssistantCompatibilityTests {
+    @Test(arguments: [false, true])
+    func seededSamplingReportsTargetOnlyFallback(unified: Bool) throws {
+        try Device.withDefaultDevice(.cpu) {
+            let target = try makeTarget(unified: unified)
+            let drafter = try makeDrafter(unified: unified)
+            let input = LMInput(tokens: MLXArray([Int32(1), 2, 3]))
+            let parameters = GenerateParameters(
+                maxTokens: 16, temperature: 0.7, topK: 5, presencePenalty: 0.2, seed: 7)
+            let expected = Array(
+                try TokenIterator(input: input, model: target, parameters: parameters))
+            var iterator = try MTPSpeculativeTokenIterator(
+                input: input, mainModel: target, drafter: drafter,
+                parameters: parameters, blockSize: 4)
+            let actual = Array(AnyIterator { iterator.next() })
+            #expect(expected.count == 16)
+            #expect(actual == expected)
+            #expect(iterator.passthroughReason?.contains("seeded Gemma 4") == true)
+            #expect(iterator.proposedCount == 0)
+            for other in [
+                GenerateParameters(temperature: 0, seed: 7), GenerateParameters(temperature: 0.7),
+            ] {
+                let ordinary = try MTPSpeculativeTokenIterator(
+                    input: input, mainModel: target, drafter: drafter,
+                    parameters: other, blockSize: 4)
+                #expect(ordinary.passthroughReason == nil)
+            }
+        }
+    }
+
     @Test(arguments: [false, true], [0, 2])
     func acceptsDifferentBackboneLayouts(unified: Bool, sharedLayers: Int) throws {
         let drafter = try makeDrafter(unified: unified)

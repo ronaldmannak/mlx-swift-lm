@@ -1030,6 +1030,26 @@ struct HyV4FlashTests {
         }
     }
 
+    @Test func seededDFlyMatchesOrdinarySampling() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let (target, draft) = try TinyHyV4Flash().load()
+            let input = LMInput(tokens: MLXArray(Self.tokens.prefix(12)))
+            let parameters = GenerateParameters(
+                maxTokens: 24, temperature: 0.8, topP: 0.95, topK: 8,
+                repetitionPenalty: 1.1, seed: 71)
+            let expected = Array(
+                try TokenIterator(input: input, model: target, parameters: parameters))
+            #expect(expected.count == 24)
+            var iterator = try MTPSpeculativeTokenIterator(
+                input: input, mainModel: target, drafter: #require(draft),
+                parameters: parameters, blockSize: 8)
+            let actual = Array(AnyIterator { iterator.next() })
+            #expect(actual == expected)
+            #expect(iterator.passthroughReason == nil)
+            #expect(iterator.proposedDraftTokens > 0)
+        }
+    }
+
     /// The tiny weights in the released types. BF16 rounds enough to show a different kernel.
     private func releasedTypes(_ weights: inout [String: MLXArray]) {
         let float32 = [

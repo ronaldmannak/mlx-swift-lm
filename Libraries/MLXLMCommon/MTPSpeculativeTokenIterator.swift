@@ -73,9 +73,8 @@ private func processDrafts(
 /// single-token "passthrough" mode for the remainder of generation —
 /// a mid-generation capability loss never crashes or corrupts the stream.
 ///
-/// At a nonzero temperature the drafter draws from the target sampler's distribution, and the
-/// verifier keeps each draft with the probability-ratio rule, so the emitted tokens follow the
-/// target's sampling distribution exactly.
+/// Unseeded sampling uses probability-ratio verification. With a seed the verifier
+/// compares drafts against ordinary target draws, stopping at the first mismatch.
 ///
 /// Port of `_speculative_walk` from mlx-vlm/generate.py at SHA `d49d428`,
 /// with no-mutation-during-eval idioms (state is threaded through method
@@ -141,9 +140,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     /// verifier, wasting draft slots.
     let draftSampler: LogitSampler
 
-    /// The draft sampler when the target samples at a nonzero temperature: drafts are then kept
-    /// with the probability-ratio rule, and the emitted tokens follow the target's distribution.
+    /// Proposals have their own random stream, independent of the target's draws.
     private let proposalSampler: DraftProposalSampler?
+    private let matchSeededSamples: Bool
 
     /// The sampler the drafter's own state updates draw with.
     private var drafterSampler: any LogitSampler { proposalSampler ?? sampler }
@@ -373,6 +372,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             .makeState(parameters: parameters)
 
         self.sampler = parameters.sampler()
+        self.matchSeededSamples = parameters.seed != nil && parameters.temperature > 0
         self.shareInklingHead =
             parameters.shareInklingVerificationHead && drafter is Inkling2DSparkDraftModel
         self.logProbabilityTopK = parameters.logProbabilities.map { Swift.max($0, 0) }
@@ -413,6 +413,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         if blockSizing == .adaptive {
             self.blockSizer = MTPBlockSizer(maximumBlockSize: effectiveBlockSize)
         }
+        if matchSeededSamples, let fallback = drafter as? any MTPSeededSamplingFallback {
+            switchToPassthrough(reason: fallback.seededSamplingFallbackReason)
+        }
 
         // Probe by opening a round at the width rounds will actually use and discarding it,
         // rather than duplicating the leaf classification as a predicate that could drift from
@@ -427,7 +430,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             && mainCache.allSatisfy {
                 $0 is MambaCache || $0.isTrimmable(after: effectiveBlockSize)
             }
-        if !usesNativeHybridRewind {
+        if !passthrough && !usesNativeHybridRewind {
             guard
                 let probe = self.mainCacheStorage.beginRound(
                     maximumPositions: effectiveBlockSize)
@@ -569,7 +572,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             y = tokens
             // Final prompt position not yet evaluated -- run one forward to
             // produce the bonus token AND prime drafter state.
-            let result = callTarget(y, cache: mainCache, state: prefillState)
+            let result = callTarget(
+                y, cache: mainCache, state: passthrough ? persistentState : prefillState)
             mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
             let modelLogits = result.logits[0..., -1, 0...]
             let logits = processor?.process(logits: modelLogits) ?? modelLogits
@@ -631,7 +635,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 mainState?[mtpLastHiddenStatesKey] == nil
                 || (drafter.requiresSharedTargetKV
                     && mainState?[mtpSharedKVStatesKey] == nil)
-            if placeable, missingRequiredDrafterState {
+            if !passthrough, placeable, missingRequiredDrafterState {
                 var primeState = mainState ?? prefillState
                 primeState[mtpEmitFlagKey] = true
                 let primed = callTarget(y, cache: mainCache, state: primeState)
@@ -1029,14 +1033,15 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 of: [MLXArray(result.tokens)], model: [modelLogits[0 ..< (accepted + 1)]],
                 processed: [logits[0 ..< (accepted + 1)]])
             emittedFinalToken = result.finalToken
-        } else if let proposalSampler, proposal != nil || !(mainModel is any Inkling2LanguageModel)
+        } else if let proposalSampler, !matchSeededSamples,
+            proposal != nil || !(mainModel is any Inkling2LanguageModel)
         {
-            // Inkling's deterministic proposals use target matching below to preserve
-            // the seeded target stream. Sampled proposals still need their distribution.
             (accepted, emittedFinalToken) = verifyBySpeculativeSampling(
                 logits: mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...],
                 drafts: flatDraftTokens, proposal: proposal, sampler: proposalSampler)
         } else {
+            // Consume exactly one target draw per emitted position. A rejected suffix
+            // must not advance either the target RNG or the live logit processors.
             eval(flatDraftTokens)
             let draftTokensList = flatDraftTokens.asArray(Int.self)
 

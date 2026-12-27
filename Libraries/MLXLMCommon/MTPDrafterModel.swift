@@ -59,8 +59,8 @@ public protocol MTPDrafterModel: BaseLanguageModel {
     /// Whether this drafter is supported only for greedy decoding.
     ///
     /// A drafter that draws every proposal through the `sampler` it receives,
-    /// or that drafts without drawing, supports sampled decoding: the verifier
-    /// keeps its drafts with the probability-ratio rule.
+    /// or that drafts without drawing, supports sampled decoding. Seeded
+    /// requests compare drafts to the target's own draws.
     var requiresGreedySampling: Bool { get }
 
     /// Validate that `target` provides the architecture-specific state and
@@ -301,6 +301,11 @@ public protocol StatefulMTPDrafterModel: MTPDrafterModel {
 
 /// May propose fewer rows than the requested upper bound on each round.
 package protocol VariableMTPDrafter: StatefulMTPDrafterModel {}
+
+/// A drafter whose target cannot reproduce one-token logits in a verification block.
+package protocol MTPSeededSamplingFallback: MTPDrafterModel {
+    var seededSamplingFallbackReason: String { get }
+}
 
 /// A drafter that only reads the final window of a text prompt. Earlier tokens
 /// can be processed by the target's ordinary resumable prefill.

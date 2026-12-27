@@ -1042,13 +1042,53 @@ private final class SamplingDrafter: Module, MTPDrafterModel {
     }
 }
 
+@Test(
+    "Seeded verification uses ordinary target draws even after rejecting sampled drafts",
+    arguments: [UInt64(0), UInt64.max], [false, true])
+func testMTPSeededTargetStream(seed: UInt64, filtered: Bool) throws {
+    try Device.withDefaultDevice(.cpu) {
+        let logits: [Float] = [0.6, 0.5, 0.2, 0.1] + [Float](repeating: -10, count: 16)
+        let model = MockMainModel(nextLogitTokens: [])
+        model.fixedLogits = logits
+        let input = LMInput(tokens: MLXArray([Int32(1), 2, 3]))
+        var parameters = GenerateParameters(maxTokens: 48, temperature: 0.83, seed: seed)
+        if filtered {
+            parameters.topP = 0.95
+            parameters.topK = 3
+            parameters.minP = 0.05
+            parameters.presencePenalty = 0.2
+            parameters.frequencyPenalty = 0.1
+            parameters.logProbabilities = 2
+        }
+        let expected = Array(try TokenIterator(input: input, model: model, parameters: parameters))
+        #expect(expected.count == 48)
+        for width in [2, 5] {
+            var iterator = try MTPSpeculativeTokenIterator(
+                input: input, mainModel: model, drafter: SamplingDrafter(logits: logits),
+                parameters: parameters, blockSize: width)
+            var tokens = [Int]()
+            while let token = iterator.next() {
+                tokens.append(token)
+                if filtered {
+                    let scores = try #require(iterator.lastLogProbabilities).materialize()
+                    #expect(scores.chosen.token == token)
+                }
+            }
+            #expect(tokens == expected)
+            #expect(iterator.passthroughReason == nil)
+            #expect(iterator.acceptedCount > 0)
+            #expect(iterator.acceptedCount < iterator.proposedCount)
+        }
+    }
+}
+
 /// With context-free target and draft distributions, every emitted token is an independent draw
 /// from the target, and each draft is kept with probability `a = sum(min(p, q))`: 0.9 here, where
 /// matching sampled tokens would keep only `sum(p * q)` = 0.27. A round of three drafts keeps
 /// `(a + a^2 + a^3) / 3` of them: 0.813, against 0.12. Adaptive sizing picks each block before the
 /// round draws, so it keeps the target distribution too.
 @Test(
-    "Sampled speculation emits the target distribution and keeps drafts by probability ratio",
+    "Unseeded speculation emits the target distribution and keeps drafts by probability ratio",
     arguments: [false, true], [MTPBlockSizing.fixed, .adaptive])
 func testMTPSampledSpeculationKeepsTargetDistribution(
     statefulProcessor: Bool, blockSizing: MTPBlockSizing
@@ -1064,7 +1104,7 @@ func testMTPSampledSpeculationKeepsTargetDistribution(
     var iterator = try MTPSpeculativeTokenIterator(
         input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: main,
         drafter: SamplingDrafter(logits: logits(q)), mainCache: nil,
-        parameters: GenerateParameters(maxTokens: count, temperature: 1, seed: 11),
+        parameters: GenerateParameters(maxTokens: count, temperature: 1),
         blockSize: 4, blockSizing: blockSizing)
     if statefulProcessor {
         iterator._setProcessorForTesting(EmissionLog())
