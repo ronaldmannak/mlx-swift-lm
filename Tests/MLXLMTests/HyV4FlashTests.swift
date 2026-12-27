@@ -722,6 +722,7 @@ struct HyV4FlashTests {
             func project(_ start: Int, _ forward: ExpertForward? = nil) -> MLXArray {
                 pages.project(
                     x, indices: MLXArray(start ..< start + 3).reshaped(1, 3), layer: 1,
+                    decoding: true,
                     forward: forward
                 ) { $0 * $1 }
             }
@@ -742,6 +743,17 @@ struct HyV4FlashTests {
             #expect(ready(after))
             #expect(before.asData().data == first)
             #expect(after.asData().data == second)
+            // The same shape can mean two decode rows or a two-token prompt.
+            let inputs = MLXArray.ones([2, 128], dtype: .bfloat16)
+            for routes in [[1, 0, 2, 2, 0, 1], [0, 3, 1, 4, 5, 0]] {
+                let indices = MLXArray(routes).reshaped(2, 3)
+                func result(_ decoding: Bool) -> Data {
+                    pages.project(inputs, indices: indices, layer: 1, decoding: decoding) {
+                        $0 * $1
+                    }.asData().data
+                }
+                #expect(result(true) == result(false))
+            }
 
             #expect(!model.parameters().flattened().contains { $0.0.contains(".mlp.experts.") })
             let actual = try shardingLogits(model)
@@ -788,10 +800,23 @@ struct HyV4FlashTests {
         let context = try await LLMModelFactory.shared._load(
             configuration: resolved, tokenizerLoader: TestTokenizerLoader())
         let model = try #require(context.model as? HyV4FlashModel)
+        let cachedPlan = try HyV4FlashExpertPlan.prepare(in: directory, cacheBytes: 160 << 10)
+        let pages = try cachedPlan.open(
+            resolved, data: Data(contentsOf: directory.appendingPathComponent("config.json")))
+        func batch() -> Data {
+            let input = MLXArray.ones([2, 128], dtype: .bfloat16)
+            let routes = MLXArray([0, 1, 2, 2, 3, 4]).reshaped(2, 3)
+            return pages.project(input, indices: routes, layer: 1, decoding: true) {
+                $0 * $1
+            }.asData().data
+        }
+        let cached = batch()
         let file = directory.appendingPathComponent("model-00001-of-00001.safetensors")
         let handle = try FileHandle(forWritingTo: file)
         defer { try? handle.close() }
         try handle.truncate(atOffset: 0)
+        #expect(batch() == cached)
+        #expect(!pages.readFailed)
         #expect(throws: ModelFactoryError.self) {
             _ = try plan.open(
                 resolved, data: Data(contentsOf: directory.appendingPathComponent("config.json")))

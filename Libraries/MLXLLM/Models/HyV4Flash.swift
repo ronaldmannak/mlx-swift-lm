@@ -161,7 +161,8 @@ private final class HyV4FlashMoE: Module, UnaryLayer {
         let outputs =
             if let pages {
                 pages.project(
-                    latent, indices: indices, layer: layer, forward: forward, activate: activate)
+                    latent, indices: indices, layer: layer, decoding: x.dim(1) == 1,
+                    forward: forward, activate: activate)
             } else {
                 experts!(latent, indices)
             }
