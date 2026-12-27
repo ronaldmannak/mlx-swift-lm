@@ -678,6 +678,9 @@ final class Inkling2RingCache: BaseKVCache, AuxiliaryKVCache {
     /// Once full, its next singleton overwrites slot zero. Remember that phase across
     /// subsequent writes and rollbacks, independently of this larger ring's cursor.
     private var decodeOrigin = 0
+    // An ordinary ring filled by exactly one window keeps the transposed
+    // prompt layout until the next multi-row write. Restored tensors are contiguous.
+    private var keepsPromptLayout = false
 
     /// The oldest query in the block fixes the initial rotation. Each later query
     /// replaces just one column. Keep the arithmetic inside MLX's decode attention.
@@ -757,11 +760,19 @@ final class Inkling2RingCache: BaseKVCache, AuxiliaryKVCache {
         }
         var presented: (MLXArray, MLXArray)?
         if (promptChunk && count > 1) || !writesInPlace(count) {
-            let previous = Swift.min(offset, window - 1)
-            presented = (
-                concatenated([recent(keys!, previous), newKeys], axis: 2),
-                concatenated([recent(values!, previous), newValues], axis: 2)
-            )
+            // Concatenating even an empty history changes the leading strides
+            // and therefore the CPU attention reduction on the first prompt.
+            if Inkling2Verification.ordered && offset == 0 {
+                presented = (newKeys, newValues)
+                keepsPromptLayout = count == window
+            } else {
+                let previous = Swift.min(offset, window - 1)
+                presented = (
+                    concatenated([recent(keys!, previous), newKeys], axis: 2),
+                    concatenated([recent(values!, previous), newValues], axis: 2)
+                )
+                keepsPromptLayout = false
+            }
         }
         // The last `capacity` positions of a long write fill the ring.
         let written = Swift.min(count, capacity)
@@ -782,7 +793,11 @@ final class Inkling2RingCache: BaseKVCache, AuxiliaryKVCache {
             // Return the same physical order as an ordinary rotating cache, including
             // the singleton at the end of a prompt or a partially accepted round.
             let slots = decodeSlots(count: 1).flattened()
-            return (keys!.take(slots, axis: 2), values!.take(slots, axis: 2))
+            func gathered(_ x: MLXArray) -> MLXArray {
+                let ordered = x.take(slots, axis: 2)
+                return keepsPromptLayout ? ordered : contiguous(ordered)
+            }
+            return (gathered(keys!), gathered(values!))
         }
         // Until the ring wraps, its slots hold the positions in order.
         if furthest <= capacity {
@@ -847,6 +862,7 @@ final class Inkling2RingCache: BaseKVCache, AuxiliaryKVCache {
         copy.offset = offset
         copy.furthest = furthest
         copy.decodeOrigin = decodeOrigin
+        copy.keepsPromptLayout = keepsPromptLayout
         return copy
     }
 
@@ -2018,15 +2034,22 @@ public final class Inkling2TextModel: Module {
             (h, blocks) = run(0 ..< configuration.hiddenLayers, embeddings, nil)
         }
 
+        func readout(_ h: MLXArray, blocks: MLXArray?) -> MLXArray {
+            let mixed = finalInput(blocks: blocks, partial: inkling2UnitRMS(h))[
+                .ellipsis, 0, 0...]
+            return inkling2Normed(norm, mixed, dtype: dtype)
+        }
         if let outputRows {
+            // DSpark needs every final tap. Compute the target's readout with
+            // the ordinary row count, which controls the CPU reduction order.
+            if visits.contains(layerVisits.count) {
+                taps[layerVisits.count] = readout(h, blocks: blocks)
+            }
             h = h[0..., outputRows, 0...]
             blocks = blocks.map { $0[0..., 0..., outputRows, 0...] }
         }
-        h =
-            finalInput(blocks: blocks, partial: inkling2UnitRMS(h))[
-                .ellipsis, 0, 0...]
-        let hidden = inkling2Normed(norm, h, dtype: dtype)
-        taps[layerVisits.count] = hidden
+        let hidden = readout(h, blocks: blocks)
+        if outputRows == nil { taps[layerVisits.count] = hidden }
         return (hidden, visits.map { taps[$0]! })
     }
 
@@ -2179,13 +2202,14 @@ extension Inkling2LanguageModel {
             inkling2TextModel.repeatableBatch && !emits && outputRows == nil
                 && !inkling2TextModel.training
             ? Inkling2DecodeRows(embeddings: embeddings, cache: cache) : nil
+        let fullReadout = emits && (!Inkling2Verification.ordered || visits.isEmpty)
         let (hidden, taps) = inkling2TextModel.hiddenStates(
-            embeddings: embeddings, cache: cache, outputRows: emits ? nil : outputRows,
+            embeddings: embeddings, cache: cache, outputRows: fullReadout ? nil : outputRows,
             capturing: visits, decodeOrder: decodeOrder,
             promptChunk: outputRows != nil && embeddings.dim(1) > 1
                 && (Inkling2Verification.ordered || inkling2TextModel.orderedPromptPrefill),
             decodeRows: rows)
-        let readout = emits ? outputRows.map { hidden[0..., $0, 0...] } ?? hidden : hidden
+        let readout = fullReadout ? outputRows.map { hidden[0..., $0, 0...] } ?? hidden : hidden
         let logits = inkling2Logits(
             readout, lmHead: inkling2Head, configuration: inkling2TextModel.configuration,
             decodeOrder: decodeOrder || (rows != nil && embeddings.dim(0) > 1))

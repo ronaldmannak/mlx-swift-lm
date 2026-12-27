@@ -161,6 +161,46 @@ private final class ScriptedDrafter: Module, MTPDrafterModel {
 @Suite(.serialized)
 struct Inkling2DSparkTests {
     @Test(
+        "Ordered CPU logits keep ordinary attention strides before and after wrap",
+        arguments: [8, 19])
+    func orderedRingLogits(promptLength: Int) throws {
+        try onCPU {
+            let model = try makeTarget()
+            let input = prompt(promptLength)
+            let ordinary = try model.newCache(parameters: nil)
+            let rewindable = try model.newCache(parameters: speculative(maxTokens: 4))
+            let prefill = PrefillParameters(stepSize: 8, chunking: .remainder)
+            var state = LMOutput.State()
+            state[mtpEmitFlagKey] = true
+            state[mtpTargetLayerIdsKey] = [1, 4, 9, 14]
+            let control = try model.prepare(input, cache: ordinary, state: nil, prefill: prefill)
+            let candidate = try Inkling2Verification.$ordered.withValue(true) {
+                try model.prepare(input, cache: rewindable, state: state, prefill: prefill)
+            }
+            guard case .logits(let expected) = control, case .logits(let actual) = candidate else {
+                Issue.record("Inkling 2 prefill must project its final token")
+                return
+            }
+            #expect(arrayEqual(expected.logits, actual.logits).item(Bool.self))
+            #expect(actual.state?[mtpLastHiddenStatesKey]?.dim(1) == promptLength)
+            let tokens = MLXArray([Int32(9), 116, 29])
+            let rows = (0 ..< 3).map { i in
+                model(
+                    LMInput.Text(tokens: tokens[.newAxis, i ..< i + 1]), cache: ordinary,
+                    state: nil
+                ).logits
+            }
+            let block = Inkling2Verification.$ordered.withValue(true) {
+                model(
+                    LMInput.Text(tokens: tokens[.newAxis, 0...]), cache: rewindable,
+                    state: actual.state
+                ).logits
+            }
+            #expect(arrayEqual(concatenated(rows, axis: 1), block).item(Bool.self))
+        }
+    }
+
+    @Test(
         "Deterministic DSpark matches chunked prefill and wrapped decode without changing the model",
         arguments: [false, true], [Float(0), 0.8])
     func requestOrderedVerification(metal: Bool, temperature: Float) throws {
@@ -201,8 +241,12 @@ struct Inkling2DSparkTests {
                     actual.append(try #require(iterator.lastLogProbabilities).materialize().chosen)
                 }
                 #expect(actual.map(\.token) == expected.map(\.token))
-                for (a, b) in zip(actual, expected) {
-                    #expect(abs(a.logProbability - b.logProbability) < 1e-5)
+                if metal {
+                    for (a, b) in zip(actual, expected) {
+                        #expect(abs(a.logProbability - b.logProbability) < 1e-5)
+                    }
+                } else {
+                    #expect(actual == expected)
                 }
                 #expect(iterator.proposedCount > 0)
                 #expect(iterator.passthroughReason == nil)
