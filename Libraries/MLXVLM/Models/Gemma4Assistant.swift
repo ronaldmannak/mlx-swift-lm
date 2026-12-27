@@ -214,6 +214,12 @@ public final class Gemma4AssistantDraftInner: Module {
 
 // MARK: - Drafter
 
+extension Gemma4AssistantDraftModel: MTPSeededSamplingFallback {
+    package var seededSamplingFallbackReason: String {
+        "seeded Gemma 4 sampling requires one-token target arithmetic; generating without speculation"
+    }
+}
+
 /// The Gemma 4 MTP drafter — a 4-layer Q-only assistant that cross-attends to
 /// the target model's last full-attention and last sliding-attention K/V to
 /// propose K-1 tokens per round.
