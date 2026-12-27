@@ -33,16 +33,23 @@ package protocol RestrictedDFlash2Target {
     ) throws
 }
 
+/// A single-stream v1 target that can check proposals at ordinary decode width.
+package protocol OrderedDFlashV1Target {
+    func verifyDFlashV1InOrder(
+        _ request: DFlash2VerifyRequest, cache: [KVCache]
+    ) -> DFlash2VerifyResult
+}
+
 /// Token iterator for DFlash2 block speculative decoding.
 ///
-/// Each round verifies `[anchor, draft_1, ..., draft_{S-1}]` in one target pass.
-/// The next round is built while that pass runs: the accept count, the bonus
-/// token and the next position stay lazy, so the host syncs once per round.
+/// Each round verifies `[anchor, draft_1, ..., draft_{S-1}]`. Grouped targets
+/// pipeline the next round with the current one. Greedy Qwen3.5 v1 checks
+/// proposals in order, using the exact position of the accepted prefix.
 ///
 /// Greedy rounds accept the longest prefix that matches the target's argmax.
 /// Sampled rounds use rejection sampling against the drafter's candidate
 /// distribution, so emitted tokens follow the processed target distribution.
-/// A verify pass sums in a different order than a one-token step, so greedy
+/// A grouped pass can sum in a different order than a one-token step, so greedy
 /// output can differ from ``TokenIterator`` where the top two logits nearly tie.
 public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
     let target: any DFlash2TargetModel
@@ -98,6 +105,12 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
     public private(set) var proposedCount = 0
 
     private var greedy: Bool { temperature <= 0 }
+
+    private var orderedTarget: (any OrderedDFlashV1Target)? {
+        guard greedy, (drafter as? any BatchedDFlashDrafterModel)?.supportsBatchedDFlashV1 == true
+        else { return nil }
+        return target as? any OrderedDFlashV1Target
+    }
 
     /// - Parameters:
     ///   - input: the prompt, text only.
@@ -234,7 +247,13 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         }
 
         let total = promptLength - prefilledPrefixTokens
-        let processed = try prefill.forEachChunk(total: total) { range in
+        // Match LLMModel.prepare for v1. Splitting off the last token of a short
+        // prompt changes the target state before the first proposal.
+        let step = prefill.resolvedStepSize()
+        let reservation =
+            orderedTarget != nil && (total <= step || prefill.chunking == .remainder)
+            ? Swift.min(total, step) : 1
+        let processed = try prefill.forEachChunk(total: total, reserving: reservation) { range in
             _ = forward(range.shifted(by: prefilledPrefixTokens))
             asyncEval(cache.flatMap { $0.innerState() } + [hiddenWindow!])
         }
@@ -318,7 +337,9 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             position: position,
             positionUpperBound: positionUpperBound,
             captureLayers: drafter.targetLayerIds)
-        let verify = target.dflash2Verify(request, cache: cache)
+        let verify =
+            orderedTarget?.verifyDFlashV1InOrder(request, cache: cache)
+            ?? target.dflash2Verify(request, cache: cache)
         asyncEval(verify.logits)
         inFlight = Round(
             drafts: draftTokens, candidates: proposal.candidates,
@@ -354,7 +375,7 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             positionUpperBound: anchorPosition + round.width,
             producedAtLeast: producedTokens + 1)
 
-        // The round's one host sync.
+        // Ordered verification already resolved the next position.
         let packed = acceptance.packed.asArray(Int32.self)
         let drafts = packed[0 ..< gamma].map(Int.init)
         let accepted = Int(packed[gamma])

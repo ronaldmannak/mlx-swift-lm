@@ -228,11 +228,43 @@ public struct GatedDeltaCapture {
             b: arrays[5], aLog: aLog, dtBias: dtBias, initialState: initialState)
     }
 
+    private var ordered = false
+
+    /// A single convolution tail followed by the new input of each ordered row.
+    package init(orderedRows rows: [GatedDeltaCapture]) {
+        let first = rows[0]
+        let tail = rows.dropFirst().map { $0.convInput[0..., (-1)..., 0...] }
+        self.init(
+            convInput: concatenated([first.convInput] + tail, axis: 1),
+            q: concatenated(rows.map(\.q), axis: 1), k: concatenated(rows.map(\.k), axis: 1),
+            v: concatenated(rows.map(\.v), axis: 1), a: concatenated(rows.map(\.a), axis: 1),
+            b: concatenated(rows.map(\.b), axis: 1), aLog: first.aLog, dtBias: first.dtBias,
+            initialState: first.initialState)
+        ordered = true
+    }
+
+    /// A mask can switch gated delta to a different kernel. Advance exactly
+    /// the accepted rows with the same unmasked operation as ordinary decode.
+    package func replayInOrder(count: Int) -> (recurrent: MLXArray, conv: MLXArray) {
+        var state = initialState
+        for i in 0 ..< count {
+            let row = i ..< (i + 1)
+            state =
+                gatedDeltaUpdate(
+                    q: q[0..., row], k: k[0..., row], v: v[0..., row],
+                    a: a[0..., row], b: b[0..., row], aLog: aLog, dtBias: dtBias, state: state
+                ).1
+        }
+        let end = count + convInput.dim(1) - q.dim(1)
+        return (state, contiguous(convInput[0..., count ..< end, 0...]))
+    }
+
     /// The layer's recurrent and conv state after the first `validCount` positions.
     ///
     /// Positions past `validCount` are masked out of the scan, so the result is
     /// exact for any count and `validCount` may be a lazy `[]` int32 array.
     public func replay(validCount: MLXArray) -> (recurrent: MLXArray, conv: MLXArray) {
+        if ordered { return replayInOrder(count: validCount.item(Int.self)) }
         let outputs = compiledGatedDeltaReplay([
             q, k, v, a, b, aLog, dtBias, initialState, convInput, validCount,
         ])

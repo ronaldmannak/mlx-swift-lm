@@ -11,6 +11,8 @@ import Testing
 import Tokenizers
 
 // Use both pinned snapshots locally. A cold integration run must not download them.
+private let requireSnapshots =
+    ProcessInfo.processInfo.environment["MLX_TEST_QWEN35_DFLASH_V1"] == "1"
 private let targetDirectory = hfSnapshotDir(
     modelId: "mlx-community/Qwen3.5-4B-bf16",
     revision: "491fdc7c087ba7fb48adcb1253f8e76d011db783")
@@ -76,7 +78,9 @@ private func nearTie(
 }
 
 extension ModelLoadingSuite {
-    @Suite(.serialized, .enabled(if: targetDirectory != nil && drafterDirectory != nil))
+    @Suite(
+        .serialized,
+        .enabled(if: requireSnapshots || (targetDirectory != nil && drafterDirectory != nil)))
     struct DFlash2V1QwenParityIntegrationTests {}
 }
 
@@ -106,8 +110,8 @@ extension ModelLoadingSuite.DFlash2V1QwenParityIntegrationTests {
         }
     }
 
-    /// Compare through the first difference. Once the prefixes differ, later logits
-    /// are conditioned on different histories.
+    /// Every emitted token must match. Only the first mismatch has a shared
+    /// history on which the two choices can be scored together.
     @Test(arguments: prompts)
     func greedyParityWithPlainDecoding(prompt: (name: String, text: String)) async throws {
         let pair = try await loadPair()
@@ -147,8 +151,9 @@ extension ModelLoadingSuite.DFlash2V1QwenParityIntegrationTests {
             guard let index = expected.indices.first(where: { expected[$0] != produced[$0] }) else {
                 continue
             }
-            // A verify pass sums in another order than a one-token step, so the
-            // streams may part where the target's top two nearly tie.
+            Issue.record(
+                "Greedy DFlash v1 \(prompt.name) block \(blockSize) differs at token \(index)")
+            // Keep rank and gap diagnostics even when the logits nearly tie.
             let tie = try nearTie(
                 target: target, prompt: input.text.tokens, prefix: Array(expected.prefix(index)),
                 plain: expected[index], speculative: produced[index])

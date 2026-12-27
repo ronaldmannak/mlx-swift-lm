@@ -551,10 +551,18 @@ final class Qwen35GatedDeltaNet: Module {
         let length = x.dim(1)
         let (qkv, z, b, a) = projectInputs(x, batch: batch, sequence: length)
 
-        // One concatenation serves the conv, the next conv state and the capture.
+        // Keep the full convolution input for accepted-prefix replay.
         let convInput = concatenated([convState, qkv], axis: 1)
-        let newConvState = contiguous(convInput[0..., (-(convKernelSize - 1))..., 0...])
-        let convOut = silu(conv1d(convInput))
+        let convOut: MLXArray
+        let newConvState: MLXArray
+        if length == 1, qkv.dtype == .float16 || qkv.dtype == .bfloat16 {
+            let decoded = decodeConv(convState: convState, qkv: qkv)
+            convOut = silu(decoded.conv)
+            newConvState = decoded.state
+        } else {
+            newConvState = contiguous(convInput[0..., (-(convKernelSize - 1))..., 0...])
+            convOut = silu(conv1d(convInput))
+        }
 
         let convSplit = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
         let (q, k) = normalizedQK(
@@ -1498,6 +1506,7 @@ public class Qwen35TextModelInner: Module {
         var index: Int
         var length: Int
         var captureLayers: [Int]
+        var ordered: Bool
     }
 
     private let dflashVerifyTraces = KeyedCompiledTraces<
@@ -1509,7 +1518,7 @@ public class Qwen35TextModelInner: Module {
     /// output. Out: `[x]`, the GDN arrays, the captured outputs, then the
     /// attention head. The final norm is left to the caller.
     private func dflashVerifySegmentBody(
-        at index: Int, captureLayers: [Int], _ args: [MLXArray]
+        at index: Int, captureLayers: [Int], ordered: Bool, _ args: [MLXArray]
     ) -> [MLXArray] {
         let segment = decodeSegments[index]
         var hiddenStates = index == 0 ? embedTokens(args[0]) : args[0]
@@ -1534,8 +1543,10 @@ public class Qwen35TextModelInner: Module {
 
         var outputs = [hiddenStates] + states + captured
         if let pre = segment.attentionPreLayer {
-            let (queries, gate, keys, values) = layers[pre].verifyAttentionPreBody(
-                x: hiddenStates, position: args.last!)
+            let (queries, gate, keys, values) =
+                ordered
+                ? layers[pre].attentionPreBody(x: hiddenStates)
+                : layers[pre].verifyAttentionPreBody(x: hiddenStates, position: args.last!)
             outputs += [queries, gate, keys, values]
         }
         return outputs
@@ -1545,13 +1556,13 @@ public class Qwen35TextModelInner: Module {
     /// request's position without moving any offset, and recurrent state comes
     /// back as captures: nothing is committed.
     func dflashVerifyStep(
-        _ request: DFlash2VerifyRequest, cache: [KVCache]
+        _ request: DFlash2VerifyRequest, cache: [KVCache], ordered: Bool = false
     ) -> (hidden: MLXArray, captured: [MLXArray], recurrentCaptures: [GatedDeltaCapture]) {
         precondition(cache.count == layers.count, "one cache entry per layer")
         let length = request.tokens.dim(1)
         let captureLayers = request.captureLayers
 
-        let attentionStep = Qwen35DFlashAttention(request)
+        let attentionStep = ordered ? nil : Qwen35DFlashAttention(request)
 
         var carry = request.tokens
         var pendingAttention: [MLXArray] = []
@@ -1565,12 +1576,12 @@ public class Qwen35TextModelInner: Module {
                 args.append(mambaCache[0]!)
                 args.append(mambaCache[1]!)
             }
-            if segment.attentionPreLayer != nil {
+            if !ordered, segment.attentionPreLayer != nil {
                 args.append(request.position)
             }
 
             let key = DFlashVerifySegmentKey(
-                index: segmentIndex, length: length, captureLayers: captureLayers)
+                index: segmentIndex, length: length, captureLayers: captureLayers, ordered: ordered)
             let trace = dflashVerifyTraces.trace(key) {
                 CompiledTrace<Qwen35TextModelInner>(
                     state: { model in
@@ -1579,7 +1590,7 @@ public class Qwen35TextModelInner: Module {
                     },
                     body: { model, args in
                         model.dflashVerifySegmentBody(
-                            at: segmentIndex, captureLayers: captureLayers, args)
+                            at: segmentIndex, captureLayers: captureLayers, ordered: ordered, args)
                     })
             }
             let outputs = trace(self, args)
@@ -1607,9 +1618,24 @@ public class Qwen35TextModelInner: Module {
             pendingAttention = []
             if let pre = segment.attentionPreLayer {
                 let kvCache = cache[pre] as! KVCacheSimple
-                let attention = attentionStep(
-                    queries: outputs[next], keys: outputs[next + 2], values: outputs[next + 3],
-                    cache: kvCache, scale: layers[pre].selfAttn!.scale)
+                let attention: MLXArray
+                let layer = layers[pre].selfAttn!
+                if let attentionStep {
+                    attention = attentionStep(
+                        queries: outputs[next], keys: outputs[next + 2], values: outputs[next + 3],
+                        cache: kvCache, scale: layer.scale)
+                } else {
+                    // The single row has an exact position. Avoid padding and the mask
+                    // so SDPA sees the same prefix and shapes as ordinary decode.
+                    let offset = RoPEOffset.scalar(request.positionUpperBound)
+                    let q = applyRotaryPosition(layer.rope, to: outputs[next], offset: offset)
+                    let k = applyRotaryPosition(layer.rope, to: outputs[next + 2], offset: offset)
+                    let (keys, values) = kvCache.writeRows(
+                        keys: k, values: outputs[next + 3], position: request.position,
+                        visibleLength: request.positionUpperBound + 1)
+                    attention = MLXFast.scaledDotProductAttention(
+                        queries: q, keys: keys, values: values, scale: layer.scale, mask: .none)
+                }
                 pendingAttention = [attention, outputs[next + 1]]
             }
         }
@@ -1855,6 +1881,43 @@ extension Qwen35TextModel: DFlash2TargetModel {
     }
 }
 
+extension Qwen35TextModel: OrderedDFlashV1Target {
+    package func verifyDFlashV1InOrder(
+        _ request: DFlash2VerifyRequest, cache: [KVCache]
+    ) -> DFlash2VerifyResult {
+        let start = request.position.item(Int.self)
+        // Attention already supports scratch rows. Recurrent layers need private
+        // state until the iterator knows how many proposals it accepted.
+        let scratch: [KVCache] = cache.map { $0 is MambaCache ? $0.copy() : $0 }
+        let recurrent = scratch.compactMap { $0 as? MambaCache }
+        var logitsByRow = [MLXArray]()
+        var taps = request.captureLayers.map { _ in [MLXArray]() }
+        var captures = recurrent.map { _ in [GatedDeltaCapture]() }
+        for i in 0 ..< request.tokens.dim(1) {
+            let row = DFlash2VerifyRequest(
+                tokens: request.tokens[0..., i ..< (i + 1)],
+                position: MLXArray([Int32(start + i)]), positionUpperBound: start + i,
+                captureLayers: request.captureLayers)
+            let verified = model.dflashVerifyStep(row, cache: scratch, ordered: true)
+            logitsByRow.append(logits(model.norm(verified.hidden)))
+            for layer in taps.indices { taps[layer].append(verified.captured[layer]) }
+            for layer in recurrent.indices {
+                let capture = verified.recurrentCaptures[layer]
+                captures[layer].append(capture)
+                if i + 1 < request.tokens.dim(1) {
+                    let next = capture.replayInOrder(count: 1)
+                    recurrent[layer][0] = next.conv
+                    recurrent[layer][1] = next.recurrent
+                }
+            }
+        }
+        return DFlash2VerifyResult(
+            logits: concatenated(logitsByRow, axis: 1),
+            hidden: taps.map { concatenated($0, axis: 1) },
+            recurrentCaptures: captures.map { GatedDeltaCapture(orderedRows: $0) })
+    }
+}
+
 extension Qwen35TextModel: LoRAModel {
     public var loraLayers: [Module] {
         model.layers
@@ -1956,6 +2019,14 @@ extension Qwen35Model: DFlash2TargetModel {
         _ request: DFlash2VerifyRequest, cache: [KVCache]
     ) -> DFlash2VerifyResult {
         languageModel.dflash2Verify(request, cache: cache)
+    }
+}
+
+extension Qwen35Model: OrderedDFlashV1Target {
+    package func verifyDFlashV1InOrder(
+        _ request: DFlash2VerifyRequest, cache: [KVCache]
+    ) -> DFlash2VerifyResult {
+        languageModel.verifyDFlashV1InOrder(request, cache: cache)
     }
 }
 
