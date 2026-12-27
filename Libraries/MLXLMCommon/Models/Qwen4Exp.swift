@@ -2301,7 +2301,9 @@ private final class Qwen4ExpDecoderLayer: Module {
         let (x, inject) = mlpHyperConnection(h, decodeOrder: decodeOrder)
         // One row outside the layer traces takes the compiled MoE block.
         if x.size == x.dim(-1) {
-            return mlpHyperConnection.injectResidual(h, mlp(x), inject!)
+            // Keep the original separate residual injection for single-row decode.
+            let update = forward.map { mlp.forward(x, residual: nil, forward: $0) } ?? mlp(x)
+            return mlpHyperConnection.injectResidual(h, update, inject!)
         }
         return mlp.forward(
             x, residual: (h, inject!, mlpHyperConnection), decodeOrder: decodeOrder,
