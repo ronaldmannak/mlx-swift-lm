@@ -1061,6 +1061,82 @@ struct GraniteDoclingTests {
         #expect(maxAbsDiff(cold, try logits(model, fine)) > 1e-3)
     }
 
+    @Test(
+        "Grouped tiles keep the prompt's own features and DeepStack taps", arguments: [true, false])
+    func groupedPageFeatures(fineRoute: Bool) throws {
+        let model = try tinyModel(router: fineRoute, fineRoute: fineRoute)
+        let first = input(tiles: 1, tokensPerTile: 4)
+        let second = LMInput(
+            text: first.text, image: .init(pixels: randomPixels([1, 16, 16, 3], seed: 13)))
+        let pages = [first, second, input(tiles: 2, tokensPerTile: fineRoute ? 16 : 4)]
+        let features = try model.groupedImageFeatures(pages)
+        #expect(features.count == pages.count)
+        let prefill = PrefillParameters(stepSize: 5)
+        for (index, page) in pages.enumerated() {
+            let row = try #require(features[index])
+            let result = try model.prepare(
+                page, cache: model.newCache(parameters: nil), prefill: prefill, imageFeatures: row)
+            guard case .logits(let output) = result else {
+                Issue.record("Grouped preparation did not return logits")
+                return
+            }
+            let single = try logits(model, page, prefill: prefill)
+            #expect(
+                maxAbsDiff(single, output.logits[0..., -1, 0...]) <= MatmulPrecision.splitTolerance)
+        }
+        let a = try #require(features[0])
+        let b = try #require(features[1])
+        #expect(maxAbsDiff(a, b) > 1e-3)
+
+        // Each tiny tile has 16 patches. A 513-tile row exceeds the shared pass limit.
+        let oversized = input(tiles: 513, tokensPerTile: 4)
+        let malformed = LMInput(
+            text: first.text, image: .init(pixels: MLXArray.zeros([1, 8, 8, 3])))
+        #expect(try model.groupedImageFeatures([first, oversized, malformed]).isEmpty)
+    }
+
+    @Test("Unequal pages join running text and fail independently", arguments: [true, false])
+    func continuousPageBatch(fineRoute: Bool) throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try tinyModel(router: fineRoute, fineRoute: fineRoute)
+            let text = LMInput(tokens: MLXArray([1, 2, 3]))
+            let small = input(tiles: 1, tokensPerTile: 4)
+            let bad = input(tiles: 1, tokensPerTile: 3)
+            let large = input(tiles: 2, tokensPerTile: fineRoute ? 16 : 4)
+            let prefill = PrefillParameters(stepSize: 5)
+            func alone(_ input: LMInput, count: Int) throws -> [Int] {
+                Array(
+                    IteratorSequence(
+                        try TokenIterator(
+                            input: input, model: model, processor: nil, sampler: ArgMaxSampler(),
+                            prefill: prefill, maxTokens: count)))
+            }
+
+            var batch = BatchTokenIterator(model: model, maxTokens: 8, prefill: prefill)
+            let peer = batch.insert(input: text)
+            var events = try #require(try batch.next())
+            let ids = batch.insert(inputs: [small, bad, large], maxTokens: [5, 2, 3])
+            events += try #require(try batch.next())
+            #expect(batch.groupedImageRows == 3)
+            #expect(batch.ids == [peer, ids[0], ids[2]])
+            while let step = try batch.next() { events += step }
+
+            var generated = [Int: [Int]]()
+            var failed = [Int]()
+            for event in events {
+                switch event {
+                case .token(let id, let token): generated[id, default: []].append(token)
+                case .failed(let id, _): failed.append(id)
+                default: break
+                }
+            }
+            #expect(failed == [ids[1]])
+            #expect(try generated[peer] == alone(text, count: 8))
+            #expect(try generated[ids[0]] == alone(small, count: 5))
+            #expect(try generated[ids[2]] == alone(large, count: 3))
+        }
+    }
+
     @Test("Prepare rejects a batch of prompts with images")
     func prepareRejectsBatch() async throws {
         let model = try tinyModel()
