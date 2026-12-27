@@ -242,6 +242,43 @@ struct Inkling2FusionCompatibilityTests {
         }
     }
 
+    @Test("Repeatable batch logits match single-row decoding with quantized attention gates")
+    func repeatableBatchLogits() throws {
+        try Device.withDefaultDevice(.gpu) {
+            let target = try fusionTarget(quantized: false)
+            quantize(model: target, groupSize: 64, bits: 8) { path, _ in
+                path.hasSuffix("self_attn.gate_proj")
+            }
+            target.train(false)
+            target.model.languageModel.repeatableBatch = true
+            try #require(
+                target.model.languageModel.layers[0].attention.gateProjection is QuantizedLinear)
+
+            func prefill(_ length: Int) throws -> [KVCache] {
+                let cache = try target.newCache(parameters: nil)
+                eval(target(fusionPrompt(length).text.tokens.reshaped(1, -1), cache: cache), cache)
+                return cache
+            }
+            let solo = try prefill(4)
+            let peer = try prefill(7)
+            let batch = try zip(solo, peer).map { try mergeCaches([$0, $1]) }
+            // Feed the same history even if a small score change would alter the next token.
+            for step in 0 ..< 8 {
+                let tokens = MLXArray([Int32(step), Int32(15 - step)]).reshaped(2, 1)
+                let expected = target.nextTokenLogits(
+                    .init(tokens: tokens[0 ..< 1]), cache: solo, state: nil
+                ).logits
+                // The raw tensor overload bypasses the batch iterator's ordered decode path.
+                let actual = RepeatableDecode.$isOn.withValue(true) {
+                    target.nextTokenLogits(.init(tokens: tokens), cache: batch, state: nil)
+                        .logits[0 ..< 1]
+                }
+                let error = abs(actual - expected).max().item(Float.self)
+                #expect(error == 0, "Step \(step)")
+            }
+        }
+    }
+
     @Test("Repeatable greedy rows survive a late join and departure", arguments: [5, 10])
     func repeatableBatch(peerLength: Int) throws {
         let target = try fusionTarget(quantized: false)
