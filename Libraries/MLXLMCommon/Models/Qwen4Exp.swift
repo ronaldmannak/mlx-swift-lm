@@ -434,7 +434,8 @@ final class Qwen4ExpFusedProjection {
 
     /// Reuse the prepared input weights only when every view uses the same Q4 reduction.
     func verify(_ x: MLXArray, _ linears: [Linear]) -> [MLXArray] {
-        if let fused, isReady(linears), sizes.allSatisfy({ $0 > 0 && $0.isMultiple(of: 8) }),
+        if Qwen4Verification.chatQ4, let fused, isReady(linears),
+            sizes.allSatisfy({ $0 > 0 && $0.isMultiple(of: 8) }),
             let projected = sharedVerificationProjection(fused, x, bits: 4)
         {
             return split(projected)

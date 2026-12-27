@@ -113,23 +113,52 @@ import Testing
             for width in [2, 3] {
                 let x = MLXRandom.normal([1, width, 2056]).asType(.bfloat16)[0..., 0..., ..<2048]
                 let rows = (0 ..< width).map { x[0..., $0 ..< ($0 + 1), 0...].contiguous() }
-                let actual = fusion.verify(x, views)
+                let actual = Qwen4Verification.$chatQ4.withValue(true) { fusion.verify(x, views) }
                 let shared = try #require(sharedVerificationProjection(fused, x, bits: 4))
                 let expected = concatenated(rows.map { fused($0) }, axis: 1)
                 #expect(shared.asData().data == expected.asData().data)
                 for (layer, part) in zip(layers, actual) {
                     let ordinary = concatenated(rows.map { layer($0) }, axis: 1)
-                    let verified = qwen4Projection(layer, x, decodeOrder: true)
+                    let verified = Qwen4Verification.$chatQ4.withValue(true) {
+                        qwen4Projection(layer, x, decodeOrder: true)
+                    }
                     #expect(verified.asData().data == ordinary.asData().data)
                     #expect(part.contiguous().asData().data == ordinary.asData().data)
                 }
                 var replaced = views
                 replaced[0] = q4(2048)
                 #expect(!fusion.isReady(replaced))
-                let updated = fusion.verify(x, replaced)[0]
+                let updated = Qwen4Verification.$chatQ4.withValue(true) {
+                    fusion.verify(x, replaced)[0]
+                }
                 let control = concatenated(rows.map { replaced[0]($0) }, axis: 1)
                 #expect(updated.asData().data == control.asData().data)
             }
+        }
+    }
+
+    @Test func shortQ4VerificationIsScopedToChat() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 133)) {
+            let fusion = Qwen4ExpFusedProjection()
+            var views = [Linear]()
+            try fusion.prepare([q4(64), q4(32)]) { views = $0 }
+            try #require(fusion.isReady(views))
+            let x = MLXRandom.normal([1, 2, 2048]).asType(.bfloat16)
+            func check(fused: Bool) {
+                let parts = fusion.verify(x, views)
+                eval(parts)
+                let shared = Memory.bufferSize(parts) == Memory.bufferSize([parts[0]])
+                #expect(shared == fused)
+                let direct = qwen4Projection(views[0], x, decodeOrder: true)
+                let expected = decodeOrderProjection(views[0], x, decodeOrder: true)
+                #expect(direct.asData().data == expected.asData().data)
+                #expect(parts[0].contiguous().asData().data == expected.asData().data)
+            }
+            #expect(!Qwen4Verification.chatQ4)
+            check(fused: false)
+            Qwen4Verification.$shareWeights.withValue(true) { check(fused: false) }
+            Qwen4Verification.$chatQ4.withValue(true) { check(fused: true) }
+            check(fused: false)
         }
     }
 

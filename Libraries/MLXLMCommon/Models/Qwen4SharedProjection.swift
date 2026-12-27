@@ -109,15 +109,18 @@ private func sharedProjection(_ q: QuantizedLinear, _ hidden: MLXArray, tile: In
 // single dispatch, sharing each load over at most four rows to limit registers.
 package enum Qwen4Verification {
     @TaskLocal package static var shareWeights = false
+    @TaskLocal package static var chatQ4 = false
 }
 
 package func qwen4Projection(_ layer: Linear, _ x: MLXArray, decodeOrder: Bool, bits: Int = 8)
     -> MLXArray
 {
-    if decodeOrder, let output = sharedVerificationProjection(layer, x, bits: 4) {
+    if decodeOrder, Qwen4Verification.chatQ4,
+        let output = sharedVerificationProjection(layer, x, bits: 4)
+    {
         return output
     }
-    if decodeOrder, Qwen4Verification.shareWeights,
+    if decodeOrder, Qwen4Verification.shareWeights, bits != 4,
         let output = sharedVerificationProjection(layer, x, bits: bits)
     {
         return output
