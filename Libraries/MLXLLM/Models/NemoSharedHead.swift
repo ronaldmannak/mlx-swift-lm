@@ -91,16 +91,19 @@ package struct NanoDecode: Sendable, Equatable {
 
     package let quantized: Quantized
     package let dense: Bool
-    package let padding: Bool
+    private let alignPadding: Bool
+    private let repeatableOnly: Bool
+    package var padding: Bool { alignPadding && (!repeatableOnly || RepeatableDecode.isOn) }
     package let reusePrefill: Bool
 
     package init(
         quantized: Quantized = .stock, dense: Bool = false, padding: Bool = false,
-        reusePrefill: Bool = false
+        reusePrefill: Bool = false, repeatableOnly: Bool = false
     ) {
         self.quantized = quantized
         self.dense = dense
-        self.padding = padding
+        self.alignPadding = padding
+        self.repeatableOnly = repeatableOnly
         self.reusePrefill = reusePrefill
     }
 
@@ -108,12 +111,23 @@ package struct NanoDecode: Sendable, Equatable {
     static let standard = NanoDecode(
         quantized: .share, dense: true, padding: true, reusePrefill: true)
 
+    private static func isNano(_ args: NemoChonkConfiguration) -> Bool {
+        args.hiddenSize == 3072 && args.numAttentionHeads == 16 && args.headDim == 256
+            && args.moe.expertLatentDim == 768
+    }
+
+    // A second chat can join with a shorter prefix. Keep the same projection
+    // reduction and start attention at each row's first real key. Streamed
+    // experts have a separate policy for how to reuse the prefill.
+    static func resident(_ args: NemoChonkConfiguration) -> NanoDecode {
+        guard isNano(args) else { return .stock }
+        return NanoDecode(quantized: .rows, dense: true, padding: true, repeatableOnly: true)
+    }
+
     static func streaming(_ args: NemoChonkConfiguration, override: NanoDecode?) throws
         -> NanoDecode
     {
-        guard args.hiddenSize == 3072, args.numAttentionHeads == 16, args.headDim == 256,
-            args.moe.expertLatentDim == 768
-        else {
+        guard isNano(args) else {
             if override != nil {
                 throw ModelFactoryError.invalidConfiguration("Expected a streamed Nano model")
             }
@@ -123,7 +137,9 @@ package struct NanoDecode: Sendable, Equatable {
     }
 
     func project(_ layer: Linear, _ x: MLXArray) -> MLXArray {
-        guard dense || quantized != .stock, x.ndim == 3, x.dim(0) > 1, x.dim(1) == 1 else {
+        guard dense || quantized != .stock, x.ndim == 3, x.dim(0) > 1, x.dim(1) == 1,
+            !repeatableOnly || RepeatableDecode.isOn
+        else {
             return layer(x)
         }
         if dense, type(of: layer) == Linear.self, layer.bias == nil {
