@@ -145,6 +145,26 @@ public struct DFlash2VerifyRequest {
     }
 }
 
+/// Ordinary one-token winners, including the first correction or the final bonus.
+/// Only an unfiltered greedy verifier can decide acceptance as it runs.
+package struct OrderedDFlash2Acceptance {
+    private var inputs = [Int32]()
+    package private(set) var tokens = [Int32]()
+    /// Each capture starts at the recurrent prefix already used to compute the last row.
+    package var lastRow = [GatedDeltaCapture]()
+
+    package init() {}
+
+    /// Continue only if the next proposal matches. The first prediction has already
+    /// evaluated the input block, so read all proposals once instead of slicing per row.
+    package mutating func advance(_ logits: MLXArray, request: DFlash2VerifyRequest) -> Bool {
+        let winner = argMax(logits, axis: -1).item(Int32.self)
+        if inputs.isEmpty { inputs = request.tokens.asArray(Int32.self) }
+        tokens.append(winner)
+        return tokens.count < inputs.count && inputs[tokens.count] == winner
+    }
+}
+
 public struct DFlash2VerifyResult {
     /// `[1, S, vocab]`; row `i` predicts input position `i + 1`.
     public var logits: MLXArray
@@ -152,6 +172,7 @@ public struct DFlash2VerifyResult {
     public var hidden: [MLXArray]
     /// One capture per gated-delta layer, in cache order.
     public var recurrentCaptures: [GatedDeltaCapture]
+    package var orderedAcceptance: OrderedDFlash2Acceptance?
 
     public init(logits: MLXArray, hidden: [MLXArray], recurrentCaptures: [GatedDeltaCapture]) {
         self.logits = logits

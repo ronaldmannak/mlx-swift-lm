@@ -194,8 +194,12 @@ extension SabiNoemaTests {
             captureLayers: [5, 19, 33, 47, 61])
         let full = model.verifyInOrder(request, cache: cache, stopAtRejection: false)
         #expect(full.logits.shape == [1, 4, 128])
+        #expect(full.orderedAcceptance == nil)
         let result = model.verifyInOrder(request, cache: cache, stopAtRejection: true)
         try #require(result.logits.shape == [1, 2, 128])
+        let ordered = try #require(result.orderedAcceptance)
+        #expect(ordered.tokens == [accepted, correction])
+        try #require(ordered.lastRow.count == recurrent.count)
         #expect(result.hidden.count == 5)
         #expect(result.hidden.allSatisfy { $0.shape == [1, 2, 64] })
         #expect(argMax(result.logits, axis: -1).asArray(Int32.self) == [accepted, correction])
@@ -206,8 +210,11 @@ extension SabiNoemaTests {
         for (i, entry) in recurrent.enumerated() {
             for (a, b) in zip(states[i], entry.state) { #expect(arrayEqual(a, b).item(Bool.self)) }
             let replay = result.recurrentCaptures[i].replay(validCount: MLXArray(Int32(2)))
-            entry[0] = replay.conv
-            entry[1] = replay.recurrent
+            let final = ordered.lastRow[i].replayInOrder(count: 1)
+            #expect(arrayEqual(final.conv, replay.conv).item(Bool.self))
+            #expect(arrayEqual(final.recurrent, replay.recurrent).item(Bool.self))
+            entry[0] = final.conv
+            entry[1] = final.recurrent
             entry.offset = committed
         }
         for case let attention as KVCacheSimple in cache { attention.commitRows(count: committed) }
