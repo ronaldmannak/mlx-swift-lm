@@ -115,7 +115,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     private var expandedQ4 = false
     private var pairQ4 = false
     private var observeQ4Output: (@Sendable (Int) -> Void)?
-    /// True when low acceptance retired the chat head before the end of the reply.
+    private var chatThroughput: Qwen4ChatThroughput?
+    private var observeChatRound: (@Sendable (Qwen4ChatRound) -> Void)?
+    /// True when low acceptance or sustained cost retired the chat head before the reply ended.
     @_spi(Pico) public private(set) var qwen4ChatStoppedEarly = false
 
     /// Rounds that used a copied proposal and tokens accepted from those proposals.
@@ -345,6 +347,13 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             qwen4ChatPlan = .earlyExit
         } else if capped {
             qwen4ChatPlan = .fixed
+        }
+        if qwen4ChatPlan != nil, sampler is ArgMaxSampler {
+            observeChatRound = parameters.qwen4ChatRoundObserver
+            if qwen4ChatPlan == .earlyExit {
+                chatThroughput = Qwen4ChatThroughput(
+                    ordinaryTokensPerSecond: parameters.qwen4ChatOrdinaryTokensPerSecond)
+            }
         }
         if qwen4ChatPlan != nil && parameters.qwen4ChatExpandedQ4 {
             expandedQ4 = true
@@ -1068,6 +1077,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             return
         }
 
+        let verifyBegan = observeChatRound == nil ? nil : ContinuousClock.now
         // Verify [bonus, draft_1, ..., draft_numDraft] and retain the hidden rows.
         var verifyState = state
         verifyState[mtpEmitFlagKey] = true
@@ -1222,6 +1232,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             draftModelCalls: copy == nil && copiesBefore == qwen4CopyRounds ? 1 : 0
         )
 
+        let commitBegan = observeChatRound == nil ? nil : ContinuousClock.now
         // A single remaining output needs no further head update.
         let lastDraft = qwen4ChatPlan != nil && remaining <= accepted + 2
         let retireHead = qwen4ChatPlan == .earlyExit && !lastDraft && shouldStopQwen4ChatDrafts
@@ -1294,9 +1305,25 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         }
 
         y = .init(tokens: emittedFinalToken)
-        if retireHead || lastDraft {
+        // Price only complete rounds, without counting consumer delays between next() calls.
+        var retiredForCost = false
+        if chatThroughput != nil || observeChatRound != nil {
+            let end = ContinuousClock.now
+            if !lastDraft && !retireHead {
+                retiredForCost =
+                    chatThroughput?.shouldRetire(
+                        accepted: accepted, duration: roundStart.duration(to: end)) == true
+            }
+            if let verifyBegan, let commitBegan {
+                observeChatRound?(
+                    Qwen4ChatRound(
+                        drafted: numDraft, accepted: accepted, retiredForCost: retiredForCost,
+                        start: roundStart, verify: verifyBegan, commit: commitBegan, end: end))
+            }
+        }
+        if retireHead || lastDraft || retiredForCost {
             // Keep the staged commit rewindable until the queued tokens have drained.
-            qwen4ChatStoppedEarly = retireHead
+            qwen4ChatStoppedEarly = retireHead || retiredForCost
             passthrough = true
             mainState = persistentTargetState(from: mainState)
             drafterState = nil
@@ -1306,7 +1333,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     }
 
     // A two-draft round cost about 2.55 ordinary steps on the Studio. Allow some margin
-    // and use a lower floor for one draft. Timing never changes the verification shape.
+    // and use a lower floor for one draft. This floor is independent of the optional cost check.
     private var shouldStopQwen4ChatDrafts: Bool {
         guard proposedCount >= 16 else { return false }
         return blockSize == 3

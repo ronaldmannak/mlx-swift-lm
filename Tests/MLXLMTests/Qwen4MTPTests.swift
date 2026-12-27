@@ -4,6 +4,7 @@ import Foundation
 import MLX
 import MLXLLM
 import MLXNN
+import Synchronization
 import Testing
 
 @_spi(Pico) @testable import MLXLMCommon
@@ -520,6 +521,66 @@ import Testing
         }
     }
 
+    @Test func chatCostNeedsTwoConsecutiveSlowWindows() throws {
+        for rate: Double? in [nil, 0, -1, .infinity, .nan] {
+            #expect(Qwen4ChatThroughput(ordinaryTokensPerSecond: rate) == nil)
+        }
+        var budget = try #require(Qwen4ChatThroughput(ordinaryTokensPerSecond: 100))
+        // Ignore the first round. Each subsequent round returns three tokens worth 30 ms.
+        let warmup = budget.shouldRetire(accepted: 2, duration: .seconds(1))
+        #expect(!warmup)
+        for (window, ms) in [34, 31, 34, 34].enumerated() {
+            for index in 0 ..< 4 {
+                let retire = budget.shouldRetire(accepted: 2, duration: .milliseconds(ms))
+                #expect(retire == (window == 3 && index == 3))
+            }
+        }
+    }
+
+    @Test(arguments: [true, false]) func chatCostKeepsGreedyIDsAtFullAcceptance(adaptive: Bool)
+        throws
+    {
+        let (target, head) = try fixture()
+        head.apply { MLXArray.zeros($0.shape, dtype: $0.dtype) }
+        let input = LMInput(tokens: MLXArray(Int32(2) ..< 29))
+        let components = GenerationComponents { ChatScript(matches: 1 ..< 31) }
+        var params = try speculativeParameters()
+        params.maxTokens = 36
+        var ordinary = try TokenIterator(
+            input: input, model: target, parameters: params, components: components)
+        var expected = [Int]()
+        while let id = ordinary.next() { expected.append(id) }
+
+        let timings = Mutex<[Qwen4ChatRound]>([])
+        params.qwen4ChatDraftCount = 2
+        params.qwen4ChatEarlyExit = adaptive
+        params.qwen4ChatOrdinaryTokensPerSecond = 1e9
+        params.qwen4ChatRoundObserver = { round in timings.withLock { $0.append(round) } }
+        var it = try MTPSpeculativeTokenIterator(
+            input: input, mainModel: target, drafter: head, parameters: params,
+            blockSize: 3, components: components)
+        for id in expected { #expect(it.next() == id) }
+        #expect(it.next() == nil)
+        #expect(it.qwen4ChatStoppedEarly == adaptive)
+        let rounds = timings.withLock { $0 }
+        let telemetry = try #require(it.speculativeDecodingTelemetry)
+        #expect(rounds.count == telemetry.roundCount)
+        #expect(
+            rounds.allSatisfy {
+                $0.draftSeconds >= 0 && $0.verifySeconds >= 0 && $0.commitSeconds >= 0
+            })
+        if adaptive {
+            #expect(rounds.count == 9)
+            #expect(rounds.allSatisfy { $0.accepted == 2 && $0.drafted == 2 })
+            #expect(rounds.last?.retiredForCost == true)
+            #expect(it.drafterState == nil)
+            #expect(it.mainCacheStorage.processedTokenCount == input.text.tokens.size + 35)
+        } else {
+            #expect(rounds.count > 9)
+            #expect(!rounds.contains { $0.retiredForCost })
+        }
+    }
+
     @Test func chatContinuesAtTheAcceptanceFloor() throws {
         let (target, head) = try fixture()
         head.apply { MLXArray.zeros($0.shape, dtype: $0.dtype) }
@@ -577,6 +638,8 @@ import Testing
         params.maxTokens = 20
         params.qwen4ChatDraftCount = 1
         params.qwen4ChatEarlyExit = true
+        params.qwen4ChatOrdinaryTokensPerSecond = 1e9
+        params.qwen4ChatRoundObserver = { _ in Issue.record("Unexpected chat timing") }
         for lookup in [false, true] {
             params.usePromptLookup = lookup
             let cache = lookup ? nil : try target.newCache(parameters: params)
