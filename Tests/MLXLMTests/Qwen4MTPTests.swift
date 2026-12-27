@@ -159,6 +159,53 @@ import Testing
         }
     }
 
+    @Test func pairedQ4SharedExpertMatchesSingleTokens() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 135)) {
+            let gate = q4(512)
+            let up = q4(512)
+            for width in 2 ... 3 {
+                let x = MLXRandom.normal([1, width, 2056]).asType(.bfloat16)[0..., 0..., ..<2048]
+                let rows = (0 ..< width).map { x[0..., $0 ..< ($0 + 1), 0...].contiguous() }
+                let expectedGate = concatenated(rows.map { gate($0) }, axis: 1)
+                let expectedUp = concatenated(rows.map { up($0) }, axis: 1)
+                try Qwen4Verification.$chatQ4.withValue(true) {
+                    #expect(pairedQwen4Verification(gate, up, x) == nil)
+                    try Qwen4Verification.$pairQ4.withValue(true) {
+                        let pair = try #require(pairedQwen4Verification(gate, up, x))
+                        #expect(pair.gate.asData().data == expectedGate.asData().data)
+                        #expect(pair.up.asData().data == expectedUp.asData().data)
+                        let expected = swiGLU(expectedGate, expectedUp)
+                        #expect(swiGLU(pair.gate, pair.up).asData().data == expected.asData().data)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func pairedQ4SharedExpertRequiresBothProjectionsAndChat() {
+        withRandomState(MLXRandom.RandomState(seed: 136)) {
+            let layer = q4(512)
+            let x = MLXArray.ones([1, 2, 2048], dtype: .bfloat16)
+            Qwen4Verification.$pairQ4.withValue(true) {
+                #expect(pairedQwen4Verification(layer, layer, x) == nil)
+                Qwen4Verification.$chatQ4.withValue(true) {
+                    let wrongGroup = q4(512, groupSize: 32)
+                    let floatLayer = QuantizedLinear(
+                        Linear(2048, 512, bias: false), groupSize: 64, bits: 4)
+                    #expect(pairedQwen4Verification(layer, wrongGroup, x) == nil)
+                    #expect(pairedQwen4Verification(floatLayer, layer, x) == nil)
+                    #expect(pairedQwen4Verification(q4(256), layer, x) == nil)
+                    #expect(pairedQwen4Verification(layer, q4(512, inputs: 1024), x) == nil)
+                    #expect(pairedQwen4Verification(layer, layer, x.asType(.float32)) == nil)
+                    for shape in [[1, 1, 2048], [1, 4, 2048], [2, 2, 2048], [1, 2, 512]] {
+                        let other = MLXArray.ones(shape, dtype: .bfloat16)
+                        #expect(pairedQwen4Verification(layer, layer, other) == nil)
+                    }
+                }
+            }
+        }
+    }
+
     @Test func shortQ4VerificationIsScopedToChat() throws {
         try withRandomState(MLXRandom.RandomState(seed: 133)) {
             let fusion = Qwen4ExpFusedProjection()
