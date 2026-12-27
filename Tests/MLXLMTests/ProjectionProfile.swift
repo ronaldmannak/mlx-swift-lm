@@ -1,5 +1,3 @@
-// Copyright © 2026 Apple Inc.
-
 import Foundation
 
 /// Set TEST_RUNNER_PICO_PROJECTION_PROFILE to check or time under xcodebuild.
