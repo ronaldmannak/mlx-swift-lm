@@ -132,14 +132,16 @@ package struct Inkling2ExpertPages {
                 transpose: true, groupSize: 64, bits: 3, sortedIndices: sorted)
         }
 
-        func callAsFunction(_ x: MLXArray, indices: MLXArray) -> MLXArray {
+        func callAsFunction(
+            _ x: MLXArray, indices: MLXArray, orderRows: Bool = false
+        ) -> MLXArray {
             pool.withWeights(layer: index, tensors: tensors, x, indices: indices) {
                 bank, x, routes, prompt in
                 // MLX picks its sorted kernel from the number of rows in the bank, which can
                 // be small while decoding. Only prompts report sorted routes.
                 Inkling2Experts.project(
                     x, indices: routes, quantized: true,
-                    gateCap: gateCap, upCap: upCap,
+                    gateCap: gateCap, upCap: upCap, orderRows: orderRows,
                     gateUp: { Self.project(bank.weights[0 ..< 3], $0, $1, $2 && prompt) },
                     down: { Self.project(bank.weights[3 ..< 6], $0, $1, $2 && prompt) })
             }

@@ -242,6 +242,44 @@ struct Inkling2FusionCompatibilityTests {
         }
     }
 
+    @Test("Repeatable greedy rows survive a late join and departure", arguments: [5, 10])
+    func repeatableBatch(peerLength: Int) throws {
+        let target = try fusionTarget(quantized: false)
+        #expect(!target.model.languageModel.repeatableBatch)
+        target.model.languageModel.repeatableBatch = true
+        let text = [1, 4, 3, 2]
+        let peer = (0 ..< peerLength).map { ($0 * 3 + 7) % 16 }
+        func solo(_ ids: [Int], _ limit: Int) throws -> [Int] {
+            try fusionTokens(
+                target, input: LMInput(tokens: MLXArray(ids)),
+                parameters: .init(maxTokens: limit, temperature: 0))
+        }
+        let first = try solo(text, 9)
+        let second = try solo(peer, 4)
+        var batch = BatchTokenIterator(model: target, maxTokens: 9)
+        defer { batch.synchronizeGeneration() }
+        let id = batch.insert(prompt: text)
+        var tokens = [Int]()
+        var others = [Int]()
+        while let events = try batch.next() {
+            for event in events {
+                switch event {
+                case .token(let row, let token):
+                    if row == id {
+                        tokens.append(token)
+                        if tokens.count == 1 { batch.insert(prompt: peer, maxTokens: 4) }
+                    } else {
+                        others.append(token)
+                    }
+                case .failed(_, let error): throw error
+                default: break
+                }
+            }
+        }
+        #expect(tokens == first)
+        #expect(others == second)
+    }
+
     @Test("Ragged bfloat16 batch rows keep independent seeded samplers")
     func batchedSampling() throws {
         let target = try fusionTarget(uniformHead: true)

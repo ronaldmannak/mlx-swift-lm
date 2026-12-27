@@ -10,14 +10,14 @@ import Testing
 
 /// A small text configuration with `Hq` query and `Hkv` key-value heads of `D` dimensions.
 private func textConfiguration(
-    Hq: Int = 8, Hkv: Int = 2, D: Int = 128, R: Int = 24, window: Int = 0,
+    hiddenSize: Int = 64, Hq: Int = 8, Hkv: Int = 2, D: Int = 128, R: Int = 24, window: Int = 0,
     experts: Int = 2, topK: Int = 1, routeScale: Float = 1
 ) throws -> Inkling2TextConfiguration {
     try JSONDecoder().decode(
         Inkling2TextConfiguration.self,
         from: Data(
             """
-            {"hidden_size": 64, "num_hidden_layers": 1, "vocab_size": 8,
+            {"hidden_size": \(hiddenSize), "num_hidden_layers": 1, "vocab_size": 8,
              "num_attention_heads": \(Hq), "num_key_value_heads": \(Hkv), "head_dim": \(D),
              "swa_num_attention_heads": \(Hq), "swa_num_key_value_heads": \(Hkv),
              "swa_head_dim": \(D), "sliding_window_size": \(max(window, 1)),
@@ -433,6 +433,106 @@ struct Inkling2KernelTests {
             #expect(ring.trim(reject) == reject)
             #expect(positions.trim(reject) == reject)
         }
+    }
+
+    @Test("Ordered fused attention gates preserve single-row vocabulary logits")
+    func orderedGateLogits() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 11)) {
+            // Match Inkling 2 Mini's gate dimensions and affine 8-bit weights.
+            let config = try textConfiguration(hiddenSize: 2304, Hq: 24, window: 128)
+            let attention = Inkling2Attention(config, sliding: true)
+            attention.apply { $0.asType(.bfloat16) }
+            quantize(model: attention, groupSize: 64, bits: 8) { path, _ in path == "gate_proj" }
+            attention.train(false)
+            try #require(attention.gateProjection is QuantizedLinear)
+            let head = Linear(config.hiddenSize, config.vocabularySize, bias: false)
+            head.apply { $0.asType(.bfloat16) }
+
+            // Hold the attention result fixed to isolate the gate's reduction order.
+            let input = MLXRandom.normal([8, 1, config.hiddenSize], key: MLXRandom.key(212)).asType(
+                .bfloat16)
+            let attended = MLXRandom.normal(
+                [8, 1, attention.heads, attention.headDim], key: MLXRandom.key(25)
+            ).asType(.bfloat16)
+
+            func logits(_ rows: Range<Int>) throws -> MLXArray {
+                let x = input[rows]
+                let state = MLXArray.zeros(
+                    [rows.count, config.convKernelSize - 1, attention.kvHeads * attention.headDim],
+                    dtype: .float32)
+                let ordered = rows.count > 1
+                let fused = try #require(
+                    attention.fusedDecodePrologue(
+                        query: x, key: x, value: x, states: (state, state), mask: nil,
+                        lengths: nil, orderRows: ordered))
+                let hidden = attention.output(
+                    attended[rows], gate: fused.gate, decodeOrder: ordered)
+                return inkling2Logits(
+                    hidden, lmHead: head, configuration: config, decodeOrder: ordered)
+            }
+            let solo = try concatenated((0 ..< 8).map { try logits($0 ..< $0 + 1) })
+            for width in [2, 8] {
+                let batch = try logits(0 ..< width)
+                let expected = solo[0 ..< width]
+                let maximum = maxDifference(batch, expected)
+                #expect(sameBits(batch, expected), "Width \(width), max difference \(maximum)")
+            }
+        }
+    }
+
+    @Test("Repeatable SDPA drops padding after a longer row leaves", arguments: [false, true])
+    func compactSurvivor(wrapped: Bool) throws {
+        let window = 128
+        let width = wrapped ? window : 91
+        let live = 39
+        let attention = Inkling2Attention(try textConfiguration(window: window), sliding: true)
+        attention.train(false)
+        let padding = [width - live, 0]
+        let global = BatchKVCache(leftPadding: padding)
+        let ring = BatchRotatingKVCache(maxSize: window, leftPadding: padding)
+        let positions = BatchRotatingKVCache(maxSize: window, leftPadding: padding)
+        let keys = MLXRandom.normal([2, 2, width + 1, 128]).asType(.bfloat16)
+        let values = MLXRandom.normal(keys.shape).asType(.bfloat16)
+        let stored = MLXArray(
+            padding.flatMap { pad in (1 ... width).map { Float(max(0, $0 - pad)) } }
+        ).reshaped(2, 1, width, 1)
+        _ = global.update(keys: stored, values: stored)
+        _ = positions.update(keys: stored, values: stored)
+        _ = ring.update(
+            keys: keys[.ellipsis, ..<width, 0...], values: values[.ellipsis, ..<width, 0...])
+        let keep = MLXArray([Int32(0)])
+        global.filter(batchIndices: keep)
+        ring.filter(batchIndices: keep)
+        positions.filter(batchIndices: keep)
+        let inputs = MLXArray.zeros([1, 1, 64])
+        let ordinary = RepeatableDecode.$isOn.withValue(false) {
+            Inkling2DecodeRows(embeddings: inputs, cache: [global, ring])
+        }
+        #expect(ordinary == nil)
+        let rows = try #require(
+            RepeatableDecode.$isOn.withValue(true) {
+                Inkling2DecodeRows(embeddings: inputs, cache: [global, ring])
+            })
+        let (k, v) = ring.update(
+            keys: keys[0 ..< 1, 0..., width..., 0...], values: values[0 ..< 1, 0..., width..., 0...]
+        )
+        let position = MLXArray([Float(live)]).reshaped(1, 1)
+        let updated = Inkling2Attention.storePositions(
+            (position + 1).reshaped(1, 1, 1, 1), in: positions
+        ).reshaped(1, -1)
+        let query = MLXRandom.normal([1, 8, 1, 128]).asType(.bfloat16)
+        let bias = MLXRandom.normal([1, 1, 8, window]).asType(.bfloat16)
+        let sinks = MLXRandom.normal([1, 1, 8]).asType(.bfloat16)
+        #expect(rows.needsCompactAttention(width: k.dim(2)))
+        let result = rows.attend(
+            attention, cache: ring, queries: query, keys: k, values: v, positionBias: bias,
+            sinks: sinks, positions: position, stored: updated)
+        let solo = attention.decodeAttention(
+            queries: query, keys: keys[0 ..< 1, 0..., (width - live)..., 0...],
+            values: values[0 ..< 1, 0..., (width - live)..., 0...],
+            positionBias: bias, sinks: sinks, queryPositions: position,
+            storedKeyPositions: MLXArray((1 ... live + 1).map(Float.init)).reshaped(1, -1))
+        #expect(sameBits(result, solo))
     }
 
     /// Three rows with keys at random positions, some empty (0), as batched caches hold
