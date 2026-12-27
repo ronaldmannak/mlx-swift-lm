@@ -1959,6 +1959,12 @@ func testQwen35OrderedVerifyKeepsScratchPrivateAndRestoresRejectedRows() throws 
     let reference = try model.newCache(parameters: nil)
     eval(model(prompt, cache: cache))
     eval(model(prompt, cache: reference))
+    // A recurrent layer can keep its own position during ordinary prefill.
+    // The speculative pass must preserve each layer's original position.
+    let offsets = cache.map(\.offset)
+    for case let attention as KVCacheSimple in cache {
+        #expect(attention.offset == prompt.dim(1))
+    }
     let recurrent = cache.compactMap { $0 as? MambaCache }
     let states = recurrent.map { $0.state }
     let result = model.verifyDFlashV1InOrder(
@@ -1968,7 +1974,7 @@ func testQwen35OrderedVerifyKeepsScratchPrivateAndRestoresRejectedRows() throws 
     #expect(result.logits.shape == [1, 5, 64])
     #expect(result.hidden.map(\.shape) == [[1, 5, 64], [1, 5, 64]])
     #expect(result.recurrentCaptures.count == recurrent.count)
-    #expect(cache.allSatisfy { $0.offset == prompt.dim(1) })
+    #expect(cache.map(\.offset) == offsets)
     for (before, entry) in zip(states, recurrent) {
         for (a, b) in zip(before, entry.state) { #expect(arrayEqual(a, b).item(Bool.self)) }
     }
