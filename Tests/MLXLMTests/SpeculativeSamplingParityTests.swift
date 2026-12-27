@@ -15,7 +15,8 @@ struct SpeculativeSamplingParityTests {
         let sampler = TopPSampler(temperature: 1, topP: 1e-9, seed: 42)
         let probabilities = speculativeSamplingProbabilities(
             logits, temperature: 1, topP: 1e-9, minP: 0, topK: 0)
-        #expect(probabilities.asArray(Float.self).allSatisfy(\.isFinite))
+        let finite = probabilities.asArray(Float.self).allSatisfy(\.isFinite)
+        #expect(finite)
         #expect(probabilities.sum(axis: -1).asArray(Float.self) == Array(repeating: 1, count: rows))
         #expect(argMax(probabilities, axis: -1).asArray(Int32.self) == Array(expected))
         #expect(sampler.sample(logits: logits).asArray(Int32.self) == Array(expected))
