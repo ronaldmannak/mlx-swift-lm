@@ -68,7 +68,9 @@ package struct Inkling2ExpertPages {
             try Self.take(&tensors, name: name, quantization: quantization)
         }
         guard tensors.isEmpty else { throw Self.invalid("unexpected routed weights") }
-        let pool = Pool(layout: weights[0], cacheBytes: cacheBytes, readMode: readMode)
+        let pool = Pool(
+            layout: weights[0], cacheBytes: cacheBytes, readMode: readMode,
+            layerCount: weights.count)
         pool.monitorPressure()
         self.pool = pool
         decodeBudget = cacheBytes
@@ -162,6 +164,9 @@ package struct Inkling2ExpertPages {
         private let experts: Int
         private let stride: Int
         private var rows: Int
+        private let layerCount: Int
+        // Whole layers are immutable. MLX can keep using them after a pressure trim.
+        private var complete = [Int: ExpertBank]()
         private var decode: ExpertBank?
         private var prompt: ExpertBank?
         /// Calls until MLX can give back a dropped bank.
@@ -170,7 +175,10 @@ package struct Inkling2ExpertPages {
         private var misses = 0
         private var grouped = 0
 
-        init(layout: [Tensor], cacheBytes: Int, readMode: ReadMode = .mapped) {
+        init(
+            layout: [Tensor], cacheBytes: Int, readMode: ReadMode = .mapped, layerCount: Int = 0
+        ) {
+            self.layerCount = layerCount
             self.readMode = readMode
             experts = layout[0].spec.shape[0]
             stride = layout.reduce(0) { $0 + $1.stride }
@@ -206,7 +214,8 @@ package struct Inkling2ExpertPages {
             guard count != rows else { return }
             if count < rows { trims += 1 }
             rows = count
-            if decode != nil { stale = 2 }
+            if decode != nil || !complete.isEmpty { stale = 2 }
+            complete.removeAll()
             decode = nil
         }
 
@@ -227,11 +236,6 @@ package struct Inkling2ExpertPages {
             project: (_ bank: ExpertBank, _ x: MLXArray, _ routes: MLXArray, _ prompt: Bool)
                 -> MLXArray
         ) -> MLXArray {
-            let ids = indices.asArray(Int32.self).map(Int.init)
-            // Reading the next routes normally completes the previous projection.
-            // Still check it explicitly before any bank can be overwritten.
-            forward?.finish()
-            precondition(ids.allSatisfy { (0 ..< experts).contains($0) })
             let planes = tensors.map(\.plane)
             let experts = experts
             let mode = readMode
@@ -242,6 +246,26 @@ package struct Inkling2ExpertPages {
                     mode.read(tensors[first + i], id: key % experts, into: row.baseAddress!)
                 }
             }
+            let prefill = indices.dim(-2) != 1
+            let fits = layerCount > 0 && maximum >= layerCount * experts
+            func projectComplete(_ bank: ExpertBank) -> MLXArray {
+                if !prefill { requests += indices.size }
+                let output = project(bank, x, indices, prefill)
+                // Bound prompt activations as in the scratch path.
+                if prefill || forward == nil { eval(output) }
+                return output
+            }
+            // Once a layer is complete, indices can stay on the GPU.
+            if fits, let output = lock.withLock({ complete[layer].map(projectComplete) }) {
+                forward?.finish()
+                return output
+            }
+
+            let ids = indices.asArray(Int32.self).map(Int.init)
+            // Reading the next routes normally completes the previous projection.
+            // Still check it explicitly before any bank can be overwritten.
+            forward?.finish()
+            precondition(ids.allSatisfy { (0 ..< experts).contains($0) })
             return lock.withLock {
                 while busy { lock.wait() }
                 // MLX keeps a dropped bank. It gets there shortly after the last output
@@ -249,6 +273,26 @@ package struct Inkling2ExpertPages {
                 if stale > 0 {
                     stale -= 1
                     if stale == 0 { Memory.clearCache() }
+                }
+                if prefill && pressure == .normal { resize(maximum) }
+                // A long prompt touches most experts. Load each layer once if the
+                // grant covers the entire model. Never allocate both kinds of bank.
+                if fits, pressure == .normal, rows == maximum,
+                    !complete.isEmpty || (prefill && indices.size >= 4 * experts)
+                {
+                    if let bank = complete[layer] { return projectComplete(bank) }
+                    // No forward still owns the mutable banks. Release the decode
+                    // allocation before filling layers and reuse any prompt scratch.
+                    if decode != nil {
+                        decode = nil
+                        Memory.clearCache()
+                    }
+                    let bank = prompt ?? ExpertBank(capacity: experts, planes: planes)
+                    prompt = nil
+                    bank.fill((0 ..< experts).map { ($0, $0) }, group: 3, read: read)
+                    grouped += experts
+                    complete[layer] = bank
+                    return projectComplete(bank)
                 }
                 let result: MLXArray
                 // Decoding feeds one position per row.
@@ -276,7 +320,6 @@ package struct Inkling2ExpertPages {
                     requests += ids.count
                     result = outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 0)
                 } else {
-                    if pressure == .normal { resize(maximum) }
                     // Preserve the full expert axis for MLX's sorted kernel selection.
                     let bank = prompt ?? ExpertBank(capacity: experts, planes: planes)
                     prompt = bank
