@@ -194,6 +194,42 @@ struct NemoMTPTests {
         }
     }
 
+    @Test("Stopping after 48 tokens releases the private predictor and keeps exact target IDs")
+    func stopReleasesPredictor() throws {
+        let target = try NemoChonkTests.makeModel()
+        target.train(false)
+        let prompt = [3, 7, 11]
+        weak var loaded: NemoChonkPredictor?
+        func start() throws -> NemoChonkMTPGreedyIterator {
+            let cfg = target.configuration
+            let head = NemoPredictionHead(cfg, dsa: cfg.dsa, shortcut: true, quantization: nil)
+            head.train(false)
+            let predictor = NemoChonkPredictor(target: target, head: head)
+            loaded = predictor
+            return try NemoChonkMTPGreedyIterator(
+                predictor: predictor, prompts: [prompt], policy: .fixed(2))
+        }
+        let iterator = try start()
+        let cache = try target.newCache(parameters: nil)
+        var x = MLXArray(prompt).reshaped(1, -1)
+        func compareNext() {
+            x = argMax(target(x, cache: cache)[0..., -1, 0...], axis: -1).reshaped(1, 1)
+            #expect(iterator.next() == x.asArray(Int.self))
+        }
+        for _ in 0 ..< 48 { compareNext() }
+        try #require(loaded != nil)
+        let proposals = iterator.proposed
+        let rounds = iterator.rounds
+        try #require(proposals > 0)
+        iterator.stopDrafting()
+        #expect(loaded == nil)
+        #expect(iterator.rounds == rounds)
+        for _ in 0 ..< 16 { compareNext() }
+        #expect(iterator.proposed == proposals)
+        // At most two verified tokens were still queued when the peer arrived.
+        #expect((14 ... 16).contains(iterator.roundsByDepth[0]))
+    }
+
     @Test("Stopping drains the verified copy and never proposes its repeating suffix again")
     func stopDraftingWithPendingCopy() throws {
         let target = try NemoChonkTests.makeModel()

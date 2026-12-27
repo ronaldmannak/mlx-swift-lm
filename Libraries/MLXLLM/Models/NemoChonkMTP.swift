@@ -304,7 +304,7 @@ struct NemoDraftController {
 /// Each step yields one token per row. The caller handles EOS and output limits.
 /// A batch commits only the prefix verified for every row.
 public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
-    private let predictor: NemoChonkPredictor
+    private let target: NemoChonkModel
     private let fixedDepth: Int
     private var controller: NemoDraftController?
     private var lookup: VerifiedPromptLookup?
@@ -315,7 +315,8 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     private var deferredTokens = [MLXArray]()
     private var deferredHidden = [MLXArray]()
     private let cache: [KVCache]
-    private var draft: (seed: MLXArray, history: CacheList)?
+    // A permanent stop releases the private head and optional Q4 projection with the history.
+    private var draft: (predictor: NemoChonkPredictor, seed: MLXArray, history: CacheList)?
     private let rows: Int
     // Benchmark only. A wide projection can reorder floating-point reductions.
     private let bulkVerificationHead: Bool
@@ -410,7 +411,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             }
             lookup = VerifiedPromptLookup()
         }
-        self.predictor = predictor
+        self.target = target
         rows = prompts.count
         let solo = rows == 1 && target.pages == nil && !target.isTensorParallel
         let environment = ProcessInfo.processInfo.environment
@@ -472,13 +473,13 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
                 configuration: nil, cache: cache, history: [], features: h)
         }
         let seed = predictor.advance(shifted, previous: h, history: history)[0..., (-1)..., 0...]
-        draft = (seed, history)
+        draft = (predictor, seed, history)
     }
 
     /// Permanently switch a single-row, single-rank turn to target decoding.
     /// Call between next() calls. Tokens already verified still leave the queue first.
     @_spi(Pico) public func stopDrafting() {
-        guard rows == 1, !predictor.target.isTensorParallel, draft != nil else { return }
+        guard rows == 1, !target.isTensorParallel, draft != nil else { return }
         draft = nil
         controller = nil
         lookup = nil
@@ -486,7 +487,9 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         deferredHidden.removeAll()
     }
 
-    private func propose(depth: Int, seed: MLXArray, history: CacheList) -> MLXArray {
+    private func propose(
+        predictor: NemoChonkPredictor, depth: Int, seed: MLXArray, history: CacheList
+    ) -> MLXArray {
         var hidden = seed
         var proposals = [bonus]
         for i in 0 ..< depth {
@@ -501,7 +504,6 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     }
 
     private func targetStep() -> (tokens: [Int], hidden: MLXArray) {
-        let target = predictor.target
         let hidden = target.predictionHidden(bonus, cache: cache)
         let scores = target.lmHead(hidden)
         bonus =
@@ -509,7 +511,9 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
                 $0.sample(logits: scores.reshaped(1, -1)).reshaped(1, 1).asType(.int32)
             }
             ?? argMax(scores, axis: -1).asType(.int32)
-        return (bonus.asArray(Int.self), hidden)
+        // A stopped turn has one row. Widen its Int32 token on the host, avoiding an MLX cast.
+        let tokens = draft == nil ? [bonus.item(Int.self)] : bonus.asArray(Int.self)
+        return (tokens, hidden)
     }
 
     public func next() -> [Int]? {
@@ -535,6 +539,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             deferredHidden.append(hidden)
             return step
         }
+        let predictor = draft.predictor
         let history = draft.history
         var seed = draft.seed
         if !deferredTokens.isEmpty {
@@ -551,12 +556,11 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             promptLookupProposed += depth
             block = concatenated([bonus, MLXArray(copy).reshaped(1, -1)], axis: 1)
         } else {
-            block = propose(depth: depth, seed: seed, history: history)
+            block = propose(predictor: predictor, depth: depth, seed: seed, history: history)
             // Start the GPU now, so it drafts while the CPU sets up the verification pass.
             asyncEval(block)
         }
         let verification = NemoVerification(shareGDPWeights: shareGDPWeights)
-        let target = predictor.target
         let hidden = target.predictionHidden(block, cache: cache, verification: verification)
         let shared =
             sharedVerificationHead ? nemoSharedVerificationProjection(target.lmHead, hidden) : nil
@@ -601,7 +605,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         seed =
             predictor.advance(verified, previous: hidden[0..., ..<kept, 0...], history: history)[
                 0..., (-1)..., 0...]
-        self.draft = (seed, history)
+        self.draft = (predictor, seed, history)
         // Measure only the policy the controller selected.
         if copy == nil {
             controller?.observe(
