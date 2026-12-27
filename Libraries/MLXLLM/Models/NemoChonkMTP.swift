@@ -310,12 +310,12 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     private var lookup: VerifiedPromptLookup?
     private let targetSampler: (any LogitSampler)?
     public private(set) var promptLookupProposed = 0
-    public var promptLookupRounds: Int { lookup?.copyRounds ?? 0 }
-    public var promptLookupAccepted: Int { lookup?.copyAccepted ?? 0 }
+    public private(set) var promptLookupRounds = 0
+    public private(set) var promptLookupAccepted = 0
     private var deferredTokens = [MLXArray]()
     private var deferredHidden = [MLXArray]()
     private let cache: [KVCache]
-    private let history: CacheList
+    private var draft: (seed: MLXArray, history: CacheList)?
     private let rows: Int
     // Benchmark only. A wide projection can reorder floating-point reductions.
     private let bulkVerificationHead: Bool
@@ -323,12 +323,11 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     let shareGDPWeights: Bool
     private var pending: [[Int]]
     private var bonus: MLXArray
-    private var seed: MLXArray
     public private(set) var proposed = 0
     public private(set) var accepted = 0
     public private(set) var rounds = 0
 
-    /// Index zero counts ordinary target steps during adaptive decoding.
+    /// Index zero counts ordinary target steps, including after drafting stops.
     public private(set) var roundsByDepth = [Int](repeating: 0, count: 5)
 
     public convenience init(predictor: NemoChonkPredictor, prompts: [[Int]], draftCount: Int = 1)
@@ -433,7 +432,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         let consumed = hit?.tokenCount ?? 0
         reusedPromptTokens = consumed
         cache = try hit?.cache.map { $0.copy() } ?? target.newCache(parameters: nil)
-        history = predictor.head.layer.newCache()
+        let history = predictor.head.layer.newCache()
         let full = MLXArray(prompts.flatMap { $0 }).reshaped(rows, -1)
         let ids = consumed == 0 ? full : full[0..., consumed...]
         // Preserve the target's prefill boundaries. In particular, projecting
@@ -472,10 +471,22 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
                 target: target, predictor: target, tokens: tokens,
                 configuration: nil, cache: cache, history: [], features: h)
         }
-        seed = predictor.advance(shifted, previous: h, history: history)[0..., (-1)..., 0...]
+        let seed = predictor.advance(shifted, previous: h, history: history)[0..., (-1)..., 0...]
+        draft = (seed, history)
     }
 
-    private func propose(depth: Int) -> MLXArray {
+    /// Permanently switch a single-row, single-rank turn to target decoding.
+    /// Call between next() calls. Tokens already verified still leave the queue first.
+    @_spi(Pico) public func stopDrafting() {
+        guard rows == 1, !predictor.target.isTensorParallel, draft != nil else { return }
+        draft = nil
+        controller = nil
+        lookup = nil
+        deferredTokens.removeAll()
+        deferredHidden.removeAll()
+    }
+
+    private func propose(depth: Int, seed: MLXArray, history: CacheList) -> MLXArray {
         var hidden = seed
         var proposals = [bonus]
         for i in 0 ..< depth {
@@ -489,25 +500,33 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         return concatenated(proposals, axis: 1)
     }
 
+    private func targetStep() -> (tokens: [Int], hidden: MLXArray) {
+        let target = predictor.target
+        let hidden = target.predictionHidden(bonus, cache: cache)
+        let scores = target.lmHead(hidden)
+        bonus =
+            targetSampler.map {
+                $0.sample(logits: scores.reshaped(1, -1)).reshaped(1, 1).asType(.int32)
+            }
+            ?? argMax(scores, axis: -1).asType(.int32)
+        return (bonus.asArray(Int.self), hidden)
+    }
+
     public func next() -> [Int]? {
         if !pending.isEmpty { return pending.removeFirst() }
+        rounds += 1
+        guard let draft else {
+            roundsByDepth[0] += 1
+            return targetStep().tokens
+        }
         let requested = controller?.depth ?? fixedDepth
         // Copying skips the predictor, so it can pay off even during greedy cooldown.
         let copy = lookup?.copied(limit: controller == nil ? fixedDepth : 4)
         let depth = copy?.count ?? requested
         let start = controller == nil ? 0 : DispatchTime.now().uptimeNanoseconds
-        rounds += 1
         roundsByDepth[depth] += 1
         if depth == 0 {
-            let target = predictor.target
-            let hidden = target.predictionHidden(bonus, cache: cache)
-            let scores = target.lmHead(hidden)
-            bonus =
-                targetSampler.map {
-                    $0.sample(logits: scores.reshaped(1, -1)).reshaped(1, 1).asType(.int32)
-                }
-                ?? argMax(scores, axis: -1).asType(.int32)
-            let step = bonus.asArray(Int.self)
+            let (step, hidden) = targetStep()
             controller?.observe(kept: 1, nanoseconds: DispatchTime.now().uptimeNanoseconds - start)
             // Delay draft work during greedy decoding. At most 32 verified pairs
             // accumulate before the next probe, regardless of generation length.
@@ -516,6 +535,8 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             deferredHidden.append(hidden)
             return step
         }
+        let history = draft.history
+        var seed = draft.seed
         if !deferredTokens.isEmpty {
             seed =
                 predictor.advance(
@@ -530,7 +551,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             promptLookupProposed += depth
             block = concatenated([bonus, MLXArray(copy).reshaped(1, -1)], axis: 1)
         } else {
-            block = propose(depth: depth)
+            block = propose(depth: depth, seed: seed, history: history)
             // Start the GPU now, so it drafts while the CPU sets up the verification pass.
             asyncEval(block)
         }
@@ -567,6 +588,10 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         // Rebuild the draft tail with verified target states. The speculative
         // hidden states are not valid context, even for a correct token.
         lookup?.append(Array(tokens[base ..< base + kept]), accepted: matched)
+        if copy != nil {
+            promptLookupRounds += 1
+            promptLookupAccepted += matched
+        }
         if copy == nil && depth > 1 {
             let removed = history.trim(depth - 1)
             precondition(removed == depth - 1)
@@ -576,6 +601,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         seed =
             predictor.advance(verified, previous: hidden[0..., ..<kept, 0...], history: history)[
                 0..., (-1)..., 0...]
+        self.draft = (seed, history)
         // Measure only the policy the controller selected.
         if copy == nil {
             controller?.observe(
