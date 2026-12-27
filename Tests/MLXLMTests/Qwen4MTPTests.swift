@@ -137,6 +137,28 @@ import Testing
         }
     }
 
+    @Test(arguments: [512, 4096])
+    func shortQ4OutputProjectionsMatchSingleTokens(inputs: Int) throws {
+        try withRandomState(MLXRandom.RandomState(seed: 134)) {
+            let layer = q4(2048, inputs: inputs)
+            for width in 2 ... 3 {
+                let padded = MLXRandom.normal([1, width, inputs + 8]).asType(.bfloat16)
+                let x = padded[0..., 0..., ..<inputs]
+                let rows = (0 ..< width).map { layer(x[0..., $0 ..< ($0 + 1), 0...].contiguous()) }
+                let expected = concatenated(rows, axis: 1).asData().data
+                try Qwen4Verification.$chatQ4.withValue(true) {
+                    #expect(sharedVerificationProjection(layer, x, bits: 4) == nil)
+                    try Qwen4Verification.$expandedQ4.withValue(true) {
+                        let shared = try #require(sharedVerificationProjection(layer, x, bits: 4))
+                        #expect(shared.asData().data == expected)
+                        let verified = qwen4Projection(layer, x, decodeOrder: true)
+                        #expect(verified.asData().data == expected)
+                    }
+                }
+            }
+        }
+    }
+
     @Test func shortQ4VerificationIsScopedToChat() throws {
         try withRandomState(MLXRandom.RandomState(seed: 133)) {
             let fusion = Qwen4ExpFusedProjection()
@@ -174,7 +196,13 @@ import Testing
             #expect(sharedVerificationProjection(q4(65), x, bits: 4) == nil)
             #expect(sharedVerificationProjection(q4(64, groupSize: 32), x, bits: 4) == nil)
             let narrow = MLXArray.ones([1, 2, 512], dtype: .bfloat16)
-            #expect(sharedVerificationProjection(q4(64, inputs: 512), narrow, bits: 4) == nil)
+            Qwen4Verification.$expandedQ4.withValue(true) {
+                #expect(sharedVerificationProjection(q4(64, inputs: 512), narrow, bits: 4) == nil)
+                let other = MLXArray.ones([1, 2, 1024], dtype: .bfloat16)
+                #expect(sharedVerificationProjection(q4(2048, inputs: 1024), other, bits: 4) == nil)
+                let wide = MLXArray.ones([1, 4, 512], dtype: .bfloat16)
+                #expect(sharedVerificationProjection(q4(2048, inputs: 512), wide, bits: 4) == nil)
+            }
         }
     }
 
