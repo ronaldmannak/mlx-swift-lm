@@ -1730,8 +1730,13 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         let fullShared: MLXArray
         let sharedGate: MLXArray
         if decodeOrder {
-            let a = qwen4Projection(sharedExpert.gateProj, x, decodeOrder: true)
-            let b = qwen4Projection(sharedExpert.upProj, x, decodeOrder: true)
+            let gateProj = sharedExpert.gateProj
+            let upProj = sharedExpert.upProj
+            let pair =
+                pages == nil && shardingGroup == nil
+                ? pairedQwen4Verification(gateProj, upProj, x) : nil
+            let a = pair?.gate ?? qwen4Projection(gateProj, x, decodeOrder: true)
+            let b = pair?.up ?? qwen4Projection(upProj, x, decodeOrder: true)
             fullShared = qwen4Projection(sharedExpert.downProj, swiGLU(a, b), decodeOrder: true)
             sharedGate = qwen4Projection(sharedExpertGate, x, decodeOrder: true)
         } else if let projected = sharedProjection(x, sharedProjections) {

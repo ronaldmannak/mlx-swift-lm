@@ -5,11 +5,8 @@ import MLXNN
 
 // Keep the one-token affine reduction (16 values per lane for Q4, 8 for Q6 and Q8).
 // Verification rows reuse the same packed weights and quantization parameters.
-private let sharedVerificationHead = MLXFast.metalKernel(
-    name: "shared_verify_affine",
-    inputNames: ["x", "weight", "scales", "biases"],
-    outputNames: ["output"],
-    source: """
+private enum VerificationProjectionKernel {
+    private static let body = """
         const uint lane = thread_index_in_simdgroup;
         const uint first = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup * 4;
         const uint start = threadgroup_position_in_grid.y * Rows;
@@ -81,7 +78,55 @@ private let sharedVerificationHead = MLXFast.metalKernel(
                 if (lane == 0 && start + t < count) output[(start + t) * V + first + j] = T(logit);
             }
         }
-        """, ensureRowContiguous: true)
+        """
+
+    static let single = MLXFast.metalKernel(
+        name: "shared_verify_affine",
+        inputNames: ["x", "weight", "scales", "biases"],
+        outputNames: ["output"], source: body, ensureRowContiguous: true)
+
+    // Each grid plane runs the same reduction on its own checkpoint buffers. Store
+    // both BF16 results before the existing SwiGLU, just as in separate dispatches.
+    static let pair = MLXFast.metalKernel(
+        name: "paired_verify_affine",
+        inputNames: ["x", "gateW", "gateS", "gateB", "upW", "upS", "upB"],
+        outputNames: ["gateOut", "upOut"],
+        source: """
+            const bool up = threadgroup_position_in_grid.z == 1;
+            const device uint *weight = up ? upW : gateW;
+            const device T *scales = up ? upS : gateS;
+            const device T *biases = up ? upB : gateB;
+            device T *output = up ? upOut : gateOut;
+
+            """ + body, ensureRowContiguous: true)
+}
+
+func pairedQwen4Verification(_ gate: Linear, _ up: Linear, _ x: MLXArray)
+    -> (gate: MLXArray, up: MLXArray)?
+{
+    func inputs(_ layer: Linear) -> (weight: MLXArray, scales: MLXArray, biases: MLXArray)? {
+        guard type(of: layer) == QuantizedLinear.self, let q = layer as? QuantizedLinear,
+            q.mode == .affine, q.bits == 4, q.groupSize == 64, q.bias == nil,
+            q.globalScale == nil, let biases = q.biases,
+            q.weight.shape == [512, 256], q.weight.dtype == .uint32,
+            q.scales.shape == [512, 32], q.scales.dtype == .bfloat16,
+            biases.shape == [512, 32], biases.dtype == .bfloat16
+        else { return nil }
+        return (q.weight, q.scales, biases)
+    }
+    guard Qwen4Verification.pairQ4, Qwen4Verification.chatQ4,
+        x.ndim == 3, x.dim(0) == 1, (2 ... 3).contains(x.dim(1)),
+        x.dim(2) == 2048, x.dtype == .bfloat16, Device.defaultDevice().deviceType == .gpu,
+        let a = inputs(gate), let b = inputs(up)
+    else { return nil }
+    let rows = x.dim(1)
+    let outputs = VerificationProjectionKernel.pair(
+        [x, a.weight, a.scales, a.biases, b.weight, b.scales, b.biases],
+        template: [("Bits", 4), ("K", 2048), ("V", 512), ("Rows", rows), ("T", x.dtype)],
+        grid: (512 / 8 * 64, 1, 2), threadGroup: (64, 1, 1),
+        outputShapes: [[1, rows, 512], [1, rows, 512]], outputDTypes: [x.dtype, x.dtype])
+    return (outputs[0], outputs[1])
+}
 
 private func sharedProjection(_ q: QuantizedLinear, _ hidden: MLXArray, tile: Int) -> MLXArray? {
     guard q.mode == .affine, q.bits == 8 || q.bits == 6 || q.bits == 4, q.groupSize == 64,
@@ -102,7 +147,7 @@ private func sharedProjection(_ q: QuantizedLinear, _ hidden: MLXArray, tile: In
         guard (2 ... 3).contains(rows), k == 2048 || sharedOutput else { return nil }
         if sharedOutput { Qwen4Verification.observeOutput?(k) }
     }
-    return sharedVerificationHead(
+    return VerificationProjectionKernel.single(
         [hidden, q.weight, q.scales, biases],
         template: [("Bits", q.bits), ("K", k), ("V", v), ("Rows", tile), ("T", hidden.dtype)],
         grid: (v / 8 * 64, (rows + tile - 1) / tile, 1), threadGroup: (64, 1, 1),
@@ -115,6 +160,7 @@ package enum Qwen4Verification {
     @TaskLocal package static var shareWeights = false
     @TaskLocal package static var chatQ4 = false
     @TaskLocal package static var expandedQ4 = false
+    @TaskLocal package static var pairQ4 = false
     @TaskLocal package static var observeOutput: (@Sendable (Int) -> Void)?
 }
 
