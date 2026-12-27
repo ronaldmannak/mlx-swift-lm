@@ -461,7 +461,7 @@ import Testing
     }
 
     private struct ChatScript: LogitProcessor {
-        var supportsDraftReplay: Bool { true }
+        var supportsDraftReplay = true
         var matches: Range<Int> = 8 ..< 10
         var sampled = 0
         func prompt(_ prompt: MLXArray) {}
@@ -732,5 +732,51 @@ import Testing
         #expect(throws: ModelFactoryError.self) {
             try head.prepareCheckpoint(.init(weights: [:]))
         }
+    }
+
+    @Test(arguments: [0, 1, 2]) func greedyCopyCommitsOnlyVerifiedIDs(accepted: Int) throws {
+        let (target, _) = try fixture()
+        quantize(model: target, groupSize: 64, bits: 6) { path, _ in path == "lm_head" }
+        let plan = try #require(
+            Qwen4Proposals(head: target.mtpVocabulary, count: 64, copyEnabled: true))
+        let head = Qwen4MTPHead(try configuration(), deltaNorms: false, proposals: plan)
+        head.apply { $0.dtype.isFloatingPoint ? $0.asType(.bfloat16) : $0 }
+        head.train(false)
+
+        // The first target token (1) completes a six-token suffix. Copy two
+        // proposals, replacing the first mismatch or the position after both.
+        let prefix: [Int32] = [10, 11, 12, 13, 14]
+        var source = prefix + [1, 2, 3, 4]
+        source[6 + accepted] = 42
+        let prompt = source + prefix
+        let input = LMInput(tokens: MLXArray(prompt))
+        let params = try speculativeParameters()
+        func run(replay: Bool) throws -> MTPSpeculativeTokenIterator {
+            var iterator = try MTPSpeculativeTokenIterator(
+                input: input, mainModel: target, drafter: head, parameters: params,
+                blockSize: 3,
+                components: GenerationComponents {
+                    ChatScript(supportsDraftReplay: replay, matches: 0 ..< 0)
+                })
+            for expected in 1 ... (accepted + 2) { #expect(iterator.next() == expected) }
+            return iterator
+        }
+
+        // A non-replayable processor retains the per-row verification and commit path.
+        let reference = try run(replay: false)
+        let batched = try run(replay: true)
+        #expect(batched.qwen4CopyRounds == 1)
+        #expect(batched.qwen4CopyAccepted == accepted)
+        #expect(batched.mainCacheStorage.processedTokenCount == prompt.count + accepted + 1)
+        #expect(batched.drafterState?.nextPosition == prompt.count + accepted + 1)
+        let seed = try #require(batched.drafterState?.seedHidden)
+        let expectedSeed = try #require(reference.drafterState?.seedHidden)
+        #expect(arrayEqual(seed, expectedSeed).item(Bool.self))
+        let stats = try #require(batched.speculativeDecodingTelemetry)
+        #expect(stats == reference.speculativeDecodingTelemetry)
+        #expect(stats.roundCount == 1 && stats.targetModelCallCount == 1)
+        #expect(stats.draftModelCallCount == 0 && stats.draftTokenCount == 2)
+        #expect(stats.acceptedDraftTokenCount == accepted)
+        #expect(stats.targetVerifiedTokenCount == 3 && stats.emittedTokenCount == accepted + 2)
     }
 }

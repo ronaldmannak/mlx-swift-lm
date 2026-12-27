@@ -299,6 +299,13 @@ public protocol StatefulMTPDrafterModel: MTPDrafterModel {
     )
 }
 
+/// Can commit the verifier's host IDs directly, including the correction or bonus.
+package protocol GreedyPrefixMTPDrafter: StatefulMTPDrafterModel {
+    func commitGreedyPrefix(
+        target: any LanguageModel, targetHidden: MLXArray, tokens: [Int],
+        state: inout MTPDrafterState)
+}
+
 /// May propose fewer rows than the requested upper bound on each round.
 package protocol VariableMTPDrafter: StatefulMTPDrafterModel {}
 
