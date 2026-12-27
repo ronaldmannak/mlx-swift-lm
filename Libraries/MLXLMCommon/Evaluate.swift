@@ -580,7 +580,7 @@ public struct ArgMaxSampler: LogitSampler {
 /// `mlx_lm.sample_utils.make_sampler`.
 public struct TopPSampler: LogitDistributionSampler {
     let temp: MLXArray
-    private let filters: SamplingFilters
+    let filters: SamplingFilters
     let randomState: MLXRandom.RandomState
     let isSeeded: Bool
 
