@@ -4,8 +4,9 @@ import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
-import MLXVLM
 import Testing
+
+@testable import MLXVLM
 
 // MARK: - Config decode (no MLX kernels required)
 
@@ -385,6 +386,76 @@ struct Gemma4AssistantCompatibilityTests {
 
 // MARK: - MaskedEmbedder forward (use_ordered_embeddings)
 
+private func expectCandidateParity(
+    _ head: Gemma4AssistantMaskedEmbedder, hidden: MLXArray, embedding: Embedding
+) throws {
+    let logits = head(hidden, tiedEmbedding: embedding)
+    let dense = ArgMaxSampler().sample(logits: logits)
+    let sparse = try #require(head.greedyTokens(hidden, tiedEmbedding: embedding))
+    #expect(sparse.dtype == dense.dtype)
+    #expect(sparse.shape == dense.shape)
+    #expect(sparse.asArray(UInt32.self) == dense.asArray(UInt32.self))
+}
+
+@Test
+func testMaskedGreedyRoundsBeforeChoosingCanonicalWinner() throws {
+    let head = Gemma4AssistantMaskedEmbedder(config: orderedSyntheticConfig(topK: 1))
+    // The winning centroid always lists ID 7 before ID 3.
+    try head.update(
+        parameters: ModuleParameters.unflattened([
+            "token_ordering": MLXArray([7, 3, 0, 2, 1, 4, 5, 6] as [Int32]),
+            "centroids.weight": MLXArray((0 ..< 16).map { $0 == 0 ? Float(1) : 0 }, [4, 4]),
+        ]), verify: [])
+    let hidden = MLXArray([1, 0, 0, 0] as [Float], [1, 1, 4])
+    for dtype in [DType.float16, .bfloat16] {
+        let h = hidden.asType(dtype)
+        let cases: [(Float, Float, Int)] = [
+            (2, 1, 7), (1, 1, 3), (1.0001, 1, 3), (-4096, -4096, 0),
+        ]
+        for (first, second, expected) in cases {
+            var weights = Array(repeating: Float(0), count: 8 * 4)
+            weights[7 * 4] = first
+            weights[3 * 4] = second
+            let embedding = Embedding(weight: MLXArray(weights, [8, 4]))
+            try expectCandidateParity(head, hidden: h, embedding: embedding)
+            let token = try #require(head.greedyTokens(h, tiedEmbedding: embedding))
+            #expect(token.item(Int.self) == expected)
+        }
+    }
+}
+
+@Test
+func testMaskedGreedyAcceptsDuplicateIDsAndDeclinesInvalidRouting() throws {
+    let hidden = MLXArray.ones([1, 1, 4])
+    let embedding = Embedding(weight: MLXArray.ones([8, 4]))
+    let drafter = Gemma4AssistantDraftModel(orderedSyntheticConfig())
+    let head = try #require(drafter.maskedEmbedding)
+    for id in [Int32(5), -1, 8] {
+        let weights = drafter.sanitize(weights: [
+            "masked_embedding.token_ordering": MLXArray(Array(repeating: id, count: 8))
+        ])
+        try drafter.update(parameters: ModuleParameters.unflattened(weights), verify: [])
+        if id == 5 {
+            try expectCandidateParity(head, hidden: hidden, embedding: embedding)
+            let token = try #require(head.greedyTokens(hidden, tiedEmbedding: embedding))
+            #expect(token.item(Int.self) == 5)
+        } else {
+            #expect(head.greedyTokens(hidden, tiedEmbedding: embedding) == nil)
+            let dense = head(hidden, tiedEmbedding: embedding)
+            #expect((dense .== embedding.asLinear(hidden)).all().item(Bool.self))
+        }
+    }
+    for config in [
+        orderedSyntheticConfig(centroids: 3), orderedSyntheticConfig(topK: 0),
+        orderedSyntheticConfig(topK: 5),
+    ] {
+        let malformed = Gemma4AssistantMaskedEmbedder(config: config)
+        #expect(malformed.greedyTokens(hidden, tiedEmbedding: embedding) == nil)
+        let dense = malformed(hidden, tiedEmbedding: embedding)
+        #expect((dense .== embedding.asLinear(hidden)).all().item(Bool.self))
+    }
+}
+
 /// Independent correctness pin for the centroid-routed sparse LM head.
 ///
 /// With an identity `token_ordering` (cluster `c` owns tokens `[c·vsc, …)`), the
@@ -445,6 +516,7 @@ func testMaskedEmbedderQuantizedTiedEmbedding() throws {
     let lmHead = (MLXArray(0 ..< (v * h)).asType(.float32) * 0.001 - 0.05).reshaped([v, h])
     let quantEmb = QuantizedEmbedding(weight: lmHead, groupSize: 64, bits: 4)
 
+    try expectCandidateParity(emb, hidden: hidden, embedding: quantEmb)
     let masked = emb(hidden, tiedEmbedding: quantEmb).reshaped([v])
     // Dense reference over dequantized rows (the head must reproduce these).
     let dequant = quantEmb(MLXArray(0 ..< v))  // [v, h]
@@ -502,6 +574,7 @@ func testMaskedEmbedderScoresThroughAHadamardEmbedding() throws {
             "signs": MLXArray((0 ..< h).map { $0 % 3 == 0 ? Float(-1) : 1 })
         ]))
 
+    try expectCandidateParity(emb, hidden: hidden, embedding: rotated)
     let masked = emb(hidden, tiedEmbedding: rotated).reshaped([v])
     let dense = matmul(hidden, rotated(MLXArray(0 ..< v)).swappedAxes(-1, -2)).reshaped([v])
 
@@ -529,6 +602,7 @@ func testMaskedEmbedderMultiRowMatchesDense() throws {
     let hidden = (MLXArray(0 ..< (2 * 3 * h)).asType(.float32) * 0.05 - 0.6).reshaped([2, 3, h])
     let lmHead = (MLXArray(0 ..< (v * h)).asType(.float32) * 0.1 - 1.0).reshaped([v, h])
 
+    try expectCandidateParity(emb, hidden: hidden, embedding: Embedding(weight: lmHead))
     let masked = emb(hidden, tiedEmbedding: Embedding(weight: lmHead))
     // Elementwise reference: GPU float32 matmul can run at reduced precision.
     let dense = (hidden.expandedDimensions(axis: -2) * lmHead).sum(axis: -1)
@@ -683,8 +757,8 @@ func testGemma4UnifiedAssistantConfigurationDecodes() throws {
 /// `draftBlock` as the target (the pre-fix guard only recognized `Gemma4`
 /// and trapped on `Gemma4Unified`, which the iterator surfaced as sticky
 /// passthrough — MTP silently disabled for the 12B).
-@Test
-func testDraftBlockAcceptsGemma4UnifiedTarget() throws {
+@Test(arguments: [false, true])
+func testDraftBlockAcceptsGemma4UnifiedTarget(ordered: Bool) throws {
     let unifiedJSON = """
         {
           "model_type": "gemma4_unified",
@@ -742,7 +816,7 @@ func testDraftBlockAcceptsGemma4UnifiedTarget() throws {
           "model_type": "gemma4_unified_assistant",
           "backbone_hidden_size": 8,
           "tie_word_embeddings": true,
-          "use_ordered_embeddings": false,
+          "use_ordered_embeddings": \(ordered),
           "num_centroids": 2,
           "centroid_intermediate_top_k": 1,
           "text_config": {
@@ -769,6 +843,12 @@ func testDraftBlockAcceptsGemma4UnifiedTarget() throws {
     let drafterConfig = try JSONDecoder().decode(
         Gemma4AssistantConfiguration.self, from: Data(drafterJSON.utf8))
     let drafter = Gemma4AssistantDraftModel(drafterConfig)
+    if let head = drafter.maskedEmbedding {
+        try head.update(
+            parameters: ModuleParameters.unflattened([
+                "token_ordering": MLXArray((0 ..< 32).reversed().map { Int32($0) })
+            ]), verify: [])
+    }
     #expect(drafter.isCompatible(with: target))
     try drafter.validateCompatibility(with: target)
 
@@ -785,6 +865,22 @@ func testDraftBlockAcceptsGemma4UnifiedTarget() throws {
     )
     eval(proposed)
     #expect(proposed.shape == [1, 2])
+
+    // A custom sampler must still consume full-vocabulary logits at every step.
+    final class DenseGreedy: LogitSampler {
+        var shapes = [[Int]]()
+        func sample(logits: MLXArray) -> MLXArray {
+            shapes.append(logits.shape)
+            return argMax(logits, axis: -1)
+        }
+    }
+    let sampler = DenseGreedy()
+    let reference = drafter.draftBlock(
+        target: target, lastToken: MLXArray([Int32(3)]), lastHidden: lastHiddenSlice,
+        sharedKV: sharedKV, positionDeltas: nil, queryOffset: cache.first?.offset ?? 8,
+        blockSize: 3, sampler: sampler)
+    #expect(sampler.shapes == [[1, 32], [1, 32]])
+    #expect(proposed.asArray(UInt32.self) == reference.asArray(UInt32.self))
 }
 
 private final class NonGemmaTarget: Module, LanguageModel, KVCacheDimensionProvider {

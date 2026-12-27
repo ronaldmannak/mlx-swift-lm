@@ -77,6 +77,7 @@ public final class Gemma4AssistantMaskedEmbedder: Module {
     public let numCentroids: Int
     public let topK: Int
     public let vocabSizePerCentroid: Int
+    fileprivate var validTokenIDs = true
 
     public init(config: Gemma4AssistantConfiguration) {
         let textCfg = config.textConfiguration
@@ -99,6 +100,38 @@ public final class Gemma4AssistantMaskedEmbedder: Module {
     /// `tiedEmbedding` is the embedding *module*, not its `.weight`: a
     /// `QuantizedEmbedding`'s weight is packed and cannot reshape to `H`.
     public func callAsFunction(_ hiddenStates: MLXArray, tiedEmbedding: Embedding) -> MLXArray {
+        guard let candidates = candidates(hiddenStates, tiedEmbedding: tiedEmbedding) else {
+            return tiedEmbedding.asLinear(hiddenStates)
+        }
+        let out = broadcast(
+            candidates.mask, to: [hiddenStates.dim(0), hiddenStates.dim(1), vocabSize])
+        return putAlong(out, candidates.ids, values: candidates.logits, axis: -1)
+    }
+
+    /// Greedy proposals alone can skip the vocabulary-sized scatter. Centroid order
+    /// is arbitrary, so an argmax over the candidate indices would break ties differently.
+    func greedyTokens(_ hiddenStates: MLXArray, tiedEmbedding: Embedding) -> MLXArray? {
+        guard topK < numCentroids,
+            let candidates = candidates(hiddenStates, tiedEmbedding: tiedEmbedding)
+        else { return nil }
+
+        let maximum = candidates.logits.max(axis: -1, keepDims: true)
+        let winners = MLX.where(candidates.logits .== maximum, candidates.ids, Int32.max)
+        let lowest = winners.min(axis: -1)
+        // In low precision, subtracting one can leave the mask tied with every
+        // selected score. Dense argmax then returns the first vocabulary ID.
+        let beatsMask = maximum.squeezed(axis: -1) .> candidates.mask
+        return MLX.where(beatsMask, lowest, Int32(0)).asType(.uint32)
+    }
+
+    private func candidates(_ hiddenStates: MLXArray, tiedEmbedding: Embedding)
+        -> (ids: MLXArray, logits: MLXArray, mask: MLXArray)?
+    {
+        guard numCentroids > 0, topK > 0, topK <= numCentroids,
+            vocabSize > 0, vocabSize % numCentroids == 0,
+            tokenOrdering.size == vocabSize, tokenOrdering.dtype == .int32, validTokenIDs
+        else { return nil }
+
         let b = hiddenStates.dim(0)
         let l = hiddenStates.dim(1)
         let n = topK * vocabSizePerCentroid
@@ -115,10 +148,10 @@ public final class Gemma4AssistantMaskedEmbedder: Module {
         let selectedLogits = score(
             hidden: hiddenStates, selected: selected, tiedEmbedding: tiedEmbedding)
 
-        // Scatter to full vocab; mask_value kept on-device (no .item() sync).
-        let maskValue = selectedLogits.min() - 1
-        let out = broadcast(maskValue, to: [b, l, vocabSize]).asType(hiddenStates.dtype)
-        return putAlong(out, selected, values: selectedLogits, axis: -1)
+        // Match the dense scatter: compute the global fill before rounding the
+        // scores into the output dtype. Distinct dot products can round to a tie.
+        let mask = (selectedLogits.min() - 1).asType(hiddenStates.dtype)
+        return (selected, selectedLogits.asType(hiddenStates.dtype), mask)
     }
 
     /// `[B, L, N]` logits of the selected token IDs per input row. Scores
@@ -390,15 +423,20 @@ public final class Gemma4AssistantDraftModel: Module, MTPDrafterModel {
             let tokEmbed =
                 inputEmbed(tok) * MLXArray(embedScale, dtype: hPrev.dtype)
             let inputsEmbeds = concatenated([tokEmbed, hPrev], axis: -1)
-            let (newHidden, logits) = forwardHidden(
+            let (newHidden, h) = projectHidden(
                 inputsEmbeds: inputsEmbeds,
                 sharedKV: sharedKV,
                 queryOffset: queryOffset
             )
             hPrev = newHidden
-            // logits: [B, L, vocab]; take last step → [B, vocab]
-            let lastStepLogits = logits[0..., -1, 0...]
-            let nextTok = sampler.sample(logits: lastStepLogits)
+            let nextTok: MLXArray
+            if sampler is ArgMaxSampler,
+                let greedy = maskedEmbedding?.greedyTokens(h, tiedEmbedding: model.embedTokens)
+            {
+                nextTok = greedy[0..., -1]
+            } else {
+                nextTok = sampler.sample(logits: logits(h)[0..., -1, 0...])
+            }
             tok = nextTok.ndim == 1 ? nextTok.reshaped([nextTok.dim(0), 1]) : nextTok
             tokens.append(tok)
         }
@@ -416,6 +454,16 @@ public final class Gemma4AssistantDraftModel: Module, MTPDrafterModel {
         sharedKV: [String: (MLXArray, MLXArray)],
         queryOffset: Int
     ) -> (lastHidden: MLXArray, logits: MLXArray) {
+        let (lastHidden, h) = projectHidden(
+            inputsEmbeds: inputsEmbeds, sharedKV: sharedKV, queryOffset: queryOffset)
+        return (lastHidden, logits(h))
+    }
+
+    private func projectHidden(
+        inputsEmbeds: MLXArray,
+        sharedKV: [String: (MLXArray, MLXArray)],
+        queryOffset: Int
+    ) -> (lastHidden: MLXArray, normalized: MLXArray) {
         let textCfg = config.textConfiguration
         var h = preProjection(inputsEmbeds)
         let queryLen = h.dim(1)
@@ -465,27 +513,31 @@ public final class Gemma4AssistantDraftModel: Module, MTPDrafterModel {
         }
 
         h = model.norm(h)
-        let lastHidden = postProjection(h)
+        return (postProjection(h), h)
+    }
 
-        let logits: MLXArray
+    private func logits(_ h: MLXArray) -> MLXArray {
         if let maskedEmbedding {
-            logits = maskedEmbedding(h, tiedEmbedding: model.embedTokens)
-        } else if config.tieWordEmbeddings {
-            logits = model.embedTokens.asLinear(h)
-        } else {
-            guard let lmHead else {
-                fatalError("Gemma4 drafter: lm_head missing despite tieWordEmbeddings=false")
-            }
-            logits = lmHead(h)
+            return maskedEmbedding(h, tiedEmbedding: model.embedTokens)
         }
-        return (lastHidden, logits)
+        if config.tieWordEmbeddings { return model.embedTokens.asLinear(h) }
+        guard let lmHead else {
+            fatalError("Gemma4 drafter: lm_head missing despite tieWordEmbeddings=false")
+        }
+        return lmHead(h)
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var sanitized = filterLMHeadWeights(
             from: weights, tiedWordEmbeddings: config.tieWordEmbeddings)
         if let tokenOrdering = sanitized["masked_embedding.token_ordering"] {
-            sanitized["masked_embedding.token_ordering"] = tokenOrdering.asType(.int32)
+            let ids = tokenOrdering.asType(.int32)
+            // Reject sentinel IDs once at load time, before either head gathers rows.
+            if let maskedEmbedding {
+                maskedEmbedding.validTokenIDs = ((ids .>= 0) .&& (ids .< maskedEmbedding.vocabSize))
+                    .all().item(Bool.self)
+            }
+            sanitized["masked_embedding.token_ordering"] = ids
         }
         return sanitized
     }
