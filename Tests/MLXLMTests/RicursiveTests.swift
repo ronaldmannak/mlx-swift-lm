@@ -194,6 +194,61 @@ final class RicursiveTests: XCTestCase {
         }
     }
 
+    func testShardingKeepsGatesAndCustomCaches() throws {
+        try Device.withDefaultDevice(.cpu) {
+            try assertShardingKeepsTheModel { packed in
+                let model = try makeTiny()
+                if packed {
+                    quantize(model: model) { path, _ in
+                        (32, path.hasSuffix("g_proj") ? 8 : 4, .affine)
+                    }
+                    eval(model)
+                }
+                return model
+            }
+            var args = try tinyConfiguration()
+            args.useGatedAttention = false
+            let model = RicursiveModel(args)
+            let baseline = try shardingLogits(model)
+            try model.shard(group: MLXDistributed.initialize())
+            XCTAssertTrue(model.isSharded)
+            XCTAssertEqual(model.kvHeads, [2, 2, 2, 2, 2])
+            let decoder: any LanguageModel = model
+            let caches = try decoder.newCache(parameters: nil)
+            XCTAssertEqual(caches.map(\.maxSize), [8, 8, 8, 8, nil])
+            XCTAssertEqual((caches.last as? KVCacheSimple)?.step, 1024)
+            assertClose(try shardingLogits(model), baseline, tolerance: 1e-4, "ungated Ripple")
+        }
+    }
+
+    func testShardingRejectsInvalidHeadCountsAndPartialGroups() throws {
+        var args = try tinyConfiguration()
+        args.kvHeads = 1
+        XCTAssertThrowsError(try RicursiveModel(args).validateSharding(size: 2)) { error in
+            XCTAssertEqual(
+                error as? ShardingError,
+                .indivisible(dimension: "key-value heads", of: 1, across: 2))
+        }
+        args.kvHeads = 2
+        args.hiddenSize = 128
+        for attention in [true, false] {
+            // The output projection or down projection would split three packed groups.
+            args.headDim = attention ? 48 : 32
+            args.intermediateSize = attention ? 256 : 192
+            let model = RicursiveModel(args)
+            quantize(model: model, groupSize: 64, bits: 4)
+            XCTAssertThrowsError(try model.validateSharding(size: 2)) { error in
+                XCTAssertEqual(
+                    error as? ShardingError,
+                    .quantizationGroup(inputDimensions: 192, groupSize: 64, across: 2))
+            }
+            XCTAssertThrowsError(try model.validateSharding(size: 3))
+            XCTAssertFalse(model.isSharded)
+            XCTAssertEqual(model.kvHeads, [2, 2, 2, 2, 2])
+            XCTAssertNoThrow(try model.validateSharding(size: 1))
+        }
+    }
+
     func testCacheTypesFollowLayerTypes() throws {
         let caches = try RicursiveModel(try tinyConfiguration()).newCache(parameters: nil)
         XCTAssertEqual(caches.count, 5)

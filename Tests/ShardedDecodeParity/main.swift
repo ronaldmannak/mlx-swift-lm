@@ -226,6 +226,10 @@ func lfm3Parity(group: MLXDistributed.Group, packed: Bool) throws -> [String: An
 
 func runParity() async throws {
     var report: [String: Any] = try ["rank": group.rank, "size": group.size]
+    for bits: Int? in [nil, 4, 8] {
+        let precision = bits.map { "\($0)-bit" } ?? "float"
+        report["ricursive, \(precision)"] = try await ricursiveParity(group: group, bits: bits)
+    }
     for packed in [false, true] {
         report["lfm3, \(packed ? "mixed 4/8-bit" : "float")"] = try lfm3Parity(
             group: group, packed: packed)
