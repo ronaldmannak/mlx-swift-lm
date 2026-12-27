@@ -45,6 +45,28 @@ This path is experimental. The processor and decoder follow
 [Tencent’s Transformers implementation](https://github.com/huggingface/transformers/pull/50903).
 Full-checkpoint output quality still needs verification.
 
+## Streaming INT4 experts
+
+On macOS the text factory can read only the selected experts from a local Tencent
+Hy4.1 Flash INT4 checkpoint. Validate and reserve memory before loading the model.
+
+```swift
+let plan = try HyV4FlashExpertPlan.prepare(in: directory, cacheBytes: 4 << 30)
+var configuration = ModelConfiguration(directory: directory)
+configuration.hyV4FlashExpertPlan = plan
+```
+
+Subtract `plan.offloadedBytes` from the resident weight estimate and add
+`plan.bufferBytes`. The first value includes the biases that MLX derives from
+the INT4 scales. It excludes Engram. The second covers a prompt buffer for one
+routed layer and the supplied decode cache budget, which can range from zero
+to 32 GiB. Keep a separate allowance for KV caches and activations.
+
+A cache too small to hold one token's experts per layer uses the prompt buffer
+for decoding as well. Streaming can be much slower than resident inference.
+It requires a single process with DFly disabled. Keep the files unchanged.
+If a read fails, discard the output and reload the model.
+
 ## Tensor parallelism
 
 For text inference, set `ResolvedModelConfiguration.tensorParallelGroup` on each rank.

@@ -149,6 +149,9 @@ public struct ModelConfiguration: Sendable {
     /// File-backed Inkling 2 Mini oQ3e experts for local inference.
     public var inkling2ExpertPlan: Inkling2ExpertPlan?
 
+    /// Local, file-backed Hy4 Flash INT4 experts for text inference.
+    public var hyV4FlashExpertPlan: HyV4FlashExpertPlan?
+
     /// Components to never load, such as ``ModelComponent/vision`` for text-only use.
     ///
     /// Their weights are never read, and inputs that need them fail. You do not need this to
@@ -265,6 +268,7 @@ public struct ModelConfiguration: Sendable {
             qwen4NGramPolicy: qwen4NGramPolicy,
             qwen4ExpertPlan: qwen4ExpertPlan,
             inkling2ExpertPlan: inkling2ExpertPlan,
+            hyV4FlashExpertPlan: hyV4FlashExpertPlan,
             excludedComponents: excludedComponents,
             tensorParallelGroup: tensorParallelGroup,
             inkling2RecurrentKVCacheMode: inkling2RecurrentKVCacheMode,
@@ -325,6 +329,7 @@ extension ModelConfiguration: Equatable {
             && lhs.qwen4NGramPolicy == rhs.qwen4NGramPolicy
             && lhs.qwen4ExpertPlan == rhs.qwen4ExpertPlan
             && lhs.inkling2ExpertPlan == rhs.inkling2ExpertPlan
+            && lhs.hyV4FlashExpertPlan == rhs.hyV4FlashExpertPlan
             && lhs.excludedComponents == rhs.excludedComponents
             && lhs.generationConfig == rhs.generationConfig
             && lhs.tensorParallelGroup === rhs.tensorParallelGroup

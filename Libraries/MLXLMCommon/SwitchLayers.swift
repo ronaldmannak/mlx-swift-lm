@@ -417,12 +417,25 @@ open class FusedGateUpSwitchGLU: Module {
     }
 
     open func callAsFunction(_ x: MLXArray, _ indices: MLXArray) -> MLXArray {
+        Self.project(
+            x, indices: indices, quantized: gateUpProj is QuantizedSwitchLinear,
+            gateUp: { gateUpProj($0, $1, sortedIndices: $2) },
+            activate: { gate, up in
+                if let activationProduct { return activationProduct(gate, up) }
+                return activation(gate) * up
+            },
+            down: { downProj($0, $1, sortedIndices: $2) })
+    }
+
+    /// Resident and file-backed experts use the same sorting, activation and output layout.
+    static func project(
+        _ x: MLXArray, indices: MLXArray, quantized: Bool,
+        gateUp: (MLXArray, MLXArray, Bool) -> MLXArray,
+        activate: (MLXArray, MLXArray) -> MLXArray,
+        down: (MLXArray, MLXArray, Bool) -> MLXArray
+    ) -> MLXArray {
         var x = MLX.expandedDimensions(x, axes: [-2, -3])
-
-        let doSort = shouldSortExpertRoutes(
-            routeCount: indices.size,
-            quantized: gateUpProj is QuantizedSwitchLinear)
-
+        let doSort = shouldSortExpertRoutes(routeCount: indices.size, quantized: quantized)
         var idx = indices
         var inverseOrder = MLXArray()
 
@@ -430,18 +443,8 @@ open class FusedGateUpSwitchGLU: Module {
             (x, idx, inverseOrder) = gatherSort(x: x, indices: indices)
         }
 
-        let gateUp = gateUpProj(x, idx, sortedIndices: doSort)
-        let parts = MLX.split(gateUp, parts: 2, axis: -1)
-        let activated =
-            if let activationProduct {
-                activationProduct(parts[0], parts[1])
-            } else {
-                activation(parts[0]) * parts[1]
-            }
-        x = downProj(
-            activated,
-            idx,
-            sortedIndices: doSort)
+        let parts = MLX.split(gateUp(x, idx, doSort), parts: 2, axis: -1)
+        x = down(activate(parts[0], parts[1]), idx, doSort)
 
         if doSort {
             x = scatterUnsort(x: x, invOrder: inverseOrder, shape: indices.shape)

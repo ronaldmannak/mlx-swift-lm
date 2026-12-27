@@ -816,7 +816,16 @@ public final class LLMModelFactory: GenericModelFactory {
         do {
             let modelConfigData = try configuration.applyingInkling2CacheMode(
                 to: configData, modelType: baseConfig.modelType)
-            if let plan = configuration.inkling2ExpertPlan {
+            if let plan = configuration.hyV4FlashExpertPlan {
+                guard pipeline == nil else {
+                    throw ModelFactoryError.invalidConfiguration(
+                        "Hy4 streaming requires one process")
+                }
+                let pages = try plan.open(configuration, data: modelConfigData)
+                let args = try JSONDecoder.json5().decode(
+                    HyV4FlashConfiguration.self, from: modelConfigData)
+                model = HyV4FlashModel(args, expertPages: pages)
+            } else if let plan = configuration.inkling2ExpertPlan {
                 let pages = try plan.open(configuration, data: configData)
                 let args = try JSONDecoder.json5().decode(
                     Inkling2Configuration.self, from: modelConfigData)
@@ -935,6 +944,7 @@ public final class LLMModelFactory: GenericModelFactory {
         // Kept so a caller can tell the model holds a share.
         modelConfig.tensorParallelGroup = configuration.tensorParallelGroup
         modelConfig.inkling2ExpertPlan = configuration.inkling2ExpertPlan
+        modelConfig.hyV4FlashExpertPlan = configuration.hyV4FlashExpertPlan
 
         let processor: any UserInputProcessor =
             if model is DeepseekV41Model {
