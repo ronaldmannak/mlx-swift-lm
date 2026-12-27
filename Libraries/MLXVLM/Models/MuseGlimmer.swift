@@ -378,19 +378,14 @@ final class MuseRowLinear: QuantizedLinear {
 private enum MuseRows {
     /// MLX's choice, which depends on the number of rows.
     case any
-    /// The same for each token, whatever shares the pass. A block that checks drafts also gives
-    /// each row its keys in the order of one-token decode.
-    case repeatable(verifying: Bool)
-
-    var ordersKeys: Bool {
-        if case .repeatable(verifying: true) = self { true } else { false }
-    }
+    /// Score draft tokens with the projections and key order of one-token decode.
+    case verifying
 }
 
 private func project(_ layer: Linear, _ x: MLXArray, rows: MuseRows) -> MLXArray {
     switch rows {
     case .any: layer(x)
-    case .repeatable: MuseSharedRows.projectBlock(layer, x)
+    case .verifying: MuseSharedRows.projectBlock(layer, x)
     }
 }
 
@@ -519,7 +514,7 @@ private class MuseGlimmerTextAttention: Module {
             let (k, v) = batch.update(keys: keys, values: values)
             output = MLXFast.scaledDotProductAttention(
                 queries: queries, keys: k, values: v, scale: scale, leftPadding: padding)
-        } else if rows.ordersKeys, let cache = cache as? any RowOrderedKVCache,
+        } else if rows == .verifying, let cache = cache as? any RowOrderedKVCache,
             cache.canOrderRows
         {
             output = attendRows(
@@ -1523,23 +1518,20 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
     }
 
     private func rows(for tokens: MLXArray, state: LMOutput.State?) -> MuseRows {
-        guard draftsExactly, RepeatableDecode.isOn else { return .any }
-        // Hidden rows from an earlier pass mean this block checks proposals, not a prompt.
-        let verifying =
-            tokens.dim(0) == 1 && state?[mtpEmitFlagKey] == true
-            && state?[mtpLastHiddenStatesKey] != nil
-        let count = tokens.dim(-1)
-        guard count == 1 || verifying && count <= MuseSharedRows.blockRows.upperBound
+        // Keep ordinary and batched decode unchanged even while an assistant is loaded.
+        guard draftsExactly, RepeatableDecode.isOn, tokens.dim(0) == 1,
+            (2 ... MuseSharedRows.maximumBlockSize).contains(tokens.dim(-1)),
+            state?[mtpEmitFlagKey] == true, state?[mtpLastHiddenStatesKey] != nil
         else { return .any }
-        return .repeatable(verifying: verifying)
+        return .verifying
     }
 
     /// Whether greedy requests get the same text with DFlash-2 blocks of up to 16 tokens as
     /// without drafts. See ``enableExactDrafting()``.
     public private(set) var draftsExactly = false
 
-    /// Makes greedy requests give the same text with and without drafts. Call it before the first
-    /// request, and only when a drafter is available: greedy decode without drafts gets slower.
+    /// Makes verification use the arithmetic of ordinary greedy decode. Call before the first
+    /// request when a drafter is available.
     ///
     /// - Returns: `false`, with no change, unless the chip has tensor units and the weights are
     ///   4-bit.

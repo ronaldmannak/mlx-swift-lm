@@ -1396,19 +1396,21 @@ struct MuseGlimmerForwardTests {
         #expect(MuseSharedRows.project(layer, wide) == nil)
     }
 
-    @Test("A token gets the same bits in a block of any size", arguments: [512, 256])
-    func blockRows(outputs: Int) throws {
-        guard MuseSharedRows.supportsBlocks else { return }
-        let layer = QuantizedLinear(1024, outputs, bias: false, groupSize: 128, bits: 4)
+    @Test(
+        "Every verification width matches unpadded projections, including the fallback",
+        arguments: [(1024, 512), (1024, 256), (256, 512)])
+    func blockRows(inputs: Int, outputs: Int) throws {
+        let layer = QuantizedLinear(inputs, outputs, bias: false, groupSize: 128, bits: 4)
         layer.apply { $0.dtype.isFloatingPoint ? $0.asType(.float16) : $0 }
-        let x = MLXRandom.normal([1, 16, 1024], dtype: .float16, key: MLXRandom.key(4))
-        let full = MuseSharedRows.projectBlock(layer, x)
-        for count in 1 ..< 16 {
+        let x = MLXRandom.normal([1, 16, inputs], dtype: .float16, key: MLXRandom.key(4))
+        let ordinary = concatenated((0 ..< 16).map { layer(x[0..., $0 ..< $0 + 1, 0...]) }, axis: 1)
+        for count in 1 ... 16 {
             let block = MuseSharedRows.projectBlock(layer, x[0..., ..<count, 0...])
-            #expect(arrayEqual(block, full[0..., ..<count, 0...]).item(Bool.self), "\(count) rows")
+            #expect(
+                arrayEqual(block, ordinary[0..., ..<count, 0...]).item(Bool.self), "\(count) rows")
         }
         // Requests that share a pass keep the same bits too, also past one kernel call.
-        let rows = MLXRandom.normal([18, 1, 1024], dtype: .float16, key: MLXRandom.key(5))
+        let rows = MLXRandom.normal([18, 1, inputs], dtype: .float16, key: MLXRandom.key(5))
         let rowLayer = MuseRowLinear(
             weight: layer.weight, bias: nil, scales: layer.scales, biases: layer.biases,
             groupSize: 128, bits: 4)
@@ -1419,7 +1421,9 @@ struct MuseGlimmerForwardTests {
         }
     }
 
-    @Test("Verified blocks give one-token logits past the window and after rejections")
+    @Test(
+        "Ordinary and verified logits match pristine greedy decode across window wraps and rejections"
+    )
     func verifiedBlocksMatchOneTokenDecode() throws {
         let json = Self.tinyJSON
             .replacingOccurrences(
@@ -1440,18 +1444,39 @@ struct MuseGlimmerForwardTests {
         try applyCheckpoint(
             model.prepareCheckpoint(.init(weights: Self.released(model))), to: model)
         #expect(!model.draftsExactly)
-        // Only chips with tensor units draft exactly.
-        guard model.enableExactDrafting() else {
+        let prompt = MLXArray(Int32(1) ... Int32(13)).reshaped(1, -1)
+        func greedy() throws -> (tokens: [Int32], logits: MLXArray) {
+            let cache = try model.newCache(parameters: nil)
+            var last = model(prompt, cache: cache)[0, -1]
+            var tokens = [Int32]()
+            var logits = [MLXArray]()
+            return RepeatableDecode.$isOn.withValue(true) {
+                for _ in 0 ..< 24 {
+                    let token = argMax(last).item(Int32.self)
+                    tokens.append(token)
+                    last = model(MLXArray([token]).reshaped(1, 1), cache: cache)[0, 0]
+                    logits.append(last)
+                }
+                return (tokens, stacked(logits))
+            }
+        }
+        func batch() -> MLXArray {
+            RepeatableDecode.$isOn.withValue(true) {
+                model(MLXArray(Int32(1) ... Int32(4)).reshaped(4, 1), cache: nil)
+            }
+        }
+        // A baseline computed after enabling the assistant could hide a change to both paths.
+        let (tokens, expected) = try greedy()
+        let expectedBatch = batch()
+        eval(expected, expectedBatch)
+        let enabled = model.enableExactDrafting()
+        let ordinary = try greedy()
+        #expect(ordinary.tokens == tokens)
+        #expect(arrayEqual(ordinary.logits, expected).item(Bool.self))
+        #expect(arrayEqual(batch(), expectedBatch).item(Bool.self))
+        guard enabled else {
             #expect(!MuseSharedRows.supportsBlocks)
             return
-        }
-
-        let prompt = MLXArray(Int32(1) ... Int32(13)).reshaped(1, -1)
-        let tokens = (0 ..< 24).map { Int32($0 * 7 % 64) }
-        let ordinary = try model.newCache(parameters: nil)
-        _ = model(prompt, cache: ordinary)
-        let expected = RepeatableDecode.$isOn.withValue(true) {
-            tokens.map { model(MLXArray([$0]).reshaped(1, 1), cache: ordinary)[0, 0] }
         }
 
         let cache = try model.newCache(parameters: nil)
@@ -1462,10 +1487,13 @@ struct MuseGlimmerForwardTests {
         state[mtpTargetLayerIdsKey] = [1]
         state[mtpLastHiddenStatesKey] = MLXArray.zeros([1, 1, 512])
         var position = 0
-        for retained in [8, 1, 5, 2, 8] {
-            let round = try #require(storage.beginRound(maximumPositions: 8))
+        for (width, retained) in [(8, 8), (16, 1), (5, 5), (3, 2), (8, 8)] {
+            let round = try #require(storage.beginRound(maximumPositions: width))
             // Rows after the retained ones hold wrong guesses.
-            let block = (0 ..< 8).map { $0 < retained ? tokens[position + $0] : 63 }
+            let block = (0 ..< width).map { row in
+                let token = tokens[position + row]
+                return row < retained ? token : (token + 1) % 64
+            }
             let output = RepeatableDecode.$isOn.withValue(true) {
                 model(
                     .init(tokens: MLXArray(block).reshaped(1, -1)), cache: round.caches,
@@ -1479,6 +1507,23 @@ struct MuseGlimmerForwardTests {
             storage.commit(round, retaining: retained)
             position += retained
         }
+        #expect(position == tokens.count)
+
+        let draftJSON = Self.tinyDFlashJSON.replacingOccurrences(
+            of: "\"hidden_size\":32", with: "\"hidden_size\":512")
+        let draft = try withRandomState(MLXRandom.RandomState(seed: 11)) {
+            try MuseGlimmerDFlashDraftModel(configuration: Data(draftJSON.utf8))
+        }
+        try applyCheckpoint(
+            draft.prepareCheckpoint(.init(weights: Self.released(draft))), to: draft)
+        var iterator = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: prompt.reshaped(-1)), mainModel: model, drafter: draft,
+            parameters: .init(maxTokens: tokens.count, temperature: 0), blockSize: 4,
+            blockSizing: .fixed)
+        let drafted = tokens.indices.compactMap { _ in iterator.next() }
+        #expect(drafted == tokens.map(Int.init))
+        #expect(iterator.proposedDraftTokens > 0)
+        #expect(iterator.passthroughReason == nil)
     }
 
     /// Regression test: the text-only path once returned 2-D embeddings, so the

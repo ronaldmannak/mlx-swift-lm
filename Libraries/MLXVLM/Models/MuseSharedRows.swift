@@ -4,9 +4,7 @@ import Foundation
 import MLX
 import MLXNN
 
-/// Projects tokens so that each gets the same bits alone, in a block, or beside other requests.
-/// MLX picks kernels by the number of rows, and they round differently, which can change a
-/// greedy token.
+/// Scores each draft token with the same rounding as a single ordinary decode step.
 enum MuseSharedRows {
     /// The kernel is as fast as MLX's up to this many rows, and much slower beyond it.
     static let maximumRows = 4
@@ -68,9 +66,7 @@ enum MuseSharedRows {
                 }
             """)
 
-    /// MLX's few-row tensor-unit kernel always computes 16 rows, so a token gets the same bits
-    /// in any block of 4 to 16 rows. Smaller blocks are padded to reach it.
-    static let blockRows = 4 ... 16
+    static let maximumBlockSize = 16
 
     /// The tensor units need an M5 or newer and OS 26.2, as in MLX's `is_nax_available`.
     static let supportsBlocks: Bool = {
@@ -81,21 +77,13 @@ enum MuseSharedRows {
         return generation >= (kind == "p" ? 18 : 17)
     }()
 
-    /// Projects one token of each request, or one request's block, so that a token's bits do not
-    /// depend on what shares the pass.
+    /// Padding even one row can select a different MLX kernel and change the greedy answer.
+    /// Share weights only where the small kernel matches an unpadded projection.
     static func projectBlock(_ layer: Linear, _ x: MLXArray) -> MLXArray {
-        guard usesBlockKernel(layer, x.dtype) else {
-            // MLX has no such kernel for small layers, so give each token its one-row result.
-            guard x.dim(1) > 1 else { return layer(x) }
-            return split(x, by: maximumRows) { project(layer, $0) ?? layer($0) }
+        guard x.dim(1) > 1 else { return layer(x) }
+        return split(x, by: maximumRows) { part in
+            project(layer, part) ?? split(part, by: 1) { layer($0) }
         }
-        let rows = x.reshaped(1, -1, x.dim(2))
-        return split(rows, by: blockRows.upperBound) { part in
-            let missing = blockRows.lowerBound - part.dim(1)
-            guard missing > 0 else { return layer(part) }
-            let padding = MLXArray.zeros([1, missing, part.dim(2)], dtype: part.dtype)
-            return layer(concatenated([part, padding], axis: 1))[0..., ..<part.dim(1), 0...]
-        }.reshaped(x.dim(0), x.dim(1), -1)
     }
 
     private static func split(
@@ -108,16 +96,6 @@ enum MuseSharedRows {
             }, axis: 1)
     }
 
-    /// The conditions under which MLX runs the tensor-unit kernel for 4 to 16 rows.
-    private static func usesBlockKernel(_ layer: Linear, _ dtype: DType) -> Bool {
-        guard let q = layer as? QuantizedLinear, q.mode == .affine, q.bits == 4,
-            dtype == .float16, q.scales.dtype == .float16, q.weight.ndim == 2
-        else { return false }
-        let (inputs, outputs) = (q.weight.dim(1) * 8, q.weight.dim(0))
-        return inputs >= 1024 && inputs.isMultiple(of: 128)
-            && outputs >= 512 && outputs.isMultiple(of: 32)
-    }
-
     /// Checks once for each layer shape that a block gives the bits of its tokens alone.
     static func repeatsBlocks(_ layer: Linear) -> Bool {
         guard let q = layer as? QuantizedLinear, q.weight.ndim == 2, q.mode == .affine,
@@ -125,11 +103,11 @@ enum MuseSharedRows {
         else { return false }
         let shape = Shape(
             inputs: q.weight.dim(1) * 8, outputs: q.weight.dim(0), groupSize: q.groupSize,
-            rows: blockRows.upperBound)
+            rows: maximumBlockSize)
         return remember(shape) {
             let x = MLXRandom.normal(
                 [1, shape.rows, shape.inputs], dtype: .float16, key: MLXRandom.key(7))
-            let alone = split(x, by: 1) { projectBlock(q, $0) }
+            let alone = split(x, by: 1) { q($0) }
             return arrayEqual(projectBlock(q, x), alone).item(Bool.self)
         }
     }
