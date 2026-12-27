@@ -608,6 +608,14 @@ final class Inkling2ConvolutionCache: RewindableConvolutionCache, AuxiliaryKVCac
     /// Records a call's window: the previous state, then `length` inputs, in float32. Its end
     /// is the next state, and the history a trim steps back over.
     func record(window: MLXArray, length: Int) {
+        if length == 1 && Inkling2Verification.ordered {
+            // Reference verification issues several singleton writes per round.
+            // Keep the entire rewind window until the accepted prefix is known.
+            record(
+                input: window[0..., (-1)...], initialState: window[0..., ..<stateLength],
+                currentState: window[0..., 1...])
+            return
+        }
         // A prompt keeps only what a trim can step back over, as a copy that frees the rest.
         let history =
             length > rollbackCapacity
@@ -769,6 +777,12 @@ final class Inkling2RingCache: BaseKVCache, AuxiliaryKVCache {
         furthest = Swift.max(furthest, offset)
         if let presented {
             return presented
+        }
+        if count == 1 && offset > window && Inkling2Verification.ordered {
+            // Return the same physical order as an ordinary rotating cache, including
+            // the singleton at the end of a prompt or a partially accepted round.
+            let slots = decodeSlots(count: 1).flattened()
+            return (keys!.take(slots, axis: 2), values!.take(slots, axis: 2))
         }
         // Until the ring wraps, its slots hold the positions in order.
         if furthest <= capacity {
@@ -1757,7 +1771,8 @@ package final class Inkling2DecoderLayer: Module {
         // Also align a singleton at the end of chunked prefill or after a rejection.
         let ring = cache.keyValues as? Inkling2RingCache
         let alignSingle =
-            L == 1 && orderedVerification && B == 1 && x.dtype == .bfloat16
+            L == 1 && orderedVerification && !Inkling2Verification.ordered
+            && B == 1 && x.dtype == .bfloat16
             && supportsOrderedAttention && (ring.map { $0.offset > $0.window } ?? false)
         if let rows = cache.decodeRows, rows.needsCompactAttention(width: keys.dim(2)) {
             attended = rows.attend(
@@ -2094,6 +2109,7 @@ public final class Inkling2TextModel: Module {
 
 enum Inkling2Verification {
     @TaskLocal static var shareHead = false
+    @TaskLocal static var ordered = false
 }
 
 /// Vocabulary logits for final hidden states: a final softcap, then the unpadded vocabulary.
@@ -2142,8 +2158,23 @@ extension Inkling2LanguageModel {
         let emits = state?[mtpEmitFlagKey] ?? false
         let visits = emits ? (state?[mtpTargetLayerIdsKey] ?? []) : []
         let decodeOrder =
-            inkling2TextModel.orderedVerification && emits && outputRows == nil
+            (Inkling2Verification.ordered || inkling2TextModel.orderedVerification)
+            && emits && outputRows == nil
             && inkling2TextModel.supportsDecodeOrder(embeddings, cache: cache)
+        if Inkling2Verification.ordered, !decodeOrder, emits, outputRows == nil,
+            embeddings.dim(1) > 1
+        {
+            // CPU and unsupported Metal shapes have no ordered block kernels.
+            // Verify each position in decode order, keeping taps for DSpark.
+            let steps = (0 ..< embeddings.dim(1)).map { i in
+                inkling2Output(
+                    embeddings: embeddings[0..., i ..< (i + 1), 0...], cache: cache, state: state)
+            }
+            var result = steps[0].state!
+            result[mtpLastHiddenStatesKey] = concatenated(
+                steps.map { $0.state![mtpLastHiddenStatesKey]! }, axis: 1)
+            return LMOutput(logits: concatenated(steps.map(\.logits), axis: 1), state: result)
+        }
         let rows =
             inkling2TextModel.repeatableBatch && !emits && outputRows == nil
                 && !inkling2TextModel.training
@@ -2152,7 +2183,8 @@ extension Inkling2LanguageModel {
             embeddings: embeddings, cache: cache, outputRows: emits ? nil : outputRows,
             capturing: visits, decodeOrder: decodeOrder,
             promptChunk: outputRows != nil && embeddings.dim(1) > 1
-                && inkling2TextModel.orderedPromptPrefill, decodeRows: rows)
+                && (Inkling2Verification.ordered || inkling2TextModel.orderedPromptPrefill),
+            decodeRows: rows)
         let readout = emits ? outputRows.map { hidden[0..., $0, 0...] } ?? hidden : hidden
         let logits = inkling2Logits(
             readout, lmHead: inkling2Head, configuration: inkling2TextModel.configuration,
