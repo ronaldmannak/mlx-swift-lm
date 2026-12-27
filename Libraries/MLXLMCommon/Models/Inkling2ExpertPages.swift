@@ -149,20 +149,7 @@ package struct Inkling2ExpertPages {
         }
     }
 
-    /// Only the forward that builds a lazy projection may evaluate it. The pool
-    /// shares a busy flag with other requests, never the graph itself.
-    final class Forward {
-        fileprivate var pending: (pool: Pool, output: MLXArray)?
-
-        func finish() {
-            guard let pending else { return }
-            eval(pending.output)
-            self.pending = nil
-            pending.pool.releaseBank()
-        }
-
-        deinit { finish() }
-    }
+    typealias Forward = ExpertForward
 
     final class Pool: @unchecked Sendable {
         private let lock = NSCondition()
@@ -191,7 +178,7 @@ package struct Inkling2ExpertPages {
             rows = maximum
         }
 
-        fileprivate func releaseBank() {
+        private func releaseBank() {
             lock.withLock {
                 busy = false
                 lock.broadcast()
@@ -300,7 +287,7 @@ package struct Inkling2ExpertPages {
                 }
                 if let forward {
                     busy = true
-                    forward.pending = (self, result)
+                    forward.hold(result, release: releaseBank)
                 } else {
                     eval(result)
                 }

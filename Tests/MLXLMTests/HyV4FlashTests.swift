@@ -1,5 +1,6 @@
 // Copyright © 2026 Apple Inc.
 
+import Cmlx
 import Foundation
 import MLX
 import MLXNN
@@ -715,6 +716,33 @@ struct HyV4FlashTests {
                 configuration: resolved, tokenizerLoader: TestTokenizerLoader())
             let model = try #require(context.model as? HyV4FlashModel)
             #expect(context.configuration.hyV4FlashExpertPlan == plan)
+            let pages = try plan.open(
+                resolved, data: Data(contentsOf: directory.appendingPathComponent("config.json")))
+            let x = MLXArray.ones([1, 128], dtype: .bfloat16)
+            func project(_ start: Int, _ forward: ExpertForward? = nil) -> MLXArray {
+                pages.project(
+                    x, indices: MLXArray(start ..< start + 3).reshaped(1, 3), layer: 1,
+                    forward: forward
+                ) { $0 * $1 }
+            }
+            func ready(_ result: MLXArray) -> Bool {
+                var available = false
+                #expect(_mlx_array_is_available(&available, result.ctx) == 0)
+                return available
+            }
+            let first = project(0).asData().data
+            let second = project(3).asData().data
+            let forward = ExpertForward()
+            let before = project(0, forward)
+            #expect(!ready(before))
+            let after = project(3, forward)
+            #expect(ready(before))
+            #expect(!ready(after))
+            forward.finish()
+            #expect(ready(after))
+            #expect(before.asData().data == first)
+            #expect(after.asData().data == second)
+
             #expect(!model.parameters().flattened().contains { $0.0.contains(".mlp.experts.") })
             let actual = try shardingLogits(model)
             for (a, b) in zip(actual, expected) {

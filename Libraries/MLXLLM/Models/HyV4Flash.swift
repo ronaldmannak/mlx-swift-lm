@@ -151,12 +151,17 @@ private final class HyV4FlashMoE: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        self(x, forward: nil)
+    }
+
+    func callAsFunction(_ x: MLXArray, forward: ExpertForward?) -> MLXArray {
         let flat = x.reshaped(-1, x.dim(-1))
         let (indices, weights) = gate(flat)
         let latent = HyV4FlashExact.project(latentDown, flat)
         let outputs =
             if let pages {
-                pages.project(latent, indices: indices, layer: layer, activate: activate)
+                pages.project(
+                    latent, indices: indices, layer: layer, forward: forward, activate: activate)
             } else {
                 experts!(latent, indices)
             }
@@ -201,6 +206,7 @@ private final class HyV4FlashLayer: Module {
 
     func callAsFunction(
         _ x: MLXArray, mask: MLXArray?, cache: KVCache, rotations: HyV4FlashRotations?,
+        forward: ExpertForward?,
         share: ((HyV4FlashHistory) -> Void)?
     ) -> MLXArray {
         let list = cache as? CacheList
@@ -209,7 +215,11 @@ private final class HyV4FlashLayer: Module {
                 inputNorm($0), mask: mask, cache: list?[0] ?? cache, indexCache: list?[1],
                 rotations: rotations, share: share)
         }
-        return mlpHC(streams) { mlp(postNorm($0)) }
+        return mlpHC(streams) {
+            let input = postNorm($0)
+            if let moe = mlp as? HyV4FlashMoE { return moe(input, forward: forward) }
+            return mlp(input)
+        }
     }
 }
 
@@ -220,11 +230,13 @@ private final class HyV4FlashBackbone: Module {
     @ModuleInfo(key: "norm") var norm: RMSNorm
 
     let args: HyV4FlashConfiguration
+    private let streamed: Bool
     /// Engram tables by layer index.
     var tables = [Int: HyV4FlashNgramTable]()
 
     init(_ args: HyV4FlashConfiguration, pages: HyV4FlashExpertPages?) {
         self.args = args
+        streamed = pages != nil
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabSize, dimensions: args.hiddenSize)
         _layers.wrappedValue = (0 ..< args.numHiddenLayers).map {
@@ -306,6 +318,8 @@ private final class HyV4FlashBackbone: Module {
             args.engramLayerIds.isEmpty
             ? nil : memory(tokens, history: (caches[0] as! CacheList)[2])
 
+        let forward = streamed ? ExpertForward() : nil
+        defer { forward?.finish() }
         let embeddings = embedTokens(tokens)
         media?.insert(into: embeddings)
         let rotations = positions.map { HyV4FlashRotations(args, history: $0, length: length) }
@@ -319,7 +333,7 @@ private final class HyV4FlashBackbone: Module {
             let shared = args.draftLayers.contains(i) ? share : nil
             streams = layer(
                 streams, mask: masks[args.layerTypes[i]] ?? nil, cache: caches[i],
-                rotations: rotations,
+                rotations: rotations, forward: forward,
                 share: shared.map { share in { share(i, $0) } })
         }
         return norm(head.collapse(streams))
