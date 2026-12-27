@@ -219,6 +219,53 @@ final class Inkling2ExpertPagesTests: XCTestCase {
         XCTAssertEqual(pool.statistics["decodeMisses"], 12)
     }
 
+    func testLongPromptAfterShortDecode() throws {
+        let (tensors, _) = try fixture(0)
+        let stride = tensors.reduce(0) { $0 + $1.stride }
+        let pool = Pages.Pool(layout: tensors, cacheBytes: 16 * stride, layerCount: 1)
+        let layer = Pages.Layer(index: 0, tensors: tensors, pool: pool, gateCap: 4, upCap: 25)
+        let x = MLXArray.ones([1, 1, 128], dtype: .bfloat16)
+        let ids = MLXArray(0 ..< 8).reshaped(1, 1, 8)
+        _ = layer(x, indices: ids).asData()
+        let prompt = MLXArray.ones([1, 8, 128], dtype: .bfloat16)
+        let routes = MLXArray((0 ..< 64).map { Int32($0 % 16) }).reshaped(1, 8, 8)
+        let first = layer(prompt, indices: routes).asData().data
+        let loaded = pool.statistics["groupedBytes"]
+        XCTAssertEqual(loaded, 16 * stride)
+        XCTAssertEqual(layer(prompt, indices: routes).asData().data, first)
+        XCTAssertEqual(pool.statistics["groupedBytes"], loaded)
+    }
+
+    func testConcurrentPromotionWaitsForPendingDecode() throws {
+        let tensors = try fixture(0).0
+        let stride = tensors.reduce(0) { $0 + $1.stride }
+        let pool = Pages.Pool(layout: tensors, cacheBytes: 16 * stride, layerCount: 1)
+        @Sendable func call(_ length: Int, pool: Pages.Pool, forward: Pages.Forward?) -> MLXArray {
+            let layer = Pages.Layer(index: 0, tensors: tensors, pool: pool, gateCap: 4, upCap: 25)
+            let x = MLXArray.ones([1, length, 128], dtype: .bfloat16)
+            let ids = (0 ..< length * 8).map { Int32(15 - $0 % 16) }
+            return layer(x, indices: MLXArray(ids).reshaped(1, length, 8), forward: forward)
+        }
+        let reference = Pages.Pool(layout: tensors, cacheBytes: 8 * stride)
+        let decoded = call(1, pool: reference, forward: nil).asData().data
+        let expected = call(8, pool: reference, forward: nil).asData().data
+        let first = Pages.Forward()
+        let pending = call(1, pool: pool, forward: first)
+        let prompt = call(8, pool: pool, forward: first)
+        first.finish()
+        XCTAssertEqual(pending.asData().data, decoded)
+        XCTAssertEqual(prompt.asData().data, expected)
+        pool.adjust(to: .critical)
+        XCTAssertEqual(call(1, pool: pool, forward: nil).asData().data, decoded)
+        XCTAssertEqual(pool.statistics["capacityBytes"], 8 * stride)
+        pool.adjust(to: .normal)
+        DispatchQueue.concurrentPerform(iterations: 2) { _ in
+            let result = call(8, pool: pool, forward: nil)
+            XCTAssertEqual(result.asData().data, expected)
+        }
+        XCTAssertEqual(pool.statistics["groupedBytes"], 32 * stride)
+    }
+
     func testCompleteLayerSkipsRouteReadbackAndSurvivesPressure() throws {
         let (tensors, _) = try fixture(0)
         let stride = tensors.reduce(0) { $0 + $1.stride }
