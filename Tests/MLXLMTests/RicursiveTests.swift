@@ -472,6 +472,50 @@ final class RicursiveTests: XCTestCase {
             wrong, 0, "\(wrong) of \(checked.count) differ \(message)", file: file, line: line)
     }
 
+    func testRippleQuantizedVerificationMatchesOrdinaryAfterRejection() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try makeTiny()
+            quantize(model: model, groupSize: 32, bits: 4)
+            eval(model)
+            let ordinary = try model.newCache()
+            let scratch = ordinary.map { _ in KVCacheSimple() }
+            let tokens = MLXArray(RicursiveReferenceValues.prompt.prefix(7).map(Int32.init))
+                .reshaped(1, 7)
+            let prompt = tokens[0..., ..<3]
+            let expected = model(prompt, cache: ordinary)
+            let initial = model.dflash2Prefill(prompt, cache: scratch, captureLayers: [0, 4])
+            XCTAssertTrue(arrayEqual(initial.logits, expected).item(Bool.self))
+
+            func verify(_ block: MLXArray, start: Int, upper: Int) -> DFlash2VerifyResult {
+                model.dflash2Verify(
+                    .init(
+                        tokens: block, position: MLXArray([Int32(start)]),
+                        positionUpperBound: upper, captureLayers: [0, 4]), cache: scratch)
+            }
+
+            // Accept just the anchor, then replace both rejected rows and continue.
+            let first = verify(
+                concatenated([tokens[0..., 3 ..< 4], tokens[0..., ..<2]], axis: 1),
+                start: 3, upper: 3)
+            let anchor = model(tokens[0..., 3 ..< 4], cache: ordinary)
+            XCTAssertTrue(arrayEqual(first.logits[0..., ..<1], anchor).item(Bool.self))
+            XCTAssertTrue(scratch.allSatisfy { $0.offset == 3 })
+            let next = verify(tokens[0..., 4...], start: 4, upper: 6)
+            XCTAssertTrue(scratch.allSatisfy { $0.offset == 3 })
+            for i in 4 ..< 7 {
+                let row = model(tokens[0..., i ..< (i + 1)], cache: ordinary)
+                XCTAssertTrue(arrayEqual(next.logits[0, i - 4], row[0, 0]).item(Bool.self))
+            }
+            for (layer, baseline) in zip(scratch, ordinary) {
+                layer.commitRows(count: 7)
+                let observed = try XCTUnwrap(layer.currentKeyValues())
+                let reference = try XCTUnwrap(baseline.currentKeyValues())
+                XCTAssertTrue(arrayEqual(observed.keys, reference.keys).item(Bool.self))
+                XCTAssertTrue(arrayEqual(observed.values, reference.values).item(Bool.self))
+            }
+        }
+    }
+
     func testRippleDFlashScratchRowsAndCaptureOrder() throws {
         try Device.withDefaultDevice(.cpu) {
             let model = try makeTiny()
