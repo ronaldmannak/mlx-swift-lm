@@ -48,6 +48,65 @@ final class Inkling2ExpertPagesTests: XCTestCase {
         }
     }
 
+    func testForwardFinishesBeforeReuseAndAtExit() throws {
+        let (tensors, _) = try fixture(0)
+        let pool = Pages.Pool(layout: tensors, cacheBytes: 0)
+        let layer = Pages.Layer(index: 0, tensors: tensors, pool: pool, gateCap: 4, upCap: 25)
+        let x = MLXArray.ones([1, 1, 128], dtype: .bfloat16)
+        let first = MLXArray(0 ..< 8).reshaped(1, 1, 8)
+        let second = MLXArray(8 ..< 16).reshaped(1, 1, 8)
+        let reference = layer(x, indices: first).asData().data
+        let other = layer(x, indices: second).asData().data
+
+        func available(_ result: MLXArray) -> Bool {
+            var ready = false
+            XCTAssertEqual(_mlx_array_is_available(&ready, result.ctx), 0)
+            return ready
+        }
+
+        let forward = Pages.Forward()
+        let a = layer(x, indices: first, forward: forward)
+        XCTAssertFalse(available(a))
+        // Independent routes force the explicit wait before all eight slots turn over.
+        let b = layer(x, indices: second, forward: forward)
+        XCTAssertTrue(available(a))
+        XCTAssertFalse(available(b))
+        forward.finish()
+        XCTAssertTrue(available(b))
+        XCTAssertEqual(a.asData().data, reference)
+        XCTAssertEqual(b.asData().data, other)
+    }
+
+    func testConcurrentForwardsShareOneBank() throws {
+        let fixtures = try [fixture(0), fixture(1)].map { $0.0 }
+        let stride = fixtures[0].reduce(0) { $0 + $1.stride }
+        let pool = Pages.Pool(layout: fixtures[0], cacheBytes: 16 * stride)
+        @Sendable func run(_ index: Int, pool: Pages.Pool, forward: Pages.Forward?) -> [Data] {
+            let layer = Pages.Layer(
+                index: index, tensors: fixtures[index], pool: pool, gateCap: 4, upCap: 25)
+            var outputs = [MLXArray]()
+            for step in 0 ..< 12 {
+                let length = (step + index).isMultiple(of: 3) ? 2 : 1
+                let x = MLXArray.ones([2, length, 128], dtype: .bfloat16)
+                let ids = (0 ..< 16 * length).map { Int32(($0 + step) % 16) }
+                let routes = MLXArray(ids).reshaped(2, length, 8)
+                let output = layer(x, indices: routes, forward: forward)
+                outputs.append(output)
+                if step.isMultiple(of: 2) { asyncEval(output) }
+                if step == 3 { pool.adjust(to: .critical) }
+            }
+            forward?.finish()
+            return outputs.map { $0.asData().data }
+        }
+
+        let expected = fixtures.indices.map {
+            run($0, pool: Pages.Pool(layout: fixtures[$0], cacheBytes: 16 * stride), forward: nil)
+        }
+        DispatchQueue.concurrentPerform(iterations: 2) { index in
+            XCTAssertEqual(run(index, pool: pool, forward: Pages.Forward()), expected[index])
+        }
+    }
+
     func testLoopReuseAndEvictionPreserveLazyOutputs() throws {
         try verifyReuse(.mapped)
     }

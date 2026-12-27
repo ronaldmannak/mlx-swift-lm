@@ -506,12 +506,16 @@ final class Inkling2SparseMoE: Module {
     }
 
     func callAsFunction(
-        _ x: MLXArray, orderedVerify: Bool = false, orderRows: Bool = false
+        _ x: MLXArray, orderedVerify: Bool = false, orderRows: Bool = false,
+        forward: Inkling2ExpertPages.Forward? = nil
     ) -> MLXArray {
         let (indices, weights) = router(x, decodeOrder: orderRows)
-        routeObserver?(indices)
+        if let routeObserver {
+            forward?.finish()
+            routeObserver(indices)
+        }
         if let pages {
-            let outputs = pages(x, indices: indices, orderRows: orderRows)
+            let outputs = pages(x, indices: indices, orderRows: orderRows, forward: forward)
             return combine(outputs, weights: weights, dtype: x.dtype)
         }
         guard let experts else { preconditionFailure("Missing Inkling experts") }
@@ -1510,12 +1514,12 @@ package final class Inkling2DecoderLayer: Module {
     /// Returns the layer output and the blocks completed so far.
     func callAsFunction(
         _ x: MLXArray, blocks: MLXArray?, cache: Inkling2VisitCache?, mask: MLXArray?,
-        messages: MLXArray?, decodeOrder: Bool = false
+        messages: MLXArray?, decodeOrder: Bool = false, forward: Inkling2ExpertPages.Forward? = nil
     ) -> (MLXArray, MLXArray?) {
         let messages = messages.map { ($0, inkling2UnitRMS($0)) }
         if let step = decode(
             x, blocks: blocks, cache: cache, mask: mask, messages: messages,
-            decodeOrder: decodeOrder)
+            decodeOrder: decodeOrder, forward: forward)
         {
             return step
         }
@@ -1530,7 +1534,7 @@ package final class Inkling2DecoderLayer: Module {
         let (out, newBlocks, attentionState, mlpState) = feedForward(
             x, normedInput: normedInput, attention: h, blocks: blocks, messages: messages,
             states: (cache?.state(2), cache?.state(3)), mask: mask, lengths: lengths,
-            keepWindows: cache?.rewinds ?? false)
+            keepWindows: cache?.rewinds ?? false, forward: forward)
 
         cache?.commit([keyState, valueState, attentionState, mlpState], length: x.dim(1))
         return (out, newBlocks)
@@ -1543,7 +1547,7 @@ package final class Inkling2DecoderLayer: Module {
         _ x: MLXArray, normedInput: MLXArray, attention h: MLXArray, blocks: MLXArray?,
         messages: Inkling2Messages?, states: (MLXArray?, MLXArray?), mask: MLXArray?,
         lengths: MLXArray?, keepWindows: Bool = false, orderedVerify: Bool = false,
-        decodeOrder: Bool = false
+        decodeOrder: Bool = false, forward: Inkling2ExpertPages.Forward? = nil
     ) -> (MLXArray, MLXArray?, MLXArray, MLXArray) {
         let dtype = x.dtype
         var blocks = blocks
@@ -1596,7 +1600,9 @@ package final class Inkling2DecoderLayer: Module {
             return (fused.0, blocks, attentionState, fused.1)
         }
         let (out, mlpState) = postMLPConvolution(
-            mlp(expertInput, orderedVerify: orderedVerify, orderRows: decodeOrder && !keepWindows),
+            mlp(
+                expertInput, orderedVerify: orderedVerify, orderRows: decodeOrder && !keepWindows,
+                forward: forward),
             state: states.1, mask: mask,
             lengths: lengths, keepWindow: keepWindows)
         return ((residual + out.asType(.float32)).asType(dtype), blocks, attentionState, mlpState)
@@ -1733,16 +1739,18 @@ package final class Inkling2DecoderLayer: Module {
 
     /// Returns `[output, blocks, post-attention state, post-MLP state]`, the states being
     /// windows with `keepWindows`.
-    private func decodeOutput(_ arguments: [MLXArray], keepWindows: Bool, decodeOrder: Bool = false)
-        -> [MLXArray]
-    {
+    private func decodeOutput(
+        _ arguments: [MLXArray], keepWindows: Bool, decodeOrder: Bool = false,
+        forward: Inkling2ExpertPages.Forward? = nil
+    ) -> [MLXArray] {
         let (blocks, messages) = extras(arguments, after: 6)
         let (out, newBlocks, attentionState, mlpState) = feedForward(
             arguments[0], normedInput: arguments[1],
             attention: attention.output(arguments[2], gate: arguments[3], decodeOrder: decodeOrder),
             blocks: blocks,
             messages: messages, states: (arguments[4], arguments[5]), mask: nil, lengths: nil,
-            keepWindows: keepWindows, orderedVerify: keepWindows, decodeOrder: decodeOrder)
+            keepWindows: keepWindows, orderedVerify: keepWindows, decodeOrder: decodeOrder,
+            forward: forward)
         return [out, newBlocks!, attentionState, mlpState]
     }
 
@@ -1756,7 +1764,7 @@ package final class Inkling2DecoderLayer: Module {
     /// prompts, padding, training, a sharded layer, or no convolution states yet.
     private func decode(
         _ x: MLXArray, blocks: MLXArray?, cache: Inkling2VisitCache?, mask: MLXArray?,
-        messages: Inkling2Messages?, decodeOrder: Bool
+        messages: Inkling2Messages?, decodeOrder: Bool, forward: Inkling2ExpertPages.Forward?
     ) -> (MLXArray, MLXArray?)? {
         let (B, L) = (x.dim(0), x.dim(1))
         guard let cache, L == 1 || (cache.rewinds && !cache.promptChunk && L <= 16), mask == nil,
@@ -1812,7 +1820,8 @@ package final class Inkling2DecoderLayer: Module {
             mlp.routeObserver == nil && mlp.pages == nil && !orderRows
             ? outputTrace(self, arguments)
             : decodeOutput(
-                arguments, keepWindows: cache.rewinds, decodeOrder: decodeOrder || orderRows)
+                arguments, keepWindows: cache.rewinds, decodeOrder: decodeOrder || orderRows,
+                forward: forward)
 
         cache.commit([input[8], input[9], output[2], output[3]], length: L)
         return (output[0], output[1])
@@ -1975,6 +1984,9 @@ public final class Inkling2TextModel: Module {
         // 8-token verify on Inkling 2 Mini. Training traces the whole graph instead.
         let pipelines = !training && (2 ... 16).contains(embeddings.dim(1))
 
+        let forward = layers.first?.mlp.pages.map { _ in Inkling2ExpertPages.Forward() }
+        defer { forward?.finish() }
+
         var visit = 0
         func run(
             _ range: Range<Int>, _ h: MLXArray, _ blocks: MLXArray?,
@@ -2004,7 +2016,7 @@ public final class Inkling2TextModel: Module {
                 visitCache?.decodeRows = decodeRows
                 (h, blocks) = layers[index](
                     h, blocks: blocks, cache: visitCache, mask: mask, messages: messages,
-                    decodeOrder: decodeOrder)
+                    decodeOrder: decodeOrder, forward: forward)
                 visit += 1
                 if pipelines, visit.isMultiple(of: 4) {
                     asyncEval(h)

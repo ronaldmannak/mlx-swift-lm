@@ -133,9 +133,10 @@ package struct Inkling2ExpertPages {
         }
 
         func callAsFunction(
-            _ x: MLXArray, indices: MLXArray, orderRows: Bool = false
+            _ x: MLXArray, indices: MLXArray, orderRows: Bool = false, forward: Forward? = nil
         ) -> MLXArray {
-            pool.withWeights(layer: index, tensors: tensors, x, indices: indices) {
+            pool.withWeights(layer: index, tensors: tensors, x, indices: indices, forward: forward)
+            {
                 bank, x, routes, prompt in
                 // MLX picks its sorted kernel from the number of rows in the bank, which can
                 // be small while decoding. Only prompts report sorted routes.
@@ -148,8 +149,24 @@ package struct Inkling2ExpertPages {
         }
     }
 
+    /// Only the forward that builds a lazy projection may evaluate it. The pool
+    /// shares a busy flag with other requests, never the graph itself.
+    final class Forward {
+        fileprivate var pending: (pool: Pool, output: MLXArray)?
+
+        func finish() {
+            guard let pending else { return }
+            eval(pending.output)
+            self.pending = nil
+            pending.pool.releaseBank()
+        }
+
+        deinit { finish() }
+    }
+
     final class Pool: @unchecked Sendable {
-        private let lock = NSLock()
+        private let lock = NSCondition()
+        private var busy = false
         private let maximum: Int
         private var pressure = ExpertPressure.normal
         private var trims = 0
@@ -172,6 +189,13 @@ package struct Inkling2ExpertPages {
             stride = layout.reduce(0) { $0 + $1.stride }
             maximum = max(8, cacheBytes / stride)
             rows = maximum
+        }
+
+        fileprivate func releaseBank() {
+            lock.withLock {
+                busy = false
+                lock.broadcast()
+            }
         }
 
         func monitorPressure() {
@@ -212,10 +236,14 @@ package struct Inkling2ExpertPages {
 
         func withWeights(
             layer: Int, tensors: [Tensor], _ x: MLXArray, indices: MLXArray,
+            forward: Forward?,
             project: (_ bank: ExpertBank, _ x: MLXArray, _ routes: MLXArray, _ prompt: Bool)
                 -> MLXArray
         ) -> MLXArray {
             let ids = indices.asArray(Int32.self).map(Int.init)
+            // Reading the next routes normally completes the previous projection.
+            // Still check it explicitly before any bank can be overwritten.
+            forward?.finish()
             precondition(ids.allSatisfy { (0 ..< experts).contains($0) })
             let planes = tensors.map(\.plane)
             let experts = experts
@@ -228,6 +256,7 @@ package struct Inkling2ExpertPages {
                 }
             }
             return lock.withLock {
+                while busy { lock.wait() }
                 // MLX keeps a dropped bank. It gets there shortly after the last output
                 // that read it is done, so return it one call later.
                 if stale > 0 {
@@ -269,9 +298,12 @@ package struct Inkling2ExpertPages {
                     grouped += unique.count
                     result = project(bank, x, indices, true)
                 }
-                // A concurrent request could otherwise evaluate the same lazy graph
-                // as its owner while preparing to reuse the bank.
-                eval(result)
+                if let forward {
+                    busy = true
+                    forward.pending = (self, result)
+                } else {
+                    eval(result)
+                }
                 return result
             }
         }
