@@ -392,7 +392,7 @@ private final class Qwen4ExpRotaryEmbedding {
 /// memory stay the same. A replaced source module, such as a LoRA adapter, turns the fusion
 /// off until the model is prepared again; owners call ``invalidate()`` when their weights
 /// are updated in place.
-private final class Qwen4ExpFusedProjection {
+final class Qwen4ExpFusedProjection {
     private var fused: QuantizedLinear?
     private var views: [QuantizedLinear] = []
     private var sizes: [Int] = []
@@ -429,7 +429,20 @@ private final class Qwen4ExpFusedProjection {
     /// bit. Its matrix kernels pick their tiling by output size, which changes the rounding.
     func callAsFunction(_ x: MLXArray, _ linears: [Linear]) -> [MLXArray]? {
         guard let fused, x.size / x.dim(-1) < 6, isReady(linears) else { return nil }
-        let projected = fused(x)
+        return split(fused(x))
+    }
+
+    /// Reuse the prepared input weights only when every view uses the same Q4 reduction.
+    func verify(_ x: MLXArray, _ linears: [Linear]) -> [MLXArray] {
+        if let fused, isReady(linears), sizes.allSatisfy({ $0 > 0 && $0.isMultiple(of: 8) }),
+            let projected = sharedVerificationProjection(fused, x, bits: 4)
+        {
+            return split(projected)
+        }
+        return linears.map { qwen4Projection($0, x, decodeOrder: true) }
+    }
+
+    private func split(_ projected: MLXArray) -> [MLXArray] {
         var start = 0
         return sizes.map { size in
             defer { start += size }
@@ -1254,7 +1267,7 @@ private final class Qwen4ExpAttention: Module {
         }
         let projected =
             decodeOrder
-            ? projections.map { qwen4Projection($0, x, decodeOrder: true) }
+            ? inputProjection.verify(x, projections)
             : inputProjection(x, projections)
         let qSplit = (projected?[0] ?? qProj(x)).reshaped(B, S, heads, -1)
             .split(parts: 2, axis: -1)
@@ -1492,7 +1505,7 @@ private final class Qwen4ExpGatedDeltaNet: Module {
         let projections = [inProjQKV, inProjZ, inProjB, inProjA]
         let projected =
             verification != nil
-            ? projections.map { qwen4Projection($0, x, decodeOrder: true) }
+            ? inputProjection.verify(x, projections)
             : inputProjection(x, projections) ?? projections.map { $0(x) }
         // One token runs the rest of the step in one kernel.
         if S == 1, mask == nil, lengths == nil, !training, let convState, let recurrentState,
