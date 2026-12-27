@@ -51,13 +51,15 @@ struct MTPBlockSizer {
     /// Recent round times, indexed by the number of drafted tokens.
     private var roundTimes: [[Duration]]
 
-    // Parallel drafts share most of their cost. Probe a middle width before
-    // extrapolating the price of a short block from the widest one.
-    private let probe: Int?
+    // Start wide for parallel drafts. Measure plain steps when the
+    // estimated probability of keeping a draft falls to half or less.
+    private let parallelDraft: Bool
 
     init(maximumBlockSize: Int, parallelDraft: Bool = false) {
         precondition(maximumBlockSize >= 2, "an MTP round verifies at least one draft")
-        probe = parallelDraft && maximumBlockSize >= 8 ? maximumBlockSize / 2 - 1 : nil
+        self.parallelDraft =
+            parallelDraft && maximumBlockSize >= 8 && maximumBlockSize.nonzeroBitCount == 1
+        if self.parallelDraft { blockSize = maximumBlockSize }
         roundTimes = Array(repeating: [], count: maximumBlockSize)
     }
 
@@ -79,10 +81,24 @@ struct MTPBlockSizer {
     }
 
     private func fastestBlockSize() -> Int {
-        if let probe, roundTimes[0].count >= Self.minimumTimedRounds,
-            roundTimes[probe].count < Self.minimumTimedRounds
-        {
-            return probe + 1
+        if parallelDraft, roundTimes[0].isEmpty, acceptance > 0.5 {
+            // Doubling a width of n multiplies the expected yield by 1 + a^n.
+            // Prefer the wider block if it costs less than that, using a 25%
+            // premium until both widths have enough timing samples.
+            var width = roundTimes.count
+            while width >= 8 {
+                let half = width / 2
+                let gain = pow(acceptance, Double(half))
+                if let wide = Self.median(of: roundTimes[width - 1]),
+                    let short = Self.median(of: roundTimes[half - 1])
+                {
+                    if wide <= short * (1 + gain) { break }
+                } else if gain >= 0.25 {
+                    break
+                }
+                width = half
+            }
+            return width
         }
         let costs = roundCosts()
         var expectedTokens = 1.0

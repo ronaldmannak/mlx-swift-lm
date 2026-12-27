@@ -34,14 +34,26 @@ struct MTPBlockSizerTests {
         #expect(blockSizes == [1, 1, 9])
     }
 
-    @Test func parallelDraftMeasuresMidpointBeforeExtrapolating() {
+    @Test func parallelDraftUsesPrefixSurvivalBeforePlainSteps() {
         var sizer = MTPBlockSizer(maximumBlockSize: 16, parallelDraft: true)
         let widths = Self.run(6, on: &sizer) { $0 }
-        #expect(widths == [1, 1, 8, 8, 16, 16])
+        #expect(widths == [16, 16, 16, 16, 16, 16])
+        var partial = MTPBlockSizer(maximumBlockSize: 16, parallelDraft: true)
+        #expect(Self.run(3, on: &partial) { _ in 2 } == [16, 8, 8])
+        var shortPrefixes = MTPBlockSizer(maximumBlockSize: 16, parallelDraft: true)
+        #expect(Self.run(3, on: &shortPrefixes) { _ in 1 } == [16, 4, 4])
+        var priced = MTPBlockSizer(maximumBlockSize: 16, parallelDraft: true)
+        for _ in 0 ..< 2 {
+            priced.record(drafted: 15, accepted: 15, duration: .milliseconds(40))
+            priced.record(drafted: 7, accepted: 7, duration: .milliseconds(10))
+        }
+        #expect(priced.blockSize == 8)
         var rejecting = MTPBlockSizer(maximumBlockSize: 16, parallelDraft: true)
         let narrow = Self.run(20, on: &rejecting) { _ in 0 }
-        #expect(narrow.prefix(4) == [1, 1, 8, 8])
+        #expect(narrow.prefix(3) == [16, 1, 1])
         #expect(narrow.last == 1)
+        var odd = MTPBlockSizer(maximumBlockSize: 9, parallelDraft: true)
+        #expect(Self.run(3, on: &odd) { $0 } == [1, 1, 9])
         var short = MTPBlockSizer(maximumBlockSize: 4, parallelDraft: true)
         #expect(Self.run(3, on: &short) { $0 } == [1, 1, 4])
     }
