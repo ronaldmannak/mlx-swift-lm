@@ -289,7 +289,6 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         var last = logits[0..., -1, 0...]
         last = processor?.process(logits: last) ?? last
         let token = sampleFirstToken(last)
-        processor?.didSample(token: token)
         eval(token)
         let first = token.item(Int.self)
         pendingTokens.append(first)
@@ -424,7 +423,6 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         for index in 0 ..< Swift.min(accepted + 1, remaining) {
             let token = Int(packed[index < accepted ? index : gamma + 1])
             pendingTokens.append(token)
-            processor?.didSample(token: MLXArray(token))
             if eosTokenIds.contains(token) {
                 reachedEOS = true
                 break
@@ -593,6 +591,8 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             Memory.clearCache()
         }
         let token = pendingTokens[pendingIndex]
+        // Cancellation can leave any pending tokens, including the first, undrained.
+        processor?.didSample(token: MLXArray([Int32(token)]))
         if pendingIndex < committedAcceptedCount { telemetry.recordAcceptedDraftToken() }
         pendingIndex += 1
         telemetry.recordGeneratedToken()

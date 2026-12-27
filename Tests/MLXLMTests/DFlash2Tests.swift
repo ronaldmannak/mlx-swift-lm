@@ -1129,15 +1129,16 @@ func testDFlash2FirstTokenAndDraftsDrawDifferentKeys() throws {
 /// Decodes each token id to a fixed fragment; unknown ids decode to nothing.
 private struct FragmentTokenizer: MLXLMCommon.Tokenizer {
     let decoding: [Int: String]
+    var unknownID: Int? = nil
     func encode(text: String, addSpecialTokens: Bool) -> [Int] { [] }
     func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
         tokenIds.map { decoding[$0] ?? "" }.joined()
     }
-    func convertTokenToId(_ token: String) -> Int? { nil }
+    func convertTokenToId(_ token: String) -> Int? { token == "<unk>" ? unknownID : nil }
     func convertIdToToken(_ id: Int) -> String? { decoding[id] }
     var bosToken: String? { nil }
     var eosToken: String? { nil }
-    var unknownToken: String? { nil }
+    var unknownToken: String? { unknownID == nil ? nil : "<unk>" }
     func applyChatTemplate(
         messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
         additionalContext: [String: any Sendable]?
@@ -1203,6 +1204,35 @@ func testDFlash2StopsAtAnchorDraftAndBonusWithExactRecurrentState() async throws
         #expect((conv - expected.conv).abs().max().item(Float.self) == 0)
         #expect((state - expected.recurrent).abs().max().item(Float.self) == 0)
     }
+}
+
+@Test(arguments: [false, true])
+func testDFlash2UnknownFirstTokenStopsWithoutVerification(raw: Bool) async throws {
+    let target = MockTarget()
+    let input = LMInput(tokens: MLXArray([Int32(3)]))
+    let context = ModelContext(
+        configuration: ModelConfiguration(id: "dflash2", eosTokenIds: [127]),
+        model: target, processor: NoInputProcessor(),
+        tokenizer: FragmentTokenizer(decoding: [:], unknownID: MockTarget.transition(3)))
+    let parameters = GenerateParameters(maxTokens: 8, temperature: 0)
+    var completion: GenerateCompletionInfo?
+    if raw {
+        let stream = try generateTokens(
+            input: input, parameters: parameters, context: context, dflash2Drafter: MockDrafter())
+        for await event in stream {
+            if let info = event.info { completion = info }
+        }
+    } else {
+        let stream = try generate(
+            input: input, parameters: parameters, context: context, dflash2Drafter: MockDrafter())
+        for await event in stream {
+            if let info = event.info { completion = info }
+        }
+    }
+    let info = try #require(completion)
+    #expect(info.stopReason == .stop)
+    #expect(info.generationTokenCount == 0)
+    #expect(target.verifyCalls == 0)
 }
 
 @Test
@@ -1423,16 +1453,19 @@ func testDFlash2IteratorNeverEmitsSuppressedTokens() throws {
 }
 
 private final class ProcessorLog: @unchecked Sendable {
+    var sampled: [Int] = []
     var emitted: [Int] = []
     var finalized = 0
 }
 
 private struct RecordingProcessor: LogitProcessor {
     let log: ProcessorLog
+    var scratchLog: ProcessorLog? = nil
+    func copy() -> Self { Self(log: scratchLog ?? ProcessorLog()) }
     var supportsDraftReplay: Bool { true }
     mutating func prompt(_ prompt: MLXArray) {}
     func process(logits: MLXArray) -> MLXArray { logits }
-    mutating func didSample(token: MLXArray) {}
+    mutating func didSample(token: MLXArray) { log.sampled.append(token.item(Int.self)) }
     mutating func didEmit(token: Int) { log.emitted.append(token) }
     mutating func finalizeGeneration() { log.finalized += 1 }
 }
@@ -1466,6 +1499,33 @@ struct DFlashNoReplayProcessor: LogitProcessor {
     mutating func didSample(token: MLXArray) { Issue.record("Unexpected sample") }
 }
 
+@Test(arguments: [0, 2])
+func testDFlash2CancellationLeavesUndrainedSamplesOffLiveProcessor(drained: Int) throws {
+    let live = ProcessorLog()
+    let scratch = ProcessorLog()
+    var iterator = try DFlash2SpeculativeTokenIterator(
+        input: LMInput(tokens: MLXArray([Int32(3)])), mainModel: MockTarget(),
+        drafter: MockDrafter(), parameters: .init(maxTokens: 8, temperature: 0),
+        components: GenerationComponents(logitProcessorFactory: {
+            RecordingProcessor(log: live, scratchLog: scratch)
+        }))
+    #expect(live.sampled.isEmpty)
+    var produced: [Int] = []
+    for _ in 0 ..< drained {
+        let next = iterator.next()
+        let token = try #require(next)
+        produced.append(token)
+        #expect(live.sampled == produced)
+        iterator.recordEmittedToken(token)
+    }
+    iterator.finalizeGeneration()
+    #expect(live.sampled == produced)
+    #expect(live.emitted == produced)
+    #expect(live.finalized == 1)
+    #expect(scratch.sampled == (drained == 0 ? [] : [43, 48, 83]))
+    #expect(scratch.finalized == 0)
+}
+
 @Test
 func testDFlash2IteratorForwardsEmitAndFinalizeToTheProcessor() throws {
     let log = ProcessorLog()
@@ -1481,6 +1541,7 @@ func testDFlash2IteratorForwardsEmitAndFinalizeToTheProcessor() throws {
         iterator.recordEmittedToken(token)
     }
     iterator.finalizeGeneration()
+    #expect(log.sampled == produced)
     #expect(log.emitted == produced)
     #expect(log.finalized == 1)
 }
