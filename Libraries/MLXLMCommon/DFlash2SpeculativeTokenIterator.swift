@@ -47,8 +47,8 @@ package protocol OrderedDFlashV1Target {
 /// proposals in order, using the exact position of the accepted prefix.
 ///
 /// Greedy rounds accept the longest prefix that matches the target's argmax.
-/// Sampled rounds use rejection sampling against the drafter's candidate
-/// distribution, so emitted tokens follow the processed target distribution.
+/// Unseeded sampled rounds use rejection sampling against the drafter's candidate
+/// distribution. Seeded sampling uses ``TokenIterator`` to preserve its exact random stream.
 /// A grouped pass can sum in a different order than a one-token step, so greedy
 /// output can differ from ``TokenIterator`` where the top two logits nearly tie.
 public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
@@ -72,6 +72,8 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
     public let maxTokens: Int?
     private let eosTokenIds: Set<Int>
     private let recurrentCaches: [MambaCache]
+    private var ordinary: TokenIterator?
+    private var ordinaryReachedEOS = false
     /// Tokens per verify pass: one anchor plus `blockSize - 1` drafts.
     public let blockSize: Int
 
@@ -176,14 +178,52 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         guard input.image == nil, input.video == nil, input.audio == nil else {
             throw DFlash2SpeculationError.textOnly
         }
+        let promptLength = input.text.tokens.dim(-1)
+        guard prefilledPrefixTokens >= 0, prefilledPrefixTokens < promptLength else {
+            throw DFlash2SpeculationError.promptTooShort
+        }
+        self.target = target
+        self.drafter = drafter
+        self.eosTokenIds = eosTokenIds
+        self.temperature = parameters.temperature
+        self.topP = parameters.topP
+        self.topK = parameters.topK
+        self.minP = parameters.minP
+        self.randomState = MLXRandom.RandomState()
+        self.maxTokens = parameters.maxTokens
+        self.blockSize = blockSize
+
+        // Proposal and rejection draws would change the seeded target sequence.
+        // Choose ordinary decoding before DFlash2 validates or writes scratch rows.
+        if parameters.seed != nil, parameters.temperature != 0 {
+            let plan = try parameters.kvCachePlan()
+            let storage = KVCacheStorage(
+                try mainCache ?? target.newCache(parameters: parameters), plan: plan)
+            var suffix = input
+            if prefilledPrefixTokens > 0 {
+                guard storage.processedTokenCount == prefilledPrefixTokens else {
+                    throw DFlash2SpeculationError.unsupportedCache
+                }
+                suffix = LMInput(text: input.text[.ellipsis, prefilledPrefixTokens...])
+            }
+            let iterator = try TokenIterator(
+                input: suffix, model: mainModel, cacheStorage: storage, parameters: parameters,
+                components: components, processorPrompt: input.text.tokens)
+            self.ordinary = iterator
+            self.promptPrefillTime = iterator.promptPrefillTime
+            self.cache = iterator.cache
+            self.recurrentCaches = []
+            self.drafterState = DFlash2DrafterState(contextCaches: [])
+            self.processor = nil
+            self.draftSuppressor = nil
+            self.sampler = iterator.sampler
+            return
+        }
+
         if let restricted = target as? any RestrictedDFlash2Target {
             try restricted.validateDFlash2(
                 drafter: drafter, input: input, prefilledPrefixTokens: prefilledPrefixTokens,
                 parameters: parameters, blockSize: blockSize)
-        }
-        let promptLength = input.text.tokens.dim(-1)
-        guard prefilledPrefixTokens >= 0, prefilledPrefixTokens < promptLength else {
-            throw DFlash2SpeculationError.promptTooShort
         }
         // The verify pass writes plain attention rows: no compression or capacity.
         if let configuration = try parameters.kvCachePlan().configuration,
@@ -201,23 +241,12 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             throw DFlash2SpeculationError.unsupportedProcessor
         }
 
-        self.target = target
-        self.drafter = drafter
         self.cache = cache
         self.recurrentCaches = cache.compactMap { $0 as? MambaCache }
-        self.eosTokenIds = eosTokenIds
         self.drafterState = drafter.makeState()
         self.processor = processor
         self.draftSuppressor = makeSuppressTokensProcessor(model: mainModel)
         self.sampler = parameters.sampler()
-        self.temperature = parameters.temperature
-        self.topP = parameters.topP
-        self.topK = parameters.topK
-        self.minP = parameters.minP
-        self.randomState =
-            parameters.seed.map { MLXRandom.RandomState(seed: $0) } ?? MLXRandom.RandomState()
-        self.maxTokens = parameters.maxTokens
-        self.blockSize = blockSize
 
         let prefillStart = Date.timeIntervalSinceReferenceDate
         try prepare(
@@ -349,7 +378,7 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         }
         let masks = MLXArray(Array(repeating: Int32(drafter.maskTokenId), count: drafts))
         let block = concatenated([anchor.asType(.int32), masks]).expandedDimensions(axis: 0)
-        // Sampled drafts draw from the seeded state too, so a seed reproduces the stream.
+        // Drafts and rejection draws share this iterator's random state.
         let proposal = withRandomState(randomState) {
             drafter.propose(
                 DFlash2ProposalRequest(
@@ -561,21 +590,42 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
 
     public var tokenCount: Int { telemetry.emittedTokenCount }
 
+    public var state: LMOutput.State? { ordinary?.state }
+    public var failure: (any Error)? { ordinary?.failure }
+    public var evictedTokenCount: Int { ordinary?.evictedTokenCount ?? 0 }
+
     public var reasoningTokenCount: Int? {
-        (processor as? any GenerationReasoningTokenCounting)?.generationReasoningTokenCount
+        ordinary?.reasoningTokenCount
+            ?? (processor as? any GenerationReasoningTokenCounting)?.generationReasoningTokenCount
+    }
+
+    public func synchronizeGeneration() {
+        if let ordinary {
+            ordinary.synchronizeGeneration()
+        } else {
+            GenerationStreamTracker().synchronize()
+        }
     }
 
     public mutating func recordEmittedToken(_ token: Int) {
+        ordinary?.recordEmittedToken(token)
         processor?.didEmit(token: token)
     }
 
     public mutating func discardGeneratedToken() {
+        ordinary?.discardGeneratedToken()
         telemetry.discardGeneratedToken()
     }
 
     public mutating func next() -> Int? {
         if let maxTokens, tokenCount >= maxTokens {
             return nil
+        }
+        if ordinary != nil {
+            guard !ordinaryReachedEOS, let token = ordinary?.next() else { return nil }
+            ordinaryReachedEOS = eosTokenIds.contains(token)
+            telemetry.recordGeneratedToken()
+            return token
         }
         if pendingIndex == pendingTokens.count {
             pendingTokens.removeAll(keepingCapacity: true)
@@ -604,6 +654,10 @@ extension DFlash2SpeculativeTokenIterator: GenerationFinalizingTokenIterator {
     /// Rewind the cache to the tokens the consumer drained. Pending draft `j`
     /// sits at verify position `j + 1`; the bonus has no cache row yet.
     public mutating func finalizeGeneration() {
+        if ordinary != nil {
+            ordinary?.finalizeGeneration()
+            return
+        }
         defer { processor?.finalizeGeneration() }
         let kept = Swift.min(pendingIndex, committedAcceptedCount)
         let rewind = committedAcceptedCount - kept
@@ -624,7 +678,9 @@ extension DFlash2SpeculativeTokenIterator: GenerationFinalizingTokenIterator {
 extension DFlash2SpeculativeTokenIterator: MTPStatsCollecting {
     public var proposedDraftTokens: Int { proposedCount }
     public var acceptedDraftTokens: Int { acceptedCount }
-    public var passthroughReason: String? { nil }
+    public var passthroughReason: String? {
+        ordinary == nil ? nil : "seeded sampling uses the ordinary target token stream"
+    }
 }
 
 // MARK: - Sampling distribution
