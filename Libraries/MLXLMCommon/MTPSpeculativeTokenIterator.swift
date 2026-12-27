@@ -879,7 +879,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             hidden.append(features)
         }
         output?[mtpLastHiddenStatesKey] = concatenated(hidden, axis: 1)
-        return LMOutput(logits: concatenated(logits, axis: 1), state: output)
+        return LMOutput(
+            logits: concatenated(logits, axis: 1), state: output, targetModelCallCount: logits.count
+        )
     }
 
     /// Single round: draft `blockSize - 1` tokens, verify with main, accept
@@ -1196,7 +1198,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             drafted: numDraft,
             accepted: accepted,
             targetVerified: numDraft + 1,
-            targetModelCalls: singleTokenVerification ? numDraft + 1 : 1,
+            targetModelCalls: mainResult.targetModelCallCount,
             draftModelCalls: copy == nil && copiesBefore == qwen4CopyRounds ? 1 : 0
         )
 

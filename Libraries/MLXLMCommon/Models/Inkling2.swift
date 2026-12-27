@@ -2208,7 +2208,9 @@ extension Inkling2LanguageModel {
             var result = steps[0].state!
             result[mtpLastHiddenStatesKey] = concatenated(
                 steps.map { $0.state![mtpLastHiddenStatesKey]! }, axis: 1)
-            return LMOutput(logits: concatenated(steps.map(\.logits), axis: 1), state: result)
+            return LMOutput(
+                logits: concatenated(steps.map(\.logits), axis: 1), state: result,
+                targetModelCallCount: steps.count)
         }
         let rows =
             inkling2TextModel.repeatableBatch && !emits && outputRows == nil

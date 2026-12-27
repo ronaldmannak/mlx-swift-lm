@@ -306,6 +306,9 @@ public struct LMOutput {
     /// optional ``State`` to carry forward into the next step
     public let state: State?
 
+    /// Target forwards represented by this result. A serial verifier can combine several.
+    package let targetModelCallCount: Int
+
     /// typed key for use in ``State``
     public struct Key<T>: Identifiable, Sendable {
         public let id: String
@@ -368,8 +371,13 @@ public struct LMOutput {
     }
 
     public init(logits: MLXArray, state: LMOutput.State? = nil) {
+        self.init(logits: logits, state: state, targetModelCallCount: 1)
+    }
+
+    package init(logits: MLXArray, state: LMOutput.State?, targetModelCallCount: Int) {
         self.logits = logits
         self.state = state
+        self.targetModelCallCount = targetModelCallCount
     }
 }
 

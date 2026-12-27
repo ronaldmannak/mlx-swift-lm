@@ -402,6 +402,8 @@ final class DeepseekV41DSparkTests: XCTestCase {
         XCTAssertNil(speculative.passthroughReason)
         XCTAssertGreaterThan(speculative.proposedCount, 0)
         XCTAssertGreaterThan(speculative.acceptedCount, 0)
+        let stats = try XCTUnwrap(speculative.speculativeDecodingTelemetry)
+        XCTAssertEqual(stats.targetModelCallCount, stats.targetVerifiedTokenCount)
         XCTAssertGreaterThan(try XCTUnwrap(target.streamedExpertLookups?.misses), 0)
         XCTAssertEqual(actual, expected)
     }
@@ -426,6 +428,9 @@ final class DeepseekV41DSparkTests: XCTestCase {
             XCTAssertEqual(actual.count, 12)
             XCTAssertNil(iterator.passthroughReason)
             XCTAssertGreaterThan(iterator.proposedCount, iterator.acceptedCount)
+            let stats = try XCTUnwrap(iterator.speculativeDecodingTelemetry)
+            XCTAssertEqual(
+                stats.targetModelCallCount + stats.draftTokenCount, stats.targetVerifiedTokenCount)
         }
     }
 
