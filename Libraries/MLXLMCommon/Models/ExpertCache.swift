@@ -225,3 +225,25 @@ package final class ExpertBank {
         return bank
     }
 }
+
+/// Each forward owns its lazy graph. Other requests wait for the bank without
+/// ever evaluating an array built by another thread.
+package final class ExpertForward {
+    private var pending: (output: MLXArray, release: () -> Void)?
+
+    package init() {}
+
+    func hold(_ output: MLXArray, release: @escaping () -> Void) {
+        precondition(pending == nil)
+        pending = (output, release)
+    }
+
+    package func finish() {
+        guard let pending else { return }
+        eval(pending.output)
+        self.pending = nil
+        pending.release()
+    }
+
+    deinit { finish() }
+}
