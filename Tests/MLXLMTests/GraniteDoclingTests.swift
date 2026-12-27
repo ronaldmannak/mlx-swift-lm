@@ -1137,6 +1137,203 @@ struct GraniteDoclingTests {
         }
     }
 
+    // MARK: - Prediction heads
+
+    private func draftConfig(_ model: GraniteDocling, layers: Int = 3) throws -> Data {
+        let data = try JSONEncoder().encode(model.config.textConfiguration)
+        var text = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        text["num_mtp_layers"] = layers
+        text["model_type"] = "granite_docling_text"
+        return try JSONSerialization.data(withJSONObject: [
+            "model_type": "granite_docling_mtp", "block_size": 4, "tie_word_embeddings": true,
+            "text_config": text,
+        ])
+    }
+
+    @Test("The shared factory recognizes the standalone three-head checkpoint")
+    func mtpRegistry() async throws {
+        let target = try tinyModel()
+        let model = try await MTPDrafterTypeRegistry.shared.createModel(
+            configuration: draftConfig(target), modelType: "granite_docling_mtp")
+        let draft = try #require(model as? GraniteDoclingMTPDraftModel)
+        #expect(draft.isCompatible(with: target))
+        #expect(draft.requiresPromptPrefill && draft.requiresGreedySampling)
+        #expect(!draft.requiresSharedTargetKV)
+        #expect(draft.maximumBlockSize == 4)
+        let keys = Set(draft.parameters().flattened().map(\.0))
+        let names = [
+            "eh_proj", "enorm", "hnorm", "input_layernorm", "mlp.down_proj", "mlp.gate_proj",
+            "mlp.up_proj", "post_attention_layernorm", "post_norm", "self_attn.k_proj",
+            "self_attn.o_proj", "self_attn.q_proj", "self_attn.v_proj",
+        ]
+        #expect(keys == Set((0 ..< 3).flatMap { i in names.map { "layers.\(i).\($0).weight" } }))
+        let mismatch = try configuration(
+            tinyJSON().replacingOccurrences(
+                of: #""vocab_size": 50"#, with: #""vocab_size": 51"#))
+        #expect(!draft.isCompatible(with: GraniteDocling(mismatch)))
+        #expect(throws: ModelFactoryError.self) {
+            _ = try GraniteDoclingMTPDraftModel(
+                modelType: "granite_docling_mtp", configuration: draftConfig(target, layers: 2))
+        }
+    }
+
+    @Test("Image MTP preserves chunked prompt state and greedy tokens", arguments: [true, false])
+    func mtpPageConversion(fineRoute: Bool) throws {
+        try Device.withDefaultDevice(.cpu) {
+            let target = try tinyModel(router: fineRoute, fineRoute: fineRoute)
+            let draft = try withRandomState(MLXRandom.RandomState(seed: 87)) {
+                try GraniteDoclingMTPDraftModel(
+                    modelType: "granite_docling_mtp", configuration: draftConfig(target))
+            }
+            let page = input(tiles: 2, tokensPerTile: fineRoute ? 16 : 4)
+            var emission = LMOutput.State()
+            emission[mtpEmitFlagKey] = true
+            func prepare(_ state: LMOutput.State?, _ prefill: PrefillParameters) throws -> LMOutput
+            {
+                let result = try target.prepare(
+                    page, cache: target.newCache(parameters: nil), state: state, prefill: prefill)
+                guard case .logits(let output) = result else {
+                    throw VLMError.processing("Expected Granite Docling prefill logits")
+                }
+                return output
+            }
+            let chunks = PrefillParameters(stepSize: 5)
+            #expect(try prepare(nil, chunks).state == nil)
+            let whole = try #require(
+                try prepare(emission, .init(chunking: .unchunked)).state?[mtpLastHiddenStatesKey])
+            let prompt = try prepare(emission, chunks)
+            #expect(prompt.state?[mtpSharedKVSourceIndicesKey]?.isEmpty == true)
+            let verify = target(
+                LMInput.Text(tokens: MLXArray([1, 2]).reshaped(1, 2)),
+                cache: try target.newCache(parameters: nil), state: emission)
+            #expect(verify.state?[mtpSharedKVSourceIndicesKey]?.isEmpty == true)
+            let split = try #require(prompt.state?[mtpLastHiddenStatesKey])
+            #expect(split.shape == [1, page.text.tokens.size, 16])
+            #expect(maxAbsDiff(whole, split) < 1e-4)
+
+            var parameters = GenerateParameters(maxTokens: 11, temperature: 0)
+            parameters.prefill = chunks
+            let ordinary = Array(
+                IteratorSequence(
+                    try TokenIterator(
+                        input: page, model: target, parameters: parameters)))
+            var assisted = try MTPSpeculativeTokenIterator(
+                input: page, mainModel: target, drafter: draft, parameters: parameters, blockSize: 4
+            )
+            defer { assisted.synchronizeGeneration() }
+            var actual = [Int]()
+            while let token = assisted.next() { actual.append(token) }
+            #expect(assisted.passthroughReason == nil)
+            #expect(assisted.proposedDraftTokens > 0)
+            #expect(actual == ordinary)
+        }
+    }
+
+    @Test("A long page carries the same head rows across prefill chunks as across a commit")
+    func mtpChunkBoundary() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let target = try tinyModel()
+            let draft = try withRandomState(MLXRandom.RandomState(seed: 42)) {
+                try GraniteDoclingMTPDraftModel(
+                    modelType: "granite_docling_mtp", configuration: draftConfig(target))
+            }
+            let ids = (0 ..< 514).map { $0 % 31 }
+            let hidden = randomPixels([1, 513, 16], seed: 81)
+            func prefill(_ n: Int) -> MTPDrafterState {
+                var state = draft.makeState(parameters: nil)
+                draft.prepareDrafterState(
+                    target: target, promptTokens: MLXArray(Array(ids.prefix(n))),
+                    targetHidden: hidden[0..., ..<n], firstBonus: MLXArray([ids[n]]),
+                    positionDeltas: nil, state: &state, sampler: ArgMaxSampler())
+                return state
+            }
+            var split = prefill(512)
+            let whole = prefill(513)
+            let proposals = try #require(split.seedToken)
+            draft.commitDrafterState(
+                target: target, targetHidden: hidden[0..., 512...], draftTokens: proposals,
+                acceptedCount: 0, finalToken: MLXArray([ids[513]]), positionDeltas: nil,
+                state: &split, sampler: ArgMaxSampler())
+            #expect(split.cache.map(\.offset) == [513, 513, 513])
+            #expect(whole.cache.map(\.offset) == [513, 513, 513])
+            #expect(split.seedToken?.asArray(Int.self) == whole.seedToken?.asArray(Int.self))
+            let splitRows = try #require(split.seedHidden)
+            let wholeRows = try #require(whole.seedHidden)
+            #expect(maxAbsDiff(splitRows, wholeRows) < 1e-4)
+        }
+    }
+
+    @Test("Each head replaces provisional keys after zero, partial and full acceptance")
+    func mtpHeadAlignment() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let target = GraniteDocling(
+                try configuration(
+                    """
+                    {
+                      "text_config": {
+                        "hidden_size": 4, "intermediate_size": 8, "num_hidden_layers": 1,
+                        "num_attention_heads": 1, "num_key_value_heads": 1, "vocab_size": 4,
+                        "residual_multiplier": 4
+                      },
+                      "vision_config": {
+                        "hidden_size": 4, "intermediate_size": 8, "num_hidden_layers": 1,
+                        "num_attention_heads": 1, "image_size": 16, "patch_size": 4,
+                        "out_hidden_size": 4, "deepstack_visual_indexes": [0]
+                      }
+                    }
+                    """))
+            let draft = try GraniteDoclingMTPDraftModel(
+                modelType: "granite_docling_mtp", configuration: draftConfig(target))
+            let embedding = MLXArray(
+                [Float(1), 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 0, -1, 0, 0], [4, 4])
+            setParameters(target, ["language_model.model.embed_tokens.weight": embedding])
+            // Zero queries and keys make attention the causal mean. The input
+            // projection adds the embedding to twice the rotated hidden state.
+            let projection = MLXArray(
+                [
+                    Float(1), 0, 0, 0, 0, -2, 0, 0,
+                    0, 1, 0, 0, 2, 0, 0, 0,
+                    0, 0, 1, 0, 0, 0, 0, 0,
+                    0, 0, 0, 1, 0, 0, 0, 0,
+                ], [4, 8])
+            var weights = [String: MLXArray]()
+            for (name, parameter) in draft.parameters().flattened() {
+                if name.hasSuffix("eh_proj.weight") {
+                    weights[name] = projection
+                } else if name.hasSuffix("v_proj.weight") || name.hasSuffix("o_proj.weight") {
+                    weights[name] = MLX.eye(4)
+                } else {
+                    weights[name] =
+                        parameter.ndim == 1 ? ones(like: parameter) : zeros(like: parameter)
+                }
+            }
+            try draft.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
+            func hidden(_ ids: [Int]) -> MLXArray {
+                2 * embedding[MLXArray(ids)].expandedDimensions(axis: 0)
+            }
+            let sampler = ArgMaxSampler()
+            var state = draft.makeState(parameters: nil)
+            draft.prepareDrafterState(
+                target: target, promptTokens: MLXArray([0, 1, 2]), targetHidden: hidden([1, 2, 0]),
+                firstBonus: MLXArray([0]), positionDeltas: nil, state: &state, sampler: sampler)
+            // For head k, recomputing the causal mean from scratch uses the
+            // committed sequence without its first k tokens, then k proposals.
+            for (offset, expected, verified) in [
+                (3, [1, 2, 3], [3]), (4, [0, 0, 0], [0, 3]),
+                (6, [0, 1, 1], [0, 1, 1, 2]), (10, [3, 3, 0], []),
+            ] {
+                let proposals = try #require(state.seedToken)
+                #expect(proposals.asArray(Int.self) == expected)
+                #expect(state.cache.map(\.offset) == [offset, offset, offset])
+                guard let bonus = verified.last else { break }
+                draft.commitDrafterState(
+                    target: target, targetHidden: hidden(verified), draftTokens: proposals,
+                    acceptedCount: verified.count - 1, finalToken: MLXArray([bonus]),
+                    positionDeltas: nil, state: &state, sampler: sampler)
+            }
+        }
+    }
+
     @Test("Prepare rejects a batch of prompts with images")
     func prepareRejectsBatch() async throws {
         let model = try tinyModel()
