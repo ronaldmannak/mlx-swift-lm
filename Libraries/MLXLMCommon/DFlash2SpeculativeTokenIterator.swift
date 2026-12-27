@@ -393,12 +393,14 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             position: position,
             positionUpperBound: positionUpperBound,
             captureLayers: drafter.targetLayerIds)
+        let ordered = orderedTarget
         let verify =
-            orderedTarget?.verifyDFlashV1InOrder(request, cache: cache)
+            ordered?.verifyDFlashV1InOrder(request, cache: cache)
             ?? target.dflash2Verify(request, cache: cache)
         asyncEval(verify.logits)
         telemetry.recordRound(
-            drafted: drafts, accepted: 0, targetVerified: drafts + 1, draftModelCalls: 1)
+            drafted: drafts, accepted: 0, targetVerified: drafts + 1,
+            targetModelCalls: ordered == nil ? 1 : request.tokens.dim(1), draftModelCalls: 1)
         inFlight = Round(
             drafts: draftTokens, candidates: proposal.candidates,
             probabilities: proposal.probabilities, width: drafts + 1, verify: verify)
