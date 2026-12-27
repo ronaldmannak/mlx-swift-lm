@@ -325,7 +325,13 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     private var deferredHidden = [MLXArray]()
     private let cache: [KVCache]
     // A permanent stop releases the private head and optional Q4 projection with the history.
-    private var draft: (predictor: NemoChonkPredictor, seed: MLXArray, history: CacheList)?
+    private typealias Draft = (predictor: NemoChonkPredictor, seed: MLXArray, history: CacheList)
+    private enum Setup {
+        case ready(NemoChonkPredictor)
+        case deferred(() -> NemoChonkPredictor?)
+    }
+    private var draft: Draft?
+    private var beginDraft: (() -> Draft?)?
     private let rows: Int
     // Benchmark only. A wide projection can reorder floating-point reductions.
     private let bulkVerificationHead: Bool
@@ -368,13 +374,43 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     @_spi(Pico) public private(set) var editPrompt: VerifiedEditPrompt?
     @_spi(Pico) public private(set) var reusedPromptTokens = 0
 
-    @_spi(Pico) public init(
+    @_spi(Pico) public convenience init(
         predictor: NemoChonkPredictor, prompts: [[Int]], policy: NemoChonkDraftPolicy,
         sharedVerification: Bool? = nil, promptChunkSize: Int? = nil, usePromptLookup: Bool = false,
         samplingParameters: GenerateParameters? = nil,
         editPrefix: VerifiedEditPrompt?, captureEditPrompt: Bool
     ) throws {
-        let target = predictor.target
+        try self.init(
+            target: predictor.target, setup: .ready(predictor), prompts: prompts, policy: policy,
+            sharedVerification: sharedVerification, promptChunkSize: promptChunkSize,
+            usePromptLookup: usePromptLookup, samplingParameters: samplingParameters,
+            editPrefix: editPrefix, captureEditPrompt: captureEditPrompt)
+    }
+
+    /// A resident greedy chat can deliver target tokens before opening its private head.
+    /// Reserve the head up front. Return nil from the one-shot loader to stay on the target.
+    @_spi(Pico) public convenience init(
+        residentTarget target: NemoChonkModel, prompt: [Int], policy: NemoChonkDraftPolicy,
+        sharedVerification: Bool, promptChunkSize: Int, editPrefix: VerifiedEditPrompt?,
+        captureEditPrompt: Bool, loadPredictor: @escaping () -> NemoChonkPredictor?
+    ) throws {
+        guard target.pages == nil, !target.isTensorParallel else {
+            throw ModelFactoryError.invalidConfiguration(
+                "Deferred Nemo drafting requires a resident single-rank target")
+        }
+        try self.init(
+            target: target, setup: .deferred(loadPredictor), prompts: [prompt], policy: policy,
+            sharedVerification: sharedVerification, promptChunkSize: promptChunkSize,
+            usePromptLookup: false, samplingParameters: nil,
+            editPrefix: editPrefix, captureEditPrompt: captureEditPrompt)
+    }
+
+    private init(
+        target: NemoChonkModel, setup: Setup, prompts: [[Int]], policy: NemoChonkDraftPolicy,
+        sharedVerification: Bool?, promptChunkSize: Int?, usePromptLookup: Bool,
+        samplingParameters: GenerateParameters?, editPrefix: VerifiedEditPrompt?,
+        captureEditPrompt: Bool
+    ) throws {
         if let p = samplingParameters {
             guard p.temperature.isFinite, p.temperature > 0,
                 p.seed == nil, p.processor() == nil, p.logProbabilities == nil
@@ -446,7 +482,6 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         let consumed = hit?.tokenCount ?? 0
         reusedPromptTokens = consumed
         cache = try hit?.cache.map { $0.copy() } ?? target.newCache(parameters: nil)
-        let history = predictor.head.layer.newCache()
         let full = MLXArray(prompts.flatMap { $0 }).reshaped(rows, -1)
         let ids = consumed == 0 ? full : full[0..., consumed...]
         // Preserve the target's prefill boundaries. In particular, projecting
@@ -485,14 +520,30 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
                 target: target, predictor: target, tokens: tokens,
                 configuration: nil, cache: cache, history: [], features: h)
         }
-        let seed = predictor.advance(shifted, previous: h, history: history)[0..., (-1)..., 0...]
-        draft = (predictor, seed, history)
+        func start(_ predictor: NemoChonkPredictor) -> Draft {
+            let history = predictor.head.layer.newCache()
+            let seed = predictor.advance(shifted, previous: h, history: history)[
+                0..., (-1)..., 0...]
+            return (predictor, seed, history)
+        }
+        switch setup {
+        case .ready(let predictor):
+            draft = start(predictor)
+        case .deferred(let load):
+            beginDraft = {
+                guard let predictor = load(), predictor.target === target, !Task.isCancelled else {
+                    return nil
+                }
+                return start(predictor)
+            }
+        }
     }
 
     /// Permanently switch a single-row, single-rank turn to target decoding.
     /// Call between next() calls. Tokens already verified still leave the queue first.
     @_spi(Pico) public func stopDrafting() {
-        guard rows == 1, !target.isTensorParallel, draft != nil else { return }
+        guard rows == 1, !target.isTensorParallel else { return }
+        beginDraft = nil
         draft = nil
         controller = nil
         lookup = nil
@@ -524,26 +575,30 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
                 $0.sample(logits: scores.reshaped(1, -1)).reshaped(1, 1).asType(.int32)
             }
             ?? argMax(scores, axis: -1).asType(.int32)
-        // A stopped turn has one row. Widen its Int32 token on the host, avoiding an MLX cast.
+        // Stopped and deferred turns have one row. Avoid an MLX cast on the target path.
         let tokens = draft == nil ? [bonus.item(Int.self)] : bonus.asArray(Int.self)
         return (tokens, hidden)
     }
 
     public func next() -> [Int]? {
         if !pending.isEmpty { return pending.removeFirst() }
-        rounds += 1
-        guard let draft else {
-            roundsByDepth[0] += 1
-            return targetStep().tokens
-        }
         let requested = controller?.depth ?? fixedDepth
+        // Adaptive warmup needs only the target. A short reply may never need the head.
+        if requested > 0, let beginDraft {
+            self.beginDraft = nil
+            if !Task.isCancelled { draft = beginDraft() }
+            if draft == nil { stopDrafting() }
+            if Task.isCancelled { return nil }
+        }
+        rounds += 1
         // Copying skips the predictor, so it can pay off even during greedy cooldown.
         let copy = lookup?.copied(limit: controller == nil ? fixedDepth : 4)
         let depth = copy?.count ?? requested
         let start = controller == nil ? 0 : DispatchTime.now().uptimeNanoseconds
-        roundsByDepth[depth] += 1
-        if depth == 0 {
+        guard depth > 0, let draft else {
+            roundsByDepth[0] += 1
             let (step, hidden) = targetStep()
+            guard controller != nil else { return step }
             controller?.observe(kept: 1, nanoseconds: DispatchTime.now().uptimeNanoseconds - start)
             // Delay draft work during greedy decoding. At most 32 verified pairs
             // accumulate before the next probe, regardless of generation length.
@@ -552,6 +607,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             deferredHidden.append(hidden)
             return step
         }
+        roundsByDepth[depth] += 1
         let predictor = draft.predictor
         let history = draft.history
         var seed = draft.seed

@@ -194,6 +194,67 @@ struct NemoMTPTests {
         }
     }
 
+    @Test(
+        "A resident head opens once, at the first probe, and only commits target IDs",
+        arguments: [false, true], [false, true])
+    func deferredHead(adaptive: Bool, available: Bool) throws {
+        let target = try NemoChonkTests.makeModel()
+        target.train(false)
+        let prompt = [3, 17, 5, 9, 22, 41, 8, 30, 12, 7]
+        var parameters = GenerateParameters(maxTokens: 24, temperature: 0)
+        parameters.prefill = .init(stepSize: 4)
+        var ordinary = try TokenIterator(
+            input: LMInput(tokens: MLXArray(prompt.map(Int32.init))), model: target,
+            parameters: parameters)
+        var opens = 0
+        let iterator = try NemoChonkMTPGreedyIterator(
+            residentTarget: target, prompt: prompt, policy: adaptive ? .adaptive : .fixed(2),
+            sharedVerification: true, promptChunkSize: 4, editPrefix: nil, captureEditPrompt: true
+        ) {
+            opens += 1
+            guard available else { return nil }
+            let cfg = target.configuration
+            let head = NemoPredictionHead(cfg, dsa: cfg.dsa, shortcut: true, quantization: nil)
+            head.train(false)
+            return NemoChonkPredictor(target: target, head: head)
+        }
+        #expect(iterator.editPrompt?.tokenCount == prompt.count)
+        #expect(opens == 0)
+        for index in 0 ..< 24 {
+            let next = ordinary.next()
+            let expected = try #require(next)
+            #expect(iterator.next() == [expected])
+            // The adaptive controller starts with a warmup and eight target rows.
+            #expect(opens == (index < (adaptive ? 10 : 1) ? 0 : 1))
+        }
+        #expect((iterator.proposed > 0) == available)
+        if !available {
+            #expect(iterator.roundsByDepth == [23, 0, 0, 0, 0])
+        }
+    }
+
+    @Test("Cancellation during a deferred load starts no draft or target step")
+    func cancelledDeferredHead() async throws {
+        try await Task {
+            let target = try NemoChonkTests.makeModel()
+            target.train(false)
+            let iterator = try NemoChonkMTPGreedyIterator(
+                residentTarget: target, prompt: [3, 7], policy: .fixed(2),
+                sharedVerification: true, promptChunkSize: 4, editPrefix: nil,
+                captureEditPrompt: false
+            ) {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return nil
+            }
+            #expect(iterator.next() != nil)
+            #expect(!Task.isCancelled)
+            #expect(iterator.next() == nil)
+            #expect(Task.isCancelled)
+            #expect(iterator.rounds == 0)
+            #expect(iterator.proposed == 0)
+        }.value
+    }
+
     @Test("Stopping after 48 tokens releases the private predictor and keeps exact target IDs")
     func stopReleasesPredictor() throws {
         let target = try NemoChonkTests.makeModel()
