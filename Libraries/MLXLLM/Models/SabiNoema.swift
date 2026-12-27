@@ -108,6 +108,7 @@ public final class SabiNoemaModel: Module, LLMModel, KVCacheDimensionProvider {
     static let visits = Array(0 ..< 48) + Array(16 ..< 64)
 
     private let mediaRoPE: Qwen4ExpMRoPE
+    private let verifyLinear = KeyedCompiledTraces<Int, Qwen35DecoderLayer>()
 
     init(_ config: Qwen35TextConfiguration) {
         mediaRoPE = Qwen4ExpMRoPE(dimensions: 64, base: config.ropeTheta, sections: [11, 11, 10])
@@ -253,6 +254,70 @@ extension SabiNoemaModel: DFlash2TargetModel, DFlash2NextTokenTarget {
         _ tokens: MLXArray, cache: [KVCache], captureLayers: [Int]
     ) -> (logits: MLXArray, hidden: [MLXArray]) {
         forward(tokens, cache: cache, lastOnly: true, captureLayers: captureLayers)
+    }
+
+    /// Greedy verification keeps one recurrent prefix per visit. The two visits
+    /// to a repeated block share its weights and trace, never its cache.
+    package func verifyInOrder(
+        _ request: DFlash2VerifyRequest, cache: [KVCache], stopAtRejection: Bool
+    ) -> DFlash2VerifyResult {
+        let start = request.position.item(Int.self)
+        let attention = cache.compactMap { $0 as? KVCacheSimple }
+        let offsets = attention.map(\.offset)
+        for entry in attention { entry.commitRows(count: start) }
+        defer {
+            for (entry, offset) in zip(attention, offsets) { entry.commitRows(count: offset) }
+        }
+
+        var scratch = cache.compactMap { $0 as? MambaCache }.map {
+            (recurrent: $0[1]!, conv: $0[0]!)
+        }
+        var captures = scratch.map { _ in [GatedDeltaCapture]() }
+        var logits = [MLXArray]()
+        var taps = request.captureLayers.map { _ in [MLXArray]() }
+        for i in 0 ..< request.tokens.dim(1) {
+            let input = dflash2Embedding(request.tokens[0..., i ..< (i + 1)])
+            var slot = 0
+            let row = runVisits(input, captureLayers: request.captureLayers, lastOnly: true) {
+                layer, x, visit in
+                guard let gdn = layer.linearAttn else {
+                    return layer(x, attentionMask: .none, ssmMask: nil, cache: cache[visit])
+                }
+                let trace = verifyLinear.trace(Self.visits[visit]) {
+                    CompiledTrace<Qwen35DecoderLayer>(
+                        state: { [$0] + $0.linearAttn!.fusedProjectionTraceState },
+                        body: { layer, args in
+                            let step = layer.linearLayerDFlashBody(
+                                x: args[0], convState: args[1], recState: args[2])
+                            return [step.out] + step.capture.arrays
+                        })
+                }
+                let state = scratch[slot]
+                let output = trace(layer, [x, state.conv, state.recurrent])
+                captures[slot].append(
+                    GatedDeltaCapture(
+                        arrays: Array(output.dropFirst()), aLog: gdn.aLog, dtBias: gdn.dtBias,
+                        initialState: state.recurrent))
+                slot += 1
+                return output[0]
+            }
+            logits.append(row.logits)
+            for layer in taps.indices { taps[layer].append(row.hidden[layer]) }
+            guard i + 1 < request.tokens.dim(1) else { break }
+            if stopAtRejection,
+                argMax(row.logits, axis: -1).item(Int.self)
+                    != request.tokens[0, i + 1].item(Int.self)
+            {
+                break
+            }
+            for index in scratch.indices {
+                scratch[index] = captures[index].last!.replayInOrder(count: 1)
+            }
+        }
+        return DFlash2VerifyResult(
+            logits: concatenated(logits, axis: 1),
+            hidden: taps.map { concatenated($0, axis: 1) },
+            recurrentCaptures: captures.map { GatedDeltaCapture(orderedRows: $0) })
     }
 
     public func dflash2Verify(

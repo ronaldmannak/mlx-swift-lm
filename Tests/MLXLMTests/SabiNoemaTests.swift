@@ -165,6 +165,58 @@ extension SabiNoemaTests {
         }
     }
 
+    @Test func dflashGreedyRowsFollowOrdinaryDecode() throws {
+        let model = try withRandomState(MLXRandom.RandomState(seed: 11)) { try Self.model() }
+        quantize(model: model, groupSize: 32, bits: 4)
+        try model.prepare()
+        eval(model)
+        let prompt = MLXArray([Int32(3), 17, 42, 8]).reshaped(1, -1)
+        let reference = try model.newCache(parameters: nil)
+        let cache = try model.newCache(parameters: nil)
+        eval(model(prompt, cache: reference))
+        eval(model(prompt, cache: cache))
+        let offsets = cache.map(\.offset)
+        let recurrent = cache.compactMap { $0 as? MambaCache }
+        let states = recurrent.map { $0.state }
+
+        func step(_ token: Int32) -> MLXArray {
+            model(MLXArray([token]).reshaped(1, 1), cache: reference)
+        }
+        let anchor: Int32 = 29
+        let first = step(anchor)
+        let accepted = argMax(first, axis: -1).item(Int32.self)
+        let second = step(accepted)
+        let correction = argMax(second, axis: -1).item(Int32.self)
+        let rejected = (correction + 1) % 128
+        let request = DFlash2VerifyRequest(
+            tokens: MLXArray([anchor, accepted, rejected, 7]).reshaped(1, -1),
+            position: MLXArray([Int32(prompt.dim(1))]), positionUpperBound: prompt.dim(1) + 2,
+            captureLayers: [5, 19, 33, 47, 61])
+        let full = model.verifyInOrder(request, cache: cache, stopAtRejection: false)
+        #expect(full.logits.shape == [1, 4, 128])
+        let result = model.verifyInOrder(request, cache: cache, stopAtRejection: true)
+        try #require(result.logits.shape == [1, 2, 128])
+        #expect(result.hidden.count == 5)
+        #expect(result.hidden.allSatisfy { $0.shape == [1, 2, 64] })
+        #expect(argMax(result.logits, axis: -1).asArray(Int32.self) == [accepted, correction])
+        #expect(arrayEqual(result.logits, full.logits[0..., ..<2]).item(Bool.self))
+        #expect(cache.map(\.offset) == offsets)
+        try #require(result.recurrentCaptures.count == recurrent.count)
+        let committed = prompt.dim(1) + 2
+        for (i, entry) in recurrent.enumerated() {
+            for (a, b) in zip(states[i], entry.state) { #expect(arrayEqual(a, b).item(Bool.self)) }
+            let replay = result.recurrentCaptures[i].replay(validCount: MLXArray(Int32(2)))
+            entry[0] = replay.conv
+            entry[1] = replay.recurrent
+            entry.offset = committed
+        }
+        for case let attention as KVCacheSimple in cache { attention.commitRows(count: committed) }
+        let actual = model(MLXArray([correction]).reshaped(1, 1), cache: cache)
+        let expected = step(correction)
+        #expect(argMax(actual).item(Int.self) == argMax(expected).item(Int.self))
+        #expect(abs(actual - expected).max().item(Float.self) < MatmulPrecision.splitTolerance)
+    }
+
     @Test func dflashReplaysOnlyTheAcceptedPrefixAcrossBothPasses() throws {
         let model = try withRandomState(MLXRandom.RandomState(seed: 11)) { try Self.model() }
         quantize(model: model, groupSize: 32, bits: 4)
