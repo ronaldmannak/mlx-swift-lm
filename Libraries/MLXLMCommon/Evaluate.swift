@@ -580,10 +580,7 @@ public struct ArgMaxSampler: LogitSampler {
 /// `mlx_lm.sample_utils.make_sampler`.
 public struct TopPSampler: LogitDistributionSampler {
     let temp: MLXArray
-    let topP: MLXArray?
-    let topK: Int?
-    let minP: MLXArray?
-    let negInf: MLXArray
+    let filters: SamplingFilters
     let randomState: MLXRandom.RandomState
     let isSeeded: Bool
 
@@ -592,14 +589,7 @@ public struct TopPSampler: LogitDistributionSampler {
         seed: UInt64? = nil
     ) {
         self.temp = MLXArray(temperature)
-        if topP > 0 && topP < 1 {
-            self.topP = MLXArray(topP)
-        } else {
-            self.topP = nil
-        }
-        self.topK = topK > 0 ? topK : nil
-        self.minP = minP > 0 ? MLXArray(minP) : nil
-        self.negInf = MLXArray(-Float.infinity)
+        self.filters = SamplingFilters(topP: topP, minP: minP, topK: topK)
         // A seed makes sampling reproducible; nil keeps the prior
         // entropy-seeded behavior.
         self.randomState = seed.map { MLXRandom.RandomState(seed: $0) } ?? MLXRandom.RandomState()
@@ -624,16 +614,35 @@ public struct TopPSampler: LogitDistributionSampler {
     /// `[V]` or `[B, V]` gives `[]` or `[B]` tokens.
     public func sample(logProbabilities: MLXArray) -> MLXArray {
         withRandomState(randomState) {
-            categorical(filtered(logProbabilities) * (1 / temp))
+            categorical(filters.apply(logProbabilities) * (1 / temp))
         }
     }
 
     public func logProbabilities(logits: MLXArray) -> MLXArray {
-        logSoftmax(filtered(logSoftmax(logits.asType(.float32))) * (1 / temp))
+        logSoftmax(filters.apply(logSoftmax(logits.asType(.float32))) * (1 / temp))
+    }
+}
+
+/// Keep the target distribution identical on ordinary and speculative sampling paths.
+struct SamplingFilters {
+    let topP: MLXArray?
+    let topK: Int?
+    let minP: MLXArray?
+    let negInf: MLXArray
+
+    init(topP: Float, minP: Float, topK: Int) {
+        if topP > 0 && topP < 1 {
+            self.topP = MLXArray(topP)
+        } else {
+            self.topP = nil
+        }
+        self.topK = topK > 0 ? topK : nil
+        self.minP = minP > 0 ? MLXArray(minP) : nil
+        self.negInf = MLXArray(-Float.infinity)
     }
 
     /// The log probabilities with the filtered tokens at `-inf`.
-    private func filtered(_ logProbabilities: MLXArray) -> MLXArray {
+    func apply(_ logProbabilities: MLXArray) -> MLXArray {
         var logprobs = logProbabilities
 
         // Apply filters in Python mlx-lm order: top_p → min_p → top_k.

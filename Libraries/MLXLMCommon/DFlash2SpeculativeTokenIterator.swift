@@ -567,24 +567,9 @@ extension DFlash2SpeculativeTokenIterator: MTPStatsCollecting {
 func speculativeSamplingProbabilities(
     _ logits: MLXArray, temperature: Float, topP: Float, minP: Float, topK: Int
 ) -> MLXArray {
-    var logprobs = logSoftmax(logits.asType(.float32), axis: -1)
-    let negInf = MLXArray(-Float.infinity)
-    if topP > 0, topP < 1 {
-        let sortedIndices = argSort(logprobs, axis: -1)
-        let sortedLogprobs = takeAlong(logprobs, sortedIndices, axis: -1)
-        let cumulative = cumsum(exp(sortedLogprobs), axis: -1)
-        let filtered = MLX.where(cumulative .> (1 - topP), sortedLogprobs, negInf)
-        logprobs = putAlong(logprobs, sortedIndices, values: filtered, axis: -1)
-    }
-    if minP > 0 {
-        let threshold = logprobs.max(axis: -1, keepDims: true) + log(MLXArray(minP))
-        logprobs = MLX.where(logprobs .>= threshold, logprobs, negInf)
-    }
-    if topK > 0, topK < logprobs.dim(-1) {
-        let masked = argPartition(-logprobs, kth: topK - 1, axis: -1)[0..., topK...]
-        logprobs = putAlong(logprobs, masked, values: negInf, axis: -1)
-    }
-    return softmax(logprobs * (1 / temperature), axis: -1)
+    let filters = SamplingFilters(topP: topP, minP: minP, topK: topK)
+    let logprobs = logSoftmax(logits.asType(.float32), axis: -1)
+    return softmax(filters.apply(logprobs) * (1 / temperature), axis: -1)
 }
 
 extension Range where Bound == Int {
