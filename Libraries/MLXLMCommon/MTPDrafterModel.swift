@@ -302,6 +302,10 @@ public protocol StatefulMTPDrafterModel: MTPDrafterModel {
 /// May propose fewer rows than the requested upper bound on each round.
 package protocol VariableMTPDrafter: StatefulMTPDrafterModel {}
 
+/// The target emits only hidden rows, has no shared KV and must run each row
+/// through its ordinary one-token kernels for exact verification.
+package protocol SingleTokenVerificationDrafter: StatefulMTPDrafterModel {}
+
 /// A drafter whose target cannot reproduce one-token logits in a verification block.
 package protocol MTPSeededSamplingFallback: MTPDrafterModel {
     var seededSamplingFallbackReason: String { get }

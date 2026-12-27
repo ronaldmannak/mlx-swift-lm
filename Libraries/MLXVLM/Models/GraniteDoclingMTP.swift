@@ -214,4 +214,5 @@ public final class GraniteDoclingMTPDraftModel: Module, MTPDrafterArchitecture,
 }
 
 // A prompt shorter than the chain can yield fewer than three proposals.
-extension GraniteDoclingMTPDraftModel: VariableMTPDrafter {}
+// Multi-row attention and projections can change the target's greedy token.
+extension GraniteDoclingMTPDraftModel: VariableMTPDrafter, SingleTokenVerificationDrafter {}
