@@ -19,17 +19,17 @@ func batchedGreedyMTPVerification(
     logits: MLXArray, draftTokens: MLXArray
 ) -> (tokens: [Int], accepted: Int, finalToken: MLXArray) {
     let targetTokens = argMax(logits, axis: -1)
-    // Materialize drafts and target samples together with one GPU readback.
+    // Keep argmax's native indices for the readback. Only widen the emitted IDs on the host.
     let tokens = concatenated([draftTokens.asType(targetTokens.dtype), targetTokens])
-        .asArray(Int.self)
+        .asArray(UInt32.self)
     let numDraft = draftTokens.size
     var accepted = 0
     while accepted < numDraft, tokens[accepted] == tokens[numDraft + accepted] {
         accepted += 1
     }
     return (
-        Array(tokens[numDraft ..< (numDraft + accepted + 1)]), accepted,
-        targetTokens[accepted].reshaped([1])
+        tokens[numDraft ..< (numDraft + accepted + 1)].map(Int.init), accepted,
+        targetTokens[accepted ..< (accepted + 1)]
     )
 }
 
@@ -1117,7 +1117,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         var accepted = 0
         let emittedFinalToken: MLXArray
-        if sampler is ArgMaxSampler, processor?.supportsDraftReplay ?? true {
+        let batchedGreedy = sampler is ArgMaxSampler && (processor?.supportsDraftReplay ?? true)
+        if batchedGreedy {
             let modelLogits = mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...]
             // Match the token dtype that ArgMaxSampler passes to didSample.
             let drafts = flatDraftTokens.asType(.uint32)
@@ -1130,7 +1131,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             }
             let result = batchedGreedyMTPVerification(
                 logits: logits, draftTokens: drafts)
-            pendingTokens.append(contentsOf: result.tokens)
+            pendingTokens = result.tokens
             accepted = result.accepted
             if replay {
                 for i in 0 ..< accepted {
@@ -1224,15 +1225,22 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             var currentDrafterState = drafterState
         {
             proposalSampler?.discardProposals()
-            statefulDrafter.commitDrafterState(
-                target: mainModel,
-                targetHidden: mainResult.state?[mtpLastHiddenStatesKey] ?? lastHidden,
-                draftTokens: draftTokens,
-                acceptedCount: accepted,
-                finalToken: emittedFinalToken,
-                positionDeltas: mainResult.state?[mtpPositionDeltasKey],
-                state: &currentDrafterState,
-                sampler: drafterSampler)
+            let hidden = mainResult.state?[mtpLastHiddenStatesKey] ?? lastHidden
+            if batchedGreedy, let head = statefulDrafter as? any GreedyPrefixMTPDrafter {
+                head.commitGreedyPrefix(
+                    target: mainModel, targetHidden: hidden, tokens: pendingTokens,
+                    state: &currentDrafterState)
+            } else {
+                statefulDrafter.commitDrafterState(
+                    target: mainModel,
+                    targetHidden: hidden,
+                    draftTokens: draftTokens,
+                    acceptedCount: accepted,
+                    finalToken: emittedFinalToken,
+                    positionDeltas: mainResult.state?[mtpPositionDeltasKey],
+                    state: &currentDrafterState,
+                    sampler: drafterSampler)
+            }
             drafterState = currentDrafterState
         }
 
