@@ -41,7 +41,12 @@ package protocol DFlash2NextTokenTarget {
 }
 
 /// A DFlash2 target that follows ordinary prompt chunking and verifies one row per forward.
-package protocol OrderedDFlash2Target {}
+package protocol OrderedDFlash2Target {
+    /// When allowed, return only the matching prefix and its first correction row.
+    func verifyInOrder(
+        _ request: DFlash2VerifyRequest, cache: [KVCache], stopAtRejection: Bool
+    ) -> DFlash2VerifyResult
+}
 
 /// A single-stream v1 target that can check proposals at ordinary decode width.
 package protocol OrderedDFlashV1Target {
@@ -128,8 +133,12 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         return target as? any OrderedDFlashV1Target
     }
 
+    private var orderedV2: (any OrderedDFlash2Target)? {
+        greedy ? target as? any OrderedDFlash2Target : nil
+    }
+
     private var verifiesInOrder: Bool {
-        orderedTarget != nil || target is any OrderedDFlash2Target
+        orderedTarget != nil || orderedV2 != nil
     }
 
     /// The caller handles stop tokens.
@@ -414,11 +423,13 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             captureLayers: drafter.targetLayerIds)
         let verify =
             orderedTarget?.verifyDFlashV1InOrder(request, cache: cache)
+            ?? orderedV2?.verifyInOrder(request, cache: cache, stopAtRejection: processor == nil)
             ?? target.dflash2Verify(request, cache: cache)
         asyncEval(verify.logits)
+        let rows = verify.logits.dim(1)
         telemetry.recordRound(
-            drafted: drafts, accepted: 0, targetVerified: drafts + 1,
-            targetModelCalls: verifiesInOrder ? request.tokens.dim(1) : 1, draftModelCalls: 1)
+            drafted: drafts, accepted: 0, targetVerified: rows,
+            targetModelCalls: verifiesInOrder ? rows : 1, draftModelCalls: 1)
         inFlight = Round(
             drafts: draftTokens, candidates: proposal.candidates,
             probabilities: proposal.probabilities, width: drafts + 1, verify: verify)
@@ -448,7 +459,15 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         // Accept, lazily. Drafts feed a copy of the processor row by row.
         let logits = processedRows(round.verify.logits[0], drafts: round.drafts)
         let acceptance: Acceptance
-        if greedy {
+        if orderedV2 != nil, logits.dim(0) < round.width {
+            // The verifier already compared each unfiltered greedy prediction.
+            // Retain all proposed IDs in the packed buffer for the normal drain path.
+            let accepted = MLXArray(Int32(logits.dim(0) - 1))
+            let bonus = argMax(logits[-1], axis: -1).asType(.int32).reshaped([1])
+            acceptance = Acceptance(
+                accepted: accepted, bonus: bonus,
+                packed: concatenated([round.drafts, accepted.reshaped([1]), bonus]))
+        } else if greedy {
             acceptance = Self.greedyAcceptance(drafts: round.drafts, logits: logits)
         } else {
             acceptance = sampledAcceptance(round: round, logits: logits)
@@ -458,7 +477,7 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         let remaining = maxTokens.map { $0 - producedTokens } ?? Int.max
         // Ripple needs a concrete prefix length. Resolve acceptance once before
         // the next round and avoid verifying any rows after a terminal token.
-        let overlap = remaining > round.width && !(target is any OrderedDFlash2Target)
+        let overlap = remaining > round.width && orderedV2 == nil
         var appendedRows = 0
         if overlap {
             let validCount = acceptance.accepted + 1

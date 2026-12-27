@@ -626,6 +626,12 @@ extension RicursiveModel: DFlash2TargetModel, RestrictedDFlash2Target, OrderedDF
     public func dflash2Verify(
         _ request: DFlash2VerifyRequest, cache: [KVCache]
     ) -> DFlash2VerifyResult {
+        verifyInOrder(request, cache: cache, stopAtRejection: false)
+    }
+
+    package func verifyInOrder(
+        _ request: DFlash2VerifyRequest, cache: [KVCache], stopAtRejection: Bool
+    ) -> DFlash2VerifyResult {
         // Only the accepted prefix is visible. The upper bound can still include
         // rejected rows, and a masked block can change the ordinary greedy winner.
         let position = request.position.item(Int.self)
@@ -645,8 +651,15 @@ extension RicursiveModel: DFlash2TargetModel, RestrictedDFlash2Target, OrderedDF
             let output = model.forward(
                 request.tokens[0..., i ..< (i + 1)], cache: cache,
                 captureLayers: request.captureLayers)
-            logits.append(lmHead(output.hidden))
+            let prediction = lmHead(output.hidden)
+            logits.append(prediction)
             for layer in taps.indices { taps[layer].append(output.captured[layer]) }
+            if stopAtRejection, i + 1 < request.tokens.dim(1),
+                argMax(prediction, axis: -1).item(Int.self)
+                    != request.tokens[0, i + 1].item(Int.self)
+            {
+                break
+            }
         }
         return DFlash2VerifyResult(
             logits: concatenated(logits, axis: 1),
