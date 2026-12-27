@@ -2125,6 +2125,10 @@ func testQwen35GreedyV1MatchesEveryToken() throws {
     speculative.finalizeGeneration()
     speculative.synchronizeGeneration()
     #expect(speculative.proposedCount > 0)
+    let stats = try #require(speculative.speculativeDecodingTelemetry)
+    #expect(stats.targetModelCallCount == stats.targetVerifiedTokenCount)
+    #expect(stats.targetModelCallCount == stats.draftTokenCount + stats.roundCount)
+    #expect(stats.draftModelCallCount == stats.roundCount)
     #expect(expected.count == 16)
     #expect(actual == expected)
 }
