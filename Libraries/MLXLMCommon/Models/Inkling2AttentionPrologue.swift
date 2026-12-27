@@ -230,7 +230,8 @@ extension Inkling2Attention {
             ],
             outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16, .float32, .float32])
         return (
-            output[0], output[1], output[2], output[3], gateProjection(query),
+            output[0], output[1], output[2], output[3],
+            inkling2Projection(gateProjection, query, decodeOrder: orderRows),
             sinkProjection(query),
             output[4], output[5]
         )
