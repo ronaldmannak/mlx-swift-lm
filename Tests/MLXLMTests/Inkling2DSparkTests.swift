@@ -247,6 +247,8 @@ struct Inkling2DSparkTests {
                     }
                 } else {
                     #expect(actual == expected)
+                    let stats = try #require(iterator.speculativeDecodingTelemetry)
+                    #expect(stats.targetModelCallCount == stats.targetVerifiedTokenCount)
                 }
                 #expect(iterator.proposedCount > 0)
                 #expect(iterator.passthroughReason == nil)

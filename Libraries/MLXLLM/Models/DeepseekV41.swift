@@ -301,23 +301,26 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
 
         let tokens = input.tokens
         let logits: MLXArray
+        let calls: Int
         if expertDirectory != nil, RepeatableDecode.isOn, tokens.dim(0) == 1, tokens.dim(1) > 1,
             (cache?.first as? DeepseekV41BatchCache)?.runs.first?.staging != nil
         {
             // Grouped oQ2e projections can change the winning token. Keep one staged
             // round for rollback, but verify every proposal at ordinary decode width.
             let rows = (0 ..< tokens.dim(1)).map { forward(tokens[0..., $0 ..< ($0 + 1)]) }
+            calls = rows.count
             logits = concatenated(rows.map { $0.logits }, axis: 1)
             state[mtpLastHiddenStatesKey] = concatenated(rows.map { $0.taps }, axis: 1)
         } else {
             let result = forward(tokens)
+            calls = 1
             logits = result.logits
             state[mtpLastHiddenStatesKey] = result.taps
         }
         state[mtpSharedKVStatesKey] = [:]
         state[mtpSharedKVOffsetsKey] = [:]
         state[mtpSharedKVSourceIndicesKey] = [:]
-        return LMOutput(logits: logits, state: state)
+        return LMOutput(logits: logits, state: state, targetModelCallCount: calls)
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
