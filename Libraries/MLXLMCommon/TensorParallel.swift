@@ -155,6 +155,23 @@ package func expertSharding(_ path: String, _ weight: MLXArray) -> (axis: Int, s
     return path.hasSuffix(".bias") ? (-1, .count(1)) : (weight.ndim - 2, .count(1))
 }
 
+extension FusedGateUpSwitchGLU {
+    package func validateExpertSharding(size: Int) throws {
+        try requireDivisible(["expert width": hiddenDims], by: size)
+        if let q = downProj as? any Quantized, !(hiddenDims / size).isMultiple(of: q.groupSize) {
+            throw ShardingError.quantizationGroup(
+                inputDimensions: hiddenDims, groupSize: q.groupSize, across: size)
+        }
+    }
+
+    /// Split gate and up separately so every channel stays with its partner.
+    /// The caller sums the partial down projections across ranks.
+    package func shardExperts(group: MLXDistributed.Group) throws {
+        try shardInPlace(gateUpProj, sharding: .allToSharded, segments: .count(2), group: group)
+        try shardInPlace(downProj, sharding: .shardedToAll, group: group)
+    }
+}
+
 extension Module {
     /// Replaces `Linear` children with this process' shards. The `allToSharded` keys
     /// split their outputs; the `shardedToAll` keys split their inputs and sum the

@@ -114,6 +114,8 @@ private final class HyV4FlashRouter: Module {
 
 /// Routed experts that work in a narrower latent width, plus a shared expert.
 private final class HyV4FlashMoE: Module, UnaryLayer {
+    var rankGroup: MLXDistributed.Group?
+
     @ModuleInfo(key: "gate") var gate: HyV4FlashRouter
     @ModuleInfo(key: "routed_expert_down_proj") var latentDown: Linear
     @ModuleInfo(key: "routed_expert_up_proj") var latentUp: Linear
@@ -141,7 +143,9 @@ private final class HyV4FlashMoE: Module, UnaryLayer {
         let flat = x.reshaped(-1, x.dim(-1))
         let (indices, weights) = gate(flat)
         let outputs = experts(HyV4FlashExact.project(latentDown, flat), indices)
-        let routed = weightedExpertSum(outputs, weights.asType(outputs.dtype))
+        var routed = weightedExpertSum(outputs, weights.asType(outputs.dtype))
+        // The latent up projection, shared experts and normalization run once per rank.
+        if let rankGroup { routed = MLXDistributed.allSum(routed, group: rankGroup) }
         return outputNorm(HyV4FlashExact.project(latentUp, routed) + sharedExperts(flat))
             .reshaped(x.shape)
     }
@@ -444,6 +448,29 @@ public final class HyV4FlashModel: Module, LLMModel, KVCacheDimensionProvider,
 
     package func loadCheckpointSidecars(directory: URL) throws {
         model.tables = try HyV4FlashNgramTable.load(configuration, directory: directory)
+    }
+}
+
+extension HyV4FlashModel: TensorParallelModel {
+    var isSharded: Bool {
+        model.layers.contains { ($0.mlp as? HyV4FlashMoE)?.rankGroup != nil }
+    }
+
+    /// Split each routed expert's intermediate channels. Keep attention, routing and
+    /// Engram on every rank, including the token history used to select table rows.
+    public func shard(group: MLXDistributed.Group) throws {
+        guard !isSharded else { throw TensorParallelError.alreadySharded }
+        try validateShardable(self)
+        let layers = model.layers.compactMap { $0.mlp as? HyV4FlashMoE }
+        guard !layers.isEmpty else { throw HyV4FlashError("No routed experts to shard") }
+        let size = try group.size
+        for layer in layers {
+            try layer.experts.validateExpertSharding(size: size)
+        }
+        for layer in layers {
+            try layer.experts.shardExperts(group: group)
+            layer.rankGroup = group
+        }
     }
 }
 

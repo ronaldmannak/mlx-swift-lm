@@ -45,6 +45,23 @@ This path is experimental. The processor and decoder follow
 [Tencent’s Transformers implementation](https://github.com/huggingface/transformers/pull/50903).
 Full-checkpoint output quality still needs verification.
 
+## Tensor parallelism
+
+For text inference, set `ResolvedModelConfiguration.tensorParallelGroup` on each rank.
+Every rank needs the complete checkpoint, including the Engram tables. The group splits
+the intermediate channels of every routed expert. Each layer sums its partial results
+before the latent up projection. Attention, routing, shared experts and KV caches stay
+whole. DFly requires an unsharded target.
+
+The number of ranks must divide the expert width and leave whole quantization groups
+on each rank. The Hy4.1 INT4 release has 1,536 channels in 12 groups of 128, so it can
+split across 2, 3, 4, 6 or 12 ranks. A rank that fails to read Engram rows sets
+`generationFailure`. Check all ranks before accepting output.
+
+`HyV4FlashTests.shardedExpertLogits` compares prefill and decode against an unsharded
+model. For a two-process check run that test on both ranks with `MLX_TEST_HY4_RING=1`,
+the same `MLX_HOSTFILE`, and `MLX_RANK` set to 0 and 1 respectively.
+
 ## Drafter
 
 The Hy4.1 releases contain DFly2.1, a drafter that proposes up to seven tokens at a time.
