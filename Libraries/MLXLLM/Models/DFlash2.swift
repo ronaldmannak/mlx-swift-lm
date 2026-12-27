@@ -179,8 +179,8 @@ public struct DFlash2SpecConfiguration: Codable, Sendable {
 ///
 /// Reads both published layouts: `layer_types` with `sliding_window` (z-lab,
 /// inco.ai), and `dflash_config.use_swa` with a top-level `block_size`
-/// (mlx-community). A DFlash2 layer must be non-causal sliding-window
-/// attention. A v1 layer may be sliding or full attention; its block attends
+/// (mlx-community). Ripple uses a final full-attention layer without RoPE.
+/// A v1 layer may be sliding or full attention; its block attends
 /// causally in sliding layers unless `is_causal` says otherwise, as the
 /// reference does.
 public struct DFlash2Configuration: Decodable, Sendable {
@@ -209,9 +209,37 @@ public struct DFlash2Configuration: Decodable, Sendable {
     public var isCausal: Bool?
     /// Liquid rotates adjacent pairs. Qwen rotates the two halves of each head.
     var interleavedRoPE = false
+    var noRopeLayers: [Int] = []
+
+    /// The released Ripple-65B-Preview-DFlash2 geometry and target taps.
+    public var isRipple: Bool {
+        isDFlash2 && isCausal == false && !interleavedRoPE
+            && hiddenSize == 5120 && intermediateSize == 40960 && hiddenLayers == 5
+            && attentionHeads == 80 && kvHeads == 8 && headDim == 128
+            && vocabularySize == 100352 && numTargetLayers == 80 && rmsNormEps == 1e-6
+            && maxPositionEmbeddings == 131072 && slidingWindow == 4096
+            && layerTypes == Array(repeating: "sliding_attention", count: 4) + ["full_attention"]
+            && noRopeLayers == [4] && ropeTheta == 10000
+            && ropeScaling?["type"] == .string("default")
+            && ropeScaling?["rope_type"] == .string("default")
+            && ropeScaling?["rope_theta"]?.asFloat() == ropeTheta
+            && dflash.blockSize == 16 && dflash.convKernelSize == 4 && dflash.convGroupSize == 16
+            && dflash.selectorRank == 256 && dflash.selectorTopK == 32
+            && dflash.maskTokenId == 100278
+            && dflash.targetLayerIds == [1, 20, 39, 58, 77]
+            && dflash.inputEmbeddingScale == 1 && dflash.outputMultiplier == 1
+            && dflash.finalLogitSoftcapping == nil
+    }
 
     enum CodingKeys: String, CodingKey {
         case architectures
+        case modelType = "model_type"
+        case noRopeLayers = "no_rope_layers"
+        case draftVocabSize = "draft_vocab_size"
+        case dtype
+        case hiddenAct = "hidden_act"
+        case attentionBias = "attention_bias"
+        case tieWordEmbeddings = "tie_word_embeddings"
         case hiddenSize = "hidden_size"
         case hiddenLayers = "num_hidden_layers"
         case attentionHeads = "num_attention_heads"
@@ -303,11 +331,6 @@ public struct DFlash2Configuration: Decodable, Sendable {
                 forKey: .layerTypes, in: container,
                 debugDescription: "unsupported layer type in \(layerTypes)")
         }
-        if isDFlash2, layerTypes.contains("full_attention") {
-            throw DecodingError.dataCorruptedError(
-                forKey: .layerTypes, in: container,
-                debugDescription: "DFlash2 needs sliding-window attention in every layer")
-        }
         if layerTypes.contains("sliding_attention") {
             let window =
                 try container.decodeIfPresent(Int.self, forKey: .slidingWindow)
@@ -320,6 +343,22 @@ public struct DFlash2Configuration: Decodable, Sendable {
             slidingWindow = window
         }
         isCausal = try container.decodeIfPresent(Bool.self, forKey: .isCausal)
+        noRopeLayers = try container.decodeIfPresent([Int].self, forKey: .noRopeLayers) ?? []
+        if !noRopeLayers.isEmpty || (isDFlash2 && layerTypes.contains("full_attention")) {
+            guard isRipple, architectures == ["DFlash2DraftModel"],
+                try container.decode(String.self, forKey: .modelType) == "qwen3",
+                try container.decode(String.self, forKey: .dtype) == "bfloat16",
+                try container.decode(Int.self, forKey: .draftVocabSize) == vocabularySize,
+                try container.decode(String.self, forKey: .hiddenAct) == "silu",
+                try !container.decode(Bool.self, forKey: .attentionBias),
+                try !container.decode(Bool.self, forKey: .tieWordEmbeddings),
+                topLevelTheta == ropeTheta, !container.contains(.ropeScaling)
+            else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .layerTypes, in: container,
+                    debugDescription: "Unsupported full-attention or no-RoPE DFlash2 layout")
+            }
+        }
         // The reference treats a missing `is_causal` as causal for sliding layers.
         if isDFlash2, isCausal != causalQwen4 {
             throw DecodingError.dataCorruptedError(
@@ -364,11 +403,10 @@ public struct DFlash2Configuration: Decodable, Sendable {
     }
 }
 
-// MARK: - Two-tap dynamic depthwise convolution
+// MARK: - Dynamic depthwise convolution
 
-/// `Conv(x)_t = k_{t,0} ⊙ x_t + k_{t,1} ⊙ x_{t-1}` on `groupSize`-channel groups:
-/// a learned base kernel plus a per-group correction projected from the input.
-/// `prepare` applies slot 0 and returns the dynamic kernel; `finish` applies slot 1.
+/// Each causal tap combines a learned base kernel and a per-group correction.
+/// The two kernel slots run before and after the sublayer.
 final class DFlash2DynamicConv: Module {
     let kernelSize: Int
     let groupSize: Int
@@ -397,7 +435,8 @@ final class DFlash2DynamicConv: Module {
         let groups = h / groupSize
         let blocks = hidden.reshaped(b, l, groups, groupSize)
         var output = MLXArray.zeros(like: blocks)
-        for tap in 0 ..< base.dim(0) {
+        // A short final block can have fewer positions than Ripple's four taps.
+        for tap in 0 ..< min(base.dim(0), l) {
             let values: MLXArray
             if tap == 0 {
                 values = blocks
@@ -452,7 +491,10 @@ final class DFlash2Attention: Module {
     @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
     @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
 
-    init(_ config: DFlash2Configuration) {
+    private let usesRoPE: Bool
+
+    init(_ config: DFlash2Configuration, index: Int) {
+        usesRoPE = !config.noRopeLayers.contains(index)
         numHeads = config.attentionHeads
         numKVHeads = config.kvHeads
         headDim = config.headDim
@@ -474,6 +516,7 @@ final class DFlash2Attention: Module {
         let queries = qNorm(qProj(x).reshaped(b, l, numHeads, headDim)).transposed(0, 2, 1, 3)
         let keys = kNorm(kProj(x).reshaped(b, l, numKVHeads, headDim)).transposed(0, 2, 1, 3)
         let values = vProj(x).reshaped(b, l, numKVHeads, headDim).transposed(0, 2, 1, 3)
+        guard usesRoPE else { return (queries, keys, values) }
         if let rope = rope as? LFM3RoPE {
             let rotate = rope.rotation(length: l, offset: .batch(position))
             return (rotate(queries), rotate(keys), values)
@@ -492,6 +535,7 @@ final class DFlash2Attention: Module {
         let (b, s) = (x.dim(0), x.dim(1))
         let keys = kNorm(kProj(x).reshaped(b, s, numKVHeads, headDim)).transposed(0, 2, 1, 3)
         let values = vProj(x).reshaped(b, s, numKVHeads, headDim).transposed(0, 2, 1, 3)
+        guard usesRoPE else { return (keys, values) }
         return (applyRotaryPosition(rope, to: keys, offset: .batch(position)), values)
     }
 
@@ -519,7 +563,7 @@ final class DFlash2DecoderLayer: Module {
 
     init(_ config: DFlash2Configuration, index: Int) {
         causalBlock = config.attendsCausally(layer: index)
-        _selfAttn.wrappedValue = DFlash2Attention(config)
+        _selfAttn.wrappedValue = DFlash2Attention(config, index: index)
         _mlp.wrappedValue = DFlash2MLP(config)
         _inputLayerNorm.wrappedValue = RMSNorm(
             dimensions: config.hiddenSize, eps: config.rmsNormEps)
