@@ -1383,6 +1383,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         state: LMOutput.State? = nil,
         parameters: GenerateParameters,
         components: GenerationComponents = .init(),
+        processorPrompt: MLXArray? = nil,
         checkpointsAt checkpointPositions: [Int] = [],
         checkpointsBeforeRemainder: Bool = false
     ) throws {
@@ -1418,7 +1419,8 @@ public struct TokenIterator: TokenIteratorProtocol {
 
         self.promptPrefillTime = try measure {
             try prepare(
-                input: input, prefill: parameters.prefill, checkpointsAt: checkpointPositions,
+                input: input, prefill: parameters.prefill, processorPrompt: processorPrompt,
+                checkpointsAt: checkpointPositions,
                 checkpointsBeforeRemainder: checkpointsBeforeRemainder)
         }
     }
@@ -1492,6 +1494,7 @@ public struct TokenIterator: TokenIteratorProtocol {
     }
 
     /// - Parameters:
+    ///   - processorPrompt: full prompt for a processor when `input` omits a cached prefix.
     ///   - checkpointPositions: ascending positions in `input` where prefill stops to
     ///     record ``prefillCheckpoints``. The input must then be text only.
     ///   - checkpointsBeforeRemainder: also record a checkpoint where the model's prefill
@@ -1499,10 +1502,11 @@ public struct TokenIterator: TokenIteratorProtocol {
     ///     its chunks stay the same.
     mutating func prepare(
         input: LMInput, prefill: PrefillParameters = .init(),
+        processorPrompt: MLXArray? = nil,
         checkpointsAt checkpointPositions: [Int] = [],
         checkpointsBeforeRemainder: Bool = false
     ) throws {
-        processor?.prompt(input.text.tokens)
+        processor?.prompt(processorPrompt ?? input.text.tokens)
         prefill.prefix?(cacheStorage.processedTokenCount)
         var input = input
         var prefill = prefill
@@ -3296,6 +3300,9 @@ private func dflash2StopTokenIds(_ context: ModelContext) -> Set<Int> {
 
 /// Generates tokens asynchronously using DFlash2 speculative decoding.
 ///
+/// Seeded sampling uses ``TokenIterator`` for the same token sequence as ordinary generation.
+/// The completion reports this through ``GenerateCompletionInfo/passthroughReason``.
+///
 /// Parallel to ``generate(input:cache:parameters:context:mtpDrafter:blockSize:components:wiredMemoryTicket:tools:)``
 /// for a ``DFlash2DrafterModel``. The target must conform to ``DFlash2TargetModel``.
 ///
@@ -3356,6 +3363,9 @@ public func generate(
 }
 
 /// Generates raw token IDs asynchronously using DFlash2 speculative decoding.
+///
+/// Seeded sampling uses ``TokenIterator`` for the same token sequence as ordinary generation.
+/// The completion reports this through ``GenerateCompletionInfo/passthroughReason``.
 ///
 /// Parallels
 /// ``generate(input:cache:parameters:context:dflash2Drafter:blockSize:components:wiredMemoryTicket:tools:)``

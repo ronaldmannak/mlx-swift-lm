@@ -941,18 +941,15 @@ func testDFlash2IteratorMatchesTokenIteratorWithPenalties() throws {
     }
 }
 
-@Test(arguments: [false, true])
-func testDFlash2CapsMatchOrderedTargetAndCountEveryCall(seeded: Bool) throws {
+@Test(arguments: [false, true], [false, true])
+func testDFlash2CapsMatchOrderedTargetAndCountEveryCall(seeded: Bool, sampled: Bool) throws {
     let input = LMInput(tokens: MLXArray([Int32(1), 2, 3]))
     for cap in [0, 1, 2, 4, 5, 6, 8, 9, 13] {
         var parameters = GenerateParameters(maxTokens: cap)
-        parameters.temperature = seeded ? 0.9 : 0
-        if seeded {
-            // With one eligible token, even independently drawn drafts and
-            // rejection samples must follow the ordered target exactly.
-            parameters.topK = 1
-            parameters.seed = 701
-        }
+        parameters.temperature = sampled ? 0.9 : 0
+        if seeded { parameters.seed = 701 }
+        // Unseeded rejection sampling has only one eligible target token here.
+        if sampled && !seeded { parameters.topK = 1 }
         var reference = try TokenIterator(
             input: input, model: MockTarget(), parameters: parameters)
         var expected: [Int] = []
@@ -961,7 +958,7 @@ func testDFlash2CapsMatchOrderedTargetAndCountEveryCall(seeded: Bool) throws {
         let target = MockTarget()
         let cache = target.newCache(parameters: nil)
         let drafter = MockDrafter()
-        drafter.samplesDrafts = seeded
+        drafter.samplesDrafts = sampled
         var iterator = try DFlash2SpeculativeTokenIterator(
             input: input, mainModel: target, drafter: drafter, mainCache: cache,
             parameters: parameters)
@@ -973,7 +970,17 @@ func testDFlash2CapsMatchOrderedTargetAndCountEveryCall(seeded: Bool) throws {
         #expect(target.verifyCalls == drafter.proposeCalls)
         #expect(
             iterator.proposedDraftTokens == target.verifyWidths.reduce(0, +) - target.verifyCalls)
-        if !seeded {
+        #expect(iterator.tokenCount == cap)
+        if sampled && seeded {
+            #expect(iterator.passthroughReason != nil)
+            #expect(target.prefillCalls == 0)
+            #expect(target.verifyCalls == 0)
+            #expect(iterator.speculativeDecodingTelemetry == nil)
+            #expect(cache.allSatisfy { $0.offset == 3 + cap })
+            continue
+        }
+        #expect(iterator.passthroughReason == nil)
+        if !sampled {
             // A perfect drafter contributes three accepted drafts and a bonus per full round.
             let afterFirst = max(0, cap - 1)
             #expect(target.verifyCalls == (afterFirst + 3) / 4)
@@ -1072,54 +1079,103 @@ func testDFlash2IteratorContinuesAfterCachedPrefix() throws {
     #expect(cache[1].offset == 8)
 }
 
-@Test
-func testDFlash2SeededSamplingIgnoresGlobalRandomState() throws {
-    // With a seed, the drafts are drawn from the iterator's random state as
-    // the bonus tokens are, so neither they nor the stream depend on the
-    // global one.
-    func run(globalSeed: UInt64) throws -> (tokens: [Int], drafts: [[Int32]]) {
+@Test(arguments: [false, true])
+func testDFlash2SeededSamplingMatchesTargetAcrossGlobalSeeds(filtered: Bool) throws {
+    let input = LMInput(tokens: MLXArray([Int32(1), 2, 3]))
+    var parameters = GenerateParameters(maxTokens: 24, temperature: 0.9, seed: 5)
+    if filtered {
+        parameters.topP = 0.95
+        parameters.topK = 3
+        parameters.minP = 0.05
+    }
+    var reference = try TokenIterator(input: input, model: MockTarget(), parameters: parameters)
+    var expected: [Int] = []
+    while let token = reference.next() { expected.append(token) }
+    #expect(expected.count == 24)
+
+    for globalSeed in UInt64(1) ... 2 {
         MLXRandom.seed(globalSeed)
-        var parameters = GenerateParameters(maxTokens: 24)
-        parameters.temperature = 0.9
-        parameters.seed = 5
+        let target = MockTarget()
         let drafter = MockDrafter()
         drafter.samplesDrafts = true
         var iterator = try DFlash2SpeculativeTokenIterator(
-            input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: MockTarget(),
-            drafter: drafter, parameters: parameters)
+            input: input, mainModel: target, drafter: drafter, parameters: parameters)
         var produced: [Int] = []
-        while let token = iterator.next() {
-            produced.append(token)
-        }
-        return (produced, drafter.sampledDrafts)
+        while let token = iterator.next() { produced.append(token) }
+        #expect(produced == expected)
+        #expect(
+            iterator.passthroughReason == "seeded sampling uses the ordinary target token stream")
+        #expect(iterator.proposedDraftTokens == 0)
+        #expect(iterator.acceptedDraftTokens == 0)
+        #expect(target.prefillCalls == 0)
+        #expect(target.verifyCalls == 0)
+        #expect(drafter.proposeCalls == 0)
     }
-    let first = try run(globalSeed: 1)
-    let second = try run(globalSeed: 2)
-    #expect(first.tokens.count == 24)
-    #expect(first.drafts.count >= 6)
-    #expect(second.drafts == first.drafts)
-    #expect(second.tokens == first.tokens)
+}
+
+@Test
+func testDFlash2SeededContinuationUsesFullProcessorPromptAndStopsAtEOS() throws {
+    // The first two prompt tokens are cached. Penalizing the 24 in the prefix
+    // makes the target take its runner-up 25, which then predicts 50.
+    let parameters = GenerateParameters(
+        maxTokens: 8, temperature: 0.8, topK: 1, repetitionPenalty: 2, seed: 11)
+    let input = LMInput(tokens: MLXArray([Int32(24), 43, 3]))
+    let target = MockTarget()
+    let cache = target.newCache(parameters: nil)
+    let drafter = MockDrafter()
+    #expect(throws: DFlash2SpeculationError.unsupportedCache) {
+        _ = try DFlash2SpeculativeTokenIterator(
+            input: input, mainModel: target, drafter: drafter, mainCache: cache,
+            prefilledPrefixTokens: 2, parameters: parameters)
+    }
+    #expect(cache.allSatisfy { $0.offset == 0 })
+    _ = target(MLXArray([Int32(24), 43]), cache: cache)
+    let log = ProcessorLog()
+    var iterator = try DFlash2SpeculativeTokenIterator(
+        input: input, mainModel: target, drafter: drafter, mainCache: cache,
+        prefilledPrefixTokens: 2, parameters: parameters,
+        components: .init(logitProcessorFactory: {
+            RecordingProcessor(log: log, supportsDraftReplay: false)
+        }), eosTokenIds: [50])
+    #expect(cache.allSatisfy { $0.offset == 3 })
+    #expect(log.prompt == [24, 43, 3])
+    var produced: [Int] = []
+    while let token = iterator.next() {
+        produced.append(token)
+        if token == 50 {
+            iterator.discardGeneratedToken()
+        } else {
+            iterator.recordEmittedToken(token)
+        }
+    }
+    iterator.finalizeGeneration()
+    #expect(produced == [25, 50])
+    #expect(iterator.tokenCount == 1)
+    #expect(log.emitted == [25])
+    #expect(log.finalized == 1)
+    #expect(cache.allSatisfy { $0.offset == 5 })
+    #expect(drafter.proposeCalls == 0)
 }
 
 @Test
 func testDFlash2FirstTokenAndDraftsDrawDifferentKeys() throws {
     // One random state serves the first token and the drafts. Were both drawn
     // from the same key, a flat target and a flat drafter would make the first
-    // draft repeat the first token for every seed.
+    // draft repeat the first token on every run.
     var repeats = 0
-    for seed in UInt64(1) ... 8 {
+    for _ in 0 ..< 8 {
         let target = MockTarget()
         target.flatLogits = true
         let drafter = MockDrafter()
         drafter.samplesDrafts = true
         var parameters = GenerateParameters(maxTokens: 4)
         parameters.temperature = 1
-        parameters.seed = seed
         var iterator = try DFlash2SpeculativeTokenIterator(
             input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: target,
             drafter: drafter, parameters: parameters)
         let first = iterator.next()
-        if drafter.sampledDrafts.first?.first == Int32(try #require(first)) {
+        let draft = try #require(drafter.sampledDrafts.first?.first)
+        if draft == Int32(try #require(first)) {
             repeats += 1
         }
     }
@@ -1204,6 +1260,48 @@ func testDFlash2StopsAtAnchorDraftAndBonusWithExactRecurrentState() async throws
         #expect((conv - expected.conv).abs().max().item(Float.self) == 0)
         #expect((state - expected.recurrent).abs().max().item(Float.self) == 0)
     }
+}
+
+@Test(arguments: [false, true])
+func testDFlash2SeededWrappersReportOrdinarySamplingAndEOS(raw: Bool) async throws {
+    let target = MockTarget()
+    let drafter = MockDrafter()
+    let context = ModelContext(
+        configuration: ModelConfiguration(id: "dflash2", eosTokenIds: [48]),
+        model: target, processor: NoInputProcessor(),
+        tokenizer: FragmentTokenizer(decoding: [24: "hello ", 43: "world", 48: "stop"]))
+    let input = LMInput(tokens: MLXArray([Int32(3)]))
+    let parameters = GenerateParameters(maxTokens: 10, temperature: 0.9, topK: 1, seed: 17)
+    var completion: GenerateCompletionInfo?
+    if raw {
+        let stream = try generateTokens(
+            input: input, parameters: parameters, context: context, dflash2Drafter: drafter)
+        var tokens: [Int] = []
+        for await event in stream {
+            if let info = event.info { completion = info }
+            if let token = event.token { tokens.append(token) }
+        }
+        #expect(tokens == [24, 43])
+    } else {
+        let stream = try generate(
+            input: input, parameters: parameters, context: context, dflash2Drafter: drafter)
+        var text = ""
+        for await event in stream {
+            if let info = event.info { completion = info }
+            if case .chunk(let chunk) = event { text += chunk }
+        }
+        #expect(text == "hello world")
+    }
+    let info = try #require(completion)
+    #expect(info.stopReason == .stop)
+    #expect(info.generationTokenCount == 2)
+    #expect(info.passthroughReason == "seeded sampling uses the ordinary target token stream")
+    #expect(info.proposedDraftTokens == 0)
+    #expect(info.acceptedDraftTokens == 0)
+    #expect(info.speculativeDecodingTelemetry == nil)
+    #expect(target.prefillCalls == 0)
+    #expect(target.verifyCalls == 0)
+    #expect(drafter.proposeCalls == 0)
 }
 
 @Test(arguments: [false, true])
@@ -1453,6 +1551,7 @@ func testDFlash2IteratorNeverEmitsSuppressedTokens() throws {
 }
 
 private final class ProcessorLog: @unchecked Sendable {
+    var prompt: [Int] = []
     var sampled: [Int] = []
     var emitted: [Int] = []
     var finalized = 0
@@ -1462,8 +1561,10 @@ private struct RecordingProcessor: LogitProcessor {
     let log: ProcessorLog
     var scratchLog: ProcessorLog? = nil
     func copy() -> Self { Self(log: scratchLog ?? ProcessorLog()) }
-    var supportsDraftReplay: Bool { true }
-    mutating func prompt(_ prompt: MLXArray) {}
+    var supportsDraftReplay = true
+    mutating func prompt(_ prompt: MLXArray) {
+        log.prompt = prompt.asArray(Int32.self).map(Int.init)
+    }
     func process(logits: MLXArray) -> MLXArray { logits }
     mutating func didSample(token: MLXArray) { log.sampled.append(token.item(Int.self)) }
     mutating func didEmit(token: Int) { log.emitted.append(token) }
