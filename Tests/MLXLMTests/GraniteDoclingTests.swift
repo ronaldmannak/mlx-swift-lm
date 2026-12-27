@@ -1157,6 +1157,7 @@ struct GraniteDoclingTests {
             configuration: draftConfig(target), modelType: "granite_docling_mtp")
         let draft = try #require(model as? GraniteDoclingMTPDraftModel)
         #expect(draft.isCompatible(with: target))
+        #expect(!draft.isCompatible(with: GraniteDocling(target.config, languageOnly: true)))
         #expect(draft.requiresPromptPrefill && draft.requiresGreedySampling)
         #expect(!draft.requiresSharedTargetKV)
         #expect(draft.maximumBlockSize == 4)
