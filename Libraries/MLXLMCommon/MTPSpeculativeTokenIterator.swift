@@ -436,7 +436,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             orderInklingVerification ? 4 : Int.max)
         self.blockSize = effectiveBlockSize
         if blockSizing == .adaptive {
-            self.blockSizer = MTPBlockSizer(maximumBlockSize: effectiveBlockSize)
+            self.blockSizer = MTPBlockSizer(
+                maximumBlockSize: effectiveBlockSize,
+                parallelDraft: drafter is any GroupedWindowDraft && sampler is ArgMaxSampler)
         }
         if matchSeededSamples, let fallback = drafter as? any MTPSeededSamplingFallback {
             switchToPassthrough(reason: fallback.seededSamplingFallbackReason)

@@ -1694,7 +1694,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     func forward(
         _ x: MLXArray,
         residual: (hyper: MLXArray, inject: MLXArray, connection: Qwen4ExpGatedResidual)?,
-        decodeOrder: Bool = false
+        decodeOrder: Bool = false, forward: ExpertForward? = nil
     ) -> MLXArray {
         let projection = training ? gate : router.ready(for: gate) ?? gate
         let logits = qwen4Projection(projection, x.asType(.float32), decodeOrder: decodeOrder)
@@ -1746,7 +1746,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         let sorted: (output: MLXArray, inverseOrder: MLXArray)?
         let routed: MLXArray
         if let pages {
-            let result = pages.project(x, indices: indices)
+            let result = pages.project(x, indices: indices, forward: forward)
             routed = result.output
             sorted = result.inverseOrder.map { (routed, $0) }
         } else if let switchMLP, let shardingGroup {
@@ -2261,7 +2261,8 @@ private final class Qwen4ExpDecoderLayer: Module {
         cache: KVCache?,
         ids: MLXArray,
         rotary: Qwen4ExpRotary,
-        decodeOrder: Bool = false, capture: ((MLXArray) -> Void)? = nil
+        decodeOrder: Bool = false, forward: ExpertForward? = nil,
+        capture: ((MLXArray) -> Void)? = nil
     ) -> MLXArray {
         // Decoding one token runs the layer as compiled traces, which merge the elementwise
         // steps. The attention and its caches stay outside: the caches grow every token.
@@ -2314,9 +2315,13 @@ private final class Qwen4ExpDecoderLayer: Module {
         let (x, inject) = mlpHyperConnection(h, decodeOrder: decodeOrder)
         // One row outside the layer traces takes the compiled MoE block.
         if x.size == x.dim(-1) {
-            return mlpHyperConnection.injectResidual(h, mlp(x), inject!)
+            // Keep the original separate residual injection for single-row decode.
+            let update = forward.map { mlp.forward(x, residual: nil, forward: $0) } ?? mlp(x)
+            return mlpHyperConnection.injectResidual(h, update, inject!)
         }
-        return mlp.forward(x, residual: (h, inject!, mlpHyperConnection), decodeOrder: decodeOrder)
+        return mlp.forward(
+            x, residual: (h, inject!, mlpHyperConnection), decodeOrder: decodeOrder,
+            forward: forward)
     }
 
     // MARK: Compiled decoding
@@ -2527,11 +2532,13 @@ package final class Qwen4ExpModelInner: Module {
         let convMask = (cache?[firstLinear] as? ArraysCache)?.makeMask(N: h.dim(1))
         let rotary = rotary(positions: positions, batch: h.dim(0), length: h.dim(1), cache: cache)
 
+        let forward = h.dim(1) == 1 && layers.first?.mlp.pages != nil ? ExpertForward() : nil
+        defer { forward?.finish() }
         h = tiled(h, repetitions: [1, 1, hc])
         for (i, layer) in layers.enumerated() {
             h = layer(
                 h, mask: mask, convMask: convMask, cache: cache?[i], ids: ids, rotary: rotary,
-                decodeOrder: decodeOrder,
+                decodeOrder: decodeOrder, forward: forward,
                 capture: captureAfter.contains(i - 1) ? { observe?(i - 1, $0) } : nil)
         }
         return h

@@ -48,8 +48,8 @@ public struct HyV4FlashExpertPlan: Equatable, Sendable {
     }
 }
 
-/// One shared prompt bank and optional per-layer decode banks. The lock protects every bank
-/// through evaluation, so a later read cannot overwrite rows the GPU still uses.
+/// One shared prompt bank and optional per-layer decode banks. The forward reserves
+/// the banks until the GPU finishes reading their rows.
 package final class HyV4FlashExpertPages: @unchecked Sendable {
     private typealias Tensor = Qwen4ExpertPages.Tensor
 
@@ -60,7 +60,8 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
     private let experts: Int
     private let decodeRows: Int
     private let failed = Mutex(false)
-    private let lock = NSLock()
+    private let lock = NSCondition()
+    private var busy = false
     private var scratch: ExpertBank?
     private var decode = [Int: ExpertBank]()
 
@@ -135,11 +136,21 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
         self.planes = planes
     }
 
+    private func releaseBank() {
+        lock.withLock {
+            busy = false
+            lock.broadcast()
+        }
+    }
+
     package func project(
-        _ input: MLXArray, indices: MLXArray, layer: Int,
+        _ input: MLXArray, indices: MLXArray, layer: Int, decoding: Bool,
+        forward: ExpertForward? = nil,
         activate: (MLXArray, MLXArray) -> MLXArray
     ) -> MLXArray {
         let ids = indices.asArray(Int.self)
+        // Reading the next routes usually completes the previous projection.
+        forward?.finish()
         guard let tensors = layers[layer], ids.allSatisfy({ (0 ..< experts).contains($0) }) else {
             failed.withLock { $0 = true }
             return MLXArray.zeros(indices.shape + [input.dim(-1)], dtype: input.dtype)
@@ -160,9 +171,15 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
             }
         }
         return lock.withLock {
+            while busy { lock.wait() }
             let bank: ExpertBank
             let routes: MLXArray
-            if indices.dim(0) == 1 && decodeRows >= ids.count {
+            // Route rows flatten batch and length. Cache a complete decode batch
+            // only when all of its distinct experts fit without eviction mid-call.
+            // A smaller bank must not change MLX's sorted kernel at four routes per expert.
+            if decoding, ids.count < 4 * decodeRows,
+                ids.count <= decodeRows || Set(ids).count <= decodeRows
+            {
                 bank = decode[layer] ?? ExpertBank(capacity: decodeRows, planes: planes)
                 decode[layer] = bank
                 let selected = bank.select(ids, group: 2, read: read)
@@ -187,7 +204,12 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
                 input, indices: routes, quantized: true,
                 gateUp: { multiply(0, $0, $1, $2) }, activate: activate,
                 down: { multiply(2, $0, $1, $2) })
-            eval(result)
+            if let forward {
+                busy = true
+                forward.hold(result, release: releaseBank)
+            } else {
+                eval(result)
+            }
             return result
         }
     }
