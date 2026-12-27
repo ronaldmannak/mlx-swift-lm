@@ -1019,6 +1019,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             mainResult = Qwen4Verification.$shareWeights.withValue(true) {
                 callTarget(verifyInput, cache: verifyCache, state: verifyState)
             }
+        } else if qwen4ChatPlan != nil {
+            mainResult = Qwen4Verification.$chatQ4.withValue(true) {
+                callTarget(verifyInput, cache: verifyCache, state: verifyState)
+            }
         } else {
             mainResult = callTarget(verifyInput, cache: verifyCache, state: verifyState)
         }

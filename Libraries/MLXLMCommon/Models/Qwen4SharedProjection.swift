@@ -3,7 +3,7 @@
 import MLX
 import MLXNN
 
-// Keep the affine Q8 and Q6 decode reduction (eight values per lane, 32 lanes).
+// Keep the one-token affine reduction (16 values per lane for Q4, 8 for Q6 and Q8).
 // Verification rows reuse the same packed weights and quantization parameters.
 private let sharedVerificationHead = MLXFast.metalKernel(
     name: "shared_verify_affine",
@@ -14,19 +14,25 @@ private let sharedVerificationHead = MLXFast.metalKernel(
         const uint first = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup * 4;
         const uint start = threadgroup_position_in_grid.y * Rows;
         const uint count = x_shape[0] * x_shape[1];
+        constexpr ushort Values = Bits == 4 ? 16 : 8;
         float acc[Rows][4] = {};
-        for (uint k = lane * 8; k < K; k += 256) {
-            float values[Rows][8];
+        for (uint k = lane * Values; k < K; k += 32 * Values) {
+            float values[Rows][Values];
             float sums[Rows] = {};
             for (ushort t = 0; t < Rows; ++t) {
-                for (ushort i = 0; i < 8; ++i) {
+                for (ushort i = 0; i < Values; ++i) {
                     values[t][i] = float(x[min(start + t, count - 1) * K + k + i]);
                     if constexpr (Bits == 8) sums[t] += values[t][i];
                 }
-                if constexpr (Bits == 6) {
-                    // Preserve MLX qmv_fast's two four-element sums per lane.
-                    for (ushort i = 0; i < 8; i += 4) {
+                if constexpr (Bits == 4 || Bits == 6) {
+                    // Match qmv_fast's groups of four and its scaled Q4 operands.
+                    for (ushort i = 0; i < Values; i += 4) {
                         sums[t] += values[t][i] + values[t][i+1] + values[t][i+2] + values[t][i+3];
+                        if constexpr (Bits == 4) {
+                            values[t][i+1] /= 16.0f;
+                            values[t][i+2] /= 256.0f;
+                            values[t][i+3] /= 4096.0f;
+                        }
                     }
                 }
             }
@@ -40,6 +46,16 @@ private let sharedVerificationHead = MLXFast.metalKernel(
                     for (ushort i = 0; i < 8; ++i) {
                         float q = float(w[i]);
                         for (ushort t = 0; t < Rows; ++t) dots[t] += values[t][i] * q;
+                    }
+                } else if constexpr (Bits == 4) {
+                    const uint word = offset / 8;
+                    const ushort4 packed = as_type<ushort4>(uint2(weight[word], weight[word + 1]));
+                    for (ushort i = 0; i < Values; i += 4) {
+                        const ushort q = packed[i / 4];
+                        for (ushort t = 0; t < Rows; ++t) {
+                            dots[t] += values[t][i] * (q & 0x000f) + values[t][i+1] * (q & 0x00f0)
+                                + values[t][i+2] * (q & 0x0f00) + values[t][i+3] * (q & 0xf000);
+                        }
                     }
                 } else {
                     // Q6 packs four values in three bytes. Retain the split
@@ -65,11 +81,11 @@ private let sharedVerificationHead = MLXFast.metalKernel(
                 if (lane == 0 && start + t < count) output[(start + t) * V + first + j] = T(logit);
             }
         }
-        """)
+        """, ensureRowContiguous: true)
 
 private func sharedProjection(_ q: QuantizedLinear, _ hidden: MLXArray, tile: Int) -> MLXArray? {
-    guard q.mode == .affine, q.bits == 8 || q.bits == 6, q.groupSize == 64, q.bias == nil,
-        q.globalScale == nil, let biases = q.biases, q.weight.ndim == 2,
+    guard q.mode == .affine, q.bits == 8 || q.bits == 6 || q.bits == 4, q.groupSize == 64,
+        q.bias == nil, q.globalScale == nil, let biases = q.biases, q.weight.ndim == 2,
         q.weight.dtype == .uint32, q.scales.dtype == hidden.dtype, biases.dtype == hidden.dtype
     else { return nil }
     let rows = hidden.dim(0) * hidden.dim(1)
@@ -79,6 +95,9 @@ private func sharedProjection(_ q: QuantizedLinear, _ hidden: MLXArray, tile: In
         k <= Int(Int32.max) / v, q.weight.dim(1) == (k / 32) * q.bits,
         q.scales.shape == [v, k / 64], biases.shape == q.scales.shape
     else { return nil }
+    // Native Qwen4 chat verifies the anchor plus one or two predictions. Its
+    // 2,048-column projections use four complete 512-column Q4 steps.
+    if q.bits == 4, k != 2048 || !(2 ... 3).contains(rows) { return nil }
     return sharedVerificationHead(
         [hidden, q.weight, q.scales, biases],
         template: [("Bits", q.bits), ("K", k), ("V", v), ("Rows", tile), ("T", hidden.dtype)],
@@ -90,12 +109,18 @@ private func sharedProjection(_ q: QuantizedLinear, _ hidden: MLXArray, tile: In
 // single dispatch, sharing each load over at most four rows to limit registers.
 package enum Qwen4Verification {
     @TaskLocal package static var shareWeights = false
+    @TaskLocal package static var chatQ4 = false
 }
 
 package func qwen4Projection(_ layer: Linear, _ x: MLXArray, decodeOrder: Bool, bits: Int = 8)
     -> MLXArray
 {
-    if decodeOrder, Qwen4Verification.shareWeights,
+    if decodeOrder, Qwen4Verification.chatQ4,
+        let output = sharedVerificationProjection(layer, x, bits: 4)
+    {
+        return output
+    }
+    if decodeOrder, Qwen4Verification.shareWeights, bits != 4,
         let output = sharedVerificationProjection(layer, x, bits: bits)
     {
         return output

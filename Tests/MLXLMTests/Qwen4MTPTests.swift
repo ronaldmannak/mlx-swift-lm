@@ -95,6 +95,89 @@ import Testing
         }
     }
 
+    private func q4(_ outputs: Int, inputs: Int = 2048, groupSize: Int = 64) -> QuantizedLinear {
+        let layer = Linear(inputs, outputs, bias: false)
+        layer.apply { $0.asType(.bfloat16) }
+        return QuantizedLinear(layer, groupSize: groupSize, bits: 4)
+    }
+
+    @Test func shortQ4VerificationMatchesSingleTokenProjections() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 131)) {
+            let layers = [2048, 512, 32, 32].map { q4($0) }
+            let fusion = Qwen4ExpFusedProjection()
+            var views = [Linear]()
+            try fusion.prepare(layers) { views = $0 }
+            let fused = try #require(fusion.modules.first as? QuantizedLinear)
+            #expect(fusion.isReady(views))
+            #expect(!Qwen4Verification.shareWeights)
+            for width in [2, 3] {
+                let x = MLXRandom.normal([1, width, 2056]).asType(.bfloat16)[0..., 0..., ..<2048]
+                let rows = (0 ..< width).map { x[0..., $0 ..< ($0 + 1), 0...].contiguous() }
+                let actual = Qwen4Verification.$chatQ4.withValue(true) { fusion.verify(x, views) }
+                let shared = try #require(sharedVerificationProjection(fused, x, bits: 4))
+                let expected = concatenated(rows.map { fused($0) }, axis: 1)
+                #expect(shared.asData().data == expected.asData().data)
+                for (layer, part) in zip(layers, actual) {
+                    let ordinary = concatenated(rows.map { layer($0) }, axis: 1)
+                    let verified = Qwen4Verification.$chatQ4.withValue(true) {
+                        qwen4Projection(layer, x, decodeOrder: true)
+                    }
+                    #expect(verified.asData().data == ordinary.asData().data)
+                    #expect(part.contiguous().asData().data == ordinary.asData().data)
+                }
+                var replaced = views
+                replaced[0] = q4(2048)
+                #expect(!fusion.isReady(replaced))
+                let updated = Qwen4Verification.$chatQ4.withValue(true) {
+                    fusion.verify(x, replaced)[0]
+                }
+                let control = concatenated(rows.map { replaced[0]($0) }, axis: 1)
+                #expect(updated.asData().data == control.asData().data)
+            }
+        }
+    }
+
+    @Test func shortQ4VerificationIsScopedToChat() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 133)) {
+            let fusion = Qwen4ExpFusedProjection()
+            var views = [Linear]()
+            try fusion.prepare([q4(64), q4(32)]) { views = $0 }
+            try #require(fusion.isReady(views))
+            let x = MLXRandom.normal([1, 2, 2048]).asType(.bfloat16)
+            func check(fused: Bool) {
+                let parts = fusion.verify(x, views)
+                eval(parts)
+                let shared = Memory.bufferSize(parts) == Memory.bufferSize([parts[0]])
+                #expect(shared == fused)
+                let direct = qwen4Projection(views[0], x, decodeOrder: true)
+                let expected = decodeOrderProjection(views[0], x, decodeOrder: true)
+                #expect(direct.asData().data == expected.asData().data)
+                #expect(parts[0].contiguous().asData().data == expected.asData().data)
+            }
+            #expect(!Qwen4Verification.chatQ4)
+            check(fused: false)
+            Qwen4Verification.$shareWeights.withValue(true) { check(fused: false) }
+            Qwen4Verification.$chatQ4.withValue(true) { check(fused: true) }
+            check(fused: false)
+        }
+    }
+
+    @Test func shortQ4VerificationRejectsOtherLayouts() {
+        withRandomState(MLXRandom.RandomState(seed: 132)) {
+            let layer = q4(64)
+            let x = MLXArray.ones([1, 2, 2048], dtype: .bfloat16)
+            for shape in [[1, 1, 2048], [1, 4, 2048], [2, 2, 2048]] {
+                let rows = MLXArray.ones(shape, dtype: .bfloat16)
+                #expect(sharedVerificationProjection(layer, rows, bits: 4) == nil)
+            }
+            #expect(sharedVerificationProjection(layer, x.asType(.float32), bits: 4) == nil)
+            #expect(sharedVerificationProjection(q4(65), x, bits: 4) == nil)
+            #expect(sharedVerificationProjection(q4(64, groupSize: 32), x, bits: 4) == nil)
+            let narrow = MLXArray.ones([1, 2, 512], dtype: .bfloat16)
+            #expect(sharedVerificationProjection(q4(64, inputs: 512), narrow, bits: 4) == nil)
+        }
+    }
+
     @Test func commandBufferOptInRequiresSupportedGeometry() throws {
         let (target, _) = try fixture()
         var params = GenerateParameters(temperature: 0)
