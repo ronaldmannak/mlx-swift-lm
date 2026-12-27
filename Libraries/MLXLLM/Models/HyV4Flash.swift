@@ -179,13 +179,14 @@ private final class HyV4FlashLayer: Module {
     }
 
     func callAsFunction(
-        _ x: MLXArray, mask: MLXArray?, cache: KVCache, share: ((HyV4FlashHistory) -> Void)?
+        _ x: MLXArray, mask: MLXArray?, cache: KVCache, rotations: HyV4FlashRotations?,
+        share: ((HyV4FlashHistory) -> Void)?
     ) -> MLXArray {
         let list = cache as? CacheList
         let streams = attentionHC(x) {
             attention(
                 inputNorm($0), mask: mask, cache: list?[0] ?? cache, indexCache: list?[1],
-                share: share)
+                rotations: rotations, share: share)
         }
         return mlpHC(streams) { mlp(postNorm($0)) }
     }
@@ -259,7 +260,8 @@ private final class HyV4FlashBackbone: Module {
 
     /// - Parameter share: receives the keys of each layer that the drafter reads.
     func callAsFunction(
-        _ tokens: MLXArray, cache: [KVCache]?, share: ((Int, HyV4FlashHistory) -> Void)? = nil
+        _ tokens: MLXArray, cache: [KVCache]?, media: TensorParallelImageInput? = nil,
+        positions: MLXArray? = nil, share: ((Int, HyV4FlashHistory) -> Void)? = nil
     ) -> MLXArray {
         let caches = cache.flatMap { $0.isEmpty ? nil : $0 } ?? newCache()
         precondition(caches.count == layers.count, "Hy4 Flash needs one cache per layer")
@@ -281,8 +283,11 @@ private final class HyV4FlashBackbone: Module {
             args.engramLayerIds.isEmpty
             ? nil : memory(tokens, history: (caches[0] as! CacheList)[2])
 
+        let embeddings = embedTokens(tokens)
+        media?.insert(into: embeddings)
+        let rotations = positions.map { HyV4FlashRotations(args, history: $0, length: length) }
         var streams = broadcast(
-            embedTokens(tokens).expandedDimensions(axis: 2),
+            embeddings.expandedDimensions(axis: 2),
             to: [batch, length, args.hcMult, args.hiddenSize])
         for (i, layer) in layers.enumerated() {
             if let engram = layer.engram, let memory {
@@ -291,6 +296,7 @@ private final class HyV4FlashBackbone: Module {
             let shared = args.draftLayers.contains(i) ? share : nil
             streams = layer(
                 streams, mask: masks[args.layerTypes[i]] ?? nil, cache: caches[i],
+                rotations: rotations,
                 share: shared.map { share in { share(i, $0) } })
         }
         return norm(head.collapse(streams))
@@ -335,6 +341,23 @@ public final class HyV4FlashModel: Module, LLMModel, KVCacheDimensionProvider,
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         logits(model(inputs, cache: cache))
+    }
+
+    package var mediaFeatureWidth: Int? {
+        guard configuration.hasVisionRoPE, configuration.sparseHeads.rope == 64,
+            configuration.slidingHeads.rope == 64, configuration.imageTokenId == 120120,
+            configuration.videoTokenId == 120124, configuration.vocabSize > 120124
+        else { return nil }
+        return configuration.hiddenSize
+    }
+
+    /// Keep the placeholder IDs for Engram, even where vision replaces the input embeddings.
+    package func mediaLogits(
+        _ tokens: MLXArray, media: TensorParallelImageInput?, positions: MLXArray, cache: [KVCache],
+        lastOnly: Bool
+    ) -> MLXArray {
+        let hidden = model(tokens, cache: cache, media: media, positions: positions)
+        return logits(lastOnly ? hidden[0..., (-1)...] : hidden)
     }
 
     /// Also emits what ``HyV4FlashDFlyDraftModel`` reads, when the iterator asks for it.
