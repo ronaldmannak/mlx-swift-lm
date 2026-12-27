@@ -142,6 +142,18 @@ code or structured output keeps deep drafts, while free prose does not. Pass
 times and acceptance, up to `blockSize`. The iterator then decodes without
 drafts when drafting does not pay.
 
+### Greedy DFlash for Qwen3.5
+
+A single greedy `DFlash2SpeculativeTokenIterator` using Qwen3.5 and a v1
+drafter verifies the proposed block one row at a time. This keeps attention
+and recurrent updates at ordinary decode width, which can reduce throughput.
+Sampled requests and continuous batches keep grouped verification.
+
+To check a local installation, run
+`DFlash2V1QwenParityIntegrationTests` with `MLX_TEST_QWEN35_DFLASH_V1=1`.
+This requires the pinned Qwen3.5-4B BF16 target and v1 draft snapshots and
+fails on any differing token across three prompts and four block sizes.
+
 ### Batched DFlash for Qwen3.5
 
 The text backend can decode independent requests with a Qwen3.5 target and a

@@ -1755,6 +1755,79 @@ func testQwen35VerifyMatchesOneForwardAndCommitsAnyPrefix() throws {
 }
 
 @Test
+func testQwen35OrderedVerifyKeepsScratchPrivateAndRestoresRejectedRows() throws {
+    let model = try tinyQwen38Target()
+    model.train(false)
+    let prompt = MLXArray([Int32(3), 9, 14, 1, 27, 8]).reshaped(1, -1)
+    let block = MLXArray([Int32(5), 11, 2, 40, 17]).reshaped(1, -1)
+    let cache = try model.newCache(parameters: nil)
+    let reference = try model.newCache(parameters: nil)
+    eval(model(prompt, cache: cache))
+    eval(model(prompt, cache: reference))
+    let recurrent = cache.compactMap { $0 as? MambaCache }
+    let states = recurrent.map { $0.state }
+    let result = model.verifyDFlashV1InOrder(
+        DFlash2VerifyRequest(
+            tokens: block, position: MLXArray([Int32(prompt.dim(1))]),
+            positionUpperBound: prompt.dim(1) + 4, captureLayers: [1, 3]), cache: cache)
+    #expect(result.logits.shape == [1, 5, 64])
+    #expect(result.hidden.map(\.shape) == [[1, 5, 64], [1, 5, 64]])
+    #expect(result.recurrentCaptures.count == recurrent.count)
+    #expect(cache.allSatisfy { $0.offset == prompt.dim(1) })
+    for (before, entry) in zip(states, recurrent) {
+        for (a, b) in zip(before, entry.state) { #expect(arrayEqual(a, b).item(Bool.self)) }
+    }
+    let retained = 3
+    for i in 0 ..< retained {
+        let logits = model(block[0..., i ..< (i + 1)], cache: reference)
+        #expect(
+            argMax(result.logits[0, i]).item(Int.self) == argMax(logits[0, 0]).item(Int.self))
+    }
+    let committed = prompt.dim(1) + retained
+    for (entry, capture) in zip(recurrent, result.recurrentCaptures) {
+        let state = capture.replay(validCount: MLXArray(Int32(retained)))
+        entry[0] = state.conv
+        entry[1] = state.recurrent
+        entry.offset = committed
+    }
+    for case let attention as KVCacheSimple in cache {
+        attention.commitRows(count: committed)
+    }
+    let correction = MLXArray([Int32(36)]).reshaped(1, 1)
+    let actual = model(correction, cache: cache)
+    let expected = model(correction, cache: reference)
+    #expect(argMax(actual[0, 0]).item(Int.self) == argMax(expected[0, 0]).item(Int.self))
+    #expect(maxDifference(actual, expected) < MatmulPrecision.splitTolerance)
+}
+
+@Test
+func testQwen35GreedyV1MatchesEveryToken() throws {
+    let model = try tinyQwen38Target()
+    model.train(false)
+    var config = tinyV1Config()
+    config.numTargetLayers = 5
+    config.vocabularySize = 64
+    config.dflash.maskTokenId = 62
+    let drafter = DFlash2DraftModel(config)
+    drafter.train(false)
+    let prompt = LMInput(tokens: MLXArray([Int32(3), 9, 14, 1, 27, 8]))
+    let parameters = GenerateParameters(maxTokens: 16, temperature: 0)
+    var plain = try TokenIterator(input: prompt, model: model, parameters: parameters)
+    var expected = [Int]()
+    while let token = plain.next() { expected.append(token) }
+    plain.synchronizeGeneration()
+    var speculative = try DFlash2SpeculativeTokenIterator(
+        input: prompt, mainModel: model, drafter: drafter, parameters: parameters)
+    var actual = [Int]()
+    while let token = speculative.next() { actual.append(token) }
+    speculative.finalizeGeneration()
+    speculative.synchronizeGeneration()
+    #expect(speculative.proposedCount > 0)
+    #expect(expected.count == 16)
+    #expect(actual == expected)
+}
+
+@Test
 func testQwen35VerifySeesReplacedProjectionsAfterInvalidation() throws {
     // Replacing modules, as an adapter fuse or a re-fusion does, needs
     // `invalidateCompiledTraces()`; the verify traces must be among those it drops.
