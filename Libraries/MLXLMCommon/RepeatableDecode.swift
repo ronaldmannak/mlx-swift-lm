@@ -22,7 +22,7 @@ extension ArgMaxSampler: RepeatableSampler {
 }
 
 extension TopPSampler: RepeatableSampler {
-    var isRepeatable: Bool { isSeeded || topK == 1 }
+    var isRepeatable: Bool { isSeeded || filters.topK == 1 }
 }
 
 extension CategoricalSampler: RepeatableSampler {
