@@ -102,6 +102,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     var drafterState: MTPDrafterState?
     private var promptLookup: VerifiedPromptLookup?
     private let shareInklingHead: Bool
+    private let orderInklingVerification: Bool
     private var minimumDSparkConfidence: Float?
     @_spi(Pico) public private(set) var dsparkEditPlainSteps = 0
     @_spi(Pico) public private(set) var dsparkEditShortenedRounds = 0
@@ -392,6 +393,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         self.sampler = parameters.sampler()
         self.matchSeededSamples = parameters.seed != nil && parameters.temperature > 0
+        self.orderInklingVerification =
+            sampler.repeatsTokens && mainModel is any Inkling2LanguageModel
         self.shareInklingHead =
             parameters.shareInklingVerificationHead && drafter is Inkling2DSparkDraftModel
         self.logProbabilityTopK = parameters.logProbabilities.map { Swift.max($0, 0) }
@@ -427,7 +430,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // a tuning knob, not a correctness input.
         let drafterBlockSize = Swift.min(blockSize, drafter.maximumBlockSize ?? blockSize)
         let effectiveBlockSize = Swift.min(
-            drafterBlockSize, Self.maximumBlockSize(for: mainCache))
+            drafterBlockSize, Self.maximumBlockSize(for: mainCache),
+            orderInklingVerification ? 4 : Int.max)
         self.blockSize = effectiveBlockSize
         if blockSizing == .adaptive {
             self.blockSizer = MTPBlockSizer(maximumBlockSize: effectiveBlockSize)
@@ -463,7 +467,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         var mtpPrefill = parameters.prefill
         mtpPrefill.mtpLastLogitOnly = true
         let preservesChunking =
-            (mainModel as? any MTPChunkedPromptPrefillModel)?.supportsChunkedPromptPrefill ?? false
+            orderInklingVerification
+            || (mainModel as? any MTPChunkedPromptPrefillModel)?.supportsChunkedPromptPrefill
+                == true
         if ((drafter.requiresPromptPrefill && !(drafter is any WindowedMTPDrafterModel))
             || continuationToResume != nil) && !preservesChunking
         {
@@ -490,8 +496,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 minimumDSparkConfidence = floor
             }
         }
-        try prepare(
-            input: input, prefill: mtpPrefill, editPrefix: editPrefix, fullPrompt: fullPrompt)
+        try Inkling2Verification.$ordered.withValue(orderInklingVerification) {
+            try prepare(
+                input: input, prefill: mtpPrefill, editPrefix: editPrefix, fullPrompt: fullPrompt)
+        }
         self.promptPrefillTime = Date.timeIntervalSinceReferenceDate - prefillStart
 
         if drafter.requiresGreedySampling, parameters.temperature != 0 {
@@ -832,7 +840,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         _ input: LMInput.Text, cache: [KVCache], state: LMOutput.State?
     ) -> LMOutput {
         RepeatableDecode.$isOn.withValue(sampler.repeatsTokens) {
-            mainModel(input[text: .newAxis], cache: cache, state: state)
+            if orderInklingVerification {
+                return Inkling2Verification.$ordered.withValue(true) {
+                    mainModel(input[text: .newAxis], cache: cache, state: state)
+                }
+            }
+            return mainModel(input[text: .newAxis], cache: cache, state: state)
         }
     }
 
@@ -855,6 +868,20 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         guard numDraft > 0 else {
             queuePlainStep()
             blockSizer?.record(drafted: 0, accepted: 0, duration: roundStart.duration(to: .now))
+            return
+        }
+
+        // A requested capacity can replace an Inkling ring with a staged rotating
+        // cache. Once it wraps, a staged block cannot reproduce the decode layout.
+        if orderInklingVerification,
+            mainCache.contains(where: {
+                guard let rotating = $0 as? RotatingKVCache, let limit = rotating.maxSize else {
+                    return false
+                }
+                return limit - rotating.offset <= numDraft
+            })
+        {
+            switchToPassthrough(reason: "Inkling 2 verification would cross the cache capacity")
             return
         }
 

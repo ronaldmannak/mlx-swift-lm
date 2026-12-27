@@ -160,6 +160,121 @@ private final class ScriptedDrafter: Module, MTPDrafterModel {
 
 @Suite(.serialized)
 struct Inkling2DSparkTests {
+    @Test(
+        "Ordered CPU logits keep ordinary attention strides before and after wrap",
+        arguments: [8, 19])
+    func orderedRingLogits(promptLength: Int) throws {
+        try onCPU {
+            let model = try makeTarget()
+            let input = prompt(promptLength)
+            let ordinary = try model.newCache(parameters: nil)
+            let rewindable = try model.newCache(parameters: speculative(maxTokens: 4))
+            let prefill = PrefillParameters(stepSize: 8, chunking: .remainder)
+            var state = LMOutput.State()
+            state[mtpEmitFlagKey] = true
+            state[mtpTargetLayerIdsKey] = [1, 4, 9, 14]
+            let control = try model.prepare(input, cache: ordinary, state: nil, prefill: prefill)
+            let candidate = try Inkling2Verification.$ordered.withValue(true) {
+                try model.prepare(input, cache: rewindable, state: state, prefill: prefill)
+            }
+            guard case .logits(let expected) = control, case .logits(let actual) = candidate else {
+                Issue.record("Inkling 2 prefill must project its final token")
+                return
+            }
+            #expect(arrayEqual(expected.logits, actual.logits).item(Bool.self))
+            #expect(actual.state?[mtpLastHiddenStatesKey]?.dim(1) == promptLength)
+            let tokens = MLXArray([Int32(9), 116, 29])
+            let rows = (0 ..< 3).map { i in
+                model(
+                    LMInput.Text(tokens: tokens[.newAxis, i ..< i + 1]), cache: ordinary,
+                    state: nil
+                ).logits
+            }
+            let block = Inkling2Verification.$ordered.withValue(true) {
+                model(
+                    LMInput.Text(tokens: tokens[.newAxis, 0...]), cache: rewindable,
+                    state: actual.state
+                ).logits
+            }
+            #expect(arrayEqual(concatenated(rows, axis: 1), block).item(Bool.self))
+        }
+    }
+
+    @Test(
+        "Deterministic DSpark matches chunked prefill and wrapped decode without changing the model",
+        arguments: [false, true], [Float(0), 0.8])
+    func requestOrderedVerification(metal: Bool, temperature: Float) throws {
+        try Device.withDefaultDevice(metal ? .gpu : .cpu) {
+            let configuration = try JSONDecoder().decode(
+                Inkling2DSparkConfiguration.self,
+                from: Data(dsparkConfigJSON(headDim: metal ? 128 : 16).utf8))
+            let model = Inkling2Model(configuration.target)
+            let draft = Inkling2DSparkDraftModel(configuration)
+            randomize(model, seed: 0)
+            randomize(draft, seed: 5)
+            if metal {
+                let modules: [Module] = [model, draft]
+                for module in modules {
+                    module.apply { $0.dtype.isFloatingPoint ? $0.asType(.bfloat16) : $0 }
+                    module.train(false)
+                }
+            }
+            model.orderedVerification = false
+            // The last three prompt positions have the same width as a verify block.
+            let input = prompt(19)
+            var parameters = GenerateParameters(
+                maxTokens: 12, temperature: temperature, topP: 0.9, logProbabilities: 1,
+                prefill: .init(stepSize: 8, chunking: .remainder), seed: 7)
+            var control = try TokenIterator(input: input, model: model, parameters: parameters)
+            var expected = [GenerateTokenLogProbability]()
+            while control.next() != nil {
+                expected.append(try #require(control.lastLogProbabilities).materialize().chosen)
+            }
+            #expect(expected.count == 12)
+            parameters.kvCache = KVCacheConfiguration(rewind: try .init(maxTokens: 4))
+            for width in 2 ... 4 {
+                var iterator = try MTPSpeculativeTokenIterator(
+                    input: input, mainModel: model, drafter: draft,
+                    parameters: parameters, blockSize: width)
+                var actual = [GenerateTokenLogProbability]()
+                while iterator.next() != nil {
+                    actual.append(try #require(iterator.lastLogProbabilities).materialize().chosen)
+                }
+                #expect(actual.map(\.token) == expected.map(\.token))
+                if metal {
+                    for (a, b) in zip(actual, expected) {
+                        #expect(abs(a.logProbability - b.logProbability) < 1e-5)
+                    }
+                } else {
+                    #expect(actual == expected)
+                }
+                #expect(iterator.proposedCount > 0)
+                #expect(iterator.passthroughReason == nil)
+                #expect(!model.orderedVerification && !Inkling2Verification.ordered)
+            }
+        }
+    }
+
+    @Test("A deterministic block stops before a capacity-limited cache would wrap")
+    func orderedVerificationCapacityLimit() throws {
+        try onCPU {
+            let model = try makeTarget()
+            let input = prompt(11)
+            var parameters = GenerateParameters(maxTokens: 8, temperature: 0)
+            parameters.kvCache = KVCacheConfiguration(capacity: try .init(maxTokens: 12))
+            let expected = Array(
+                try TokenIterator(input: input, model: model, parameters: parameters))
+            parameters.kvCache?.rewind = try .init(maxTokens: 4)
+            var iterator = try MTPSpeculativeTokenIterator(
+                input: input, mainModel: model, drafter: try makeDraft(),
+                parameters: parameters, blockSize: 4)
+            let output = Array(AnyIterator { iterator.next() })
+            #expect(output == expected)
+            #expect(iterator.proposedCount == 0)
+            #expect(iterator.passthroughReason?.contains("cache capacity") == true)
+        }
+    }
+
     @Test func sharedVocabularyKeepsOrderedLogits() throws {
         let layer = Linear(2304, 512, bias: false)
         layer.apply { $0.asType(.bfloat16) }
