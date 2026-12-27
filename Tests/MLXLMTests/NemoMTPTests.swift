@@ -194,6 +194,88 @@ struct NemoMTPTests {
         }
     }
 
+    @Test("Stopping drains the verified copy and never proposes its repeating suffix again")
+    func stopDraftingWithPendingCopy() throws {
+        let target = try NemoChonkTests.makeModel()
+        target.train(false)
+        target.lmHead.update(
+            parameters: ModuleParameters.unflattened([
+                ("weight", MLXArray.zeros(like: target.lmHead.weight))
+            ]))
+        let cfg = target.configuration
+        let head = NemoPredictionHead(cfg, dsa: cfg.dsa, shortcut: true, quantization: nil)
+        head.train(false)
+        let predictor = NemoChonkPredictor(target: target, head: head)
+        let prefix = [1, 2, 3, 4, 5, 0]
+        let prompt = prefix + [0, 0, 0, 0] + Array(prefix.dropLast())
+        let iterator = try NemoChonkMTPGreedyIterator(
+            predictor: predictor, prompts: [prompt], policy: .fixed(4), usePromptLookup: true)
+        #expect(iterator.next() == [0])
+        #expect(iterator.next() == [0])
+        try #require(iterator.promptLookupAccepted == 4)
+        iterator.stopDrafting()
+        // Three more accepted tokens and the target bonus were committed together.
+        for _ in 0 ..< 4 {
+            #expect(iterator.next() == [0])
+            #expect(iterator.rounds == 1)
+            iterator.stopDrafting()
+        }
+        for _ in 0 ..< 16 { #expect(iterator.next() == [0]) }
+        #expect(iterator.roundsByDepth == [16, 0, 0, 0, 1])
+        #expect(iterator.rounds == 17)
+        #expect(iterator.proposed == 4)
+        #expect(iterator.accepted == 4)
+        #expect(iterator.promptLookupRounds == 1)
+        #expect(iterator.promptLookupProposed == 4)
+        #expect(iterator.promptLookupAccepted == 4)
+    }
+
+    @Test(
+        "Stopped turns keep target state through continuation and prompt reuse",
+        arguments: [false, true])
+    func stopDraftingContinuation(adaptive: Bool) throws {
+        let target = try NemoChonkTests.makeModel()
+        target.train(false)
+        let cfg = target.configuration
+        let head = NemoPredictionHead(cfg, dsa: cfg.dsa, shortcut: true, quantization: nil)
+        head.train(false)
+        let predictor = NemoChonkPredictor(target: target, head: head)
+        let prompt = [3, 7, 11]
+        let iterator = try NemoChonkMTPGreedyIterator(
+            predictor: predictor, prompts: [prompt], policy: adaptive ? .adaptive : .fixed(2),
+            samplingParameters: adaptive ? GenerateParameters(topK: 1) : nil,
+            editPrefix: nil, captureEditPrompt: true)
+        let checkpoint = try #require(iterator.editPrompt)
+        let cache = try target.newCache(parameters: nil)
+        var x = MLXArray(prompt).reshaped(1, -1)
+        func compareNext() {
+            x = argMax(target(x, cache: cache)[0..., -1, 0...], axis: -1).reshaped(1, 1)
+            #expect(iterator.next() == x.asArray(Int.self))
+        }
+        for _ in 0 ..< 5 { compareNext() }
+        // Stop in the adaptive warmup or after fixed verification.
+        let proposed = iterator.proposed
+        iterator.stopDrafting()
+        for _ in 0 ..< 15 { compareNext() }
+        #expect(iterator.proposed == proposed)
+        if adaptive {
+            #expect(iterator.roundsByDepth == [19, 0, 0, 0, 0])
+        } else {
+            #expect(iterator.proposed > 0)
+            #expect(iterator.roundsByDepth[0] >= 13)
+        }
+        #expect(iterator.editPrompt === checkpoint)
+        let more = prompt + [5, 9]
+        let warm = try NemoChonkMTPGreedyIterator(
+            predictor: predictor, prompts: [more], policy: .fixed(1), editPrefix: checkpoint,
+            captureEditPrompt: false)
+        let cold = try NemoChonkMTPGreedyIterator(predictor: predictor, prompts: [more])
+        #expect(warm.reusedPromptTokens == prompt.count)
+        warm.stopDrafting()
+        for _ in 0 ..< 6 { #expect(warm.next() == cold.next()) }
+        #expect(warm.roundsByDepth == [5, 0, 0, 0, 0])
+    }
+
     @Test(arguments: [1, 2], [0, 1, 2, 3, 4])
     func greedy(rows: Int, depth: Int) throws {
         let target = try NemoChonkTests.makeModel()
@@ -208,6 +290,7 @@ struct NemoMTPTests {
         let iterator = try NemoChonkMTPGreedyIterator(
             predictor: predictor, prompts: prompts, policy: depth == 0 ? .adaptive : .fixed(depth),
             sharedVerification: depth == 0)
+        if rows == 2 { iterator.stopDrafting() }  // A shared batch keeps its original policy.
         #expect(iterator.sharedVerificationHead == (rows == 1 && depth == 0))
         #expect(iterator.shareGDPWeights == (rows == 1 && depth == 0))
         for _ in 0 ..< (depth == 0 ? 64 : 9) {
