@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import MLXNN
+import Synchronization
 import Testing
 
 @testable import MLXLLM
@@ -542,6 +543,53 @@ struct Qwen35MTPMetalTests {
     }
 
     @Test
+    func testQwen35MTPMatchesOrdinaryPrefillBoundariesAndGreedyTokens() throws {
+        func compare(_ target: any LanguageModel, _ drafter: any MTPDrafterModel) throws {
+            let input = LMInput(tokens: MLXArray(Int32(1) ..< 12))
+            for chunking: PrefillParameters.Chunking in [.balanced, .remainder, .unchunked] {
+                let progress = Mutex<[Int]>([])
+                let parameters = GenerateParameters(
+                    maxTokens: 6, temperature: 0,
+                    prefill: .init(
+                        stepSize: 4, chunking: chunking,
+                        progress: { done, _ in progress.withLock { $0.append(done) } }))
+                var ordinary = try TokenIterator(
+                    input: input, model: target, parameters: parameters)
+                let expected = (0 ..< 6).compactMap { _ in ordinary.next() }
+                #expect(expected.count == 6)
+                let boundaries = progress.withLock { values in
+                    defer { values.removeAll() }
+                    return values
+                }
+                #expect(boundaries.last == 11)
+                #expect((boundaries.count == 1) == (chunking == .unchunked))
+
+                var iterator = try MTPSpeculativeTokenIterator(
+                    input: input, mainModel: target, drafter: drafter, parameters: parameters,
+                    blockSize: 2)
+                #expect(progress.withLock { $0 } == boundaries)
+                #expect(iterator.drafterState?.nextPosition == 11)
+                for token in expected { #expect(iterator.next() == token) }
+                #expect(iterator.next() == nil)
+                #expect(iterator.passthroughReason == nil)
+                #expect(iterator.proposedCount > 0)
+            }
+        }
+        try withRandomState(MLXRandom.RandomState(seed: 73)) {
+            let text = try JSONDecoder().decode(
+                MLXLLM.Qwen35Configuration.self,
+                from: Data(qwen35WrappedTextConfigJSON(modelType: "qwen3_5").utf8))
+            let drafter = MLXLLM.Qwen35MTPDraftModel(text.textConfig)
+            try compare(MLXLLM.Qwen35TextModel(text.textConfig), drafter)
+            try compare(MLXLLM.Qwen35Model(text), drafter)
+            let vision = try JSONDecoder().decode(
+                MLXVLM.Qwen35Configuration.self,
+                from: Data(qwen35VLMConfigJSON(mtpLayers: 1).utf8))
+            try compare(MLXVLM.Qwen35(vision), MLXVLM.Qwen35VLMNextNDraftModel(vision))
+        }
+    }
+
+    @Test
     func testQwen35TextChatSessionResumesActualDrafterState() async throws {
         let cfg = try JSONDecoder().decode(
             MLXLLM.Qwen35TextConfiguration.self,
@@ -562,10 +610,10 @@ struct Qwen35MTPMetalTests {
             context,
             speculativeDecoding: try SpeculativeDecodingConfig(
                 mtpDrafter: drafterContainer, blockSize: 2),
-            generateParameters: .init(maxTokens: 4, temperature: 0))
+            generateParameters: .init(maxTokens: 4, temperature: 0, prefill: .init(stepSize: 1)))
         let targetOnly = ChatSession(
             context,
-            generateParameters: .init(maxTokens: 4, temperature: 0))
+            generateParameters: .init(maxTokens: 4, temperature: 0, prefill: .init(stepSize: 1)))
 
         let firstPrompt = tokenizer.text(for: 1)
         let secondPrompt = tokenizer.text(for: 2)
@@ -615,10 +663,10 @@ struct Qwen35MTPMetalTests {
             context,
             speculativeDecoding: try SpeculativeDecodingConfig(
                 mtpDrafter: drafterContainer, blockSize: 2),
-            generateParameters: .init(maxTokens: 4, temperature: 0))
+            generateParameters: .init(maxTokens: 4, temperature: 0, prefill: .init(stepSize: 1)))
         let targetOnly = ChatSession(
             context,
-            generateParameters: .init(maxTokens: 4, temperature: 0))
+            generateParameters: .init(maxTokens: 4, temperature: 0, prefill: .init(stepSize: 1)))
 
         let firstPrompt = tokenizer.text(for: 1)
         let secondPrompt = tokenizer.text(for: 2)

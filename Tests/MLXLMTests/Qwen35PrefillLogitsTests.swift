@@ -138,6 +138,59 @@ final class Qwen35PrefillLogitsTests: XCTestCase {
         equalCache(a, b)
     }
 
+    func testMTPPrefillKeepsAllHiddenRowsAndOnlyTheLastLogit() throws {
+        let fixtures = ContinuationAssertions(imageTokenId: 500, visionStartTokenId: 502)
+        for vision in [false, true] {
+            let model: any LanguageModel
+            let input: LMInput
+            if vision {
+                model = Qwen35(
+                    try JSONDecoder().decode(MLXVLM.Qwen35Configuration.self, from: configuration())
+                )
+                let tokens = concatenated([fixtures.imageRun(), fixtures.textTokens(123)], axis: 1)
+                input = LMInput(text: .init(tokens: tokens), image: fixtures.image())
+            } else {
+                model = Qwen35Model(
+                    try JSONDecoder().decode(
+                        MLXLLM.Qwen35Configuration.self, from: configuration(moe: true)))
+                input = LMInput(tokens: text(128).tokens[0])
+            }
+            prepareWeights(model, bits: vision ? 4 : 8)
+            model.train(false)
+            var state = LMOutput.State()
+            state[mtpEmitFlagKey] = true
+            for step in [128, 32] {
+                let a = try model.newCache(parameters: nil)
+                let b = try model.newCache(parameters: nil)
+                var prefill = PrefillParameters(stepSize: step)
+                guard
+                    case .logits(let raw) = try model.prepare(
+                        input, cache: a, state: state, prefill: prefill)
+                else { return XCTFail("Expected raw MTP logits") }
+                prefill.mtpLastLogitOnly = true
+                guard
+                    case .logits(let result) = try model.prepare(
+                        input, cache: b, state: state, prefill: prefill)
+                else { return XCTFail("Expected MTP prefill logits") }
+                XCTAssertEqual(raw.logits.dim(1), step == 128 ? 128 : 1)
+                XCTAssertEqual(result.logits.shape, [1, 1, 512])
+                equal(result.logits, raw.logits[0..., (-1)..., 0...])
+                let hidden = try XCTUnwrap(result.state?[mtpLastHiddenStatesKey])
+                XCTAssertEqual(hidden.shape, [1, 128, 64])
+                equal(hidden, try XCTUnwrap(raw.state?[mtpLastHiddenStatesKey]))
+                XCTAssertEqual(result.state?[mtpSharedKVOffsetsKey], ["full_attention": 128])
+                if vision {
+                    equal(
+                        try XCTUnwrap(result.state?[mtpPositionDeltasKey]),
+                        try XCTUnwrap(raw.state?[mtpPositionDeltasKey]))
+                }
+                equalCache(a, b)
+                let verify = model(text(2), cache: b, state: result.state)
+                XCTAssertEqual(verify.logits.shape, [1, 2, 512])
+            }
+        }
+    }
+
     func testTextFallbacksKeepFullLogits() throws {
         for (bits, batch) in [(nil, 1), (Optional(2), 1), (Optional(4), 2)] {
             let model = Qwen35Model(

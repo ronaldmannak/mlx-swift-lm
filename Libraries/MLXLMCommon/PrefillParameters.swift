@@ -69,6 +69,10 @@ public struct PrefillParameters: Sendable {
     /// that writes all of its input or none of it, and checks cancellation itself.
     package var checksCancellation = true
 
+    /// A drafter may need every hidden row even though the iterator samples only the last.
+    /// Direct callers requesting MTP features still receive the original logits.
+    package var mtpLastLogitOnly = false
+
     /// Strategy dividing the prompt into prefill forwards.
     public enum Chunking: Sendable {
         /// The fewest equal chunks that respect the step-size ceiling, so no
