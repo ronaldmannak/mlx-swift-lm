@@ -100,6 +100,7 @@ private func sharedProjection(_ q: QuantizedLinear, _ hidden: MLXArray, tile: In
         // steps. The shared expert down projection uses one. Neither has a tail.
         let sharedOutput = v == 2048 && (k == 4096 || k == 512) && Qwen4Verification.expandedQ4
         guard (2 ... 3).contains(rows), k == 2048 || sharedOutput else { return nil }
+        if sharedOutput { Qwen4Verification.observeOutput?(k) }
     }
     return sharedVerificationHead(
         [hidden, q.weight, q.scales, biases],
@@ -113,6 +114,8 @@ private func sharedProjection(_ q: QuantizedLinear, _ hidden: MLXArray, tile: In
 package enum Qwen4Verification {
     @TaskLocal package static var shareWeights = false
     @TaskLocal package static var chatQ4 = false
+    @TaskLocal package static var expandedQ4 = false
+    @TaskLocal package static var observeOutput: (@Sendable (Int) -> Void)?
 }
 
 package func qwen4Projection(_ layer: Linear, _ x: MLXArray, decodeOrder: Bool, bits: Int = 8)

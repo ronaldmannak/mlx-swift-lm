@@ -112,6 +112,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
     private enum ChatPlan { case fixed, earlyExit }
     private var qwen4ChatPlan: ChatPlan?
+    private var expandedQ4 = false
+    private var observeQ4Output: (@Sendable (Int) -> Void)?
     /// True when low acceptance retired the chat head before the end of the reply.
     @_spi(Pico) public private(set) var qwen4ChatStoppedEarly = false
 
@@ -342,6 +344,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             qwen4ChatPlan = .earlyExit
         } else if capped {
             qwen4ChatPlan = .fixed
+        }
+        if qwen4ChatPlan != nil && parameters.qwen4ChatExpandedQ4 {
+            expandedQ4 = true
+            observeQ4Output = parameters.qwen4ChatProjectionObserver
         }
     }
 
@@ -1092,7 +1098,14 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             }
         } else if qwen4ChatPlan != nil {
             mainResult = Qwen4Verification.$chatQ4.withValue(true) {
-                callTarget(verifyInput, cache: verifyCache, state: verifyState)
+                if expandedQ4 {
+                    return Qwen4Verification.$expandedQ4.withValue(true) {
+                        Qwen4Verification.$observeOutput.withValue(observeQ4Output) {
+                            callTarget(verifyInput, cache: verifyCache, state: verifyState)
+                        }
+                    }
+                }
+                return callTarget(verifyInput, cache: verifyCache, state: verifyState)
             }
         } else {
             mainResult = callTarget(verifyInput, cache: verifyCache, state: verifyState)

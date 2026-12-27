@@ -334,6 +334,13 @@ public struct GenerateParameters: Sendable {
     /// Stop drafting for the rest of a greedy Qwen 4 chat reply if acceptance stays low.
     @_spi(Pico) public var qwen4ChatEarlyExit = false
 
+    /// Share Q4 weights on the 35B target's attention and shared expert outputs.
+    /// Only applies during short greedy chat verification with an explicit draft plan.
+    @_spi(Pico) public var qwen4ChatExpandedQ4 = false
+
+    /// Diagnostic hook receiving each expanded projection's input width during graph construction.
+    @_spi(Pico) public var qwen4ChatProjectionObserver: (@Sendable (Int) -> Void)?
+
     /// Optional score floor for greedy DSpark proposals on prompt-lookup misses.
     /// Scores are specific to the drafter. Nil or values outside (0, 1] disable trimming.
     @_spi(Pico) public var minimumDSparkConfidence: Float?
