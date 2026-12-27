@@ -125,6 +125,7 @@ func pairedQwen4Verification(_ gate: Linear, _ up: Linear, _ x: MLXArray)
         template: [("Bits", 4), ("K", 2048), ("V", 512), ("Rows", rows), ("T", x.dtype)],
         grid: (512 / 8 * 64, 1, 2), threadGroup: (64, 1, 1),
         outputShapes: [[1, rows, 512], [1, rows, 512]], outputDTypes: [x.dtype, x.dtype])
+    Qwen4Verification.observeOutput?(x.dim(2))
     return (outputs[0], outputs[1])
 }
 

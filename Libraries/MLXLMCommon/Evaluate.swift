@@ -338,7 +338,10 @@ public struct GenerateParameters: Sendable {
     /// Only applies during short greedy chat verification with an explicit draft plan.
     @_spi(Pico) public var qwen4ChatExpandedQ4 = false
 
-    /// Diagnostic hook receiving each expanded projection's input width during graph construction.
+    /// Also dispatch both shared expert projections together when expanding greedy Q4 verification.
+    @_spi(Pico) public var qwen4ChatPairExpert = false
+
+    /// Receives the input width for each added output or expert pair while constructing the graph.
     @_spi(Pico) public var qwen4ChatProjectionObserver: (@Sendable (Int) -> Void)?
 
     /// Optional score floor for greedy DSpark proposals on prompt-lookup misses.
