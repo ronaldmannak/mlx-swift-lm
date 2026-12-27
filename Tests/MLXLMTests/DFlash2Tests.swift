@@ -647,6 +647,7 @@ private final class MockTarget: Module, LanguageModel, KVCacheDimensionProvider,
     private(set) var prefillCalls = 0
     private(set) var verifyCalls = 0
     private(set) var verifyWidths: [Int] = []
+    private(set) var firstCapture: GatedDeltaCapture?
 
     var suppressedTokenIds: Set<Int> = []
 
@@ -770,6 +771,7 @@ private final class MockTarget: Module, LanguageModel, KVCacheDimensionProvider,
                 dtBias: MLXRandom.normal([Self.Hv]).asType(.float32),
                 initialState: mamba[1]!)
         }
+        if verifyCalls == 1 { firstCapture = capture }
         return DFlash2VerifyResult(
             logits: logits(for: request.tokens),
             hidden: request.captureLayers.map { _ in
@@ -939,6 +941,78 @@ func testDFlash2IteratorMatchesTokenIteratorWithPenalties() throws {
     }
 }
 
+@Test(arguments: [false, true])
+func testDFlash2CapsMatchOrderedTargetAndCountEveryCall(seeded: Bool) throws {
+    let input = LMInput(tokens: MLXArray([Int32(1), 2, 3]))
+    for cap in [0, 1, 2, 4, 5, 6, 8, 9, 13] {
+        var parameters = GenerateParameters(maxTokens: cap)
+        parameters.temperature = seeded ? 0.9 : 0
+        if seeded {
+            // With one eligible token, even independently drawn drafts and
+            // rejection samples must follow the ordered target exactly.
+            parameters.topK = 1
+            parameters.seed = 701
+        }
+        var reference = try TokenIterator(
+            input: input, model: MockTarget(), parameters: parameters)
+        var expected: [Int] = []
+        while let token = reference.next() { expected.append(token) }
+
+        let target = MockTarget()
+        let cache = target.newCache(parameters: nil)
+        let drafter = MockDrafter()
+        drafter.samplesDrafts = seeded
+        var iterator = try DFlash2SpeculativeTokenIterator(
+            input: input, mainModel: target, drafter: drafter, mainCache: cache,
+            parameters: parameters)
+        var produced: [Int] = []
+        while let token = iterator.next() { produced.append(token) }
+        iterator.finalizeGeneration()
+        #expect(produced == expected, "cap \(cap)")
+        #expect(produced.count == cap)
+        #expect(target.verifyCalls == drafter.proposeCalls)
+        #expect(
+            iterator.proposedDraftTokens == target.verifyWidths.reduce(0, +) - target.verifyCalls)
+        if !seeded {
+            // A perfect drafter contributes three accepted drafts and a bonus per full round.
+            let afterFirst = max(0, cap - 1)
+            #expect(target.verifyCalls == (afterFirst + 3) / 4)
+            #expect(iterator.acceptedDraftTokens == afterFirst - afterFirst / 4)
+        }
+        if cap <= 1 {
+            #expect(target.verifyCalls == 0)
+            #expect(iterator.speculativeDecodingTelemetry == nil)
+            continue
+        }
+        let stats = try #require(iterator.speculativeDecodingTelemetry)
+        #expect(stats.roundCount == target.verifyCalls)
+        #expect(stats.draftModelCallCount == drafter.proposeCalls)
+        #expect(stats.targetModelCallCount == target.verifyCalls)
+        #expect(stats.targetVerifiedTokenCount == target.verifyWidths.reduce(0, +))
+        #expect(stats.acceptedDraftTokenCount == iterator.acceptedDraftTokens)
+        #expect(stats.emittedTokenCount == cap)
+        // Every submitted round committed one anchor and the drafts consumed before the cap.
+        let committed = 3 + target.verifyCalls + iterator.acceptedDraftTokens
+        #expect(cache.allSatisfy { $0.offset == committed })
+    }
+}
+
+@Test
+func testDFlash2RejectedStopTokenDoesNotEndTheRound() throws {
+    // The first proposal is 48. It is wrong after 24, then correct after 43.
+    var parameters = GenerateParameters(maxTokens: 5)
+    parameters.temperature = 0
+    let target = MockTarget()
+    var iterator = try DFlash2SpeculativeTokenIterator(
+        input: LMInput(tokens: MLXArray([Int32(3)])), mainModel: target,
+        drafter: MockDrafter(missEvery: 1), parameters: parameters, eosTokenIds: [48])
+    var produced: [Int] = []
+    while let token = iterator.next() { produced.append(token) }
+    #expect(produced == [24, 43, 48])
+    #expect(target.verifyCalls == 2)
+    #expect(iterator.acceptedDraftTokens == 0)
+}
+
 @Test
 func testDFlash2IteratorWarmStartMatchesColdStream() throws {
     let target = MockTarget()
@@ -1075,6 +1149,63 @@ private struct NoInputProcessor: UserInputProcessor {
 }
 
 @Test
+func testDFlash2StopsAtAnchorDraftAndBonusWithExactRecurrentState() async throws {
+    let input = LMInput(tokens: MLXArray([Int32(1), 2, 3]))
+    var parameters = GenerateParameters(maxTokens: 5)
+    parameters.temperature = 0
+    var reference = try TokenIterator(input: input, model: MockTarget(), parameters: parameters)
+    var ordered: [Int] = []
+    while let token = reference.next() { ordered.append(token) }
+    try #require(ordered.count == 5)
+
+    // The last case stops during ordinary overlap. The queued round counts as
+    // work even though the consumer never accepts any of its proposals.
+    for (stopIndex, cap, calls) in [(0, 20, 0), (2, 5, 1), (4, 5, 1), (2, 20, 2)] {
+        let target = MockTarget()
+        let cache = target.newCache(parameters: nil)
+        let context = ModelContext(
+            configuration: ModelConfiguration(id: "dflash2", eosTokenIds: [ordered[stopIndex]]),
+            model: target, processor: NoInputProcessor(),
+            tokenizer: FragmentTokenizer(decoding: [:]))
+        parameters.maxTokens = cap
+        let stream = try generateTokens(
+            input: input, cache: cache, parameters: parameters, context: context,
+            dflash2Drafter: MockDrafter())
+        var produced: [Int] = []
+        var completion: GenerateCompletionInfo?
+        for await event in stream {
+            switch event {
+            case .token(let token): produced.append(token)
+            case .info(let info): completion = info
+            }
+        }
+        let info = try #require(completion)
+        #expect(produced == Array(ordered.prefix(stopIndex)))
+        #expect(info.stopReason == .stop)
+        #expect(info.generationTokenCount == stopIndex)
+        #expect(target.verifyCalls == calls)
+        #expect(info.proposedDraftTokens == calls * 3)
+        let accepted = min(stopIndex, 3)
+        #expect(info.acceptedDraftTokens == accepted)
+        if calls == 0 {
+            #expect(cache.allSatisfy { $0.offset == 3 })
+            continue
+        }
+        let stats = try #require(info.speculativeDecodingTelemetry)
+        #expect(stats.targetModelCallCount == calls)
+        #expect(stats.emittedTokenCount == stopIndex)
+        #expect(cache.allSatisfy { $0.offset == 4 + accepted })
+        let capture = try #require(target.firstCapture)
+        let expected = capture.replay(validCount: MLXArray(Int32(1 + accepted)))
+        let recurrent = try #require(cache[1] as? MambaCache)
+        let conv = try #require(recurrent[0])
+        let state = try #require(recurrent[1])
+        #expect((conv - expected.conv).abs().max().item(Float.self) == 0)
+        #expect((state - expected.recurrent).abs().max().item(Float.self) == 0)
+    }
+}
+
+@Test
 func testDFlash2GenerateRoutesReasoning() async throws {
     // The prompt ends in a prefilled `<think>`, so the stream opens inside a
     // thought. MockTarget follows `transition`: 3 -> 24 -> 43 -> 48 -> 83 -> 72.
@@ -1111,7 +1242,7 @@ func testDFlash2IteratorFinalizeRewindsUndrainedDrafts() throws {
     var parameters = GenerateParameters(maxTokens: 20)
     parameters.temperature = 0
 
-    func run(draining count: Int) throws -> (attention: Int, recurrent: Int) {
+    func run(draining count: Int, accepted: Int) throws -> (attention: Int, recurrent: Int) {
         let target = MockTarget()
         target.script = script
         let cache = target.newCache(parameters: nil)
@@ -1120,15 +1251,18 @@ func testDFlash2IteratorFinalizeRewindsUndrainedDrafts() throws {
             drafter: MockDrafter(script: drafts), mainCache: cache, parameters: parameters)
         for _ in 0 ..< count { _ = iterator.next() }
         iterator.finalizeGeneration()
+        #expect(
+            iterator.proposedDraftTokens == target.verifyWidths.reduce(0, +) - target.verifyCalls)
+        #expect(iterator.acceptedDraftTokens == accepted)
         return (cache[0].offset, cache[1].offset)
     }
 
     // 10 20 21 55 30 drained: 30 sits at position 7, nothing to rewind.
-    #expect(try run(draining: 5) == (8, 8))
+    #expect(try run(draining: 5, accepted: 3) == (8, 8))
     // 10 20 drained: 21 at position 5 was committed but never drained.
-    #expect(try run(draining: 2) == (5, 5))
+    #expect(try run(draining: 2, accepted: 1) == (5, 5))
     // 10 20 21 55 drained: the bonus has no cache entry yet.
-    #expect(try run(draining: 4) == (6, 6))
+    #expect(try run(draining: 4, accepted: 2) == (6, 6))
 }
 
 @Test

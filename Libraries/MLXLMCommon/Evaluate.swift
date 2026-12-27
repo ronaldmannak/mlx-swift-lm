@@ -3324,7 +3324,9 @@ public func generate(
         mainCache: cache,
         parameters: parameters,
         blockSize: blockSize,
-        components: components
+        components: components,
+        eosTokenIds: buildStopTokenIds(
+            modelConfiguration: context.configuration, tokenizer: context.tokenizer)
     )
     let (stream, _) = generateLoopTask(
         promptTokenCount: input.text.tokens.size,
@@ -3368,7 +3370,9 @@ public func generateTokens(
         mainCache: cache,
         parameters: parameters,
         blockSize: blockSize,
-        components: components
+        components: components,
+        eosTokenIds: buildStopTokenIds(
+            modelConfiguration: context.configuration, tokenizer: context.tokenizer)
     )
     let (stream, _) = generateLoopTask(
         promptTokenCount: input.text.tokens.size,

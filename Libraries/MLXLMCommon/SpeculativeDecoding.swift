@@ -109,6 +109,11 @@ public struct SpeculativeDecodingTelemetry: Sendable, Equatable {
         targetVerifiedTokenCount += targetVerified
     }
 
+    /// A pipelined round records its proposals up front, then accepts drafts as they drain.
+    package mutating func recordAcceptedDraftToken() {
+        acceptedDraftTokenCount += 1
+    }
+
     /// A confidence probe used the drafter but supplied no tokens to verify.
     package mutating func recordDeclinedDraft() {
         draftModelCallCount += 1
