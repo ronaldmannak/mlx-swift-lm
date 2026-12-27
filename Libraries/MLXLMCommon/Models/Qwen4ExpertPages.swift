@@ -443,6 +443,9 @@ package struct Qwen4ExpertPages {
                 ? gatherSort(x: expanded, indices: indices) : (expanded, indices, MLXArray())
             let routeIDs = routes.asArray(Int32.self)
             let tensors = [gate, up, down].flatMap { [$0.weight, $0.scales, $0.biases] }
+            // Stage a sorted prompt one tile at a time. Return its buffers at
+            // layer exit instead of retaining prompt storage in the decode cache.
+            let staging = sorted && pool != nil ? DecodePool() : nil
             var pieces = [MLXArray]()
             var start = 0
             while start < routeIDs.count {
@@ -478,10 +481,16 @@ package struct Qwen4ExpertPages {
                 }
                 let rhs = MLXArray(local).asType(routes.dtype)
                     .reshaped(sorted ? [local.count] : routes.shape)
-                let activated = compiledSiluProduct(
-                    gate.project(rows, ids, rhs, sorted: matrix),
-                    up.project(rows, ids, rhs, sorted: matrix))
-                var output = down.project(activated, ids, rhs, sorted: matrix)
+                let packed = staging?.stage(tensors, ids: ids)
+                func multiply(_ plane: Int, _ projection: Projection, _ x: MLXArray) -> MLXArray {
+                    guard let packed else { return projection.project(x, ids, rhs, sorted: matrix) }
+                    return MLX.gatherQuantizedMM(
+                        x, packed[plane], scales: packed[plane + 1], biases: packed[plane + 2],
+                        rhsIndices: rhs, transpose: true, groupSize: 64, bits: 4,
+                        sortedIndices: matrix)
+                }
+                let activated = compiledSiluProduct(multiply(0, gate, rows), multiply(3, up, rows))
+                var output = multiply(6, down, activated)
                 if pad > 0 { output = output[..<count] }
                 if sorted { eval(output) }
                 pieces.append(output)

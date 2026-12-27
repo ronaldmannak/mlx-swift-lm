@@ -92,6 +92,12 @@ final class Qwen4ExpertPagesTests: XCTestCase {
                 try XCTUnwrap(result.inverseOrder).asArray(Int32.self), inverse.asArray(Int32.self))
             XCTAssertEqual(result.output.shape, expected.shape)
             XCTAssertEqual(result.output.asData().data, expected.asData().data)
+            let staged = Pages.Layer(
+                gate: proj, up: proj, down: proj, pool: Pages.DecodePool(persistent: true))
+            let packed = staged.project(x, indices: routes)
+            XCTAssertEqual(
+                try XCTUnwrap(packed.inverseOrder).asArray(Int32.self), inverse.asArray(Int32.self))
+            XCTAssertEqual(packed.output.asData().data, expected.asData().data)
         }
     }
 
