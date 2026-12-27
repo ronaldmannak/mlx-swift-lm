@@ -269,7 +269,15 @@ class MoEGate: Module {
     func callAsFunction(_ x: MLXArray) -> (MLXArray, MLXArray) {
         let (bsz, seqLen, _) = (x.dim(0), x.dim(1), x.dim(2))
 
-        let hiddenStates = x.matmul(weight.T)
+        // The CPU bfloat16 matmul can round halfway products differently from
+        // mlx-lm's reference gate. Accumulate this small routing projection in
+        // float32 and round once to the activation dtype before scoring.
+        let hiddenStates: MLXArray
+        if x.dtype == .bfloat16, weight.dtype == .bfloat16, Device.defaultDevice().deviceType == .cpu {
+            hiddenStates = x.asType(.float32).matmul(weight.asType(.float32).T).asType(.bfloat16)
+        } else {
+            hiddenStates = x.matmul(weight.T)
+        }
         // Score in float32, as mlx-lm does: next to a correction bias near 4,
         // bfloat16 scores collapse to a few distinct values and change the
         // selection.
