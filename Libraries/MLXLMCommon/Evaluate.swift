@@ -328,6 +328,12 @@ public struct GenerateParameters: Sendable {
     /// Reuse affine Q8 weights across ordered Inkling 2 verification rows.
     @_spi(Pico) public var shareInklingVerificationHead = false
 
+    /// Cap fixed-width Qwen 4 chat at one or two drafts. Other values keep the caller's width.
+    @_spi(Pico) public var qwen4ChatDraftCount: Int?
+
+    /// Stop drafting for the rest of a greedy Qwen 4 chat reply if acceptance stays low.
+    @_spi(Pico) public var qwen4ChatEarlyExit = false
+
     /// Optional score floor for greedy DSpark proposals on prompt-lookup misses.
     /// Scores are specific to the drafter. Nil or values outside (0, 1] disable trimming.
     @_spi(Pico) public var minimumDSparkConfidence: Float?

@@ -320,6 +320,119 @@ import Testing
         }
     }
 
+    @Test(arguments: [1, 2]) func chatStopsDraftingWithoutChangingGreedyTokens(depth: Int) throws {
+        try withRandomState(MLXRandom.RandomState(seed: 73)) {
+            let (target, head) = try fixture()
+            var params = try speculativeParameters()
+            params.maxTokens = 28
+            params.qwen4ChatDraftCount = depth
+            params.qwen4ChatEarlyExit = true
+            let input = LMInput(tokens: MLXArray(Int32(2) ..< 29))
+            var control = try TokenIterator(input: input, model: target, parameters: params)
+            var it = try MTPSpeculativeTokenIterator(
+                input: input, mainModel: target, drafter: head, parameters: params, blockSize: 3)
+            #expect(it.blockSize == depth + 1)
+            while let expected = control.next() {
+                #expect(it.next() == expected)
+            }
+            #expect(it.next() == nil)
+            #expect(it.qwen4ChatStoppedEarly)
+            #expect(it.passthroughReason == nil)
+            #expect(it.drafterState == nil)
+            let stats = try #require(it.speculativeDecodingTelemetry)
+            #expect(stats.emittedTokenCount == 28)
+            #expect(stats.draftTokenCount == 16)
+            #expect(stats.draftModelCallCount == 16 / depth)
+            #expect(stats.targetModelCallCount > stats.roundCount)
+            #expect(stats.targetVerifiedTokenCount == stats.targetModelCallCount + 16)
+            #expect(it.mainCacheStorage.processedTokenCount == input.text.tokens.size + 27)
+        }
+    }
+
+    private struct ChatScript: LogitProcessor {
+        var supportsDraftReplay: Bool { true }
+        var matches: Range<Int> = 8 ..< 10
+        var sampled = 0
+        func prompt(_ prompt: MLXArray) {}
+        mutating func didSample(token: MLXArray) { sampled += 1 }
+        func process(logits: MLXArray) -> MLXArray {
+            let ids = MLXArray(0 ..< Int32(logits.dim(-1)))
+            let token = matches.contains(sampled) ? 0 : sampled + 1
+            return MLX.where(ids .== MLXArray(Int32(token)), logits, MLXArray(-Float.infinity))
+        }
+    }
+
+    @Test func chatContinuesAtTheAcceptanceFloor() throws {
+        let (target, head) = try fixture()
+        head.apply { MLXArray.zeros($0.shape, dtype: $0.dtype) }
+        var params = try speculativeParameters()
+        params.maxTokens = 26
+        params.qwen4ChatEarlyExit = true
+        var it = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray(Int32(2) ..< 29)),
+            mainModel: target, drafter: head, parameters: params, blockSize: 3,
+            components: GenerationComponents { ChatScript(matches: 1 ..< 19) })
+        // Six rounds match both drafts. Two misses put the running total at 12/16.
+        for _ in 0 ..< 21 { _ = it.next() }
+        #expect(it.acceptedCount == 12 && it.proposedCount == 16)
+        #expect(!it.qwen4ChatStoppedEarly)
+        #expect(it.next() == 22)
+        #expect(it.qwen4ChatStoppedEarly)
+    }
+
+    @Test(arguments: [true, false]) func retiringChatDrainsOrRewindsAcceptedDrafts(stop: Bool)
+        throws
+    {
+        let (target, head) = try fixture()
+        // Every draft is zero. The eighth round accepts both drafts and queues a bonus.
+        head.apply { MLXArray.zeros($0.shape, dtype: $0.dtype) }
+        var params = try speculativeParameters()
+        params.maxTokens = 19
+        params.qwen4ChatEarlyExit = true
+        let input = LMInput(tokens: MLXArray(Int32(2) ..< 29))
+        var it = try MTPSpeculativeTokenIterator(
+            input: input, mainModel: target, drafter: head, parameters: params,
+            blockSize: 3, components: GenerationComponents { ChatScript() })
+        for id in 1 ... 8 { #expect(it.next() == id) }
+        #expect(!it.qwen4ChatStoppedEarly)
+        #expect(it.next() == 0)
+        #expect(it.qwen4ChatStoppedEarly)
+        #expect(it.acceptedCount == 2)
+        #expect(it.mainCacheStorage.processedTokenCount == input.text.tokens.size + 10)
+        if !stop {
+            #expect(it.next() == 0)
+            for id in 11 ... 19 { #expect(it.next() == id) }
+            #expect(it.next() == nil)
+            #expect(it.proposedCount == 16)
+        }
+        it.finalizeGeneration()
+        let length = input.text.tokens.size + (stop ? 9 : 18)
+        #expect(it.mainCacheStorage.processedTokenCount == length)
+        for case let layer as CacheList in it.mainCache {
+            #expect(layer[0].offset == length && layer[1].offset == length)
+        }
+    }
+
+    @Test func chatTuningIgnoresCallerCachesAndEdits() throws {
+        let (target, head) = try fixture()
+        var params = try speculativeParameters()
+        params.maxTokens = 20
+        params.qwen4ChatDraftCount = 1
+        params.qwen4ChatEarlyExit = true
+        for lookup in [false, true] {
+            params.usePromptLookup = lookup
+            let cache = lookup ? nil : try target.newCache(parameters: params)
+            var it = try MTPSpeculativeTokenIterator(
+                input: LMInput(tokens: MLXArray(Int32(2) ..< 29)),
+                mainModel: target, drafter: head, mainCache: cache, parameters: params,
+                blockSize: 3)
+            while it.next() != nil {}
+            #expect(it.blockSize == 3)
+            #expect(!it.qwen4ChatStoppedEarly)
+            #expect(it.drafterState != nil)
+        }
+    }
+
     @Test(arguments: [8, 16]) func everyRejectionAndEarlyStopRestoresTheCommittedPrefix(width: Int)
         throws
     {
