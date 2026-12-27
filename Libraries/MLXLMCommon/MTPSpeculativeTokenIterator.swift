@@ -411,7 +411,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             drafterBlockSize, Self.maximumBlockSize(for: mainCache))
         self.blockSize = effectiveBlockSize
         if blockSizing == .adaptive {
-            self.blockSizer = MTPBlockSizer(maximumBlockSize: effectiveBlockSize)
+            self.blockSizer = MTPBlockSizer(
+                maximumBlockSize: effectiveBlockSize,
+                parallelDraft: drafter is any GroupedWindowDraft && sampler is ArgMaxSampler)
         }
 
         // Probe by opening a round at the width rounds will actually use and discarding it,

@@ -51,8 +51,13 @@ struct MTPBlockSizer {
     /// Recent round times, indexed by the number of drafted tokens.
     private var roundTimes: [[Duration]]
 
-    init(maximumBlockSize: Int) {
+    // Parallel drafts share most of their cost. Probe a middle width before
+    // extrapolating the price of a short block from the widest one.
+    private let probe: Int?
+
+    init(maximumBlockSize: Int, parallelDraft: Bool = false) {
         precondition(maximumBlockSize >= 2, "an MTP round verifies at least one draft")
+        probe = parallelDraft && maximumBlockSize >= 8 ? maximumBlockSize / 2 - 1 : nil
         roundTimes = Array(repeating: [], count: maximumBlockSize)
     }
 
@@ -74,6 +79,11 @@ struct MTPBlockSizer {
     }
 
     private func fastestBlockSize() -> Int {
+        if let probe, roundTimes[0].count >= Self.minimumTimedRounds,
+            roundTimes[probe].count < Self.minimumTimedRounds
+        {
+            return probe + 1
+        }
         let costs = roundCosts()
         var expectedTokens = 1.0
         var reach = 1.0
