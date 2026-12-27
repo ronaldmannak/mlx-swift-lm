@@ -112,6 +112,41 @@ final class DeepseekV41MoETests: XCTestCase {
         }
     }
 
+    private func checkStreamedVerification(_ model: DeepseekV41Model) throws {
+        let cache = try model.newCache(parameters: nil)
+        let serial = try model.newCache(parameters: nil)
+        let prompt = MLXArray([Int32(5), 7, 11]).reshaped(1, -1)
+        eval(model(prompt, cache: cache))
+        eval(model(prompt, cache: serial))
+        let storage = KVCacheStorage(cache, plan: .disabled)
+        let round = try XCTUnwrap(storage.beginRound(maximumPositions: 6))
+        let tokens = MLXArray([Int32(3), 10, 7, 5, 39, 42]).reshaped(1, -1)
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = true
+        state[mtpTargetLayerIdsKey] = [0]
+        let block = RepeatableDecode.$isOn.withValue(true) {
+            model(LMInput.Text(tokens: tokens), cache: round.caches, state: state)
+        }
+        let taps = try XCTUnwrap(block.state?[mtpLastHiddenStatesKey])
+        XCTAssertEqual(block.logits.shape, [1, 6, model.vocabularySize])
+        XCTAssertEqual(taps.shape, [1, 6, 64])
+        XCTAssertEqual(cache.first?.offset, 3)
+        storage.commit(round, retaining: 3)
+        XCTAssertEqual(cache.first?.offset, 6)
+        for i in 0 ..< 6 {
+            let row = tokens[0..., i ..< (i + 1)]
+            let expected = model(row, cache: serial)
+            XCTAssertTrue(arrayEqual(block.logits[0..., i ..< (i + 1)], expected).item(Bool.self))
+            XCTAssertTrue(
+                arrayEqual(taps[0..., i ..< (i + 1)], model.draftEmbedding(row)).item(Bool.self))
+            if i == 2 {
+                for (actual, reference) in zip(cache[0].state, serial[0].state) {
+                    XCTAssertTrue(arrayEqual(actual, reference).item(Bool.self))
+                }
+            }
+        }
+    }
+
     func testStreamedOMLXExpertsMatchResident() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
             UUID().uuidString)
@@ -172,6 +207,7 @@ final class DeepseekV41MoETests: XCTestCase {
         let reference = resident(tokens, cache: nil)
         XCTAssertGreaterThan(try XCTUnwrap(model.streamedExpertLookups?.misses), 0)
         XCTAssertLessThan(abs(logits - reference).max().item(Float.self), 0.001)
+        try checkStreamedVerification(model)
 
         let rows = MLXArray(0 ..< 64).asType(.bfloat16) / 128
         let x =
