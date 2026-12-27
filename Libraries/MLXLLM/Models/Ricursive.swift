@@ -179,7 +179,6 @@ func ricursiveEmbedScale(_ h: MLXArray, scale: Float) -> MLXArray {
 /// Values every layer of one forward pass shares: the widened value residual and the RoPE tables.
 private struct RicursiveForwardState {
     var valueResidualStart: MLXArray?
-    var verify: Qwen35DFlashAttention?
     var rope: (cosine: MLXArray, sine: MLXArray)?
 }
 
@@ -245,16 +244,9 @@ private final class RicursiveAttention: Module {
             keys = ricursiveRoPE(keys, cosine: rope.cosine, sine: rope.sine)
         }
 
-        let attention: MLXArray
-        if let verify = shared.verify, let plain = cache as? KVCacheSimple {
-            attention = verify(
-                queries: queries, keys: keys, values: values.transposed(0, 2, 1, 3),
-                cache: plain, scale: scale)
-        } else {
-            attention = attentionWithCacheUpdate(
-                queries: queries, keys: keys, values: values.transposed(0, 2, 1, 3),
-                cache: cache, scale: scale, mask: mask)
-        }
+        let attention = attentionWithCacheUpdate(
+            queries: queries, keys: keys, values: values.transposed(0, 2, 1, 3),
+            cache: cache, scale: scale, mask: mask)
         var output = attention.transposed(0, 2, 1, 3).reshaped(B, L, -1)
 
         if let gateProj {
@@ -369,38 +361,31 @@ private final class RicursiveBackbone: Module {
     }
 
     func forward(
-        _ inputs: MLXArray, cache: [KVCache]?, captureLayers: [Int],
-        verification: DFlash2VerifyRequest? = nil
+        _ inputs: MLXArray, cache: [KVCache]?, captureLayers: [Int]
     ) -> (hidden: MLXArray, captured: [MLXArray]) {
         var h = embedTokens(inputs)
         if let embedScale = config.embedScale {
             h = ricursiveEmbedScale(h, scale: embedScale)
         }
         var shared = RicursiveForwardState()
-        shared.verify = verification.map { Qwen35DFlashAttention($0) }
         if config.useValueResidual {
             shared.valueResidualStart = h.asType(.float32)
         }
         // Every sliding cache holds the same positions, so the first one gives the offset.
         if let firstSliding {
             shared.rope = ricursiveRoPETables(
-                offset: verification.map { RoPEOffset.batch($0.position) }
-                    ?? cache?[firstSliding].ropeOffset ?? .scalar(0),
+                offset: cache?[firstSliding].ropeOffset ?? .scalar(0),
                 length: h.dim(1),
                 inverseFrequencies: _inverseFrequencies)
         }
 
         // Masks depend only on the attention kind, so build one per kind.
-        let slidingMask =
-            verification == nil
-            ? firstSliding.map {
-                createAttentionMask(h: h, cache: cache?[$0], windowSize: config.slidingWindow)
-            } : nil
-        let fullMask =
-            verification == nil
-            ? firstFull.map {
-                createAttentionMask(h: h, cache: cache?[$0])
-            } : nil
+        let slidingMask = firstSliding.map {
+            createAttentionMask(h: h, cache: cache?[$0], windowSize: config.slidingWindow)
+        }
+        let fullMask = firstFull.map {
+            createAttentionMask(h: h, cache: cache?[$0])
+        }
 
         var captured = [Int: MLXArray]()
         for (i, layer) in layers.enumerated() {
@@ -580,7 +565,7 @@ extension RicursiveConfiguration {
     }
 }
 
-extension RicursiveModel: DFlash2TargetModel, RestrictedDFlash2Target {
+extension RicursiveModel: DFlash2TargetModel, RestrictedDFlash2Target, OrderedDFlash2Target {
     public var dflash2Geometry: DFlash2Geometry {
         DFlash2Geometry(
             layerCount: configuration.hiddenLayers, hiddenSize: configuration.hiddenSize,
@@ -625,16 +610,37 @@ extension RicursiveModel: DFlash2TargetModel, RestrictedDFlash2Target {
         _ tokens: MLXArray, cache: [KVCache], captureLayers: [Int]
     ) -> (logits: MLXArray, hidden: [MLXArray]) {
         let output = model.forward(tokens, cache: cache, captureLayers: captureLayers)
-        return (lmHead(output.hidden), output.captured)
+        let rows = quantizedVocabularyProjectionInput(output.hidden, projection: lmHead)
+        return (lmHead(rows), output.captured)
     }
 
     public func dflash2Verify(
         _ request: DFlash2VerifyRequest, cache: [KVCache]
     ) -> DFlash2VerifyResult {
-        let output = model.forward(
-            request.tokens, cache: cache, captureLayers: request.captureLayers,
-            verification: request)
+        // Only the accepted prefix is visible. The upper bound can still include
+        // rejected rows, and a masked block can change the ordinary greedy winner.
+        let position = request.position.item(Int.self)
+        let layers = cache.compactMap { $0 as? KVCacheSimple }
+        precondition(layers.count == cache.count)
+        let offsets = layers.map(\.offset)
+        for layer in layers { layer.commitRows(count: position) }
+        defer {
+            for (layer, offset) in zip(layers, offsets) { layer.commitRows(count: offset) }
+        }
+
+        // Ripple's admission bound keeps all writes inside the sliding window.
+        // Leave the rows in the scratch buffers for the iterator to commit.
+        var logits = [MLXArray]()
+        var taps = request.captureLayers.map { _ in [MLXArray]() }
+        for i in 0 ..< request.tokens.dim(1) {
+            let output = model.forward(
+                request.tokens[0..., i ..< (i + 1)], cache: cache,
+                captureLayers: request.captureLayers)
+            logits.append(lmHead(output.hidden))
+            for layer in taps.indices { taps[layer].append(output.captured[layer]) }
+        }
         return DFlash2VerifyResult(
-            logits: lmHead(output.hidden), hidden: output.captured, recurrentCaptures: [])
+            logits: concatenated(logits, axis: 1),
+            hidden: taps.map { concatenated($0, axis: 1) }, recurrentCaptures: [])
     }
 }

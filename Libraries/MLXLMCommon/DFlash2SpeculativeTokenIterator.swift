@@ -33,6 +33,9 @@ package protocol RestrictedDFlash2Target {
     ) throws
 }
 
+/// A DFlash2 target that follows ordinary prompt chunking and verifies one row per forward.
+package protocol OrderedDFlash2Target {}
+
 /// A single-stream v1 target that can check proposals at ordinary decode width.
 package protocol OrderedDFlashV1Target {
     func verifyDFlashV1InOrder(
@@ -43,7 +46,7 @@ package protocol OrderedDFlashV1Target {
 /// Token iterator for DFlash2 block speculative decoding.
 ///
 /// Each round verifies `[anchor, draft_1, ..., draft_{S-1}]`. Grouped targets
-/// pipeline the next round with the current one. Greedy Qwen3.5 v1 checks
+/// pipeline the next round with the current one. Greedy Qwen3.5 v1 and Ripple check
 /// proposals in order, using the exact position of the accepted prefix.
 ///
 /// Greedy rounds accept the longest prefix that matches the target's argmax.
@@ -116,6 +119,10 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         guard greedy, (drafter as? any BatchedDFlashDrafterModel)?.supportsBatchedDFlashV1 == true
         else { return nil }
         return target as? any OrderedDFlashV1Target
+    }
+
+    private var verifiesInOrder: Bool {
+        orderedTarget != nil || target is any OrderedDFlash2Target
     }
 
     /// The caller handles stop tokens.
@@ -301,11 +308,11 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         }
 
         let total = promptLength - prefilledPrefixTokens
-        // Match LLMModel.prepare for v1. Splitting off the last token of a short
+        // Match LLMModel.prepare for ordered verifiers. Splitting off the last token of a short
         // prompt changes the target state before the first proposal.
         let step = prefill.resolvedStepSize()
         let reservation =
-            orderedTarget != nil && (total <= step || prefill.chunking == .remainder)
+            verifiesInOrder && (total <= step || prefill.chunking == .remainder)
             ? Swift.min(total, step) : 1
         let processed = try prefill.forEachChunk(total: total, reserving: reservation) { range in
             _ = forward(range.shifted(by: prefilledPrefixTokens))
@@ -393,14 +400,13 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             position: position,
             positionUpperBound: positionUpperBound,
             captureLayers: drafter.targetLayerIds)
-        let ordered = orderedTarget
         let verify =
-            ordered?.verifyDFlashV1InOrder(request, cache: cache)
+            orderedTarget?.verifyDFlashV1InOrder(request, cache: cache)
             ?? target.dflash2Verify(request, cache: cache)
         asyncEval(verify.logits)
         telemetry.recordRound(
             drafted: drafts, accepted: 0, targetVerified: drafts + 1,
-            targetModelCalls: ordered == nil ? 1 : request.tokens.dim(1), draftModelCalls: 1)
+            targetModelCalls: verifiesInOrder ? request.tokens.dim(1) : 1, draftModelCalls: 1)
         inFlight = Round(
             drafts: draftTokens, candidates: proposal.candidates,
             probabilities: proposal.probabilities, width: drafts + 1, verify: verify)
@@ -438,7 +444,9 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         asyncEval(acceptance.packed)
 
         let remaining = maxTokens.map { $0 - producedTokens } ?? Int.max
-        let overlap = remaining > round.width
+        // Ripple needs a concrete prefix length. Resolve acceptance once before
+        // the next round and avoid verifying any rows after a terminal token.
+        let overlap = remaining > round.width && !(target is any OrderedDFlash2Target)
         var appendedRows = 0
         if overlap {
             let validCount = acceptance.accepted + 1
@@ -462,7 +470,7 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
 
         let kept = Swift.min(accepted, pendingTokens.count)
         if !overlap || kept < accepted {
-            // At the cap, replay exactly the retained prefix once. An early EOS may
+            // Without lookahead, replay exactly the retained prefix once. An early EOS may
             // instead need to rewind a longer prefix already used for lookahead.
             let validCount = MLXArray(Int32(kept + 1))
             commitRecurrentState(round.verify.recurrentCaptures, validCount: validCount)
