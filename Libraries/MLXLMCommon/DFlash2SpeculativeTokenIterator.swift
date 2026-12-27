@@ -70,6 +70,8 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
     let randomState: MLXRandom.RandomState
 
     public let maxTokens: Int?
+    private let eosTokenIds: Set<Int>
+    private let recurrentCaches: [MambaCache]
     /// Tokens per verify pass: one anchor plus `blockSize - 1` drafts.
     public let blockSize: Int
 
@@ -101,8 +103,10 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
     public var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? {
         telemetry.roundCount > 0 ? telemetry : nil
     }
-    public private(set) var acceptedCount = 0
-    public private(set) var proposedCount = 0
+    /// Drafts the consumer took, including a stop token consumed by the generation loop.
+    public var acceptedCount: Int { telemetry.acceptedDraftTokenCount }
+    /// All proposals submitted for verification, including any in flight at an early stop.
+    public var proposedCount: Int { telemetry.draftTokenCount }
 
     private var greedy: Bool { temperature <= 0 }
 
@@ -110,6 +114,23 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         guard greedy, (drafter as? any BatchedDFlashDrafterModel)?.supportsBatchedDFlashV1 == true
         else { return nil }
         return target as? any OrderedDFlashV1Target
+    }
+
+    /// The caller handles stop tokens.
+    public init(
+        input: LMInput,
+        mainModel: any LanguageModel,
+        drafter: any DFlash2DrafterModel,
+        mainCache: [KVCache]? = nil,
+        prefilledPrefixTokens: Int = 0,
+        parameters: GenerateParameters,
+        blockSize: Int? = nil,
+        components: GenerationComponents = .init()
+    ) throws {
+        try self.init(
+            input: input, mainModel: mainModel, drafter: drafter, mainCache: mainCache,
+            prefilledPrefixTokens: prefilledPrefixTokens, parameters: parameters,
+            blockSize: blockSize, components: components, eosTokenIds: [])
     }
 
     /// - Parameters:
@@ -123,6 +144,7 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
     ///   - parameters: sampling and generation limits. Non-nil `logProbabilities` is rejected.
     ///   - blockSize: tokens per verify pass, 2 through the drafter's; `nil` uses the drafter's.
     ///   - components: generation hooks such as a custom logit processor.
+    ///   - eosTokenIds: return the first matching token, then stop. Empty leaves stopping to the caller.
     public init(
         input: LMInput,
         mainModel: any LanguageModel,
@@ -131,7 +153,8 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         prefilledPrefixTokens: Int = 0,
         parameters: GenerateParameters,
         blockSize: Int? = nil,
-        components: GenerationComponents = .init()
+        components: GenerationComponents = .init(),
+        eosTokenIds: Set<Int>
     ) throws {
         guard parameters.logProbabilities == nil else {
             throw DFlash2SpeculationError.unsupportedLogProbabilities
@@ -181,6 +204,8 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         self.target = target
         self.drafter = drafter
         self.cache = cache
+        self.recurrentCaches = cache.compactMap { $0 as? MambaCache }
+        self.eosTokenIds = eosTokenIds
         self.drafterState = drafter.makeState()
         self.processor = processor
         self.draftSuppressor = makeSuppressTokensProcessor(model: mainModel)
@@ -259,15 +284,17 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         }
         let logits = forward((prefilledPrefixTokens + processed) ..< promptLength)
         prefill.progress?(total, total)
+        if let maxTokens, maxTokens <= 0 { return }
 
         var last = logits[0..., -1, 0...]
         last = processor?.process(logits: last) ?? last
         let token = sampleFirstToken(last)
-        processor?.didSample(token: token)
         eval(token)
-        pendingTokens.append(token.item(Int.self))
+        let first = token.item(Int.self)
+        pendingTokens.append(first)
         producedTokens = 1
         anchorPosition = origin + promptLength
+        guard !eosTokenIds.contains(first) else { return }
 
         // The prompt rows are committed context as soon as round 0 appends them.
         let context = hiddenWindow!
@@ -304,8 +331,8 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
     /// the fewest tokens produced before that round runs.
     private func draftCount(producedAtLeast: Int) -> Int? {
         guard let maxTokens else { return blockSize - 1 }
-        let remaining = maxTokens - producedAtLeast
-        return remaining > 0 ? Swift.min(blockSize - 1, remaining) : nil
+        guard maxTokens > producedAtLeast else { return nil }
+        return Swift.min(blockSize - 1, maxTokens - producedAtLeast)
     }
 
     /// Schedule one round from possibly lazy inputs: the proposal, then the
@@ -341,16 +368,32 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             orderedTarget?.verifyDFlashV1InOrder(request, cache: cache)
             ?? target.dflash2Verify(request, cache: cache)
         asyncEval(verify.logits)
+        telemetry.recordRound(
+            drafted: drafts, accepted: 0, targetVerified: drafts + 1, draftModelCalls: 1)
         inFlight = Round(
             drafts: draftTokens, candidates: proposal.candidates,
             probabilities: proposal.probabilities, width: drafts + 1, verify: verify)
         return targetHidden.dim(1)
     }
 
-    /// Accept the in-flight round, build the next one while its verify pass
-    /// still runs, then sync once and commit.
+    private mutating func buildNextRound(
+        after round: Round, bonus: MLXArray, validCount: MLXArray
+    ) -> Int {
+        // Keep the same proposal width and random draws whether we overlap or wait.
+        buildRound(
+            anchor: bonus,
+            validRows: validCount,
+            targetHidden: concatenatedHidden(round.verify.hidden),
+            contextPosition: anchorPosition,
+            position: MLXArray([Int32(anchorPosition)]) + validCount.asType(.int32),
+            positionUpperBound: anchorPosition + round.width,
+            producedAtLeast: producedTokens + 1)
+    }
+
+    /// Overlap the next round unless the current one could reach the cap.
     private mutating func speculateRound() {
         guard let round = inFlight else { return }
+        inFlight = nil
         let gamma = round.width - 1
 
         // Accept, lazily. Drafts feed a copy of the processor row by row.
@@ -363,25 +406,43 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         }
         asyncEval(acceptance.packed)
 
-        let validCount = acceptance.accepted + 1
-        commitRecurrentState(round.verify.recurrentCaptures, validCount: validCount)
+        let remaining = maxTokens.map { $0 - producedTokens } ?? Int.max
+        let overlap = remaining > round.width
+        var appendedRows = 0
+        if overlap {
+            let validCount = acceptance.accepted + 1
+            commitRecurrentState(round.verify.recurrentCaptures, validCount: validCount)
+            appendedRows = buildNextRound(
+                after: round, bonus: acceptance.bonus, validCount: validCount)
+        }
 
-        let appendedRows = buildRound(
-            anchor: acceptance.bonus,
-            validRows: validCount,
-            targetHidden: concatenatedHidden(round.verify.hidden),
-            contextPosition: anchorPosition,
-            position: MLXArray([Int32(anchorPosition)]) + validCount.asType(.int32),
-            positionUpperBound: anchorPosition + round.width,
-            producedAtLeast: producedTokens + 1)
-
-        // Ordered verification already resolved the next position.
+        // Ordered v1 verification may already have resolved the next position.
         let packed = acceptance.packed.asArray(Int32.self)
-        let drafts = packed[0 ..< gamma].map(Int.init)
         let accepted = Int(packed[gamma])
-        let bonus = Int(packed[gamma + 1])
+        var reachedEOS = false
+        for index in 0 ..< Swift.min(accepted + 1, remaining) {
+            let token = Int(packed[index < accepted ? index : gamma + 1])
+            pendingTokens.append(token)
+            if eosTokenIds.contains(token) {
+                reachedEOS = true
+                break
+            }
+        }
 
-        let committed = anchorPosition + accepted + 1
+        let kept = Swift.min(accepted, pendingTokens.count)
+        if !overlap || kept < accepted {
+            // At the cap, replay exactly the retained prefix once. An early EOS may
+            // instead need to rewind a longer prefix already used for lookahead.
+            let validCount = MLXArray(Int32(kept + 1))
+            commitRecurrentState(round.verify.recurrentCaptures, validCount: validCount)
+            if !reachedEOS && pendingTokens.count < remaining {
+                appendedRows = buildNextRound(
+                    after: round, bonus: acceptance.bonus, validCount: validCount)
+            }
+        }
+        if reachedEOS { inFlight = nil }
+
+        let committed = anchorPosition + kept + 1
         for entry in cache {
             if let recurrent = entry as? MambaCache {
                 recurrent.offset = committed
@@ -390,28 +451,12 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             }
         }
         for contextCache in drafterState.contextCaches {
-            contextCache.resolve(newest: appendedRows, valid: accepted + 1)
+            contextCache.resolve(newest: appendedRows, valid: kept + 1)
         }
-        for token in drafts.prefix(accepted) {
-            processor?.didSample(token: MLXArray(token))
-        }
-        processor?.didSample(token: MLXArray(bonus))
-
-        var newTokens = Array(drafts.prefix(accepted))
-        newTokens.append(bonus)
-        if let maxTokens {
-            newTokens = Array(newTokens.prefix(Swift.max(0, maxTokens - tokenCount)))
-        }
-        pendingTokens.append(contentsOf: newTokens)
-        committedAcceptedCount = accepted
-        producedTokens += accepted + 1
+        committedAcceptedCount = kept
+        producedTokens += pendingTokens.count
         anchorPosition = committed
         committedCaptures = round.verify.recurrentCaptures
-
-        proposedCount += gamma
-        acceptedCount += accepted
-        telemetry.recordRound(
-            drafted: gamma, accepted: accepted, targetVerified: gamma + 1, draftModelCalls: 1)
     }
 
     /// `[S, vocab]` verify logits through the processor, row by row on a copy
@@ -431,10 +476,8 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
     }
 
     /// Give every gated-delta layer the state it would hold after the first
-    /// `validCount` positions of the pass. Exact for any count, so it is built
-    /// before the count is known.
+    /// `validCount` positions of the pass. The count may still be lazy.
     private func commitRecurrentState(_ captures: [GatedDeltaCapture], validCount: MLXArray) {
-        let recurrentCaches = cache.compactMap { $0 as? MambaCache }
         precondition(
             recurrentCaches.count == captures.count,
             "\(captures.count) recurrent captures for \(recurrentCaches.count) recurrent caches")
@@ -548,6 +591,9 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             Memory.clearCache()
         }
         let token = pendingTokens[pendingIndex]
+        // Cancellation can leave any pending tokens, including the first, undrained.
+        processor?.didSample(token: MLXArray([Int32(token)]))
+        if pendingIndex < committedAcceptedCount { telemetry.recordAcceptedDraftToken() }
         pendingIndex += 1
         telemetry.recordGeneratedToken()
         return token

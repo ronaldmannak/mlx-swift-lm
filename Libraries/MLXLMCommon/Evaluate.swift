@@ -3286,6 +3286,14 @@ public func generateTokens(
     return stream
 }
 
+// The loop also stops on unknown tokens, but handles them separately from EOS.
+private func dflash2StopTokenIds(_ context: ModelContext) -> Set<Int> {
+    var ids = buildStopTokenIds(
+        modelConfiguration: context.configuration, tokenizer: context.tokenizer)
+    if let unknown = context.tokenizer.unknownTokenId { ids.insert(unknown) }
+    return ids
+}
+
 /// Generates tokens asynchronously using DFlash2 speculative decoding.
 ///
 /// Parallel to ``generate(input:cache:parameters:context:mtpDrafter:blockSize:components:wiredMemoryTicket:tools:)``
@@ -3324,7 +3332,8 @@ public func generate(
         mainCache: cache,
         parameters: parameters,
         blockSize: blockSize,
-        components: components
+        components: components,
+        eosTokenIds: dflash2StopTokenIds(context)
     )
     let (stream, _) = generateLoopTask(
         promptTokenCount: input.text.tokens.size,
@@ -3368,7 +3377,8 @@ public func generateTokens(
         mainCache: cache,
         parameters: parameters,
         blockSize: blockSize,
-        components: components
+        components: components,
+        eosTokenIds: dflash2StopTokenIds(context)
     )
     let (stream, _) = generateLoopTask(
         promptTokenCount: input.text.tokens.size,
