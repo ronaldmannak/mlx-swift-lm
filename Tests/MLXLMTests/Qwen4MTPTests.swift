@@ -621,6 +621,7 @@ import Testing
     @Test func chatCostNeedsTwoConsecutiveSlowWindows() throws {
         for rate: Double? in [nil, 0, -1, .infinity, .nan] {
             #expect(Qwen4ChatThroughput(ordinaryTokensPerSecond: rate) == nil)
+            #expect(Qwen4ChatThroughput(ordinaryTokensPerSecond: rate, fastRetirement: true) == nil)
         }
         var budget = try #require(Qwen4ChatThroughput(ordinaryTokensPerSecond: 100))
         // Ignore the first round. Each subsequent round returns three tokens worth 30 ms.
@@ -634,9 +635,32 @@ import Testing
         }
     }
 
-    @Test(arguments: [true, false]) func chatCostKeepsGreedyIDsAtFullAcceptance(adaptive: Bool)
-        throws
-    {
+    @Test func fastChatRetirementPricesOutputAgainstObservedRoundCost() throws {
+        // At 125 ordinary tokens/s, a 20 ms round needs 2.75 verified outputs for a 10% gain.
+        let initial = try #require(
+            Qwen4ChatThroughput(ordinaryTokensPerSecond: 125, fastRetirement: true))
+        for (ms, expected) in [(16, false), (20, true)] {
+            var budget = initial
+            for (i, accepted) in [2, 1, 2, 2, 1].enumerated() {
+                let retire = budget.shouldRetire(accepted: accepted, duration: .milliseconds(ms))
+                #expect(retire == (expected && i == 4))
+            }
+        }
+
+        // A single slow round and a later double miss do not erase a profitable prefix.
+        var budget = initial
+        for i in 0 ..< 12 {
+            let retire = budget.shouldRetire(
+                accepted: i == 9 ? 0 : 2, duration: i == 2 ? .seconds(1) : .milliseconds(20))
+            #expect(!retire)
+        }
+        // The next miss takes the average below the threshold.
+        let retire = budget.shouldRetire(accepted: 0, duration: .milliseconds(20))
+        #expect(retire)
+    }
+
+    @Test(arguments: [true, false], [true, false])
+    func chatCostKeepsGreedyIDsAtFullAcceptance(adaptive: Bool, fast: Bool) throws {
         let (target, head) = try fixture()
         head.apply { MLXArray.zeros($0.shape, dtype: $0.dtype) }
         let input = LMInput(tokens: MLXArray(Int32(2) ..< 29))
@@ -651,6 +675,7 @@ import Testing
         let timings = Mutex<[Qwen4ChatRound]>([])
         params.qwen4ChatDraftCount = 2
         params.qwen4ChatEarlyExit = adaptive
+        params.qwen4ChatFastRetirement = fast
         params.qwen4ChatOrdinaryTokensPerSecond = 1e9
         params.qwen4ChatRoundObserver = { round in timings.withLock { $0.append(round) } }
         var it = try MTPSpeculativeTokenIterator(
@@ -667,7 +692,7 @@ import Testing
                 $0.draftSeconds >= 0 && $0.verifySeconds >= 0 && $0.commitSeconds >= 0
             })
         if adaptive {
-            #expect(rounds.count == 9)
+            #expect(rounds.count == (fast ? 5 : 9))
             #expect(rounds.allSatisfy { $0.accepted == 2 && $0.drafted == 2 })
             #expect(rounds.last?.retiredForCost == true)
             #expect(it.drafterState == nil)
@@ -735,6 +760,7 @@ import Testing
         params.maxTokens = 20
         params.qwen4ChatDraftCount = 1
         params.qwen4ChatEarlyExit = true
+        params.qwen4ChatFastRetirement = true
         params.qwen4ChatOrdinaryTokensPerSecond = 1e9
         params.qwen4ChatRoundObserver = { _ in Issue.record("Unexpected chat timing") }
         for lookup in [false, true] {

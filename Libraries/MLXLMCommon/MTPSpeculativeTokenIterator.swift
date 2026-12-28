@@ -358,7 +358,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             observeRoutes = parameters.qwen4ChatRoutedObserver
             if qwen4ChatPlan == .earlyExit {
                 chatThroughput = Qwen4ChatThroughput(
-                    ordinaryTokensPerSecond: parameters.qwen4ChatOrdinaryTokensPerSecond)
+                    ordinaryTokensPerSecond: parameters.qwen4ChatOrdinaryTokensPerSecond,
+                    fastRetirement: parameters.qwen4ChatFastRetirement)
             }
         }
         if qwen4ChatPlan != nil && parameters.qwen4ChatExpandedQ4 {

@@ -21,29 +21,41 @@ private func seconds(_ duration: Duration) -> Double {
 /// A local decision for one greedy reply, with no shared history.
 struct Qwen4ChatThroughput {
     private let ordinaryTokensPerSecond: Double
+    private let fastRetirement: Bool
+    private var slowest = Duration.zero
     private var warmed = false
     private var rounds = 0
     private var tokens = 0
     private var elapsed = Duration.zero
     private var previousLoss = false
 
-    init?(ordinaryTokensPerSecond: Double?) {
+    init?(ordinaryTokensPerSecond: Double?, fastRetirement: Bool = false) {
         guard let ordinaryTokensPerSecond, ordinaryTokensPerSecond.isFinite,
             ordinaryTokensPerSecond > 0
         else { return nil }
         self.ordinaryTokensPerSecond = ordinaryTokensPerSecond
+        self.fastRetirement = fastRetirement
     }
 
-    /// Skip the first round, which can still pay for prefill. Require two consecutive
-    /// four-round windows over budget by more than 5% to tolerate isolated stalls.
     mutating func shouldRetire(accepted: Int, duration: Duration) -> Bool {
-        guard warmed else {
+        // The original policy skips the first round, which can still pay for prefill.
+        guard fastRetirement || warmed else {
             warmed = true
             return false
         }
         rounds += 1
         tokens += accepted + 1  // The target also contributed a correction or bonus.
         elapsed += duration
+        if fastRetirement {
+            slowest = max(slowest, duration)
+            guard rounds >= 5 else { return false }
+            // Estimate steady cost without one stall. Keep every round's output in the mean.
+            let roundSeconds = seconds(elapsed - slowest) / Double(rounds - 1)
+            let tokensPerRound = Double(tokens) / Double(rounds)
+            // Leave room for work outside the verifier, including switching back to the target.
+            return tokensPerRound < 1.10 * ordinaryTokensPerSecond * roundSeconds
+        }
+        // Otherwise require two consecutive four-round windows over budget by more than 5%.
         guard rounds == 4 else { return false }
         let loss = seconds(elapsed) * ordinaryTokensPerSecond > 1.05 * Double(tokens)
         let retire = previousLoss && loss

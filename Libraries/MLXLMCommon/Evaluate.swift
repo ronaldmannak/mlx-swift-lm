@@ -338,6 +338,10 @@ public struct GenerateParameters: Sendable {
     /// Qwen 4 chats may retire a slow drafter. Invalid or absent rates disable the check.
     @_spi(Pico) public var qwen4ChatOrdinaryTokensPerSecond: Double?
 
+    /// On adaptive Qwen 4 chats with an ordinary rate, require a projected 10% throughput
+    /// gain after five rounds. Off by default to retain the sustained-loss policy.
+    @_spi(Pico) public var qwen4ChatFastRetirement = false
+
     /// Reports host times after each verified Qwen 4 chat round, outside the measured interval.
     @_spi(Pico) public var qwen4ChatRoundObserver: (@Sendable (Qwen4ChatRound) -> Void)?
 
