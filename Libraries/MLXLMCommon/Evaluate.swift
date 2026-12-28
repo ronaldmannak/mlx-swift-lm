@@ -334,6 +334,13 @@ public struct GenerateParameters: Sendable {
     /// Stop drafting for the rest of a greedy Qwen 4 chat reply if acceptance stays low.
     @_spi(Pico) public var qwen4ChatEarlyExit = false
 
+    /// Optional measured ordinary decode rate on this target. Only adaptive greedy
+    /// Qwen 4 chats may retire a slow drafter. Invalid or absent rates disable the check.
+    @_spi(Pico) public var qwen4ChatOrdinaryTokensPerSecond: Double?
+
+    /// Reports host times after each verified Qwen 4 chat round, outside the measured interval.
+    @_spi(Pico) public var qwen4ChatRoundObserver: (@Sendable (Qwen4ChatRound) -> Void)?
+
     /// Share Q4 weights on the 35B target's attention and shared expert outputs.
     /// Only applies during short greedy chat verification with an explicit draft plan.
     @_spi(Pico) public var qwen4ChatExpandedQ4 = false
