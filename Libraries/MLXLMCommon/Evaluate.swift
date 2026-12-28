@@ -325,6 +325,12 @@ public struct GenerateParameters: Sendable {
     /// The target verifies every position. Deterministic copies have unit proposal probability.
     public var usePromptLookup = false
 
+    /// Try two-child Muse verification on unseeded, single-request top-k sampling.
+    public var useMuseDraftTree = false
+
+    /// Independent, opt-in sampled Glimmer experiments. Tree-specific switches require a tree.
+    public var museDecodeOptions: MuseDecodeOptions = []
+
     /// Reuse affine Q8 weights across ordered Inkling 2 verification rows.
     @_spi(Pico) public var shareInklingVerificationHead = false
 

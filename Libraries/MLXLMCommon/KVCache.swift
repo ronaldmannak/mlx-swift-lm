@@ -973,6 +973,16 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
         retainedView(tail: rewindCapacity > 0 ? Swift.min(tail, maxCacheSize) : tail)
     }
 
+    /// Address a chronological tail in physical storage without joining wrapped slices.
+    /// The consumer must wrap once at the end of the allocation.
+    package func attentionTail(_ count: Int) -> (MLXArray, MLXArray, Int)? {
+        guard keep == 0, count > 0, count <= maxCacheSize, let keys, let values,
+            let ranges = retainedRanges(tail: count), let first = ranges.first,
+            ranges.reduce(0, { $0 + $1.count }) == count
+        else { return nil }
+        return (keys, values, first.lowerBound)
+    }
+
     private func retainedView(tail: Int) -> (MLXArray, MLXArray)? {
         guard let keys, let values, let ranges = retainedRanges(tail: tail) else { return nil }
         func view(_ array: MLXArray) -> MLXArray {

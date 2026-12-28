@@ -4,12 +4,20 @@ import Foundation
 import MLX
 import MLXNN
 
+package protocol MuseStagedHistory {
+    var live: RotatingKVCache { get }
+    var stagedCount: Int { get }
+    func stageOnly(keys: MLXArray, values: MLXArray)
+}
+
 /// A ``RotatingKVCache`` presented with uncommitted rows appended.
 ///
 /// `update(keys:values:)` stages its arguments instead of writing them and returns the trailing
 /// window of the live ring followed by everything staged so far -- the same arrays, in the same
 /// chronological order, that the live cache would have returned had it written them.
-final class RotatingStagedKVCache: KVCache, RotatingKVCacheLayout, RowOrderedKVCache {
+final class RotatingStagedKVCache: KVCache, MuseStagedHistory, RotatingKVCacheLayout,
+    RowOrderedKVCache
+{
     let live: RotatingKVCache
 
     private var stagedKeys: MLXArray?
@@ -48,6 +56,13 @@ final class RotatingStagedKVCache: KVCache, RotatingKVCacheLayout, RowOrderedKVC
         self.stagedKeys = stagedKeys
         self.stagedValues = stagedValues
         return presentation(stagedKeys: stagedKeys, stagedValues: stagedValues)
+    }
+
+    /// Register proposals after the attention kernel read the live ring directly.
+    func stageOnly(keys: MLXArray, values: MLXArray) {
+        precondition(stagedCount == 0)
+        stagedKeys = keys
+        stagedValues = values
     }
 
     var canOrderRows: Bool { live.canOrderRows }
