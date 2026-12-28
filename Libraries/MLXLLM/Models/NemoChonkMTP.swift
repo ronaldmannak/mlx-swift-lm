@@ -16,12 +16,25 @@ public final class NemoChonkPredictor {
 
     /// Optionally derive a private Q4 draft vocabulary from a single-rank Q8 target.
     /// This costs extra memory once per predictor. Verification always uses the target.
-    public init(target: NemoChonkModel, directory: URL, useQ4Draft: Bool = false) throws {
+    public convenience init(target: NemoChonkModel, directory: URL, useQ4Draft: Bool = false) throws
+    {
+        try self.init(
+            target: target, input: Self.read(directory, expected: target.configuration),
+            useQ4Draft: useQ4Draft)
+    }
+
+    private struct Input {
+        let config: NemoChonkConfiguration
+        let base: BaseConfiguration
+        let checkpoint: ModelCheckpoint
+    }
+
+    private static func read(_ directory: URL, expected: NemoChonkConfiguration) throws -> Input {
         let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
         let args = try NemoChonkModel.parseConfig(data)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        guard try encoder.encode(target.configuration) == encoder.encode(args),
+        guard try encoder.encode(expected) == encoder.encode(args),
             let mtp = args.mtp, mtp.nLayers == 1, mtp.depth > 0,
             mtp.normStrategy == "megatron", mtp.isMoE,
             mtp.dsa.nHeads > 0, mtp.dsa.headDim > 0, mtp.dsa.normEps > 0,
@@ -30,13 +43,20 @@ public final class NemoChonkPredictor {
             throw ModelFactoryError.invalidConfiguration("Incompatible NemoChonk prediction head")
         }
         let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
+        let prefix = base.modelType == "mistral_large5" ? "language_model.mtp" : "mtp"
+        let checkpoint = try readCheckpointComponent(from: directory, namespaces: [prefix])
+        return Input(config: args, base: base, checkpoint: checkpoint)
+    }
+
+    private init(target: NemoChonkModel, input: Input, useQ4Draft: Bool) throws {
+        guard let mtp = input.config.mtp else {
+            throw ModelFactoryError.invalidConfiguration("Missing NemoChonk prediction head")
+        }
         self.target = target
         head = NemoPredictionHead(
-            args, dsa: mtp.dsa, shortcut: mtp.shortcutMoE == true,
-            quantization: base.perLayerQuantization)
-        try loadCheckpointComponent(
-            head, from: directory,
-            prefix: base.modelType == "mistral_large5" ? "language_model.mtp" : "mtp")
+            input.config, dsa: mtp.dsa, shortcut: mtp.shortcutMoE == true,
+            quantization: input.base.perLayerQuantization)
+        try applyCheckpointComponent(input.checkpoint, to: head)
         head.train(false)
         if useQ4Draft {
             guard !target.isTensorParallel else {
@@ -45,6 +65,50 @@ public final class NemoChonkPredictor {
             draftProjection = try Self.makeDraftProjection(target.lmHead)
         } else {
             draftProjection = nil
+        }
+    }
+
+    /// A single admitted request owns this read. Only immutable configuration crosses
+    /// to the worker. The completed CPU tensors move once to the generation thread.
+    @_spi(Pico) public final class Prefetch: @unchecked Sendable {
+        private weak var owner: NemoChonkModel?
+        private let queue = DispatchQueue(label: "MLXLLM.Nano.Prefetch", qos: .userInitiated)
+        private var result: Result<Input, Error>?
+
+        public init(target: NemoChonkModel, directory: URL) {
+            owner = target
+            let expected = target.configuration
+            queue.async { [self] in
+                result = Result { try NemoChonkPredictor.read(directory, expected: expected) }
+            }
+        }
+
+        public func take(for target: NemoChonkModel, useQ4Draft: Bool) throws -> NemoChonkPredictor
+        {
+            guard owner === target else {
+                throw ModelFactoryError.invalidConfiguration("Mismatched Nano prefetch target")
+            }
+            let loaded = queue.sync {
+                defer { result = nil }
+                return result
+            }
+            guard let loaded else {
+                throw ModelFactoryError.invalidConfiguration("Nano prefetch was already consumed")
+            }
+            try Task.checkCancellation()
+            return try NemoChonkPredictor(
+                target: target, input: loaded.get(), useQ4Draft: useQ4Draft)
+        }
+
+        /// A peer took over. Drop the weights as soon as the read ends without
+        /// blocking generation. The owner still calls discard at teardown.
+        public func abandon() {
+            queue.async { [self] in result = nil }
+        }
+
+        /// Drain early stops before releasing the predictor's memory reservation.
+        public func discard() {
+            queue.sync { result = nil }
         }
     }
 
@@ -116,8 +180,12 @@ public final class NemoChonkPredictor {
         draftProjection = nil
     }
 
-    func advance(_ token: MLXArray, previous: MLXArray, history: CacheList) -> MLXArray {
-        head(target.embedForPrediction(token), previous: previous, cache: history)
+    func advance(_ token: MLXArray, previous: MLXArray, history: CacheList, lastOnly: Bool = false)
+        -> MLXArray
+    {
+        head(
+            target.embedForPrediction(token), previous: previous, cache: history, lastOnly: lastOnly
+        )
     }
 }
 
@@ -146,9 +214,11 @@ final class NemoPredictionHead: Module, BaseLanguageModel {
         _outNorm.wrappedValue = norm()
     }
 
-    func callAsFunction(_ embeddings: MLXArray, previous: MLXArray, cache: CacheList) -> MLXArray {
+    func callAsFunction(
+        _ embeddings: MLXArray, previous: MLXArray, cache: CacheList, lastOnly: Bool = false
+    ) -> MLXArray {
         let combined = concatenated([normE(embeddings), normH(previous)], axis: -1)
-        return outNorm(layer(linear(combined), cache: cache))
+        return outNorm(layer(linear(combined), cache: cache, lastOnly: lastOnly))
     }
 
     func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
@@ -257,8 +327,11 @@ struct NemoDraftController {
     private var cooldown = 0
     private var draftWindows = 0
     private let resident: Bool
+    private let confirmPair: Bool
+    private var strongPair = false
 
-    init(limit: Int, resident: Bool = false) {
+    init(limit: Int, resident: Bool = false, confirmPair: Bool = false) {
+        self.confirmPair = confirmPair && resident
         self.resident = resident
         self.limit = min(max(limit, 1), 3)
     }
@@ -276,6 +349,9 @@ struct NemoDraftController {
         let cost = elapsed / Double(positions)
         let anyAccepted = positions > rounds
         let highAcceptance = (positions - rounds) * 4 >= 3 * rounds * depth
+        // Require two consecutive strong pairs before paying for a third proposal.
+        let canWiden = !confirmPair || depth != 2 || strongPair
+        strongPair = depth == 2 && highAcceptance && cost < costs[0] * 0.95
         costs[depth] = cost
         rounds = 0
         positions = 0
@@ -303,7 +379,7 @@ struct NemoDraftController {
             // still unknown. Measure a shorter proposal if the pair loses.
             warmup = true
             depth = resident ? min(2, limit) : 1
-        } else if depth < limit && highAcceptance {
+        } else if depth < limit && highAcceptance && canWiden {
             depth += 1
         }
     }
@@ -325,6 +401,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     private var deferredHidden = [MLXArray]()
     private var cache: [KVCache]
     private let allowsBatchTransfer: Bool
+    private let lastPredictionOnly: Bool
     // A permanent stop releases the private head and optional Q4 projection with the history.
     private typealias Draft = (predictor: NemoChonkPredictor, seed: MLXArray, history: CacheList)
     private enum Setup {
@@ -423,6 +500,11 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         } else {
             targetSampler = nil
         }
+        let lastOnly: Bool
+        switch setup {
+        case .deferred: lastOnly = editPrefix == nil && !captureEditPrompt
+        case .ready: lastOnly = false
+        }
         switch policy {
         case .fixed(let depth):
             guard (1 ... 4).contains(depth) else {
@@ -440,7 +522,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
                 limit: target.configuration.mtp?.depth ?? 3,
                 resident: target.pages == nil && prompts.count == 1
                     && target.configuration.mtp?.shortcutMoE == true
-                    && !usePromptLookup && samplingParameters == nil)
+                    && !usePromptLookup && samplingParameters == nil, confirmPair: lastOnly)
         }
         guard (1 ... 2).contains(prompts.count),
             let first = prompts.first, !first.isEmpty,
@@ -464,6 +546,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         self.target = target
         rows = prompts.count
         let solo = rows == 1 && target.pages == nil && !target.isTensorParallel
+        lastPredictionOnly = lastOnly
         allowsBatchTransfer =
             solo && samplingParameters == nil && !usePromptLookup && editPrefix == nil
             && !captureEditPrompt
@@ -526,8 +609,9 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         }
         func start(_ predictor: NemoChonkPredictor) -> Draft {
             let history = predictor.head.layer.newCache()
-            let seed = predictor.advance(shifted, previous: h, history: history)[
-                0..., (-1)..., 0...]
+            let seed = predictor.advance(
+                shifted, previous: h, history: history, lastOnly: lastOnly)[
+                    0..., (-1)..., 0...]
             return (predictor, seed, history)
         }
         switch setup {
@@ -645,7 +729,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
                 predictor.advance(
                     concatenated(deferredTokens, axis: 1),
                     previous: concatenated(deferredHidden, axis: 1),
-                    history: history)[0..., (-1)..., 0...]
+                    history: history, lastOnly: lastPredictionOnly)[0..., (-1)..., 0...]
             deferredTokens.removeAll()
             deferredHidden.removeAll()
         }
@@ -701,7 +785,9 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         let verified = choices[0..., ..<kept]
         bonus = verified[0..., (-1)...]
         seed =
-            predictor.advance(verified, previous: hidden[0..., ..<kept, 0...], history: history)[
+            predictor.advance(
+                verified, previous: hidden[0..., ..<kept, 0...], history: history,
+                lastOnly: lastPredictionOnly)[
                 0..., (-1)..., 0...]
         self.draft = (predictor, seed, history)
         // Measure only the policy the controller selected.
