@@ -65,6 +65,34 @@ package func normalizedMTPColumn(_ tokens: MLXArray) -> MLXArray {
     return tokens.dim(-1) == 1 ? tokens : tokens[0..., (-1)...]
 }
 
+/// Only the final predictor layer can skip MLP rows. Its attention already wrote the full cache.
+package func qwen35MTPSeedResidual(
+    _ input: MLXArray, attention: MLXArray, gate: Linear, up: Linear, down: Linear
+) -> MLXArray {
+    let count = input.dim(1)
+    guard count >= 128, input.dim(0) == 1, input.dtype == .bfloat16 || input.dtype == .float16,
+        input.dtype == attention.dtype, input.dim(-1).isMultiple(of: 64),
+        ProcessInfo.processInfo.environment["MLX_ENABLE_INT8_QMM"] == nil
+    else { return input + attention }
+
+    var narrowest = input.dim(-1)
+    for projection in [gate, up, down] {
+        guard type(of: projection) == QuantizedLinear.self,
+            let affine = projection as? QuantizedLinear, affine.mode == .affine,
+            [4, 6, 8].contains(affine.bits), affine.weight.dim(0).isMultiple(of: 64)
+        else { return input + attention }
+        narrowest = min(narrowest, affine.weight.dim(0))
+    }
+
+    // Above 128 full 64×64 output tiles, neither Metal NAX (256 threadgroups for
+    // two splits) nor the 32×32 path (512 threadgroups) splits K on any projection.
+    guard narrowest >= 64 else { return input + attention }
+    let keep = (128 / (narrowest / 64) + 1) * 64
+    let start = (count - keep) / 64 * 64
+    guard start > 0 else { return input + attention }
+    return input[0..., start..., 0...] + attention[0..., start..., 0...]
+}
+
 package func sampleMTPSeed(
     hidden: MLXArray,
     targetEmbedTokens: Embedding,

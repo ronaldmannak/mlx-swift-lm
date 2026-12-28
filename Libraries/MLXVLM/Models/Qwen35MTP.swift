@@ -48,7 +48,7 @@ final class Qwen35VLMNextNPredictor: Module {
         hiddenStates previousHidden: MLXArray,
         cache: [KVCache],
         positionOffset: Int,
-        positionDeltas: MLXArray?
+        positionDeltas: MLXArray?, seedOnly: Bool = false
     ) -> MLXArray {
         var hiddenStates = concatenated(
             [preFCNormEmbedding(inputsEmbeds), preFCNormHidden(previousHidden)], axis: -1)
@@ -67,15 +67,17 @@ final class Qwen35VLMNextNPredictor: Module {
             } else {
                 attentionMask = nil
             }
-            hiddenStates = layer(
+            hiddenStates = layer.forward(
                 hiddenStates,
                 attentionMask: attentionMask,
                 ssmMask: nil,
                 cache: layerCache,
-                positionIds: positionIds)
+                positionIds: positionIds, checkpointAfter: nil,
+                allowCompiledDecode: layer.allowsCompiledDecode,
+                mtpSeedOnly: seedOnly && layer === layers.last)
         }
 
-        return norm(hiddenStates)
+        return norm(seedOnly ? hiddenStates[0..., (-1)..., 0...] : hiddenStates)
     }
 }
 
@@ -171,9 +173,9 @@ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
         state.nextPosition = 0
         let mtpHidden = mtp(
             inputsEmbeds: inputEmbedding(shifted), hiddenStates: hidden,
-            cache: state.cache, positionOffset: 0, positionDeltas: positionDeltas)
+            cache: state.cache, positionOffset: 0, positionDeltas: positionDeltas, seedOnly: true)
         state.nextPosition = shifted.dim(1)
-        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
+        state.seedHidden = mtpHidden
         state.seedToken = sampleMTPSeed(
             hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
             lmHead: target.languageModel.lmHead, sampler: sampler)
@@ -223,9 +225,9 @@ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
         let mtpHidden = mtp(
             inputsEmbeds: inputEmbedding(tokens), hiddenStates: hiddens,
             cache: state.cache, positionOffset: state.nextPosition,
-            positionDeltas: positionDeltas)
+            positionDeltas: positionDeltas, seedOnly: true)
         state.nextPosition += tokens.dim(1)
-        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
+        state.seedHidden = mtpHidden
         state.seedToken = sampleMTPSeed(
             hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
             lmHead: target.languageModel.lmHead, sampler: sampler)

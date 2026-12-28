@@ -1040,7 +1040,7 @@ public enum Qwen35Language {
             cache: KVCache?,
             positionIds: MLXArray?,
             checkpointAfter: Int?,
-            allowCompiledDecode: Bool
+            allowCompiledDecode: Bool, mtpSeedOnly: Bool = false
         ) -> MLXArray {
             let canCompile =
                 allowCompiledDecode && allowsCompiledDecode && !training
@@ -1065,7 +1065,13 @@ public enum Qwen35Language {
                     inputLayerNorm(x), mask: attentionMask, cache: cache, positionIds: positionIds)
             }
 
-            let h = x + r
+            let h: MLXArray
+            if mtpSeedOnly, let dense = mlp as? MLP {
+                h = qwen35MTPSeedResidual(
+                    x, attention: r, gate: dense.gateProj, up: dense.upProj, down: dense.downProj)
+            } else {
+                h = x + r
+            }
             return h
                 + mlpForward(
                     postAttentionLayerNorm(h), allowCompiledDecode: canCompile)

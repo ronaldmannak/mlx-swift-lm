@@ -874,7 +874,7 @@ final class Qwen35DecoderLayer: Module {
         cache: KVCache?,
         positionOffset: Int? = nil,
         media: (Qwen4ExpMRoPE, MLXArray)? = nil,
-        checkpointAfter: Int? = nil
+        checkpointAfter: Int? = nil, mtpSeedOnly: Bool = false
     ) -> MLXArray {
         // Single-token unmasked decode runs the layer as one traced function
         // (two for full attention, split at the KV write), a sharded layer's
@@ -899,7 +899,13 @@ final class Qwen35DecoderLayer: Module {
                 positionOffset: positionOffset, media: media)
         }
 
-        let h = x + r
+        let h: MLXArray
+        if mtpSeedOnly, let dense = mlp as? Qwen3NextMLP {
+            h = qwen35MTPSeedResidual(
+                x, attention: r, gate: dense.gateProj, up: dense.upProj, down: dense.downProj)
+        } else {
+            h = x + r
+        }
         return h + (mlp as! UnaryLayer)(postAttentionLayerNorm(h))
     }
 

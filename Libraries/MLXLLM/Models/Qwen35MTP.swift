@@ -48,7 +48,7 @@ final class Qwen35MTPPredictor: Module {
         inputsEmbeds: MLXArray,
         hiddenStates previousHidden: MLXArray,
         cache: [KVCache],
-        positionOffset: Int
+        positionOffset: Int, seedOnly: Bool = false
     ) -> MLXArray {
         var hiddenStates = concatenated(
             [preFCNormEmbedding(inputsEmbeds), preFCNormHidden(previousHidden)], axis: -1)
@@ -62,10 +62,10 @@ final class Qwen35MTPPredictor: Module {
                 attentionMask: faMask,
                 ssmMask: nil,
                 cache: layerCache,
-                positionOffset: positionOffset)
+                positionOffset: positionOffset, mtpSeedOnly: seedOnly && layer === layers.last)
         }
 
-        return norm(hiddenStates)
+        return norm(seedOnly ? hiddenStates[0..., (-1)..., 0...] : hiddenStates)
     }
 }
 
@@ -164,9 +164,9 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
             inputsEmbeds: inputEmbedding(shifted),
             hiddenStates: hidden,
             cache: state.cache,
-            positionOffset: 0)
+            positionOffset: 0, seedOnly: true)
         state.nextPosition = shifted.dim(1)
-        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
+        state.seedHidden = mtpHidden
         state.seedToken = sampleMTPSeed(
             hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
             lmHead: lmHead, sampler: sampler)
@@ -214,9 +214,9 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
             [targetBoundaryHidden, suffixTargetHidden[0..., ..<suffixLength, 0...]], axis: 1)
         let mtpHidden = mtp(
             inputsEmbeds: inputEmbedding(tokens), hiddenStates: hiddens,
-            cache: state.cache, positionOffset: state.nextPosition)
+            cache: state.cache, positionOffset: state.nextPosition, seedOnly: true)
         state.nextPosition += tokens.dim(1)
-        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
+        state.seedHidden = mtpHidden
         state.seedToken = sampleMTPSeed(
             hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
             lmHead: lmHead, sampler: sampler)

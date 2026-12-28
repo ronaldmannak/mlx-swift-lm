@@ -11,7 +11,8 @@ import XCTest
 
 final class Qwen35PrefillLogitsTests: XCTestCase {
     private func configuration(
-        tied: Bool = false, moe: Bool = false, width: Int = 64, vocabulary: Int = 512
+        tied: Bool = false, moe: Bool = false, width: Int = 64, vocabulary: Int = 512,
+        intermediate: Int = 128, mtpLayers: Int = 0
     ) -> Data {
         Data(
             """
@@ -21,7 +22,8 @@ final class Qwen35PrefillLogitsTests: XCTestCase {
                 "vision_start_token_id": 502, "vision_end_token_id": 503,
                 "text_config": {
                     "model_type": "qwen3_5_text", "hidden_size": \(width),
-                    "num_hidden_layers": 2, "intermediate_size": 128,
+                    "num_hidden_layers": 2, "intermediate_size": \(intermediate),
+                    "mtp_num_hidden_layers": \(mtpLayers),
                     "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 32,
                     "vocab_size": \(vocabulary), "full_attention_interval": 2,
                     "tie_word_embeddings": \(tied), "linear_num_value_heads": 2,
@@ -140,6 +142,163 @@ final class Qwen35PrefillLogitsTests: XCTestCase {
         equalCache(a, b)
     }
 
+    private struct ProjectionResult {
+        let logits: MLXArray
+        let hidden: MLXArray
+        let cache: [KVCache]
+    }
+
+    private func verifyProjection(
+        _ expected: ProjectionResult, _ actual: ProjectionResult, label: String
+    ) throws {
+        func requireEqual(_ a: MLXArray, _ b: MLXArray, _ label: String) throws {
+            guard a.shape == b.shape, a.dtype == b.dtype, arrayEqual(a, b).item(Bool.self)
+            else { throw ProjectionProfile.Failure(label) }
+        }
+
+        let sampler = ArgMaxSampler()
+        let first = sampler.sample(logits: expected.logits).item(
+            UInt32.self)
+        let second = sampler.sample(logits: actual.logits).item(UInt32.self)
+        guard first == second else {
+            throw ProjectionProfile.Failure(
+                "\(label) token \(first) != \(second)")
+        }
+        try requireEqual(
+            expected.logits, actual.logits, "\(label) last logits")
+        try requireEqual(
+            expected.hidden, actual.hidden, "\(label) hidden rows")
+        guard expected.cache.count == actual.cache.count else {
+            throw ProjectionProfile.Failure("\(label) cache count")
+        }
+        for (a, b) in zip(expected.cache, actual.cache) {
+            guard a.offset == b.offset, a.state.count == b.state.count
+            else {
+                throw ProjectionProfile.Failure("\(label) cache layout")
+            }
+            for (u, v) in zip(a.state, b.state) {
+                try requireEqual(u, v, "\(label) cache contents")
+            }
+        }
+    }
+
+    func testQwen35MTPSeedKeepsExactOutputAndCache() throws {
+        for bits in [4, 6, 8] {
+            try compareMTPSeed(
+                .check, vision: bits == 8, bits: bits, width: 512, count: 1217,
+                layers: 2, prefix: bits == 4 ? 0 : 3)
+        }
+    }
+
+    func testQwen35MTPSeedProjectionGuards() {
+        let dense = Linear(512, 512, bias: false)
+        let packed = QuantizedLinear(dense, groupSize: 64, bits: 4)
+        func kept(_ count: Int, batch: Int = 1, down: Linear) -> Int {
+            let x = MLXArray.zeros([batch, count, 512], dtype: .bfloat16)
+            return qwen35MTPSeedResidual(
+                x, attention: x, gate: packed, up: packed, down: down
+            ).dim(1)
+        }
+        XCTAssertEqual(kept(1151, down: packed), 1151)
+        XCTAssertEqual(kept(1217, batch: 2, down: packed), 1217)
+        XCTAssertEqual(kept(1217, down: dense), 1217)
+        let integerOverride = ProcessInfo.processInfo.environment["MLX_ENABLE_INT8_QMM"] != nil
+        XCTAssertEqual(kept(1152, down: packed), integerOverride ? 1152 : 1088)
+        XCTAssertEqual(kept(1217, down: packed), integerOverride ? 1217 : 1089)
+    }
+
+    func testQwen35MTPSeedProfile() throws {
+        guard let profile = ProjectionProfile.requested else {
+            throw XCTSkip("Set PICO_PROJECTION_PROFILE to check or time")
+        }
+        for pass in profile.passes {
+            for bits in [4, 8] {
+                try autoreleasepool {
+                    try compareMTPSeed(
+                        pass, vision: false, bits: bits, width: 1024, count: 4096,
+                        layers: 1, prefix: 0)
+                }
+            }
+        }
+    }
+
+    private func compareMTPSeed(
+        _ pass: ProjectionProfile, vision: Bool, bits: Int, width: Int, count: Int,
+        layers: Int, prefix: Int
+    ) throws {
+        let data = configuration(width: width, intermediate: width * 3, mtpLayers: layers)
+        let (embeds, hidden, head) = withRandomState(MLXRandom.RandomState(seed: 52)) {
+            (
+                MLXRandom.normal([1, prefix + count, width]).asType(.bfloat16),
+                MLXRandom.normal([1, prefix + count, width]).asType(.bfloat16),
+                Linear(width, 512, bias: false)
+            )
+        }
+        prepareWeights(head, bits: nil)
+        eval(embeds, hidden)
+
+        let predict: (Range<Int>, [KVCache], Bool) -> MLXArray
+        let mlp: (Linear, Linear, Linear)
+        if vision {
+            let config = try JSONDecoder().decode(MLXVLM.Qwen35Configuration.self, from: data)
+            let model = withRandomState(MLXRandom.RandomState(seed: 53)) {
+                MLXVLM.Qwen35VLMNextNPredictor(config.textConfiguration)
+            }
+            prepareWeights(model, bits: bits)
+            model.train(false)
+            let dense = try XCTUnwrap(model.layers.last?.mlp as? MLXVLM.Qwen35Language.MLP)
+            mlp = (dense.gateProj, dense.upProj, dense.downProj)
+            let deltas = MLXArray([Int32(3)])
+            predict = { range, cache, seedOnly in
+                model(
+                    inputsEmbeds: embeds[0..., range, 0...],
+                    hiddenStates: hidden[0..., range, 0...], cache: cache,
+                    positionOffset: range.lowerBound, positionDeltas: deltas, seedOnly: seedOnly)
+            }
+        } else {
+            let config = try JSONDecoder().decode(MLXLLM.Qwen35Configuration.self, from: data)
+            let model = withRandomState(MLXRandom.RandomState(seed: 53)) {
+                MLXLLM.Qwen35MTPPredictor(config.textConfig)
+            }
+            prepareWeights(model, bits: bits)
+            model.train(false)
+            let dense = try XCTUnwrap(model.layers.last?.mlp as? MLXLLM.Qwen3NextMLP)
+            mlp = (dense.gateProj, dense.upProj, dense.downProj)
+            predict = { range, cache, seedOnly in
+                model(
+                    inputsEmbeds: embeds[0..., range, 0...],
+                    hiddenStates: hidden[0..., range, 0...], cache: cache,
+                    positionOffset: range.lowerBound, seedOnly: seedOnly)
+            }
+        }
+
+        let rows = hidden[0..., prefix..., 0...]
+        let kept = qwen35MTPSeedResidual(
+            rows, attention: rows, gate: mlp.0, up: mlp.1, down: mlp.2
+        ).dim(1)
+        if ProcessInfo.processInfo.environment["MLX_ENABLE_INT8_QMM"] == nil, kept >= count {
+            throw ProjectionProfile.Failure("Expected the predictor to skip MLP rows")
+        }
+        let prior: [KVCache] = (0 ..< layers).map { _ in KVCacheSimple() }
+        if prefix > 0 { eval(predict(0 ..< prefix, prior, false), prior) }
+        let label =
+            "model=qwen35_seed vision=\(vision) dtype=q\(bits) prompt=\(count) width=\(width) mlp_rows=\(kept)"
+        try pass.compare(
+            label, reference: "all_hidden", candidate: "seed_only",
+            run: { optimized -> ProjectionResult in
+                let cache = prior.map { $0.copy() }
+                let output = predict(prefix ..< (prefix + count), cache, optimized)
+                guard output.shape == [1, optimized ? 1 : count, width],
+                    cache.allSatisfy({ $0.offset == prefix + count })
+                else { throw ProjectionProfile.Failure("\(label) unexpected predictor output") }
+                let seed = output[0..., (-1)..., 0...]
+                let logits = head(seed)
+                eval(output, logits, cache)
+                return ProjectionResult(logits: logits, hidden: seed, cache: cache)
+            },
+            verify: { try self.verifyProjection($0, $1, label: label) })
+    }
+
     func testQwen35MTPPrefillProfile() throws {
         guard let profile = ProjectionProfile.requested else {
             throw XCTSkip("Set PICO_PROJECTION_PROFILE to check or time")
@@ -175,17 +334,6 @@ final class Qwen35PrefillLogitsTests: XCTestCase {
         var state = LMOutput.State()
         state[mtpEmitFlagKey] = true
 
-        struct Result {
-            let logits: MLXArray
-            let hidden: MLXArray
-            let cache: [KVCache]
-        }
-
-        func requireEqual(_ a: MLXArray, _ b: MLXArray, _ label: String) throws {
-            guard a.shape == b.shape, a.dtype == b.dtype, arrayEqual(a, b).item(Bool.self)
-            else { throw ProjectionProfile.Failure(label) }
-        }
-
         let head = try XCTUnwrap(model.languageModel.lmHead)
         let step = 512
         let tail = count == step ? count : 1
@@ -202,7 +350,7 @@ final class Qwen35PrefillLogitsTests: XCTestCase {
             "model=qwen35 dtype=q\(bits) prompt=\(count) step=\(step) width=\(width) vocab=\(vocabulary) tail=\(tail) projected=\(projected)"
         try pass.compare(
             label, reference: "all_logits", candidate: "last_logit",
-            run: { optimized -> Result in
+            run: { optimized -> ProjectionResult in
                 let cache = try model.newCache(parameters: nil)
                 var prefill = PrefillParameters(stepSize: step)
                 prefill.mtpLastLogitOnly = optimized
@@ -220,36 +368,11 @@ final class Qwen35PrefillLogitsTests: XCTestCase {
                         "\(label) unexpected MTP output")
                 }
                 eval(output.logits, hidden, cache)
-                return Result(
+                return ProjectionResult(
                     logits: output.logits[0..., -1, 0...], hidden: hidden,
                     cache: cache)
             },
-            verify: { expected, actual in
-                let sampler = ArgMaxSampler()
-                let first = sampler.sample(logits: expected.logits).item(
-                    UInt32.self)
-                let second = sampler.sample(logits: actual.logits).item(UInt32.self)
-                guard first == second else {
-                    throw ProjectionProfile.Failure(
-                        "\(label) token \(first) != \(second)")
-                }
-                try requireEqual(
-                    expected.logits, actual.logits, "\(label) last logits")
-                try requireEqual(
-                    expected.hidden, actual.hidden, "\(label) hidden rows")
-                guard expected.cache.count == actual.cache.count else {
-                    throw ProjectionProfile.Failure("\(label) cache count")
-                }
-                for (a, b) in zip(expected.cache, actual.cache) {
-                    guard a.offset == b.offset, a.state.count == b.state.count
-                    else {
-                        throw ProjectionProfile.Failure("\(label) cache layout")
-                    }
-                    for (u, v) in zip(a.state, b.state) {
-                        try requireEqual(u, v, "\(label) cache contents")
-                    }
-                }
-            })
+            verify: { try self.verifyProjection($0, $1, label: label) })
     }
 
     func testMTPPrefillKeepsAllHiddenRowsAndOnlyTheLastLogit() throws {
