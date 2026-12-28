@@ -234,27 +234,11 @@ public class PhiMoEModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyE
         return lmHead(out)
     }
 
-    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
         var sanitizedWeights = weights
-        if sanitizedWeights["model.layers.0.block_sparse_moe.experts.0.w1.weight"] == nil {
-            return sanitizedWeights
-        }
-
-        for l in 0 ..< model.args.hiddenLayers {
-            let prefix = "model.layers.\(l)"
-            for (n, m) in [("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")] {
-                for k in ["weight", "scales", "biases"] {
-                    if sanitizedWeights["\(prefix).block_sparse_moe.experts.0.\(n).\(k)"] != nil {
-                        let toJoin = (0 ..< model.args.numLocalExperts).map { e in
-                            sanitizedWeights.removeValue(
-                                forKey: "\(prefix).block_sparse_moe.experts.\(e).\(n).\(k)")!
-                        }
-                        sanitizedWeights["\(prefix).block_sparse_moe.switch_mlp.\(m).\(k)"] =
-                            MLX.stacked(toJoin)
-                    }
-                }
-            }
-        }
+        try stackExpertWeights(
+            &sanitizedWeights, layers: 0 ..< model.args.hiddenLayers,
+            count: model.args.numLocalExperts, layout: .blockSparse)
 
         return sanitizedWeights
     }
