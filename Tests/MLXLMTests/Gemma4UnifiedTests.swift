@@ -299,5 +299,16 @@ struct Gemma4UnifiedTests {
             return
         }
         #expect(output.logits.shape == [1, 6, 32])
+        var prefill = PrefillParameters()
+        prefill.mtpLastLogitOnly = true
+        guard
+            case .logits(let last) = try model.prepare(
+                input, cache: try model.newCache(parameters: nil), state: nil, prefill: prefill)
+        else {
+            Issue.record("Expected Gemma4Unified MTP image logits")
+            return
+        }
+        #expect(last.logits.shape == [1, 1, 32])
+        #expect(arrayEqual(last.logits, output.logits[0..., (-1)..., 0...]).item(Bool.self))
     }
 }
