@@ -1,4 +1,5 @@
 import MLX
+import Synchronization
 
 /// Diagnostic totals for one ordered greedy Ripple or Noema iterator.
 /// Setting the observer forces synchronous evaluation at stage boundaries.
@@ -6,6 +7,15 @@ import MLX
 @_spi(Pico) public struct DFlash2Profile: Sendable {
     /// Captured at construction and called once on first finalization, even for zero rounds.
     @TaskLocal public static var onUpdate: (@Sendable (DFlash2Profile) -> Void)?
+
+    /// Opt in at construction. Works with or without synchronized profiling.
+    @TaskLocal public static var pairedRows = false
+    final class ProjectionCounter: Sendable {
+        let count = Mutex(0)
+    }
+    @TaskLocal static var projectionCounter: ProjectionCounter?
+    /// Shared Q4 projections built while verifying. Cached traces count at construction only.
+    public fileprivate(set) var pairedProjectionCount = 0
 
     /// Includes any round verified in advance of a cancellation.
     public fileprivate(set) var roundCount = 0
@@ -67,13 +77,20 @@ package final class DFlash2Profiler {
         projected = false
     }
 
+    func countProjections(_ verify: () -> DFlash2VerifyResult) -> DFlash2VerifyResult {
+        let counter = DFlash2Profile.ProjectionCounter()
+        let result = DFlash2Profile.$projectionCounter.withValue(counter) { verify() }
+        totals.pairedProjectionCount += counter.count.withLock { $0 }
+        return result
+    }
+
     func verified(_ result: DFlash2VerifyResult) {
         // An ordered winner read already waited for every row. Do not force
         // concatenation of vocabulary logits that the iterator would skip.
         if result.orderedAcceptance == nil { eval(result.logits) }
         totals.verificationSeconds += elapsed()
         totals.roundCount += 1
-        totals.verifiedRows += result.logits.dim(1)
+        totals.verifiedRows += result.orderedAcceptance?.verifiedRows ?? result.logits.dim(1)
     }
 
     func accepted() { totals.verificationSeconds += elapsed() }

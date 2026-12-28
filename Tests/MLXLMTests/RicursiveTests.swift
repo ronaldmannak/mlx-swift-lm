@@ -1,10 +1,10 @@
 import Foundation
 import MLX
-import MLXLMCommon
 import MLXNN
 import XCTest
 
 @testable import MLXLLM
+@_spi(Pico) @testable import MLXLMCommon
 
 /// Ricursive against the author's `modeling_ricursive.py`, through `RicursiveReferenceValues`
 /// from `tools/ricursive-reference.py`: 4 sliding + 1 full layer, 8-token window, 24-token prompt.
@@ -539,6 +539,89 @@ final class RicursiveTests: XCTestCase {
             }
             for (layer, baseline) in zip(scratch, ordinary) {
                 layer.commitRows(count: 7)
+                let observed = try XCTUnwrap(layer.currentKeyValues())
+                let reference = try XCTUnwrap(baseline.currentKeyValues())
+                XCTAssertTrue(arrayEqual(observed.keys, reference.keys).item(Bool.self))
+                XCTAssertTrue(arrayEqual(observed.values, reference.values).item(Bool.self))
+            }
+        }
+    }
+
+    func testRipplePairedQ4VerificationKeepsExactPrefixesAndContinuation() throws {
+        try Device.withDefaultDevice(.gpu) {
+            var config = try tinyConfiguration()
+            config.hiddenSize = 512
+            config.intermediateSize = 1024
+            config.headDim = 128
+            config.slidingWindow = 1024
+            config.embedScale = sqrt(Float(config.hiddenSize))
+            let model = withRandomState(MLXRandom.RandomState(seed: 491)) {
+                RicursiveModel(config)
+            }
+            model.apply { $0.asType(.bfloat16) }
+            quantize(model: model, groupSize: 64, bits: 4)
+            model.train(false)
+            eval(model)
+
+            // The first pair straddles a scratch allocation and the BF16 position boundary.
+            let start = 255
+            let prompt = MLXArray((0 ..< start).map { Int32($0 % config.vocabularySize) })
+                .reshaped(1, start)
+            let ordinary = try model.newCache()
+            let scratch = ordinary.map { _ in KVCacheSimple() }
+            let taps = [4, 0]
+            let initial = model.dflash2Prefill(prompt, cache: ordinary, captureLayers: taps)
+            let warm = model.dflash2Prefill(prompt, cache: scratch, captureLayers: taps)
+            XCTAssertTrue(arrayEqual(initial.logits, warm.logits).item(Bool.self))
+            var ids = [argMax(initial.logits[0, -1]).item(Int32.self)]
+            var logits = [MLXArray]()
+            var hidden = taps.map { _ in [MLXArray]() }
+            for i in 0 ..< 4 {
+                let row = model.dflash2Prefill(
+                    MLXArray([ids[i]]).reshaped(1, 1), cache: ordinary, captureLayers: taps)
+                ids.append(argMax(row.logits, axis: -1).item(Int32.self))
+                logits.append(row.logits)
+                for layer in taps.indices { hidden[layer].append(row.hidden[layer]) }
+            }
+
+            func check(_ block: [Int32], rows: Range<Int>) throws {
+                let position = start + rows.lowerBound
+                var request = DFlash2VerifyRequest(
+                    tokens: MLXArray(block).reshaped(1, -1), position: MLXArray([Int32(position)]),
+                    positionUpperBound: start + 8, captureLayers: taps)
+                request.pairedRows = true
+                let counter = DFlash2Profile.ProjectionCounter()
+                let result = DFlash2Profile.$projectionCounter.withValue(counter) {
+                    model.verifyInOrder(request, cache: scratch, stopAtRejection: true)
+                }
+                XCTAssertGreaterThan(counter.count.withLock { $0 }, 0)
+                let accepted = try XCTUnwrap(result.orderedAcceptance)
+                XCTAssertEqual(accepted.tokens, rows.map { ids[$0 + 1] })
+                XCTAssertEqual(accepted.targetModelCalls, (rows.count + 1) / 2)
+                XCTAssertEqual(
+                    accepted.verifiedRows, min(block.count, 2 * accepted.targetModelCalls))
+                XCTAssertEqual(result.logits.dim(1), rows.count)
+                let expected = concatenated(Array(logits[rows]), axis: 1)
+                XCTAssertTrue(arrayEqual(result.logits, expected).item(Bool.self))
+                XCTAssertEqual(result.hidden.count, taps.count)
+                for layer in taps.indices {
+                    let reference = concatenated(Array(hidden[layer][rows]), axis: 1)
+                    XCTAssertEqual(result.hidden[layer].dim(1), rows.count)
+                    XCTAssertTrue(arrayEqual(result.hidden[layer], reference).item(Bool.self))
+                }
+                XCTAssertTrue(scratch.allSatisfy { $0.offset == position })
+            }
+
+            // Reject on either row and in the next pair. Commit only the final anchor.
+            for wrong in (1 ... 3).reversed() {
+                var block = Array(ids.prefix(4))
+                block[wrong] = (block[wrong] + 1) % Int32(config.vocabularySize)
+                try check(block, rows: 0 ..< wrong)
+            }
+            for layer in scratch { layer.commitRows(count: start + 1) }
+            try check(Array(ids[1 ..< 4]), rows: 1 ..< 4)
+            for (layer, baseline) in zip(scratch, ordinary) {
+                layer.commitRows(count: start + 4)
                 let observed = try XCTUnwrap(layer.currentKeyValues())
                 let reference = try XCTUnwrap(baseline.currentKeyValues())
                 XCTAssertTrue(arrayEqual(observed.keys, reference.keys).item(Bool.self))

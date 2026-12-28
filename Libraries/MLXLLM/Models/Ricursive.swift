@@ -180,6 +180,11 @@ func ricursiveEmbedScale(_ h: MLXArray, scale: Float) -> MLXArray {
 private struct RicursiveForwardState {
     var valueResidualStart: MLXArray?
     var rope: (cosine: MLXArray, sine: MLXArray)?
+    var pairedRows = false
+
+    func project(_ layer: Linear, _ x: MLXArray) -> MLXArray {
+        pairedRows ? dflash2Projection(layer, x) : layer(x)
+    }
 }
 
 private final class RicursiveAttention: Module {
@@ -232,9 +237,10 @@ private final class RicursiveAttention: Module {
             valueInput = ricursiveValueInput(x, start: start, lambda: lambda)
         }
 
-        var queries = queryNorm(queryProj(x).reshaped(B, L, nHeads, headDim))
-        var keys = keyNorm(keyProj(x).reshaped(B, L, nKVHeads, headDim))
-        let values = valueProj(valueInput).reshaped(B, L, nKVHeads, headDim)
+        var queries = queryNorm(shared.project(queryProj, x).reshaped(B, L, nHeads, headDim))
+        var keys = keyNorm(shared.project(keyProj, x).reshaped(B, L, nKVHeads, headDim))
+        let values = shared.project(valueProj, valueInput).reshaped(B, L, nKVHeads, headDim)
+            .transposed(0, 2, 1, 3)
 
         queries = queries.transposed(0, 2, 1, 3)
         keys = keys.transposed(0, 2, 1, 3)
@@ -244,15 +250,30 @@ private final class RicursiveAttention: Module {
             keys = ricursiveRoPE(keys, cosine: rope.cosine, sine: rope.sine)
         }
 
-        let attention = attentionWithCacheUpdate(
-            queries: queries, keys: keys, values: values.transposed(0, 2, 1, 3),
-            cache: cache, scale: scale, mask: mask)
+        let attention: MLXArray
+        if shared.pairedRows {
+            // A masked pair changes SDPA reductions. Append and attend to each exact prefix.
+            let rows = (0 ..< L).map { i in
+                let row = i ..< (i + 1)
+                return attentionWithCacheUpdate(
+                    queries: queries[.ellipsis, row, 0...].contiguous(),
+                    keys: keys[.ellipsis, row, 0...].contiguous(),
+                    values: values[.ellipsis, row, 0...].contiguous(),
+                    cache: cache, scale: scale, mask: .none)
+            }
+            attention = concatenated(rows, axis: 2)
+        } else {
+            attention = attentionWithCacheUpdate(
+                queries: queries, keys: keys, values: values, cache: cache, scale: scale, mask: mask
+            )
+        }
         var output = attention.transposed(0, 2, 1, 3).reshaped(B, L, -1)
 
         if let gateProj {
-            output = ricursiveGate(output, gate: gateProj(x), fullPrecision: gateFullPrecision)
+            output = ricursiveGate(
+                output, gate: shared.project(gateProj, x), fullPrecision: gateFullPrecision)
         }
-        return outputProj(output)
+        return shared.project(outputProj, output)
     }
 }
 
@@ -267,7 +288,7 @@ private let compiledClampedSwiglu: @Sendable (MLXArray, MLXArray, MLXArray) -> M
         silu(minimum(gate, limit)) * clip(up, min: -limit, max: limit)
     }
 
-private final class RicursiveMLP: Module, UnaryLayer {
+private final class RicursiveMLP: Module {
     let clampThreshold: Float?
 
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
@@ -285,12 +306,15 @@ private final class RicursiveMLP: Module, UnaryLayer {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let gate = gateProj(x)
-        let up = upProj(x)
+    func callAsFunction(_ x: MLXArray, shared: RicursiveForwardState) -> MLXArray {
+        let gate = shared.project(gateProj, x)
+        let up = shared.project(upProj, x)
         // Activation dtype; float32 matches PyTorch's rounding but costs ~2.5% decode.
-        guard let clampThreshold else { return downProj(compiledSwiglu(gate, up)) }
-        return downProj(
+        guard let clampThreshold else {
+            return shared.project(downProj, compiledSwiglu(gate, up))
+        }
+        return shared.project(
+            downProj,
             compiledClampedSwiglu(gate, up, MLXArray(clampThreshold).asType(gate.dtype)))
     }
 }
@@ -325,7 +349,7 @@ private final class RicursiveBlock: Module {
     ) -> MLXArray {
         let attended = selfAttention(inputNorm(x), mask: mask, cache: cache, shared: shared)
         let h = x + postAttentionNorm(attended)
-        return h + postFeedforwardNorm(mlp(preFeedforwardNorm(h)))
+        return h + postFeedforwardNorm(mlp(preFeedforwardNorm(h), shared: shared))
     }
 }
 
@@ -361,13 +385,13 @@ private final class RicursiveBackbone: Module {
     }
 
     func forward(
-        _ inputs: MLXArray, cache: [KVCache]?, captureLayers: [Int]
+        _ inputs: MLXArray, cache: [KVCache]?, captureLayers: [Int], pairedRows: Bool = false
     ) -> (hidden: MLXArray, captured: [MLXArray]) {
         var h = embedTokens(inputs)
         if let embedScale = config.embedScale {
             h = ricursiveEmbedScale(h, scale: embedScale)
         }
-        var shared = RicursiveForwardState()
+        var shared = RicursiveForwardState(pairedRows: pairedRows)
         if config.useValueResidual {
             shared.valueResidualStart = h.asType(.float32)
         }
@@ -380,12 +404,18 @@ private final class RicursiveBackbone: Module {
         }
 
         // Masks depend only on the attention kind, so build one per kind.
-        let slidingMask = firstSliding.map {
-            createAttentionMask(h: h, cache: cache?[$0], windowSize: config.slidingWindow)
-        }
-        let fullMask = firstFull.map {
-            createAttentionMask(h: h, cache: cache?[$0])
-        }
+        let slidingMask =
+            pairedRows
+            ? nil
+            : firstSliding.map {
+                createAttentionMask(h: h, cache: cache?[$0], windowSize: config.slidingWindow)
+            }
+        let fullMask =
+            pairedRows
+            ? nil
+            : firstFull.map {
+                createAttentionMask(h: h, cache: cache?[$0])
+            }
 
         var captured = [Int: MLXArray]()
         for (i, layer) in layers.enumerated() {
@@ -648,14 +678,30 @@ extension RicursiveModel: DFlash2TargetModel, RestrictedDFlash2Target, OrderedDF
         var acceptance = stopAtRejection ? OrderedDFlash2Acceptance() : nil
         var logits = [MLXArray]()
         var taps = request.captureLayers.map { _ in [MLXArray]() }
-        for i in 0 ..< request.tokens.dim(1) {
+        let count = request.tokens.dim(1)
+        let pair =
+            request.pairedRows && stopAtRejection && !isSharded
+            && request.tokens.dim(0) == 1 && count > 1
+            && position <= configuration.slidingWindow - count
+            && layers.allSatisfy { type(of: $0) == KVCacheSimple.self }
+            && Device.defaultDevice().deviceType == .gpu
+        for i in stride(from: 0, to: count, by: pair ? 2 : 1) {
+            let paired = pair && i + 1 < count
+            let end = i + (paired ? 2 : 1)
             let output = model.forward(
-                request.tokens[0..., i ..< (i + 1)], cache: cache,
-                captureLayers: request.captureLayers)
-            let prediction = lmHead(output.hidden)
-            logits.append(prediction)
-            for layer in taps.indices { taps[layer].append(output.captured[layer]) }
-            if acceptance?.advance(prediction, request: request) == false { break }
+                request.tokens[0..., i ..< end], cache: cache,
+                captureLayers: request.captureLayers, pairedRows: paired)
+            let prediction =
+                paired ? dflash2Projection(lmHead, output.hidden) : lmHead(output.hidden)
+            let done = acceptance?.advance(prediction, request: request) == false
+            // The second row can remain in scratch, but never expose a rejected tap to the draft.
+            let trim = paired && acceptance?.tokens.count == i + 1
+            logits.append(trim ? prediction[0..., ..<1] : prediction)
+            for layer in taps.indices {
+                let tap = output.captured[layer]
+                taps[layer].append(trim ? tap[0..., ..<1] : tap)
+            }
+            if done { break }
         }
         var result = DFlash2VerifyResult(
             logits: concatenated(logits, axis: 1),

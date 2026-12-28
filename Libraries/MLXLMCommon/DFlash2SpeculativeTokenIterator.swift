@@ -40,7 +40,7 @@ package protocol DFlash2NextTokenTarget {
     ) -> (logits: MLXArray, hidden: [MLXArray])
 }
 
-/// A DFlash2 target that follows ordinary prompt chunking and verifies one row per forward.
+/// A DFlash2 target that keeps ordinary prompt chunking and one-token arithmetic.
 package protocol OrderedDFlash2Target {
     /// When allowed, return only the matching prefix and its first correction row.
     func verifyInOrder(
@@ -117,6 +117,7 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
     private var committedCaptures: [GatedDeltaCapture] = []
 
     private var profiler: DFlash2Profiler?
+    private var pairedRows = false
     private var telemetry = SpeculativeDecodingTelemetry()
     public var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? {
         telemetry.roundCount > 0 ? telemetry : nil
@@ -272,8 +273,11 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         self.draftSuppressor = makeSuppressTokensProcessor(model: mainModel)
         self.sampler = parameters.sampler()
 
-        if let observer = DFlash2Profile.onUpdate, orderedV2 != nil, orderedTarget == nil {
-            profiler = DFlash2Profiler(observer: observer)
+        if orderedV2 != nil, orderedTarget == nil {
+            pairedRows = processor == nil && DFlash2Profile.pairedRows
+            if let observer = DFlash2Profile.onUpdate {
+                profiler = DFlash2Profiler(observer: observer)
+            }
         }
         let prefillStart = Date.timeIntervalSinceReferenceDate
         try prepare(
@@ -421,21 +425,31 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         }
         let draftTokens = proposal.tokens.flattened().asType(.int32)
         profiler?.proposalReady(draftTokens)
-        let request = DFlash2VerifyRequest(
+        var request = DFlash2VerifyRequest(
             tokens: concatenated([anchor.asType(.int32), draftTokens]).expandedDimensions(axis: 0),
             position: position,
             positionUpperBound: positionUpperBound,
             captureLayers: drafter.targetLayerIds)
-        let verify =
+        request.pairedRows = pairedRows
+        func verifyBlock() -> DFlash2VerifyResult {
             orderedTarget?.verifyDFlashV1InOrder(request, cache: cache)
-            ?? orderedV2?.verifyInOrder(request, cache: cache, stopAtRejection: processor == nil)
-            ?? target.dflash2Verify(request, cache: cache)
+                ?? orderedV2?.verifyInOrder(
+                    request, cache: cache, stopAtRejection: processor == nil)
+                ?? target.dflash2Verify(request, cache: cache)
+        }
+        let verify: DFlash2VerifyResult
+        if pairedRows, let profiler {
+            verify = profiler.countProjections(verifyBlock)
+        } else {
+            verify = verifyBlock()
+        }
         if verify.orderedAcceptance == nil { asyncEval(verify.logits) }
         profiler?.verified(verify)
-        let rows = verify.logits.dim(1)
+        let rows = verify.orderedAcceptance?.verifiedRows ?? verify.logits.dim(1)
+        let calls = verify.orderedAcceptance?.targetModelCalls ?? (verifiesInOrder ? rows : 1)
         telemetry.recordRound(
             drafted: drafts, accepted: 0, targetVerified: rows,
-            targetModelCalls: verifiesInOrder ? rows : 1, draftModelCalls: 1)
+            targetModelCalls: calls, draftModelCalls: 1)
         inFlight = Round(
             drafts: draftTokens, candidates: proposal.candidates,
             probabilities: proposal.probabilities, width: drafts + 1, verify: verify)
@@ -471,7 +485,7 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         let bonus: MLXArray
         let bonusID: Int32
         if let ordered = round.verify.orderedAcceptance {
-            // The one-row forwards already resolved all winners. Leave the concatenated
+            // The ordered forwards already resolved all winners. Leave the concatenated
             // vocabulary logits lazy and skip the packed acceptance readback.
             tokens = ordered.tokens
             accepted = tokens.count - 1
