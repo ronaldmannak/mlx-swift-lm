@@ -160,6 +160,7 @@ private func sharedProjection(_ q: QuantizedLinear, _ hidden: MLXArray, tile: In
 package enum Qwen4Verification {
     @TaskLocal package static var shareWeights = false
     @TaskLocal package static var chatQ4 = false
+    @TaskLocal static var observeLayer: (@Sendable (Int, Int, String, Double) -> Void)?
     @TaskLocal package static var expandedQ4 = false
     @TaskLocal package static var pairQ4 = false
     @TaskLocal package static var observeOutput: (@Sendable (Int) -> Void)?

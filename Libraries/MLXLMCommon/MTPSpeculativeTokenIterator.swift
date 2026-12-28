@@ -113,6 +113,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     private enum ChatPlan { case fixed, earlyExit }
     private var qwen4ChatPlan: ChatPlan?
     private var expandedQ4 = false
+    private var observeLayer: (@Sendable (Int, Int, String, Double) -> Void)?
     private var pairQ4 = false
     private var observeQ4Output: (@Sendable (Int) -> Void)?
     private var chatThroughput: Qwen4ChatThroughput?
@@ -350,6 +351,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         }
         if qwen4ChatPlan != nil, sampler is ArgMaxSampler {
             observeChatRound = parameters.qwen4ChatRoundObserver
+            observeLayer = parameters.qwen4ChatLayerObserver
             if qwen4ChatPlan == .earlyExit {
                 chatThroughput = Qwen4ChatThroughput(
                     ordinaryTokensPerSecond: parameters.qwen4ChatOrdinaryTokensPerSecond)
@@ -868,6 +870,17 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     }
 
     private func callTarget(
+        _ input: LMInput.Text, cache: [KVCache], state: LMOutput.State?
+    ) -> LMOutput {
+        if let observeLayer, Qwen4Verification.chatQ4 {
+            return Qwen4Verification.$observeLayer.withValue(observeLayer) {
+                runTarget(input, cache: cache, state: state)
+            }
+        }
+        return runTarget(input, cache: cache, state: state)
+    }
+
+    private func runTarget(
         _ input: LMInput.Text, cache: [KVCache], state: LMOutput.State?
     ) -> LMOutput {
         RepeatableDecode.$isOn.withValue(sampler.repeatsTokens) {
