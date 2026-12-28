@@ -121,7 +121,8 @@ package struct NanoDecode: Sendable, Equatable {
     // experts have a separate policy for how to reuse the prefill.
     static func resident(_ args: NemoChonkConfiguration) -> NanoDecode {
         guard isNano(args) else { return .stock }
-        return NanoDecode(quantized: .rows, dense: true, padding: true, repeatableOnly: true)
+        // Share affine Q8 weight loads across rows while retaining a separate sum per row.
+        return NanoDecode(quantized: .share, dense: true, padding: true, repeatableOnly: true)
     }
 
     static func streaming(_ args: NemoChonkConfiguration, override: NanoDecode?) throws
