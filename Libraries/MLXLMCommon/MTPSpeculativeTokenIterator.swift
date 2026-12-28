@@ -114,6 +114,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     private var qwen4ChatPlan: ChatPlan?
     private var expandedQ4 = false
     private var observeLayer: (@Sendable (Int, Int, String, Double) -> Void)?
+    private var routedQ4 = false
+    private var observeRoutes: (@Sendable (Int) -> Void)?
     private var pairQ4 = false
     private var observeQ4Output: (@Sendable (Int) -> Void)?
     private var chatThroughput: Qwen4ChatThroughput?
@@ -352,6 +354,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         if qwen4ChatPlan != nil, sampler is ArgMaxSampler {
             observeChatRound = parameters.qwen4ChatRoundObserver
             observeLayer = parameters.qwen4ChatLayerObserver
+            routedQ4 = parameters.qwen4ChatRoutedQ4
+            observeRoutes = parameters.qwen4ChatRoutedObserver
             if qwen4ChatPlan == .earlyExit {
                 chatThroughput = Qwen4ChatThroughput(
                     ordinaryTokensPerSecond: parameters.qwen4ChatOrdinaryTokensPerSecond)
@@ -870,6 +874,19 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     }
 
     private func callTarget(
+        _ input: LMInput.Text, cache: [KVCache], state: LMOutput.State?
+    ) -> LMOutput {
+        if routedQ4, Qwen4Verification.chatQ4 {
+            return Qwen4Verification.$routedQ4.withValue(true) {
+                Qwen4Verification.$observeRoutes.withValue(observeRoutes) {
+                    profiledTarget(input, cache: cache, state: state)
+                }
+            }
+        }
+        return profiledTarget(input, cache: cache, state: state)
+    }
+
+    private func profiledTarget(
         _ input: LMInput.Text, cache: [KVCache], state: LMOutput.State?
     ) -> LMOutput {
         if let observeLayer, Qwen4Verification.chatQ4 {

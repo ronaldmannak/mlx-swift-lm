@@ -1762,6 +1762,12 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
             routed = switchMLP(x, indices) { local, _ in
                 qwen4GatherFeatures(local, group: shardingGroup)
             }
+        } else if decodeOrder, !training, Qwen4Verification.routedQ4,
+            let switchMLP, logits.dim(-1) == switchMLP.numExperts,
+            let direct = routedQwen4Verification(switchMLP, x, indices: indices)
+        {
+            sorted = nil
+            routed = direct
         } else if let switchMLP {
             if let packed {
                 sorted = packed.project(x, using: switchMLP)

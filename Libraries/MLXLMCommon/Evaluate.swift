@@ -351,6 +351,12 @@ public struct GenerateParameters: Sendable {
     /// Receives the input width for each added output or expert pair while constructing the graph.
     @_spi(Pico) public var qwen4ChatProjectionObserver: (@Sendable (Int) -> Void)?
 
+    /// Opt into the resident 35B routed gate/up pair for two or three verification rows.
+    @_spi(Pico) public var qwen4ChatRoutedQ4 = false
+
+    /// Reports the number of assignments actually sent to the routed kernel.
+    @_spi(Pico) public var qwen4ChatRoutedObserver: (@Sendable (Int) -> Void)?
+
     /// Synchronized diagnostics only. Receives layer, verification rows, stage and seconds.
     /// Each sample forces evaluation, so do not use this for throughput measurements.
     @_spi(Pico) public var qwen4ChatLayerObserver: (@Sendable (Int, Int, String, Double) -> Void)?

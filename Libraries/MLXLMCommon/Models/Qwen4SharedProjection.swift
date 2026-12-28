@@ -10,7 +10,6 @@ private enum VerificationProjectionKernel {
         const uint lane = thread_index_in_simdgroup;
         const uint first = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup * 4;
         const uint start = threadgroup_position_in_grid.y * Rows;
-        const uint count = x_shape[0] * x_shape[1];
         constexpr ushort Values = Bits == 4 ? 16 : 8;
         float acc[Rows][4] = {};
         for (uint k = lane * Values; k < K; k += 32 * Values) {
@@ -80,10 +79,12 @@ private enum VerificationProjectionKernel {
         }
         """
 
+    private static let dense = "const uint count = x_shape[0] * x_shape[1];\n" + body
+
     static let single = MLXFast.metalKernel(
         name: "shared_verify_affine",
         inputNames: ["x", "weight", "scales", "biases"],
-        outputNames: ["output"], source: body, ensureRowContiguous: true)
+        outputNames: ["output"], source: dense, ensureRowContiguous: true)
 
     // Each grid plane runs the same reduction on its own checkpoint buffers. Store
     // both BF16 results before the existing SwiGLU, just as in separate dispatches.
@@ -98,7 +99,69 @@ private enum VerificationProjectionKernel {
             const device T *biases = up ? upB : gateB;
             device T *output = up ? upOut : gateOut;
 
+            """ + dense, ensureRowContiguous: true)
+
+    // One plane per (assignment, projection). Route order is already the order
+    // needed by the combine kernel, so no sort or repeated input rows are needed.
+    static let routed = MLXFast.metalKernel(
+        name: "qwen4_verify_routed_pair",
+        inputNames: ["hidden", "ids", "gateW", "gateS", "gateB", "upW", "upS", "upB"],
+        outputNames: ["gateOut", "upOut"],
+        source: """
+            constexpr uint count = 1;
+            const uint plane = threadgroup_position_in_grid.z;
+            const bool up = plane >= Routes;
+            const uint route = up ? plane - Routes : plane;
+            const uint expert = ids[route];
+            const device T *x = hidden + (route / 8) * K;
+            const device uint *weight = (up ? upW : gateW) + expert * V * (K / 8);
+            const device T *scales = (up ? upS : gateS) + expert * V * (K / 64);
+            const device T *biases = (up ? upB : gateB) + expert * V * (K / 64);
+            device T *output = (up ? upOut : gateOut) + route * V;
+
             """ + body, ensureRowContiguous: true)
+}
+
+/// Project valid top-eight IDs from the resident router in their original order.
+func routedQwen4Verification(_ mlp: SwitchGLU, _ x: MLXArray, indices: MLXArray) -> MLXArray? {
+    let experts = mlp.numExperts
+    func inputs(_ layer: SwitchLinear, k: Int, v: Int)
+        -> (weight: MLXArray, scales: MLXArray, biases: MLXArray)?
+    {
+        guard type(of: layer) == QuantizedSwitchLinear.self,
+            let q = layer as? QuantizedSwitchLinear, q.mode == .affine, q.bits == 4,
+            q.groupSize == 64, q.bias == nil, let biases = q.biases,
+            q.weight.shape == [experts, v, k / 8], q.weight.dtype == .uint32,
+            q.scales.shape == [experts, v, k / 64], q.scales.dtype == .bfloat16,
+            biases.shape == q.scales.shape, biases.dtype == .bfloat16
+        else { return nil }
+        return (q.weight, q.scales, biases)
+    }
+    // With at most 24 assignments and at least 8 experts, MLX's sorted gather
+    // also uses one-row qmv_fast (fewer than four assignments per expert on average).
+    guard Qwen4Verification.routedQ4, Qwen4Verification.chatQ4,
+        x.ndim == 3, x.dim(0) == 1, (2 ... 3).contains(x.dim(1)),
+        x.dim(2) == 2048, x.dtype == .bfloat16, Device.defaultDevice().deviceType == .gpu,
+        indices.shape == [1, x.dim(1), 8], indices.dtype == .uint32,
+        type(of: mlp) == SwitchGLU.self, mlp.inputDims == 2048, mlp.hiddenDims == 512,
+        (8 ... 256).contains(experts),
+        let activate = mlp.activationProduct,
+        let gate = inputs(mlp.gateProj, k: 2048, v: 512),
+        let up = inputs(mlp.upProj, k: 2048, v: 512),
+        inputs(mlp.downProj, k: 512, v: 2048) != nil
+    else { return nil }
+
+    let routes = indices.size
+    let pair = VerificationProjectionKernel.routed(
+        [x, indices, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases],
+        template: [
+            ("Bits", 4), ("K", 2048), ("V", 512), ("Rows", 1), ("Routes", routes), ("T", x.dtype),
+        ],
+        grid: (512 / 8 * 64, 1, 2 * routes), threadGroup: (64, 1, 1),
+        outputShapes: [[routes, 1, 512], [routes, 1, 512]], outputDTypes: [x.dtype, x.dtype])
+    Qwen4Verification.observeRoutes?(routes)
+    let hidden = activate(pair[0], pair[1])
+    return mlp.downProj(hidden, indices.flattened()).reshaped(1, x.dim(1), 8, 2048)
 }
 
 func pairedQwen4Verification(_ gate: Linear, _ up: Linear, _ x: MLXArray)
@@ -163,6 +226,8 @@ package enum Qwen4Verification {
     @TaskLocal static var observeLayer: (@Sendable (Int, Int, String, Double) -> Void)?
     @TaskLocal package static var expandedQ4 = false
     @TaskLocal package static var pairQ4 = false
+    @TaskLocal package static var routedQ4 = false
+    @TaskLocal package static var observeRoutes: (@Sendable (Int) -> Void)?
     @TaskLocal package static var observeOutput: (@Sendable (Int) -> Void)?
 }
 
