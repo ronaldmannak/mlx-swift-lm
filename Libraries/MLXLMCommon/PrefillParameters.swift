@@ -27,6 +27,12 @@ public struct PrefillParameters: Sendable {
     /// mode (`Benchmarks/DecodeBench`) measures both sides on other hardware.
     public var stepSize: Int?
 
+    /// Allow Glimmer to use native windowed attention on unpadded text prefills.
+    public var museWindowAttention = false
+
+    /// Fuse centered norms on the 6656-wide fp16 Glimmer GPU prefill path.
+    public var museFusedNorm = false
+
     /// How the prompt is divided into forwards. See ``Chunking``.
     public var chunking: Chunking
 

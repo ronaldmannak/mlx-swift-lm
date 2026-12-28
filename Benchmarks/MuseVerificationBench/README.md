@@ -111,3 +111,31 @@ Check `treeRounds`, `adaptiveRounds` and `overlappedRounds` for actual use.
 Discard repetition zero. Divide the sum of tokens after the first by the
 sum of decode durations, and report per-run variation and tokens per call
 alongside throughput. The run includes final synchronization.
+
+## Glimmer prompt processing
+
+For sampled tree runs, add `p1024` to set the prefill step ceiling to 1024.
+Other supported sizes are 256, 512, 1536, 2048, 4096 and 8192. Add `win`
+to use native causal window attention on ordinary sliding caches, or
+`norm` for fused centered RMS normalization on 6656-wide hidden states.
+Both switches default off and target multi-token, single-request fp16
+text chunks on GPU. Window attention requires 128-wide heads. Fusion
+changes reduction order and can change generated tokens.
+
+Compare modes on the same rendered text token IDs with fresh caches.
+The first mode supplies greedy tokens for the quality check. Each mode
+reports logit deltas, total variation over the full vocabulary and argmax
+agreement for the first prediction and 16 more on this fixed continuation.
+
+```sh
+export MUSE_BENCH_TREE=1
+MUSE_PREFILL_QUALITY=1 MUSE_MODES=base,win,p1024-win,p1024-win-norm \
+  "$BENCH" "$MUSE" "$ASSISTANT" "$INPUT" 33 1
+mode=tree-grow-compact-overlap-group-direct
+MUSE_SEED=34 MUSE_MODES="$mode-16,$mode-p1024-win-16,$mode-p1024-win-norm-16" \
+  "$BENCH" "$MUSE" "$ASSISTANT" "$INPUT" 33 3
+```
+
+Report `firstTokenSeconds` after warmup. This wall time includes iterator
+setup and obtaining the first token. Model loading and tokenization are
+excluded. Keep the remaining generation settings fixed between runs.

@@ -150,6 +150,82 @@ struct MuseVerificationBench {
         }
     }
 
+    static func prefillQuality(
+        _ target: MuseGlimmer, _ draft: MuseGlimmerDFlashDraftModel, input: LMInput,
+        modes: [String],
+        guardRun: Bool
+    ) throws {
+        var reference: MLXArray?
+        var anchor: MLXArray?
+        var ids = [Int]()
+        for mode in modes {
+            if guardRun {
+                FileHandle.standardOutput.write(Data("ready\n".utf8))
+                guard readLine() == "run" else {
+                    throw ModelFactoryError.invalidConfiguration("Memory guard")
+                }
+            }
+            var opts = PrefillParameters()
+            let flags = Set(mode.split(separator: "-").map(String.init))
+            for f in flags where f.first == "p" {
+                if let size = Int(f.dropFirst()) { opts.stepSize = size }
+            }
+            opts.mtpLastLogitOnly = true
+            opts.museWindowAttention = flags.contains("win")
+            opts.museFusedNorm = flags.contains("norm")
+            let cache = try target.newCache(parameters: nil)
+            var state = LMOutput.State()
+            state[mtpEmitFlagKey] = true
+            state[mtpTargetLayerIdsKey] = draft.targetLayerIds
+            let output = try target.prepare(input, cache: cache, state: state, prefill: opts)
+            guard case .logits(let result) = output,
+                let taps = result.state?[mtpLastHiddenStatesKey],
+                cache.allSatisfy({ $0.offset == input.text.tokens.size })
+            else { throw ModelFactoryError.invalidConfiguration("Missing state") }
+            var logits = result.logits[0..., -1, 0...]
+            var scores = [MLXArray]()
+            var picks = [Int]()
+            for i in 0 ..< 17 {
+                scores.append(logits.asType(.float32))
+                let t = argMax(logits, axis: -1).item(Int.self)
+                picks.append(t)
+                if reference == nil { ids.append(t) }
+                if i < 16 {
+                    logits =
+                        target(MLXArray([Int32(ids[i])]).reshaped(1, 1), cache: cache)[
+                            0..., -1, 0...]
+                }
+            }
+            let rows = concatenated(scores, axis: 0)
+            let last = taps[0..., -1, 0...].asType(.float32)
+            if reference == nil {
+                reference = rows
+                anchor = last
+            }
+            let tv =
+                abs(softmax(reference!, axis: -1) - softmax(rows, axis: -1)).sum(axis: -1) * 0.5
+            let diff = abs(rows - reference!).max().item(Float.self)
+            let maxTV = tv.max().item(Float.self)
+            let avg = tv.mean().item(Float.self)
+            let firstTV = tv[0].item(Float.self)
+            let hiddenDelta = abs(last - anchor!).max().item(Float.self)
+            guard
+                diff.isFinite && maxTV.isFinite && hiddenDelta.isFinite
+                    && cache.allSatisfy({ $0.offset == input.text.tokens.size + 16 })
+            else {
+                throw ModelFactoryError.invalidConfiguration("Nonfinite logits or cache mismatch")
+            }
+            let row: [String: Any] = [
+                "mode": mode, "tokens": input.text.tokens.size, "ids": picks, "taps": taps.dim(1),
+                "argmaxMatches": zip(ids, picks).filter({ $0 == $1 }).count, "maxTV": maxTV,
+                "meanTV": avg, "firstTV": firstTV,
+                "maxLogitDelta": diff, "maxLastHiddenDelta": hiddenDelta,
+            ]
+            FileHandle.standardOutput.write(
+                try JSONSerialization.data(withJSONObject: row) + Data([10]))
+        }
+    }
+
     static func main() async throws {
         if ProcessInfo.processInfo.environment["MUSE_MICRO"] == "1" {
             try measureAttention()
@@ -215,6 +291,11 @@ struct MuseVerificationBench {
                 : ["ordinary"] + [2, 4, 8, 16].filter { $0 <= maximum }.map(String.init)
                     + ["adaptive"]
         }
+        if env["MUSE_PREFILL_QUALITY"] == "1" {
+            try prefillQuality(
+                target, draft, input: input, modes: modes, guardRun: env["MUSE_GUARD"] == "1")
+            return
+        }
         var reference = [Int]()
         let clock = ProcessInfo.processInfo
         for repetition in 0 ... repeats {
@@ -249,6 +330,10 @@ struct MuseVerificationBench {
                     let flags = mode.split(separator: "-").dropFirst().dropLast()
                     for flag in flags {
                         switch flag {
+                        case "win": parameters.prefill.museWindowAttention = true
+                        case "norm": parameters.prefill.museFusedNorm = true
+                        case "p256", "p512", "p1024", "p1536", "p2048", "p4096", "p8192":
+                            parameters.prefill.stepSize = Int(flag.dropFirst())
                         case "range": parameters.museDecodeOptions.insert(.deviceRanges)
                         case "compact": parameters.museDecodeOptions.insert(.compactSampling)
                         case "group": parameters.museDecodeOptions.insert(.groupedAttention)
