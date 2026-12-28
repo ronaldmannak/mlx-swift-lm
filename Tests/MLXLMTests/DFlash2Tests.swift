@@ -7,11 +7,12 @@
 import Foundation
 import MLX
 import MLXNN
+import Synchronization
 import Testing
 import XCTest
 
 @testable import MLXLLM
-@testable import MLXLMCommon
+@_spi(Pico) @testable import MLXLMCommon
 
 // MARK: - Configuration
 
@@ -1704,13 +1705,20 @@ func testDFlash2NoemaCommitsAndRewindsOrderedWinners() throws {
 
     // A fully matched round commits the anchor and three drafts. Cancelling
     // after one drained draft must restore the state before the second.
-    for drained in [2, 5] {
+    let reports = Mutex<[DFlash2Profile]>([])
+    let observer: @Sendable (DFlash2Profile) -> Void = { report in
+        reports.withLock { $0.append(report) }
+    }
+    for (drained, enabled) in [(2, false), (5, false), (2, true)] {
         let drafter = MockDrafter(script: [Array(expected[1 ... 3])])
         drafter.geometry = model.dflash2Geometry
         let cache = try model.newCache(parameters: parameters)
-        var iterator = try DFlash2SpeculativeTokenIterator(
-            input: LMInput(tokens: prompt), mainModel: model, drafter: drafter, mainCache: cache,
-            parameters: parameters)
+        var iterator = try DFlash2Profile.$onUpdate.withValue(enabled ? observer : nil) {
+            try DFlash2SpeculativeTokenIterator(
+                input: LMInput(tokens: prompt), mainModel: model, drafter: drafter,
+                mainCache: cache,
+                parameters: parameters)
+        }
         defer { iterator.synchronizeGeneration() }
         for token in expected.prefix(drained) {
             let actual = iterator.next()
@@ -1727,6 +1735,63 @@ func testDFlash2NoemaCommitsAndRewindsOrderedWinners() throws {
             #expect(argMax(logits, axis: -1).item(Int32.self) == expected[3])
         }
     }
+    let profiles = reports.withLock { $0 }
+    try #require(profiles.count == 1)
+    #expect(profiles[0].rollbackCount == 1)
+    #expect(profiles[0].cacheCommitCount == 1)
+    #expect(profiles[0].verifiedRows == 4)
+}
+
+@Test
+func testDFlash2OrderedProfilePreservesGreedyIDsAndRoundCounts() throws {
+    let model = try withRandomState(MLXRandom.RandomState(seed: 11)) { try SabiNoemaTests.model() }
+    quantize(model: model, groupSize: 32, bits: 4)
+    try model.prepare()
+    var config = tinyConfig(window: 16, vocab: 128)
+    config.numTargetLayers = model.dflash2Geometry.layerCount
+    let drafter = withRandomState(MLXRandom.RandomState(seed: 7)) { DFlash2DraftModel(config) }
+    eval(model)
+    eval(drafter)
+    let input = LMInput(tokens: MLXArray([Int32(3), 17, 42, 8]))
+    let parameters = GenerateParameters(maxTokens: 5, temperature: 0)
+    var ordinary = try TokenIterator(input: input, model: model, parameters: parameters)
+    var expected = [Int]()
+    while let token = ordinary.next() { expected.append(token) }
+    let reports = Mutex<[DFlash2Profile]>([])
+    let observer: @Sendable (DFlash2Profile) -> Void = { report in
+        reports.withLock { $0.append(report) }
+    }
+    var baseline: SpeculativeDecodingTelemetry?
+    for enabled in [false, true] {
+        // Only construction inherits the observer. The worker may drain elsewhere.
+        var iterator = try DFlash2Profile.$onUpdate.withValue(enabled ? observer : nil) {
+            try DFlash2SpeculativeTokenIterator(
+                input: input, mainModel: model, drafter: drafter, parameters: parameters)
+        }
+        defer { iterator.synchronizeGeneration() }
+        var ids = [Int]()
+        while let token = iterator.next() { ids.append(token) }
+        #expect(ids == expected)
+        let telemetry = try #require(iterator.speculativeDecodingTelemetry)
+        if enabled { #expect(telemetry == baseline) } else { baseline = telemetry }
+        let pending = reports.withLock { $0.isEmpty }
+        #expect(pending)
+        iterator.finalizeGeneration()
+        iterator.finalizeGeneration()
+    }
+
+    let profiles = reports.withLock { $0 }
+    try #require(profiles.count == 1)
+    let profile = profiles[0]
+    #expect(profile.roundCount == baseline?.roundCount)
+    #expect(profile.verifiedRows == baseline?.targetVerifiedTokenCount)
+    #expect(profile.cacheCommitCount == profile.roundCount)
+    #expect(profile.rollbackCount == 0)
+    let costs = [
+        profile.draftBodySeconds, profile.draftHeadSeconds, profile.selectionSeconds,
+        profile.verificationSeconds, profile.cacheSeconds,
+    ]
+    #expect(costs.allSatisfy { $0.isFinite && $0 > 0 })
 }
 
 @Test

@@ -116,6 +116,7 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
     /// Recurrent captures of the last committed round, for ``finalizeGeneration()``.
     private var committedCaptures: [GatedDeltaCapture] = []
 
+    private var profiler: DFlash2Profiler?
     private var telemetry = SpeculativeDecodingTelemetry()
     public var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? {
         telemetry.roundCount > 0 ? telemetry : nil
@@ -271,6 +272,9 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         self.draftSuppressor = makeSuppressTokensProcessor(model: mainModel)
         self.sampler = parameters.sampler()
 
+        if let observer = DFlash2Profile.onUpdate, orderedV2 != nil, orderedTarget == nil {
+            profiler = DFlash2Profiler(observer: observer)
+        }
         let prefillStart = Date.timeIntervalSinceReferenceDate
         try prepare(
             input: input, prefilledPrefixTokens: prefilledPrefixTokens,
@@ -404,18 +408,19 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             inFlight = nil
             return 0
         }
+        profiler?.begin()
         let masks = MLXArray(Array(repeating: Int32(drafter.maskTokenId), count: drafts))
         let block = concatenated([anchor.asType(.int32), masks]).expandedDimensions(axis: 0)
+        var proposalRequest = DFlash2ProposalRequest(
+            block: block, targetHidden: targetHidden, contextPosition: contextPosition,
+            validRows: validRows, temperature: temperature, suppressedTokens: draftSuppressor)
+        proposalRequest.profiler = profiler
         // Drafts and rejection draws share this iterator's random state.
         let proposal = withRandomState(randomState) {
-            drafter.propose(
-                DFlash2ProposalRequest(
-                    block: block, targetHidden: targetHidden, contextPosition: contextPosition,
-                    validRows: validRows, temperature: temperature,
-                    suppressedTokens: draftSuppressor),
-                target: target, state: &drafterState)
+            drafter.propose(proposalRequest, target: target, state: &drafterState)
         }
         let draftTokens = proposal.tokens.flattened().asType(.int32)
+        profiler?.proposalReady(draftTokens)
         let request = DFlash2VerifyRequest(
             tokens: concatenated([anchor.asType(.int32), draftTokens]).expandedDimensions(axis: 0),
             position: position,
@@ -426,6 +431,7 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             ?? orderedV2?.verifyInOrder(request, cache: cache, stopAtRejection: processor == nil)
             ?? target.dflash2Verify(request, cache: cache)
         if verify.orderedAcceptance == nil { asyncEval(verify.logits) }
+        profiler?.verified(verify)
         let rows = verify.logits.dim(1)
         telemetry.recordRound(
             drafted: drafts, accepted: 0, targetVerified: rows,
@@ -454,6 +460,7 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
     private mutating func speculateRound() {
         guard let round = inFlight else { return }
         inFlight = nil
+        profiler?.begin()
         let gamma = round.width - 1
 
         let remaining = maxTokens.map { $0 - producedTokens } ?? Int.max
@@ -498,6 +505,7 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             }
         }
 
+        profiler?.accepted()
         let kept = Swift.min(accepted, pendingTokens.count)
         if !overlap || kept < accepted {
             // Without lookahead, replay exactly the retained prefix once. An early EOS may
@@ -515,11 +523,14 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             } else {
                 commitRecurrentState(round.verify.recurrentCaptures, validCount: validCount)
             }
+            profiler?.replayed(recurrentCaches)
             if !reachedEOS && pendingTokens.count < remaining {
                 appendedRows = buildNextRound(
                     after: round, bonus: bonus, validCount: validCount)
             }
         }
+        // Starting the next proposal above must not be charged to cache commit.
+        profiler?.begin()
         if reachedEOS { inFlight = nil }
 
         let committed = anchorPosition + kept + 1
@@ -537,6 +548,7 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         producedTokens += pendingTokens.count
         anchorPosition = committed
         committedCaptures = round.verify.recurrentCaptures
+        profiler?.committed()
     }
 
     /// `[S, vocab]` verify logits through the processor, row by row on a copy
@@ -709,10 +721,14 @@ extension DFlash2SpeculativeTokenIterator: GenerationFinalizingTokenIterator {
             ordinary?.finalizeGeneration()
             return
         }
-        defer { processor?.finalizeGeneration() }
+        defer {
+            processor?.finalizeGeneration()
+            profiler?.finish()
+        }
         let kept = Swift.min(pendingIndex, committedAcceptedCount)
         let rewind = committedAcceptedCount - kept
         guard rewind > 0 else { return }
+        profiler?.begin()
         for entry in cache {
             if let recurrent = entry as? MambaCache {
                 recurrent.offset -= rewind
@@ -723,6 +739,7 @@ extension DFlash2SpeculativeTokenIterator: GenerationFinalizingTokenIterator {
         commitRecurrentState(committedCaptures, validCount: MLXArray(Int32(kept + 1)))
         anchorPosition -= rewind
         committedAcceptedCount = kept
+        profiler?.rolledBack(recurrentCaches)
     }
 }
 
