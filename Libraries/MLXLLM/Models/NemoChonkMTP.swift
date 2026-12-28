@@ -467,27 +467,31 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
 
     /// A resident greedy chat can deliver target tokens before opening its private head.
     /// Reserve the head up front. Return nil from the one-shot loader to stay on the target.
+    /// Compare the two-window promotion rule and last-row prediction independently.
     @_spi(Pico) public convenience init(
         residentTarget target: NemoChonkModel, prompt: [Int], policy: NemoChonkDraftPolicy,
         sharedVerification: Bool, promptChunkSize: Int, editPrefix: VerifiedEditPrompt?,
-        captureEditPrompt: Bool, loadPredictor: @escaping () -> NemoChonkPredictor?
+        captureEditPrompt: Bool, sustainAcceptance: Bool = true, lastOnly: Bool = true,
+        loadPredictor: @escaping () -> NemoChonkPredictor?
     ) throws {
         guard target.pages == nil, !target.isTensorParallel else {
             throw ModelFactoryError.invalidConfiguration(
                 "Deferred Nemo drafting requires a resident single-rank target")
         }
+        let chat = editPrefix == nil && !captureEditPrompt
         try self.init(
             target: target, setup: .deferred(loadPredictor), prompts: [prompt], policy: policy,
             sharedVerification: sharedVerification, promptChunkSize: promptChunkSize,
             usePromptLookup: false, samplingParameters: nil,
-            editPrefix: editPrefix, captureEditPrompt: captureEditPrompt)
+            editPrefix: editPrefix, captureEditPrompt: captureEditPrompt,
+            confirmPair: chat && sustainAcceptance, lastOnly: chat && lastOnly)
     }
 
     private init(
         target: NemoChonkModel, setup: Setup, prompts: [[Int]], policy: NemoChonkDraftPolicy,
         sharedVerification: Bool?, promptChunkSize: Int?, usePromptLookup: Bool,
         samplingParameters: GenerateParameters?, editPrefix: VerifiedEditPrompt?,
-        captureEditPrompt: Bool
+        captureEditPrompt: Bool, confirmPair: Bool = false, lastOnly: Bool = false
     ) throws {
         if let p = samplingParameters {
             guard p.temperature.isFinite, p.temperature > 0,
@@ -499,11 +503,6 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             targetSampler = p.sampler()
         } else {
             targetSampler = nil
-        }
-        let lastOnly: Bool
-        switch setup {
-        case .deferred: lastOnly = editPrefix == nil && !captureEditPrompt
-        case .ready: lastOnly = false
         }
         switch policy {
         case .fixed(let depth):
@@ -522,7 +521,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
                 limit: target.configuration.mtp?.depth ?? 3,
                 resident: target.pages == nil && prompts.count == 1
                     && target.configuration.mtp?.shortcutMoE == true
-                    && !usePromptLookup && samplingParameters == nil, confirmPair: lastOnly)
+                    && !usePromptLookup && samplingParameters == nil, confirmPair: confirmPair)
         }
         guard (1 ... 2).contains(prompts.count),
             let first = prompts.first, !first.isEmpty,

@@ -73,6 +73,41 @@ struct NemoMTPTests {
         #expect(deferred.accepted == eager.accepted)
     }
 
+    @Test(
+        "Every resident Nano draft policy preserves the target's first 48 IDs",
+        arguments: [false, true], [false, true])
+    func adaptiveOpening(sustainAcceptance: Bool, lastOnly: Bool) throws {
+        let json = NemoChonkTests.configJSON.replacingOccurrences(
+            of: "\"residual\":",
+            with: """
+                "mtp":{"n_layers":1,"depth":3,"norm_strategy":"megatron","is_moe":true,
+                "shortcut_moe":true,"dsa":{"topk":4,"n_heads":2,"head_dim":32,"norm_eps":1e-06}},
+                "residual":
+                """)
+        let cfg = try JSONDecoder().decode(NemoChonkConfiguration.self, from: Data(json.utf8))
+        let target = withRandomState(MLXRandom.RandomState(seed: 0)) { NemoChonkModel(cfg) }
+        target.train(false)
+        let head = withRandomState(MLXRandom.RandomState(seed: 7)) {
+            NemoPredictionHead(cfg, dsa: cfg.dsa, shortcut: true, quantization: nil)
+        }
+        head.train(false)
+        let prompt = [3, 17, 5, 9, 22, 41, 8, 30, 12, 7]
+        var ordinary = try TokenIterator(
+            input: LMInput(tokens: MLXArray(prompt.map(Int32.init))), model: target,
+            parameters: GenerateParameters(maxTokens: 48, temperature: 0))
+        let iterator = try NemoChonkMTPGreedyIterator(
+            residentTarget: target, prompt: prompt, policy: .adaptive, sharedVerification: true,
+            promptChunkSize: 512, editPrefix: nil, captureEditPrompt: false,
+            sustainAcceptance: sustainAcceptance, lastOnly: lastOnly
+        ) { NemoChonkPredictor(target: target, head: head) }
+        for _ in 0 ..< 48 {
+            let next = ordinary.next()
+            let expected = try #require(next)
+            #expect(iterator.next() == [expected])
+        }
+        #expect(iterator.roundsByDepth[2] > 0)
+    }
+
     @Test func verifiedEditReusesOnlyTargetPrompt() throws {
         let target = try NemoChonkTests.makeModel()
         target.train(false)
