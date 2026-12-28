@@ -119,6 +119,23 @@ final class Qwen4ExpertPagesTests: XCTestCase {
         }
     }
 
+    func testFixedBankMatchesMappedDecodeAndExposesAllCompileInputs() throws {
+        let p = try projection(file())
+        let mapped = Pages.Layer(gate: p, up: p, down: p)
+        let bank = Pages.FixedBank(mapped.tensors)
+        XCTAssertEqual(bank.innerState().count, 9)
+        let fixed = Pages.Layer(gate: p, up: p, down: p, fixed: bank)
+        let x = MLXArray.ones([1, 1, width], dtype: .bfloat16)
+        for ids: [Int32] in [[64, 3, 64, 0, 6, 1, 61, 4], Array(repeating: 7, count: 8)] {
+            let routes = MLXArray(ids).reshaped(1, 1, 8)
+            let a = mapped.project(x, indices: routes)
+            let b = fixed.project(x, indices: routes)
+            XCTAssertNil(b.inverseOrder)
+            XCTAssertEqual(b.output.shape, a.output.shape)
+            XCTAssertEqual(b.output.asData().data, a.output.asData().data)
+        }
+    }
+
     func testStagedDecodeMatchesMappedRoutesAndLeavesPrefillUnchanged() throws {
         let p = try projection(file())
         let mapped = Pages.Layer(gate: p, up: p, down: p)

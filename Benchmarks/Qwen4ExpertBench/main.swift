@@ -7,7 +7,7 @@ import MLXLLM
 import MLXLMCommon
 
 private enum Mode: String {
-    case resident, eager, sync, trace, streamed, staged, persistent, adaptive
+    case resident, eager, sync, trace, streamed, staged, persistent, adaptive, fixed
 }
 private enum Failure: Error {
     case usage, invalidPrompt, unsupportedCheckpoint, incompleteGeneration
@@ -49,6 +49,7 @@ private func run() throws {
     case .streamed: decode = .mapped
     case .staged: decode = .staged
     case .persistent: decode = .persistent
+    case .fixed: decode = .fixed
     case .adaptive:
         let value = ProcessInfo.processInfo.environment["QWEN4_BENCH_EXPERT_CACHE_MIB"] ?? "2160"
         guard let mib = Int(value), mib >= 0, mib << 20 <= Qwen4ExpertPlan.maximumCacheBytes else {

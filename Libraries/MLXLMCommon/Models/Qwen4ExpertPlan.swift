@@ -4,7 +4,7 @@ import Foundation
 
 /// A local 35B A3B affine 4-bit checkpoint with file-backed experts and n-grams.
 /// Keep the files immutable until the model and all pending GPU work are released.
-/// Each load creates a private decode buffer and adaptive cache.
+/// Each load creates its own expert storage.
 public struct Qwen4ExpertPlan: Sendable, Equatable {
     package let ngrams: Qwen4NGramPlan
     private let config: Data
@@ -15,6 +15,7 @@ public struct Qwen4ExpertPlan: Sendable, Equatable {
     /// Reserve this much additional memory for decode buffers and cached experts.
     public var bufferBytes: Int { cacheBytes + (14 << 20) }
     private let cacheBytes: Int
+    private let fixed: Bool
 
     /// Enough for every routed expert.
     public static let maximumCacheBytes = 256 * Qwen4ExpertPages.AdaptiveCache.bytesPerSlot
@@ -22,6 +23,18 @@ public struct Qwen4ExpertPlan: Sendable, Equatable {
     /// Validate all projections before reducing the weight reservation. The cache
     /// adapts to live headroom within this caller-supplied ceiling.
     public static func prepare(in directory: URL, cacheBytes: Int) throws -> Self {
+        try prepare(in: directory, cacheBytes: cacheBytes, fixed: false)
+    }
+
+    /// Load every expert into an immutable bank at model open. This reserves
+    /// the full cache and cannot shrink under pressure. Use only when the model,
+    /// all banks and inference buffers can remain resident for the entire session.
+    /// Opening fails if the adaptive capacity check cannot admit the full bank.
+    public static func prepareFixed(in directory: URL) throws -> Self {
+        try prepare(in: directory, cacheBytes: maximumCacheBytes, fixed: true)
+    }
+
+    private static func prepare(in directory: URL, cacheBytes: Int, fixed: Bool) throws -> Self {
         guard (0 ... maximumCacheBytes).contains(cacheBytes),
             let ngrams = try Qwen4NGramPlan.prepare(in: directory)
         else { throw Qwen4ExpertPages.invalid("unsupported checkpoint or cache budget") }
@@ -30,7 +43,8 @@ public struct Qwen4ExpertPlan: Sendable, Equatable {
         let pages = try makePages(directory, config, .mapped)
         return Self(
             ngrams: ngrams, config: config, shards: shards,
-            offloadedBytes: ngrams.byteCount + pages.byteCount, cacheBytes: cacheBytes)
+            offloadedBytes: ngrams.byteCount + pages.byteCount, cacheBytes: cacheBytes, fixed: fixed
+        )
     }
 
     private static func makePages(
@@ -56,7 +70,7 @@ public struct Qwen4ExpertPlan: Sendable, Equatable {
             data == config, try safetensorWeightURLs(in: directory) == ngrams.files,
             try ngrams.files.map(ExpertShardIdentity.init) == shards
         else { throw Qwen4ExpertPages.invalid("checkpoint or loading mode changed") }
-        return try Self.makePages(directory, data, .adaptive(budget: cacheBytes))
+        return try Self.makePages(directory, data, fixed ? .fixed : .adaptive(budget: cacheBytes))
     }
 }
 

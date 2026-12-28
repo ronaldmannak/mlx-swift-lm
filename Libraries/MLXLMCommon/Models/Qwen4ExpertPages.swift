@@ -2,6 +2,7 @@
 
 import Foundation
 import MLX
+import MLXNN
 
 #if canImport(Darwin)
 import Darwin
@@ -23,7 +24,7 @@ package struct Qwen4ExpertPages {
     }
 
     package enum DecodeMode {
-        case mapped, staged, persistent
+        case mapped, staged, persistent, fixed
         case adaptive(budget: Int)
     }
 
@@ -54,6 +55,15 @@ package struct Qwen4ExpertPages {
             cache = nil
         case .staged:
             pool = DecodePool()
+            cache = nil
+        case .fixed:
+            let limits = AdaptiveCache.systemLimits(allocated: 0)
+            guard
+                AdaptiveCache.capacity(
+                    physical: limits.physical, available: limits.available,
+                    budget: Qwen4ExpertPlan.maximumCacheBytes) == text.numExperts
+            else { throw Self.invalid("insufficient headroom for fixed expert banks") }
+            pool = nil
             cache = nil
         case .persistent:
             pool = DecodePool(persistent: true)
@@ -96,6 +106,12 @@ package struct Qwen4ExpertPages {
                     cache: cache, layer: layer))
         }
         guard tensors.isEmpty else { throw Self.invalid("unexpected routed weights") }
+        if case .fixed = decode {
+            // Validate the entire checkpoint before allocating any bank.
+            for i in result.indices {
+                result[i].fixed = FixedBank(result[i].tensors)
+            }
+        }
         layers = result
         namespaces = prefixes
     }
@@ -403,6 +419,10 @@ package struct Qwen4ExpertPages {
         {
             let order = rows.map { MLXArray($0.map(Int32.init)) } ?? MLXArray(0 ..< indices.size)
             let slots = order.asType(indices.dtype).reshaped(indices.shape)
+            return Self.gather(expanded, slots: slots, weights: weights)
+        }
+
+        static func gather(_ expanded: MLXArray, slots: MLXArray, weights: [MLXArray]) -> MLXArray {
             func project(_ x: MLXArray, _ start: Int) -> MLXArray {
                 MLX.gatherQuantizedMM(
                     x, weights[start], scales: weights[start + 1], biases: weights[start + 2],
@@ -415,6 +435,24 @@ package struct Qwen4ExpertPages {
 
     }
 
+    /// Expose the planes as compile inputs. No slot metadata or writable pool
+    /// survives initialization, so the router's expert IDs are always row IDs.
+    final class FixedBank: Module {
+        let weights: [MLXArray]
+
+        init(_ tensors: [Tensor]) {
+            let count = tensors[0].spec.shape[0]
+            let bank = ExpertBank(capacity: count, planes: tensors.map(\.plane))
+            bank.fill((0 ..< count).map { ($0, $0) }, group: 3) { id, first, rows in
+                for (i, row) in rows.enumerated() {
+                    tensors[first + i].read(id, to: row.baseAddress!)
+                }
+            }
+            weights = bank.weights
+            super.init()
+        }
+    }
+
     struct Layer {
         let gate: Projection
         let up: Projection
@@ -422,14 +460,21 @@ package struct Qwen4ExpertPages {
         var pool: DecodePool?
         var cache: AdaptiveCache?
         var layer = 0
+        var fixed: FixedBank?
+
+        var tensors: [Tensor] {
+            [gate, up, down].flatMap { [$0.weight, $0.scales, $0.biases] }
+        }
 
         func project(_ x: MLXArray, indices: MLXArray, forward: ExpertForward? = nil) -> (
             output: MLXArray, inverseOrder: MLXArray?
         ) {
             let expanded = MLX.expandedDimensions(x, axes: [-2, -3])
+            if let fixed, x.size == x.dim(-1) || (x.ndim == 3 && x.dim(1) == 1) {
+                return (DecodePool.gather(expanded, slots: indices, weights: fixed.weights), nil)
+            }
             // Decoding feeds one position per row. Prompts keep their own path.
             if let pool, x.size == x.dim(-1) || (x.ndim == 3 && x.dim(1) == 1) {
-                let tensors = [gate, up, down].flatMap { [$0.weight, $0.scales, $0.biases] }
                 let selected = cache?.pool(for: layer) ?? pool
                 return (
                     selected.decode(
@@ -442,7 +487,7 @@ package struct Qwen4ExpertPages {
                 sorted
                 ? gatherSort(x: expanded, indices: indices) : (expanded, indices, MLXArray())
             let routeIDs = routes.asArray(Int32.self)
-            let tensors = [gate, up, down].flatMap { [$0.weight, $0.scales, $0.biases] }
+            let tensors = self.tensors
             // Stage a sorted prompt one tile at a time. Return its buffers at
             // layer exit instead of retaining prompt storage in the decode cache.
             let staging = sorted && pool != nil ? DecodePool() : nil

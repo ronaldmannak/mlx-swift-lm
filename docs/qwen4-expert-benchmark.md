@@ -88,3 +88,17 @@ At the first single-row call and every 64 steps thereafter, the policy takes the
 On a macOS memory warning, the limit halves. Layers above it shrink one at a time and keep their most recent experts, and no layer grows. A critical event discards the banks and uses shared staging. In-flight work can retain its inputs until released. After a normal event it waits 64 single-row steps before considering larger banks. Capacity changes copy the most recent experts to the new bank.
 
 The JSON `expertCache` reports current slots per layer, allocated layer count, configured capacity in bytes, cumulative requests, hits and trims. Counters include any extra decode forward scheduled by the iterator. A hit means a route avoided a packed copy. Measure actual disk reads separately and compare hashes at the same prefill ceiling. Test the target memory tier under sustained pressure before considering application defaults.
+
+## Fixed expert banks
+
+Use `Qwen4ExpertPlan.prepareFixed(in:)` when all experts can stay resident for the model's lifetime. The existing `prepare(in:cacheBytes:)` always retains adaptive behavior, even at the maximum budget. Both plans use file-backed n-grams.
+
+```sh
+export QWEN4_BENCH_MLX_CACHE_MIB=512
+"$bench" "$MODEL" resident 512 256 prompt.json
+"$bench" "$MODEL" fixed 512 256 prompt.json
+```
+
+Opening the fixed plan checks that the adaptive headroom calculation admits all 256 slots per layer. It then copies 17,280 MiB into immutable MLX arrays before the first forward. This cost is included in `loadSeconds`. Reserve space for the other weights, buffers and context as well. The check cannot account for later allocations or other applications. Fixed banks never shrink under pressure. Release the model to reclaim them.
+
+Single-position decode uses the router's expert IDs directly as GPU row indices. The compiled trace takes all nine planes per layer as inputs. Multi-position prompts still use the tiled file reader. Compare `tokenSHA256` and `decodeTPS` with the resident run at the same prompt and step size. Only adaptive runs report cache replacement counters.

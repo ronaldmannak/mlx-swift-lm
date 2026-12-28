@@ -1664,7 +1664,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        guard !training, x.size == x.dim(-1), shardingGroup == nil, pages == nil,
+        guard !training, x.size == x.dim(-1), shardingGroup == nil, canCompileExperts,
             routeObserver == nil
         else {
             return forward(x)
@@ -1842,7 +1842,13 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
 
     var isFused: Bool { sharedProjection.isReady(sharedProjections) }
     var fusionState: [Bool] { [isFused, router.ready(for: gate) != nil] }
-    var fusedModules: [Module] { sharedProjection.modules + router.modules }
+    var canCompileExperts: Bool { pages == nil || pages?.fixed != nil }
+
+    var fusedModules: [Module] {
+        var modules = sharedProjection.modules + router.modules
+        if let fixed = pages?.fixed { modules.append(fixed) }
+        return modules
+    }
 
     func prepareFusedProjection() throws {
         router.prepare(gate)
@@ -2307,7 +2313,7 @@ private final class Qwen4ExpDecoderLayer: Module {
         // Decoding one token runs the layer as compiled traces, which merge the elementwise
         // steps. The attention and its caches stay outside: the caches grow every token.
         if !training, h.dim(1) == 1, convMask == nil, ple == nil, mlp.shardingGroup == nil,
-            mlp.routeObserver == nil, mlp.pages == nil
+            mlp.routeObserver == nil, mlp.canCompileExperts
         {
             // This path has no PLE. Keep compiled decode unchanged and compute the
             // selected mixed input separately, outside the compiled trace.
@@ -2576,7 +2582,8 @@ package final class Qwen4ExpModelInner: Module {
         let convMask = (cache?[firstLinear] as? ArraysCache)?.makeMask(N: h.dim(1))
         let rotary = rotary(positions: positions, batch: h.dim(0), length: h.dim(1), cache: cache)
 
-        let forward = h.dim(1) == 1 && layers.first?.mlp.pages != nil ? ExpertForward() : nil
+        let pages = layers.first?.mlp.pages
+        let forward = h.dim(1) == 1 && pages != nil && pages?.fixed == nil ? ExpertForward() : nil
         defer { forward?.finish() }
         h = tiled(h, repetitions: [1, 1, hc])
         for (i, layer) in layers.enumerated() {
