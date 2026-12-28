@@ -101,6 +101,20 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     var kvCachePlan: KVCachePlan { mainCacheStorage.plan }
     var drafterState: MTPDrafterState?
     private var promptLookup: VerifiedPromptLookup?
+    private var useTree = false
+    /// Benchmark only. Fences change scheduling, so never use these samples for throughput.
+    package var museTimings: [[Double]]?
+    private var museOptions: MuseDecodeOptions = []
+    private struct MuseDraft {
+        let width: Int
+        let tokens: MLXArray
+        let proposal: MLXArray?
+        let branches: MuseBranches?
+    }
+    private var nextMuseDraft: MuseDraft?
+    package private(set) var adaptiveMuseRounds = 0
+    package private(set) var overlappedMuseRounds = 0
+    public private(set) var sampledTreeRounds = 0
     private let shareInklingHead: Bool
     private let orderInklingVerification: Bool
     private let singleTokenVerification: Bool
@@ -417,7 +431,13 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             ?? (drafter as? any StatefulMTPDrafterModel)?
             .makeState(parameters: parameters)
 
-        self.sampler = parameters.sampler()
+        var sampling = parameters
+        if let seed = MuseDecodeOptions.benchmarkSeed, parameters.seed == nil,
+            drafter is any SampledTreeDrafter
+        {
+            sampling.seed = seed
+        }
+        self.sampler = sampling.sampler()
         self.matchSeededSamples = parameters.seed != nil && parameters.temperature > 0
         self.orderInklingVerification =
             sampler.repeatsTokens && mainModel is any Inkling2LanguageModel
@@ -435,7 +455,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             // Separate from the sampler's stream, which draws the first token from the same seed.
             let proposalSampler = DraftProposalSampler(
                 distribution: distribution, suppressor: suppressor,
-                randomState: parameters.seed.map { MLXRandom.RandomState(seed: $0 &+ 1) }
+                randomState: sampling.seed.map { MLXRandom.RandomState(seed: $0 &+ 1) }
                     ?? MLXRandom.RandomState())
             self.proposalSampler = proposalSampler
             self.draftSampler = proposalSampler
@@ -459,6 +479,27 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             drafterBlockSize, Self.maximumBlockSize(for: mainCache),
             orderInklingVerification ? 4 : Int.max)
         self.blockSize = effectiveBlockSize
+        let eligibleMuse =
+            (parameters.useMuseDraftTree || !parameters.museDecodeOptions.isEmpty)
+            && parameters.seed == nil
+            && parameters.temperature > 0 && parameters.topK > 1
+            && parameters.logProbabilities == nil && !parameters.usePromptLookup
+            && processor == nil && suppressor == nil && proposalSampler != nil
+            && input.image == nil && input.video == nil && input.audio == nil
+            && input.text.mask == nil && input.text.tokens.ndim <= 2
+            && (input.text.tokens.ndim == 1 || input.text.tokens.dim(0) == 1)
+            && parameters.kvCache == nil && parameters.maxKVSize == nil
+            && parameters.kvBits == nil && parameters.kvScheme == nil
+            && blockSizing == .fixed && mtpContinuation == nil
+            && drafter is any SampledTreeDrafter
+            && drafter.targetLayerIds?.isEmpty == false
+            && (mainModel as? any SampledTreeTarget)?.supportsTree(cache: mainCache) == true
+        useTree = eligibleMuse && parameters.useMuseDraftTree
+        if eligibleMuse {
+            museOptions = parameters.museDecodeOptions
+            if parameters.minP > 0 || parameters.topK > 256 { museOptions.remove(.compactSampling) }
+        }
+
         if blockSizing == .adaptive {
             self.blockSizer = MTPBlockSizer(
                 maximumBlockSize: effectiveBlockSize,
@@ -934,6 +975,40 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         )
     }
 
+    private static func appendMuseRows(
+        _ writes: [(MLXArray, MLXArray)], rows: MLXArray, to cache: [KVCache]
+    ) {
+        for (layer, write) in zip(cache, writes) {
+            _ = layer.update(keys: write.0.take(rows, axis: 2), values: write.1.take(rows, axis: 2))
+        }
+    }
+
+    private func prepareMuseDraft(
+        _ model: any SampledTreeDrafter, state: MTPDrafterState,
+        anchor: MLXArray, hidden: MLXArray, width: Int,
+        sampler: DraftProposalSampler
+    ) -> MuseDraft {
+        let tree = useTree && (4 ... 16).contains(width)
+        if tree, museOptions.contains(.adaptiveTree),
+            let nodes = model.adaptiveDraft(
+                target: mainModel, anchor: anchor, width: width,
+                state: state, random: sampler.randomState)
+        {
+            return MuseDraft(
+                width: width, tokens: nodes.tokens[1...].reshaped(1, -1),
+                proposal: nil, branches: nodes)
+        }
+        var snapshot = state
+        let count = tree ? SampledTreeLayout(width: width).primary + 1 : width
+        // Glimmer reads only the assistant history and the new anchor. Its draft is read-only.
+        let ids = model.draftBlock(
+            target: mainModel, lastToken: anchor, lastHidden: hidden,
+            sharedKV: [:], positionDeltas: nil, queryOffset: state.nextPosition,
+            blockSize: count, state: &snapshot, sampler: sampler)
+        return MuseDraft(
+            width: width, tokens: ids, proposal: sampler.takeProposals(), branches: nil)
+    }
+
     /// Single round: draft `blockSize - 1` tokens, verify with main, accept
     /// the longest matching prefix, emit the bonus correction.
     mutating func speculateRound(verified: VerifiedWindowRow? = nil) {
@@ -943,6 +1018,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         discardSpeculativePromptCacheCheckpoints(mainCache)
 
         let roundStart = ContinuousClock.now
+        var draftEnd = roundStart
+        var verifyEnd = roundStart
+        var settleEnd = roundStart
         // Reserve one output for the correction. A prompt hit skips the learned
         // drafter and can still pay even when the sizer prefers a plain step.
         let remaining = (maxTokens ?? Int.max) - tokenCount
@@ -1041,8 +1119,31 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         let bonusToken = y.tokens
         let copiesBefore = qwen4CopyRounds
+        var prepared: MuseDraft?
+        if verified == nil, copy == nil, let state = drafterState, let sampler = proposalSampler,
+            !museOptions.intersection([.adaptiveTree, .overlapDraft]).isEmpty,
+            let model = drafter as? any SampledTreeDrafter
+        {
+            if let ready = nextMuseDraft, ready.width == numDraft + 1 {
+                prepared = ready
+                overlappedMuseRounds += 1
+            } else {
+                prepared = prepareMuseDraft(
+                    model, state: state, anchor: bonusToken,
+                    hidden: bonusSlotHidden, width: numDraft + 1, sampler: sampler)
+            }
+        }
+        nextMuseDraft = nil
+        let branches = prepared?.branches
+        let layout =
+            useTree && verified == nil && (4 ... 16).contains(numDraft + 1)
+            ? SampledTreeLayout(
+                width: numDraft + 1, deviceRanges: museOptions.contains(.deviceRanges),
+                branches: branches) : nil
         let draftTokens: MLXArray
-        if let verified {
+        if let prepared {
+            draftTokens = prepared.tokens
+        } else if let verified {
             draftTokens = verified.drafts
         } else if let copy {
             draftTokens = MLXArray(copy).reshaped(1, -1)
@@ -1057,7 +1158,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 sharedKV: sharedKV,
                 positionDeltas: state[mtpPositionDeltasKey],
                 queryOffset: queryOffset,
-                blockSize: numDraft + 1,  // total round size: bonus + numDraft
+                blockSize: (layout?.primary ?? numDraft) + 1,
                 state: &currentDrafterState,
                 sampler: draftSampler
             )
@@ -1099,8 +1200,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         // A drafter draws every draft through the sampler, or none: then it drafts without
         // drawing, and each proposal is the draft itself.
-        let proposal = proposalSampler?.takeProposals()
-        guard proposal.map({ $0.dim(0) == numDraft }) ?? true else {
+        let proposal = prepared?.proposal ?? proposalSampler?.takeProposals()
+        guard
+            branches != nil
+                || (proposal.map({ $0.dim(0) == (layout?.primary ?? numDraft) }) ?? (layout == nil))
+        else {
             if let round { mainCacheStorage.rollback(round) }
             switchToPassthrough(
                 reason: "MTP drafter drew a different number of proposals than it drafted; "
@@ -1108,6 +1212,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             return
         }
 
+        if museTimings != nil, layout == nil {
+            eval([draftTokens] + (proposal.map { [$0] } ?? []))
+            draftEnd = .now
+        }
         let verifyBegan = observeChatRound == nil ? nil : ContinuousClock.now
         // Verify [bonus, draft_1, ..., draft_numDraft] and retain the hidden rows.
         var verifyState = state
@@ -1115,11 +1223,63 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         verifyState[mtpTargetLayerIdsKey] = drafter.targetLayerIds
         let verifyTokens = concatenated([bonusToken, flatDraftTokens])
         let verifyInput = LMInput.Text(tokens: verifyTokens)
-        let verifyStart = verifyInput.tokens.dim(0) - (numDraft + 1)
+        let verifyStart = verifyInput.tokens.dim(0) - (flatDraftTokens.size + 1)
         verifyState[mtpCacheCheckpointIndexKey] = nativeHybridRewind ? 1 : nil
         let verifyCache = nativeHybridRewind ? mainCache : round!.caches
         let mainResult: LMOutput
-        if let verified {
+        var treeTokens: [Int]?
+        var deferredWrites: (writes: [(MLXArray, MLXArray)], rows: MLXArray)?
+        if let layout, let proposalSampler,
+            let target = mainModel as? any SampledTreeTarget
+        {
+            let tree = proposal.map {
+                SampledTree(
+                    layout: layout, anchor: bonusToken, drafts: flatDraftTokens,
+                    proposal: $0, random: proposalSampler.randomState)
+            }
+            let inputs = branches?.tokens ?? tree!.tokens
+            if museTimings != nil {
+                eval(inputs)
+                draftEnd = .now
+            }
+            let pass = MuseDecodeOptions.$verification.withValue(museOptions) {
+                target.scoreTree(
+                    inputs.reshaped(1, -1), layout: layout,
+                    cache: mainCache, layers: drafter.targetLayerIds ?? [])
+            }
+            guard var kept = pass.output.state, let taps = kept[mtpLastHiddenStatesKey],
+                pass.writes.count == verifyCache.count
+            else {
+                if let round { mainCacheStorage.rollback(round) }
+                switchToPassthrough(reason: "incomplete tree verification")
+                return
+            }
+            if museTimings != nil {
+                eval(pass.output.logits, taps)
+                verifyEnd = .now
+            }
+            let compact = museOptions.contains(.compactSampling)
+            let chosen: (rows: MLXArray, emitted: [Int])
+            if let branches {
+                adaptiveMuseRounds += 1
+                chosen = branches.settle(
+                    logits: pass.output.logits[0], sampler: proposalSampler, compact: compact)
+            } else {
+                chosen = tree!.settle(
+                    logits: pass.output.logits[0], sampler: proposalSampler, compact: compact)
+            }
+            if museTimings != nil { settleEnd = .now }
+            if museOptions.contains(.overlapDraft) {
+                deferredWrites = (pass.writes, chosen.rows)
+            } else {
+                Self.appendMuseRows(pass.writes, rows: chosen.rows, to: verifyCache)
+            }
+            kept[mtpLastHiddenStatesKey] = taps.take(chosen.rows, axis: 1)
+            mainResult = LMOutput(
+                logits: pass.output.logits.take(chosen.rows, axis: 1), state: kept)
+            treeTokens = chosen.emitted
+            sampledTreeRounds += 1
+        } else if let verified {
             for (cache, write) in zip(verifyCache, verified.writes) {
                 _ = cache.update(keys: write.0, values: write.1)
             }
@@ -1154,8 +1314,16 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 }
                 return callTarget(verifyInput, cache: verifyCache, state: verifyState)
             }
+        } else if !museOptions.intersection([.spanAttention, .groupedAttention]).isEmpty {
+            mainResult = MuseDecodeOptions.$verification.withValue(museOptions) {
+                callTarget(verifyInput, cache: verifyCache, state: verifyState)
+            }
         } else {
             mainResult = callTarget(verifyInput, cache: verifyCache, state: verifyState)
+        }
+        if museTimings != nil, treeTokens == nil {
+            eval(mainResult.logits)
+            verifyEnd = .now
         }
         let mainLogits = mainResult.logits
         mainState = mainResult.state
@@ -1163,7 +1331,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         var accepted = 0
         let emittedFinalToken: MLXArray
         let batchedGreedy = sampler is ArgMaxSampler && (processor?.supportsDraftReplay ?? true)
-        if batchedGreedy {
+        if let treeTokens {
+            pendingTokens = treeTokens
+            accepted = treeTokens.count - 1
+            emittedFinalToken = MLXArray([Int32(treeTokens[accepted])])
+        } else if batchedGreedy {
             let modelLogits = mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...]
             // Match the token dtype that ArgMaxSampler passes to didSample.
             let drafts = flatDraftTokens.asType(.uint32)
@@ -1263,6 +1435,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             draftModelCalls: copy == nil && copiesBefore == qwen4CopyRounds ? 1 : 0
         )
 
+        if museTimings != nil, treeTokens == nil { settleEnd = .now }
         let commitBegan = observeChatRound == nil ? nil : ContinuousClock.now
         // A single remaining output needs no further head update.
         let lastDraft = qwen4ChatPlan != nil && remaining <= accepted + 2
@@ -1290,6 +1463,19 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             drafterState = currentDrafterState
         }
 
+        // Start the GPU on the next proposal before submitting the target KV writes.
+        let nextWidth = Swift.min(blockSize, remaining - accepted - 1)
+        if museOptions.contains(.overlapDraft), nextWidth >= 2,
+            let model = drafter as? any SampledTreeDrafter, let state = drafterState,
+            let sampler = proposalSampler, let hidden = targetBoundaryHidden
+        {
+            nextMuseDraft = prepareMuseDraft(
+                model, state: state, anchor: emittedFinalToken,
+                hidden: hidden, width: nextWidth, sampler: sampler)
+        }
+        if let deferredWrites {
+            Self.appendMuseRows(deferredWrites.writes, rows: deferredWrites.rows, to: verifyCache)
+        }
         let rejected = numDraft - accepted
         let snapshotPlaced: Bool
         if nativeHybridRewind {
@@ -1336,6 +1522,16 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         }
 
         y = .init(tokens: emittedFinalToken)
+        if museTimings != nil {
+            eval(mainCache.flatMap { $0.innerState() } + (drafterState?.arrays ?? []))
+            Stream.gpu.synchronize()
+            let ends = [roundStart, draftEnd, verifyEnd, settleEnd, ContinuousClock.now]
+            let phases = zip(ends, ends.dropFirst()).map {
+                let t = $0.duration(to: $1).components
+                return Double(t.seconds) * 1000 + Double(t.attoseconds) / 1e15
+            }
+            museTimings?.append(phases)
+        }
         // Price only complete rounds, without counting consumer delays between next() calls.
         var retiredForCost = false
         if chatThroughput != nil || observeChatRound != nil {
@@ -1388,6 +1584,16 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let proposal = proposal ?? deterministicProposal(drafts: drafts, width: rows.dim(-1))
         let distribution = proposals.distribution
         let randomState = proposals.randomState
+
+        if museOptions.contains(.compactSampling) {
+            let target = MuseTarget(rows, sampler: proposals, compact: true)
+            let decisions = target.choices(primary: drafts, q: proposal, random: randomState)
+            let values = concatenated([drafts.asType(.int32), decisions]).asArray(Int.self)
+            let accepted =
+                (0 ..< numDraft).first { values[$0] != values[numDraft + $0] } ?? numDraft
+            pendingTokens.append(contentsOf: values[numDraft ... (numDraft + accepted)])
+            return (accepted, decisions[accepted ..< (accepted + 1)])
+        }
 
         // A stateless processor lets every row be decided with one readback.
         if processor == nil || processor is SuppressTokensProcessor {

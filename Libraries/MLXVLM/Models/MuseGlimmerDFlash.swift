@@ -266,7 +266,9 @@ private final class CandidateSelector: Module {
     }
 }
 
-public final class MuseGlimmerDFlashDraftModel: Module, GroupedWindowDraft, WindowedEditDrafter {
+public final class MuseGlimmerDFlashDraftModel: Module, GroupedWindowDraft, WindowedEditDrafter,
+    SampledTreeDrafter
+{
     package var maximumLookupWidth: Int { config.dflashConfig.blockSize }
     public let config: MuseGlimmerDFlashConfiguration
     @ModuleInfo var fc: Linear
@@ -393,6 +395,30 @@ public final class MuseGlimmerDFlashDraftModel: Module, GroupedWindowDraft, Wind
             preconditionFailure("Expected Muse-Glimmer")
         }
         let anchor = lastToken.reshaped(-1, 1)
+        let hidden = predict(muse, anchor: anchor, blockSize: blockSize, state: state)
+        let drafts = selector(
+            hidden, logits: muse.draftLogits(hidden), anchor: anchor, samplers: [sampler])
+        asyncEval(drafts)
+        return drafts
+    }
+
+    package func adaptiveDraft(
+        target: any LanguageModel, anchor: MLXArray, width: Int,
+        state: MTPDrafterState, random: MLXRandom.RandomState
+    ) -> MuseBranches? {
+        guard let muse = target as? MuseGlimmer, selector.topK == 16,
+            config.dflashConfig.selectorRank <= 4096, Device.defaultDevice().deviceType == .gpu,
+            (4 ... 16).contains(width)
+        else { return nil }
+        let hidden = predict(muse, anchor: anchor.reshaped(1, 1), blockSize: width, state: state)
+        return selector.expand(
+            hidden, logits: muse.draftLogits(hidden), anchor: anchor, random: random)
+    }
+
+    private func predict(
+        _ muse: MuseGlimmer, anchor: MLXArray, blockSize: Int,
+        state: MTPDrafterState
+    ) -> MLXArray {
         let masks = MLXArray.full(
             [anchor.dim(0), blockSize - 1],
             values: MLXArray(config.dflashConfig.maskTokenId).asType(anchor.dtype))
@@ -400,12 +426,7 @@ public final class MuseGlimmerDFlashDraftModel: Module, GroupedWindowDraft, Wind
         for (layer, cache) in zip(layers, state.cache) {
             x = layer(x, position: state.nextPosition, cache: cache)
         }
-        let hidden = norm(x)[0..., 1..., 0...]
-        let drafts = selector(
-            hidden, logits: muse.draftLogits(hidden), anchor: anchor, samplers: [sampler])
-        // Start the GPU now, so it drafts while the CPU sets up the verification pass.
-        asyncEval(drafts)
-        return drafts
+        return norm(x)[0..., 1..., 0...]
     }
 
     package func canGroup(target: any LanguageModel) -> Bool {
@@ -457,5 +478,125 @@ public enum MuseGlimmerDFlashRegistration {
                 return object?["architectures"] as? [String] == Config.supportedArchitectures
             },
             creator: { data in try MuseGlimmerDFlashDraftModel(configuration: data) })
+    }
+}
+
+// One SIMD group scores each candidate for the parent selected at the previous step.
+// Selection changes which continuations are evaluated, never the target accept rule.
+extension CandidateSelector {
+    fileprivate static let grow = MLXFast.metalKernel(
+        name: "muse_expand_candidates",
+        inputNames: ["rootID", "pool", "baseScore", "prevCode", "nextCode", "projected", "noise"],
+        outputNames: ["nodes", "links", "levels", "visible", "support", "laws", "picks"],
+        source: """
+            const int lane = thread_index_in_simdgroup;
+            const int c = simdgroup_index_in_threadgroup;
+            const int tid = thread_index_in_threadgroup;
+            const int n = pool_shape[0] + 1;
+            const int rank = projected_shape[2];
+            threadgroup float score[16], priority[48], weight[16];
+            threadgroup int edge[48], sourceIndex[16], level[16], parent[16], token[16];
+            threadgroup float reach[16];
+            if (tid == 0) {
+                sourceIndex[0] = 0;
+                level[0] = 0;
+                parent[0] = -1;
+                token[0] = rootID[0];
+                reach[0] = 1.0f;
+            }
+            for (int i = 0; i < n-1; ++i) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                int d = level[i];
+                int pos = d*16 + c;
+                float s = 0;
+                for (int j = lane; j < rank; j += 32) {
+                    s += float(prevCode[sourceIndex[i]*rank+j]) * float(projected[d*rank+j])
+                        * float(nextCode[pos*rank+j]);
+                }
+                s = simd_sum(s);
+                if (lane == 0) {
+                    score[c] = float(baseScore[pos]) + s;
+                    support[i*16+c] = int(pool[pos]);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0) {
+                    for (int draw = 0; draw < 3; ++draw) {
+                        int slot = 3*i + draw;
+                        float peak = -INFINITY;
+                        for (int j = 0; j < 16; ++j) peak = max(peak, score[j]);
+                        float total = 0;
+                        for (int j = 0; j < 16; ++j) {
+                            weight[j] = isfinite(score[j]) ? exp(score[j]-peak) : 0.0f;
+                            total += weight[j];
+                        }
+                        float cutoff = noise[slot]*total;
+                        float sum = 0;
+                        int selected = 0;
+                        for (int j = 0; j < 16; ++j) {
+                            float prob = weight[j]/total;
+                            laws[slot*16+j] = prob > 0 ? log(prob) : -INFINITY;
+                            if (weight[j] > 0 && sum <= cutoff) selected = j;
+                            sum += weight[j];
+                        }
+                        int ref = d*16 + selected;
+                        edge[slot] = ref;
+                        picks[slot] = int(pool[ref]);
+                        // Penalize later draws. Use original softmax mass rather than
+                        // assigning an exhausted support a high conditional priority.
+                        if (draw == 0) {
+                            for (int j = 0; j < 16; ++j) score[j] -= peak + log(total);
+                        }
+                        float chance = exp(0.55f*score[selected]) / (1.0f + 0.4f*float(draw));
+                        priority[slot] = reach[i]*chance;
+                        score[selected] = -INFINITY;
+                    }
+                    int best = 0;
+                    for (int j = 1; j <= i*3+2; ++j)
+                        if (priority[j] > priority[best]) best = j;
+                    int p = best/3;
+                    parent[i+1] = p;
+                    level[i+1] = level[p]+1;
+                    reach[i+1] = priority[best];
+                    priority[best] = -1;
+                    sourceIndex[i+1] = edge[best]+1;
+                    token[i+1] = int(pool[edge[best]]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < n) {
+                nodes[tid] = token[tid];
+                levels[tid] = level[tid];
+                links[tid] = parent[tid];
+            }
+            if (tid < n*n) {
+                int cursor = tid/n;
+                int keyRow = tid%n;
+                while (cursor > keyRow) cursor = parent[cursor];
+                visible[tid] = int(cursor == keyRow);
+            }
+            """)
+
+    fileprivate func expand(
+        _ hidden: MLXArray, logits: MLXArray, anchor: MLXArray,
+        random: MLXRandom.RandomState
+    ) -> MuseBranches {
+        let count = hidden.dim(1)
+        let n = count + 1
+        let start = logits.dim(-1) - 16
+        let ids = argPartition(logits[0], kth: start, axis: -1)[.ellipsis, start...].asType(.int32)
+        let root = anchor.flattened().asType(.int32)
+        let prev = predecessor(concatenated([root, ids.flattened()]))
+        let next = successor(ids)
+        let draws = uniform(0 ..< 1, [count, 3], key: random)
+        let buffers = Self.grow(
+            [
+                root, ids, takeAlong(logits[0], ids, axis: -1), prev, next, projection(hidden),
+                draws,
+            ],
+            grid: (512, 1, 1), threadGroup: (512, 1, 1),
+            outputShapes: [[n], [n], [n], [n, n], [count, 16], [count, 3, 16], [count, 3]],
+            outputDTypes: [.int32, .int32, .int32, .int32, .int32, .float32, .int32])
+        asyncEval(buffers)
+        return MuseBranches(buffers)
     }
 }
