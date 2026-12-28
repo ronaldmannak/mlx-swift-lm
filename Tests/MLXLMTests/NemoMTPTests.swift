@@ -214,6 +214,23 @@ struct NemoMTPTests {
         #expect(warm.proposed > 0)
     }
 
+    @Test("Sampling cannot fold multiple rows into one draw")
+    func rejectSampledBatch() throws {
+        let target = try NemoChonkTests.makeModel()
+        target.train(false)
+        let cfg = target.configuration
+        let head = NemoPredictionHead(cfg, dsa: cfg.dsa, shortcut: true, quantization: nil)
+        head.train(false)
+        let predictor = NemoChonkPredictor(target: target, head: head)
+        for policy in [NemoChonkDraftPolicy.fixed(2), .adaptive] {
+            #expect(throws: ModelFactoryError.self) {
+                try NemoChonkMTPGreedyIterator(
+                    predictor: predictor, prompts: [[1, 2], [2, 1]], policy: policy,
+                    samplingParameters: GenerateParameters(temperature: 0.5))
+            }
+        }
+    }
+
     @Test(
         "Nemo verifies copied spans and resumes ordinary drafting after a rejection",
         arguments: [0, 1, 2, 3, 4])

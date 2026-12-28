@@ -190,6 +190,54 @@ final class Qwen35PrefillLogitsTests: XCTestCase {
         }
     }
 
+    func testVisionMTPCausalMaskMatchesExplicitPrefillResumeAndDecode() throws {
+        // Force the old array mask without changing the predictor or its weights.
+        final class ExplicitCache: BaseKVCache {
+            let storage = KVCacheSimple()
+            var requests = [Bool]()
+
+            override func makeMask(n: Int, windowSize: Int?, returnArray: Bool)
+                -> MLXFast.ScaledDotProductAttentionMaskMode
+            {
+                requests.append(returnArray)
+                return storage.makeMask(n: n, windowSize: windowSize, returnArray: true)
+            }
+
+            override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+                let result = storage.update(keys: keys, values: values)
+                offset = storage.offset
+                return result
+            }
+        }
+
+        let config = try JSONDecoder().decode(
+            MLXVLM.Qwen35Configuration.self, from: configuration(mtpLayers: 2))
+        let (model, embeds, hidden) = withRandomState(MLXRandom.RandomState(seed: 57)) {
+            (
+                MLXVLM.Qwen35VLMNextNPredictor(config.textConfiguration),
+                MLXRandom.normal([1, 325, 64]).asType(.bfloat16),
+                MLXRandom.normal([1, 325, 64]).asType(.bfloat16)
+            )
+        }
+        prepareWeights(model, bits: nil)
+        model.train(false)
+        let reference = model.layers.map { _ in ExplicitCache() }
+        let cache = model.newCache()
+        for range in [0 ..< 257, 257 ..< 324, 324 ..< 325] {
+            func run(_ storage: [KVCache]) -> MLXArray {
+                model(
+                    inputsEmbeds: embeds[0..., range, 0...],
+                    hiddenStates: hidden[0..., range, 0...], cache: storage,
+                    positionOffset: range.lowerBound, positionDeltas: MLXArray([Int32(3)]))
+            }
+            equal(run(reference), run(cache))
+            equalCache(reference.map { $0.storage }, cache)
+        }
+        for layer in reference {
+            XCTAssertEqual(layer.requests, [false, false, false])
+        }
+    }
+
     func testQwen35MTPSeedProjectionGuards() {
         let dense = Linear(512, 512, bias: false)
         let packed = QuantizedLinear(dense, groupSize: 64, bits: 4)

@@ -1766,13 +1766,14 @@ func testDFlash2NoemaCommitsAndRewindsOrderedWinners(paired: Bool) throws {
                     mainCache: cache, parameters: parameters)
             }
         }
-        #expect(iterator.speculativeDecodingTelemetry?.targetModelCallCount == (paired ? 2 : 4))
+        #expect(iterator.speculativeDecodingTelemetry == nil)
         defer { iterator.synchronizeGeneration() }
         for token in expected.prefix(drained) {
             let actual = iterator.next()
             #expect(actual == Int(token))
         }
         #expect(iterator.proposedCount == 3)
+        #expect(iterator.speculativeDecodingTelemetry?.targetModelCallCount == (paired ? 2 : 4))
         #expect(iterator.acceptedCount == min(drained - 1, 3))
         #expect(cache.allSatisfy { $0.offset == prompt.size + 4 })
         iterator.finalizeGeneration()
@@ -1788,6 +1789,52 @@ func testDFlash2NoemaCommitsAndRewindsOrderedWinners(paired: Bool) throws {
     #expect(profiles[0].rollbackCount == 1)
     #expect(profiles[0].cacheCommitCount == 1)
     #expect(profiles[0].verifiedRows == 4)
+}
+
+@Test
+func testDFlash2NeutralPenaltyKeepsOrderedEarlyRejection() throws {
+    #expect(GenerateParameters(repetitionPenalty: 1).processor() == nil)
+    #expect(GenerateParameters(repetitionPenalty: 1, presencePenalty: 0.5).processor() != nil)
+    #expect(GenerateParameters(repetitionPenalty: 1, frequencyPenalty: 0.5).processor() != nil)
+
+    let model = try withRandomState(MLXRandom.RandomState(seed: 11)) { try SabiNoemaTests.model() }
+    quantize(model: model, groupSize: 32, bits: 4)
+    try model.prepare()
+    eval(model)
+    let prompt = MLXArray([Int32(3), 17, 42, 8])
+    let reference = try model.newCache(parameters: nil)
+    let first = model.nextTokenLogits(
+        .init(tokens: prompt.reshaped(1, -1)), cache: reference, state: nil)
+    let anchor = argMax(first.logits[0, -1]).item(Int32.self)
+    let second = model(MLXArray([anchor]).reshaped(1, 1), cache: reference)
+    let correction = argMax(second).item(Int32.self)
+    let miss = (correction + 1) % 128
+    for penalty: Float? in [nil, 1, 1.1] {
+        let drafter = MockDrafter(script: [[miss, 7, 19]])
+        drafter.geometry = model.dflash2Geometry
+        let parameters = GenerateParameters(
+            maxTokens: 5, temperature: 0, repetitionPenalty: penalty)
+        var iterator = try DFlash2SpeculativeTokenIterator(
+            input: LMInput(tokens: prompt), mainModel: model, drafter: drafter,
+            parameters: parameters)
+        defer {
+            iterator.finalizeGeneration()
+            iterator.synchronizeGeneration()
+        }
+        if penalty == 1.1 {
+            // A real processor must inspect the logits before accepting any draft.
+            #expect(iterator.speculativeDecodingTelemetry?.targetModelCallCount == 4)
+            continue
+        }
+        let firstID = iterator.next()
+        #expect(firstID == Int(anchor))
+        #expect(drafter.proposeCalls == 0)
+        let secondID = iterator.next()
+        #expect(secondID == Int(correction))
+        #expect(drafter.proposeCalls == 1)
+        #expect(iterator.acceptedCount == 0)
+        #expect(iterator.speculativeDecodingTelemetry?.targetModelCallCount == 1)
+    }
 }
 
 @Test
@@ -2293,6 +2340,49 @@ func testQwen35OrderedVerifyKeepsScratchPrivateAndRestoresRejectedRows() throws 
 }
 
 @Test
+func testQwen35OrderedV1StopsAtFirstMissAndReusesVerifiedState() throws {
+    let model = try tinyQwen38Target()
+    model.train(false)
+    let prompt = MLXArray([Int32(3), 9, 14, 1, 27, 8]).reshaped(1, -1)
+    let reference = try model.newCache(parameters: nil)
+    eval(model(prompt, cache: reference))
+    var winners = [Int32]()
+    let anchor: Int32 = 5
+    for accepted in 0 ... 3 {
+        let row = MLXArray([winners.last ?? anchor]).reshaped(1, 1)
+        let next = argMax(model(row, cache: reference)).item(Int32.self)
+        var block = [anchor] + winners
+        winners.append(next)
+        if accepted < 3 {
+            block.append((next + 1) % 64)
+            block += Array(repeating: Int32(17), count: 4 - block.count)
+        }
+        let cache = try model.newCache(parameters: nil)
+        eval(model(prompt, cache: cache))
+        let before = cache.map(\.offset)
+        let result = model.verifyDFlashV1InOrder(
+            DFlash2VerifyRequest(
+                tokens: MLXArray(block).reshaped(1, -1), position: MLXArray([Int32(prompt.dim(1))]),
+                positionUpperBound: prompt.dim(1) + 4, captureLayers: [1, 3]),
+            cache: cache, stopAtRejection: true)
+        let ordered = try #require(result.orderedAcceptance)
+        #expect(ordered.tokens == winners)
+        #expect(ordered.targetModelCalls == accepted + 1)
+        #expect(result.hidden.allSatisfy { $0.dim(1) == accepted + 1 })
+        #expect(cache.map(\.offset) == before)
+        let recurrent = reference.compactMap { $0 as? MambaCache }
+        try #require(ordered.finalStates.count == recurrent.count)
+        for (i, state) in ordered.finalStates.enumerated() {
+            let replay = result.recurrentCaptures[i].replayInOrder(count: accepted + 1)
+            #expect(arrayEqual(state.conv, replay.conv).item(Bool.self))
+            #expect(arrayEqual(state.recurrent, replay.recurrent).item(Bool.self))
+            #expect(arrayEqual(state.conv, recurrent[i][0]!).item(Bool.self))
+            #expect(arrayEqual(state.recurrent, recurrent[i][1]!).item(Bool.self))
+        }
+    }
+}
+
+@Test
 func testQwen35GreedyV1MatchesEveryToken() throws {
     let model = try tinyQwen38Target()
     model.train(false)
@@ -2317,7 +2407,7 @@ func testQwen35GreedyV1MatchesEveryToken() throws {
     #expect(speculative.proposedCount > 0)
     let stats = try #require(speculative.speculativeDecodingTelemetry)
     #expect(stats.targetModelCallCount == stats.targetVerifiedTokenCount)
-    #expect(stats.targetModelCallCount == stats.draftTokenCount + stats.roundCount)
+    #expect(stats.targetModelCallCount == stats.acceptedDraftTokenCount + stats.roundCount)
     #expect(stats.draftModelCallCount == stats.roundCount)
     #expect(expected.count == 16)
     #expect(actual == expected)

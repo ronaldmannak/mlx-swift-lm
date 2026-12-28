@@ -703,6 +703,51 @@ import Testing
         }
     }
 
+    @Test func interruptedChatTailRestoresTheSamePrefixAsBoundedDecode() throws {
+        let (target, head) = try withRandomState(MLXRandom.RandomState(seed: 73)) { try fixture() }
+        let input = LMInput(tokens: MLXArray(Int32(2) ..< 29))
+        let count = 21  // Five two-draft rounds can emit at most 16 tokens including prefill.
+        func start(limit: Int?) throws -> MTPSpeculativeTokenIterator {
+            var params = try speculativeParameters()
+            params.maxTokens = limit
+            params.qwen4ChatEarlyExit = true
+            params.qwen4ChatFastRetirement = true
+            params.qwen4ChatOrdinaryTokensPerSecond = 1e9
+            return try MTPSpeculativeTokenIterator(
+                input: input, mainModel: target, drafter: head, parameters: params, blockSize: 3)
+        }
+
+        var interrupted = try start(limit: nil)
+        var bounded = try start(limit: count)
+        for i in 1 ... count {
+            let next = bounded.next()
+            let expected = try #require(next)
+            #expect(interrupted.next() == expected)
+            if i == count - 1 { interrupted.synchronizeGeneration() }
+        }
+        #expect(bounded.next() == nil)
+        #expect(interrupted.qwen4ChatStoppedEarly && bounded.qwen4ChatStoppedEarly)
+        let retained = input.text.tokens.size + count - 1
+        #expect(interrupted.mainCacheStorage.processedTokenCount == retained + 1)
+        #expect(bounded.mainCacheStorage.processedTokenCount == retained)
+        #expect(interrupted.tokenCount == count)
+        interrupted.finalizeGeneration()
+        interrupted.synchronizeGeneration()
+        bounded.finalizeGeneration()
+        bounded.synchronizeGeneration()
+        #expect(interrupted.mainCacheStorage.processedTokenCount == retained)
+        #expect(interrupted.mtpDrafterContinuation == nil)
+        for (actual, control) in zip(interrupted.mainCache, bounded.mainCache) {
+            if let list = actual as? CacheList {
+                #expect(list[0].offset == retained && list[1].offset == retained)
+            }
+            #expect(actual.state.count == control.state.count)
+            for (a, b) in zip(actual.state, control.state) {
+                #expect(arrayEqual(a, b).item(Bool.self))
+            }
+        }
+    }
+
     @Test func chatContinuesAtTheAcceptanceFloor() throws {
         let (target, head) = try fixture()
         head.apply { MLXArray.zeros($0.shape, dtype: $0.dtype) }

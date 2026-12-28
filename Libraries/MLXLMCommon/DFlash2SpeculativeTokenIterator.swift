@@ -51,14 +51,14 @@ package protocol OrderedDFlash2Target {
 /// A single-stream v1 target that can check proposals at ordinary decode width.
 package protocol OrderedDFlashV1Target {
     func verifyDFlashV1InOrder(
-        _ request: DFlash2VerifyRequest, cache: [KVCache]
+        _ request: DFlash2VerifyRequest, cache: [KVCache], stopAtRejection: Bool
     ) -> DFlash2VerifyResult
 }
 
 /// Token iterator for DFlash2 block speculative decoding.
 ///
 /// Each round verifies `[anchor, draft_1, ..., draft_{S-1}]`. Grouped targets
-/// pipeline the next round with the current one. Greedy Qwen3.5 v1 and Ripple check
+/// pipeline the next round with the current one. Greedy Qwen3.5 v1, Noema and Ripple check
 /// proposals in order, using the exact position of the accepted prefix.
 ///
 /// Greedy rounds accept the longest prefix that matches the target's argmax.
@@ -111,6 +111,8 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
     }
 
     private var inFlight: Round?
+    /// Synchronous ordered checks wait until the caller drains the ready tokens.
+    private var deferred: (anchor: MLXArray, hidden: MLXArray)?
     /// Absolute position of the in-flight round's anchor.
     private var anchorPosition = 0
     /// Recurrent captures of the last committed round, for ``finalizeGeneration()``.
@@ -315,7 +317,6 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         let captureLayers = drafter.targetLayerIds
         let nextTokenTarget = greedy ? target as? any DFlash2NextTokenTarget : nil
         var hiddenWindow: MLXArray? = nil
-        var hiddenOffset = cached
         func forward(_ range: Range<Int>) -> MLXArray {
             let chunk = promptTokens[range].expandedDimensions(axis: 0)
             let result =
@@ -328,7 +329,6 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             }
             let rows = hidden.dim(1)
             if rows > window {
-                hiddenOffset += rows - window
                 hidden = hidden[0..., (rows - window)..., 0...]
             }
             hiddenWindow = hidden
@@ -359,18 +359,25 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         pendingTokens.append(first)
         producedTokens = 1
         anchorPosition = origin + promptLength
-        guard !eosTokenIds.contains(first) else { return }
+        guard !eosTokenIds.contains(first), draftCount(producedAtLeast: 1) != nil else { return }
+        let anchor = token.reshaped([1])
+        if verifiesInOrder && processor == nil {
+            deferred = (anchor, hiddenWindow!)
+        } else {
+            buildCommittedRound(anchor: anchor, context: hiddenWindow!)
+        }
+    }
 
-        // The prompt rows are committed context as soon as round 0 appends them.
-        let context = hiddenWindow!
+    /// A prompt tail or an ordered match contains only committed rows.
+    private mutating func buildCommittedRound(anchor: MLXArray, context: MLXArray) {
         let contextRows = buildRound(
-            anchor: token.reshaped([1]),
+            anchor: anchor,
             validRows: MLXArray(Int32(context.dim(1))),
             targetHidden: context,
-            contextPosition: hiddenOffset,
+            contextPosition: anchorPosition - context.dim(1),
             position: MLXArray([Int32(anchorPosition)]),
             positionUpperBound: anchorPosition,
-            producedAtLeast: 1)
+            producedAtLeast: producedTokens)
         for contextCache in drafterState.contextCaches {
             contextCache.resolve(newest: contextRows, valid: contextRows)
         }
@@ -432,7 +439,8 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             captureLayers: drafter.targetLayerIds)
         request.pairedRows = pairedRows
         func verifyBlock() -> DFlash2VerifyResult {
-            orderedTarget?.verifyDFlashV1InOrder(request, cache: cache)
+            orderedTarget?.verifyDFlashV1InOrder(
+                request, cache: cache, stopAtRejection: processor == nil)
                 ?? orderedV2?.verifyInOrder(
                     request, cache: cache, stopAtRejection: processor == nil)
                 ?? target.dflash2Verify(request, cache: cache)
@@ -472,13 +480,19 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
 
     /// Overlap the next round unless the current one could reach the cap.
     private mutating func speculateRound() {
+        if let deferred {
+            self.deferred = nil
+            buildCommittedRound(anchor: deferred.anchor, context: deferred.hidden)
+        }
         guard let round = inFlight else { return }
         inFlight = nil
         profiler?.begin()
         let gamma = round.width - 1
 
         let remaining = maxTokens.map { $0 - producedTokens } ?? Int.max
-        let overlap = remaining > round.width && orderedV2 == nil
+        let overlap =
+            remaining > round.width && orderedV2 == nil
+            && round.verify.orderedAcceptance == nil
         var appendedRows = 0
         let tokens: [Int32]
         let accepted: Int
@@ -526,11 +540,8 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             // instead need to rewind a longer prefix already used for lookahead.
             let validCount = MLXArray(Int32(kept + 1))
             if let ordered = round.verify.orderedAcceptance, kept == accepted {
-                // Prior rows already advanced Noema's scratch state. Finish just the
-                // last row, retaining the full captures for cancellation below.
-                precondition(ordered.lastRow.count == recurrentCaches.count)
-                for (cache, capture) in zip(recurrentCaches, ordered.lastRow) {
-                    let state = capture.replayInOrder(count: 1)
+                precondition(ordered.finalStates.count == recurrentCaches.count)
+                for (cache, state) in zip(recurrentCaches, ordered.finalStates) {
                     cache[0] = state.conv
                     cache[1] = state.recurrent
                 }
@@ -539,8 +550,12 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
             }
             profiler?.replayed(recurrentCaches)
             if !reachedEOS && pendingTokens.count < remaining {
-                appendedRows = buildNextRound(
-                    after: round, bonus: bonus, validCount: validCount)
+                if round.verify.orderedAcceptance != nil {
+                    deferred = (bonus, concatenatedHidden(round.verify.hidden))
+                } else {
+                    appendedRows = buildNextRound(
+                        after: round, bonus: bonus, validCount: validCount)
+                }
             }
         }
         // Starting the next proposal above must not be charged to cache commit.
@@ -739,6 +754,7 @@ extension DFlash2SpeculativeTokenIterator: GenerationFinalizingTokenIterator {
             processor?.finalizeGeneration()
             profiler?.finish()
         }
+        deferred = nil
         let kept = Swift.min(pendingIndex, committedAcceptedCount)
         let rewind = committedAcceptedCount - kept
         guard rewind > 0 else { return }

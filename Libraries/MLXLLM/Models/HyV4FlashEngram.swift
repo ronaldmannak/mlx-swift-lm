@@ -99,7 +99,10 @@ final class HyV4FlashNgramTable: Sendable {
     }
 
     /// Read the rows of several tables together, so that their disk reads overlap.
-    static func lookup(_ requests: [(table: HyV4FlashNgramTable, rows: [Int])]) -> [MLXArray] {
+    /// A false entry in `keep` skips all heads of that token in every table.
+    static func lookup(
+        _ requests: [(table: HyV4FlashNgramTable, rows: [Int])], keep: [Bool]? = nil
+    ) -> [MLXArray] {
         // Each block is one worker's share of a table. Rows are scattered over the file.
         let block = 16
         var jobs = [(request: Int, first: Int)]()
@@ -108,6 +111,9 @@ final class HyV4FlashNgramTable: Sendable {
                 byteCount: request.rows.count * request.table.stride, alignment: 16)
         }
         for (i, request) in requests.enumerated() {
+            if let keep {
+                precondition(request.rows.count == keep.count * request.table.ngrams.heads)
+            }
             jobs += Swift.stride(from: 0, to: request.rows.count, by: block).map { (i, $0) }
         }
         DispatchQueue.concurrentPerform(iterations: jobs.count) { [jobs] index in
@@ -115,7 +121,12 @@ final class HyV4FlashNgramTable: Sendable {
             let (table, rows) = requests[job.request]
             let output = buffers[job.request].baseAddress!
             for i in job.first ..< min(job.first + block, rows.count) {
-                table.read(rows[i], into: output + i * table.stride)
+                let destination = output + i * table.stride
+                if let keep, !keep[i / table.ngrams.heads] {
+                    destination.initializeMemory(as: UInt8.self, repeating: 0, count: table.stride)
+                } else {
+                    table.read(rows[i], into: destination)
+                }
             }
         }
         return zip(requests, buffers).map { request, buffer in

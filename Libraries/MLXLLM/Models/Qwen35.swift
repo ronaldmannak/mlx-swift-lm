@@ -1038,15 +1038,14 @@ final class Qwen35DecoderLayer: Module {
             : type(of: entry) == KVCacheSimple.self && usesPlainAttentionCacheRoute(entry)
     }
 
-    /// `linearLayerBody` for a DFlash2 verify pass: the recurrent state comes
-    /// back as a capture.
+    /// Ordered verification consumes the computed state. Shorter prefixes use the capture.
     func linearLayerDFlashBody(x: MLXArray, convState: MLXArray, recState: MLXArray) -> (
-        out: MLXArray, convState: MLXArray, capture: GatedDeltaCapture
+        out: MLXArray, convState: MLXArray, capture: GatedDeltaCapture, recurrent: MLXArray
     ) {
-        let (r, newConvState, capture, _) = linearAttn!.verifyForward(
+        let (r, newConvState, capture, recurrent) = linearAttn!.verifyForward(
             inputLayerNorm(x), convState: convState, recState: recState)
         let h = x + r
-        return (h + mlpForward(postAttentionLayerNorm(h)), newConvState, capture)
+        return (h + mlpForward(postAttentionLayerNorm(h)), newConvState, capture, recurrent)
     }
 
     /// `attentionPreBody` with rope at `position`, a `[1]` array that may be lazy,
@@ -1530,8 +1529,8 @@ public class Qwen35TextModelInner: Module {
         DFlashVerifySegmentKey, Qwen35TextModelInner
     >()
 
-    /// `segmentBody` for a verify pass. A GDN layer emits its new conv state and
-    /// its capture's six arrays, and each layer in `captureLayers` emits its
+    /// A GDN layer emits its conv state, six capture arrays and, for ordered rows,
+    /// its recurrent state. Each layer in `captureLayers` emits its
     /// output. Out: `[x]`, the GDN arrays, the captured outputs, then the
     /// attention head. The final norm is left to the caller.
     private func dflashVerifySegmentBody(
@@ -1550,11 +1549,12 @@ public class Qwen35TextModelInner: Module {
         var states: [MLXArray] = []
         for (i, layerIndex) in segment.linearLayers.enumerated() {
             let slot = segment.stateInputOffset + 2 * i
-            let (out, newConvState, capture) = layers[layerIndex].linearLayerDFlashBody(
+            let step = layers[layerIndex].linearLayerDFlashBody(
                 x: hiddenStates, convState: args[slot], recState: args[slot + 1])
-            hiddenStates = out
-            states.append(newConvState)
-            states.append(contentsOf: capture.arrays)
+            hiddenStates = step.out
+            states.append(step.convState)
+            states.append(contentsOf: step.capture.arrays)
+            if ordered { states.append(step.recurrent) }
             if captureLayers.contains(layerIndex) { captured.append(hiddenStates) }
         }
 
@@ -1570,8 +1570,8 @@ public class Qwen35TextModelInner: Module {
     }
 
     /// One verify pass through the compiled segments. Attention rows land at the
-    /// request's position without moving any offset, and recurrent state comes
-    /// back as captures: nothing is committed.
+    /// request's position without moving any offset. Ordered steps advance only
+    /// the verifier's private recurrent caches.
     func dflashVerifyStep(
         _ request: DFlash2VerifyRequest, cache: [KVCache], ordered: Bool = false
     ) -> (hidden: MLXArray, captured: [MLXArray], recurrentCaptures: [GatedDeltaCapture]) {
@@ -1624,7 +1624,11 @@ public class Qwen35TextModelInner: Module {
                 recurrentCaptures[layerIndex] = GatedDeltaCapture(
                     arrays: Array(outputs[(next + 1) ..< (next + 7)]),
                     aLog: gdn.aLog, dtBias: gdn.dtBias, initialState: mambaCache[1]!)
-                next += 7
+                if ordered {
+                    mambaCache[0] = outputs[next]
+                    mambaCache[1] = outputs[next + 7]
+                }
+                next += ordered ? 8 : 7
                 if captureLayers.contains(layerIndex) { capturedHere.append(layerIndex) }
             }
             for layerIndex in capturedHere {
@@ -1901,13 +1905,14 @@ extension Qwen35TextModel: DFlash2TargetModel {
 
 extension Qwen35TextModel: OrderedDFlashV1Target {
     package func verifyDFlashV1InOrder(
-        _ request: DFlash2VerifyRequest, cache: [KVCache]
+        _ request: DFlash2VerifyRequest, cache: [KVCache], stopAtRejection: Bool = false
     ) -> DFlash2VerifyResult {
         let start = request.position.item(Int.self)
         // Attention already supports scratch rows. Recurrent layers need private
         // state until the iterator knows how many proposals it accepted.
         let scratch: [KVCache] = cache.map { $0 is MambaCache ? $0.copy() : $0 }
         let recurrent = scratch.compactMap { $0 as? MambaCache }
+        var acceptance = stopAtRejection ? OrderedDFlash2Acceptance() : nil
         var logitsByRow = [MLXArray]()
         var taps = request.captureLayers.map { _ in [MLXArray]() }
         var captures = recurrent.map { _ in [GatedDeltaCapture]() }
@@ -1917,22 +1922,21 @@ extension Qwen35TextModel: OrderedDFlashV1Target {
                 position: MLXArray([Int32(start + i)]), positionUpperBound: start + i,
                 captureLayers: request.captureLayers)
             let verified = model.dflashVerifyStep(row, cache: scratch, ordered: true)
-            logitsByRow.append(logits(model.norm(verified.hidden)))
+            let prediction = logits(model.norm(verified.hidden))
+            logitsByRow.append(prediction)
             for layer in taps.indices { taps[layer].append(verified.captured[layer]) }
             for layer in recurrent.indices {
-                let capture = verified.recurrentCaptures[layer]
-                captures[layer].append(capture)
-                if i + 1 < request.tokens.dim(1) {
-                    let next = capture.replayInOrder(count: 1)
-                    recurrent[layer][0] = next.conv
-                    recurrent[layer][1] = next.recurrent
-                }
+                captures[layer].append(verified.recurrentCaptures[layer])
             }
+            if acceptance?.advance(prediction, request: request) == false { break }
         }
-        return DFlash2VerifyResult(
+        var result = DFlash2VerifyResult(
             logits: concatenated(logitsByRow, axis: 1),
             hidden: taps.map { concatenated($0, axis: 1) },
             recurrentCaptures: captures.map { GatedDeltaCapture(orderedRows: $0) })
+        acceptance?.finalStates = recurrent.map { (recurrent: $0[1]!, conv: $0[0]!) }
+        result.orderedAcceptance = acceptance
+        return result
     }
 }
 
@@ -2094,9 +2098,10 @@ extension Qwen35Model: DFlash2TargetModel {
 
 extension Qwen35Model: OrderedDFlashV1Target {
     package func verifyDFlashV1InOrder(
-        _ request: DFlash2VerifyRequest, cache: [KVCache]
+        _ request: DFlash2VerifyRequest, cache: [KVCache], stopAtRejection: Bool = false
     ) -> DFlash2VerifyResult {
-        languageModel.verifyDFlashV1InOrder(request, cache: cache)
+        languageModel.verifyDFlashV1InOrder(
+            request, cache: cache, stopAtRejection: stopAtRejection)
     }
 }
 

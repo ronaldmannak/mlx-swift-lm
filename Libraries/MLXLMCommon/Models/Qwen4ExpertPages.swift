@@ -9,8 +9,8 @@ import Darwin
 import Glibc
 #endif
 
-/// File-backed storage for stacked affine Qwen 4 experts. Every forward
-/// groups all routes before tiling, so a large prefill reads each expert once.
+/// File-backed storage for stacked affine Qwen 4 experts. Partial caches
+/// tile large prompts. A complete bank serves both prompts and decode.
 package struct Qwen4ExpertPages {
     let layers: [Layer]
     let byteCount: Int
@@ -263,12 +263,33 @@ package struct Qwen4ExpertPages {
         private let decodeLock = NSCondition()
         private var busy = false
         private var bank: ExpertBank?
+        private var complete: [MLXArray]?
         /// Zero keeps no experts between calls.
         let capacity: Int
 
         init(persistent: Bool = false, slots: Int = 0) {
             self.persistent = persistent
             capacity = slots
+        }
+
+        var isFull: Bool { decodeLock.withLock { complete != nil } }
+
+        /// Publish immutable planes once. Every expert's row equals its router ID.
+        func fullWeights(_ tensors: @autoclosure () -> [Tensor]) -> [MLXArray] {
+            decodeLock.withLock {
+                if let complete { return complete }
+                let tensors = tensors()
+                precondition(bank == nil && capacity == AdaptiveCache.fullCapacity)
+                precondition(tensors.allSatisfy { $0.spec.shape[0] == capacity })
+                let storage = ExpertBank(capacity: capacity, planes: tensors.map(\.plane))
+                storage.fill((0 ..< capacity).map { ($0, $0) }, group: 3) { id, first, rows in
+                    for (i, row) in rows.enumerated() {
+                        tensors[first + i].read(id, to: row.baseAddress!)
+                    }
+                }
+                complete = storage.weights
+                return storage.weights
+            }
         }
 
         /// Copy the most recent experts into a new pool. GPU work can keep reading this one.
@@ -327,6 +348,8 @@ package struct Qwen4ExpertPages {
             _ expanded: MLXArray, indices: MLXArray, tensors: [Tensor], cache: AdaptiveCache? = nil,
             forward: ExpertForward? = nil
         ) -> MLXArray {
+            precondition(capacity != AdaptiveCache.fullCapacity)
+            cache?.recordDecodeReadback()
             let ids = indices.asArray(Int32.self).map { Int($0) }
             forward?.finish()
             guard persistent else {
@@ -403,16 +426,44 @@ package struct Qwen4ExpertPages {
         {
             let order = rows.map { MLXArray($0.map(Int32.init)) } ?? MLXArray(0 ..< indices.size)
             let slots = order.asType(indices.dtype).reshaped(indices.shape)
+            return Self.project(expanded, slots: slots, weights: weights, sorted: false)
+                .squeezed(axis: -2)
+        }
+
+        static func project(
+            _ expanded: MLXArray, slots: MLXArray, weights: [MLXArray], sorted: Bool
+        ) -> MLXArray {
             func project(_ x: MLXArray, _ start: Int) -> MLXArray {
                 MLX.gatherQuantizedMM(
                     x, weights[start], scales: weights[start + 1], biases: weights[start + 2],
-                    rhsIndices: slots, transpose: true, groupSize: 64, bits: 4, sortedIndices: false
+                    rhsIndices: slots, transpose: true, groupSize: 64, bits: 4,
+                    sortedIndices: sorted
                 )
             }
             let activated = compiledSiluProduct(project(expanded, 0), project(expanded, 3))
-            return project(activated, 6).squeezed(axis: -2)
+            return project(activated, 6)
+        }
+    }
+
+    /// Select storage once per layer, outside any compiled trace. A pressure event
+    /// may replace the cache's bank while this forward is still reading its planes.
+    enum Access {
+        case resident
+        case full([MLXArray])
+        case pooled(DecodePool)
+        case tiled
+
+        var traceInputs: [MLXArray]? {
+            switch self {
+            case .resident: return []
+            case .full(let weights): return weights
+            case .pooled, .tiled: return nil
+            }
         }
 
+        static func traced(_ inputs: ArraySlice<MLXArray>) -> Access {
+            inputs.isEmpty ? .resident : .full(Array(inputs))
+        }
     }
 
     struct Layer {
@@ -423,26 +474,62 @@ package struct Qwen4ExpertPages {
         var cache: AdaptiveCache?
         var layer = 0
 
-        func project(_ x: MLXArray, indices: MLXArray, forward: ExpertForward? = nil) -> (
-            output: MLXArray, inverseOrder: MLXArray?
-        ) {
+        private var tensors: [Tensor] {
+            [gate, up, down].flatMap { [$0.weight, $0.scales, $0.biases] }
+        }
+
+        func prepareFullBank() throws {
+            guard let selected = cache?.pool(for: layer, prefill: true) else { return }
+            try Task.checkCancellation()
+            _ = selected.fullWeights(tensors)
+        }
+
+        private func isDecode(_ x: MLXArray) -> Bool {
+            x.size == x.dim(-1) || (x.ndim == 3 && x.dim(1) == 1)
+        }
+
+        func access(for x: MLXArray, topK: Int) -> Access {
+            guard let pool else { return .tiled }
+            let decode = isDecode(x)
+            let selected = cache?.pool(for: layer, prefill: !decode) ?? pool
+            guard selected.capacity == AdaptiveCache.fullCapacity else {
+                return decode ? .pooled(selected) : .tiled
+            }
+            let weights = selected.fullWeights(tensors)
+            if decode {
+                let count = x.size / x.dim(-1) * topK
+                cache?.record(requests: count, hits: count)
+            } else {
+                cache?.recordFullPrefill()
+            }
+            return .full(weights)
+        }
+
+        func project(
+            _ x: MLXArray, indices: MLXArray, forward: ExpertForward? = nil, access: Access? = nil
+        ) -> (output: MLXArray, inverseOrder: MLXArray?) {
             let expanded = MLX.expandedDimensions(x, axes: [-2, -3])
-            // Decoding feeds one position per row. Prompts keep their own path.
-            if let pool, x.size == x.dim(-1) || (x.ndim == 3 && x.dim(1) == 1) {
-                let tensors = [gate, up, down].flatMap { [$0.weight, $0.scales, $0.biases] }
-                let selected = cache?.pool(for: layer) ?? pool
+            let access = access ?? self.access(for: x, topK: indices.dim(-1))
+            if case .pooled(let selected) = access {
                 return (
                     selected.decode(
                         expanded, indices: indices, tensors: tensors, cache: cache, forward: forward
                     ), nil
                 )
             }
-            let sorted = shouldSortExpertRoutes(routeCount: indices.size, quantized: true)
+            let sorted =
+                !(pool != nil && isDecode(x))
+                && shouldSortExpertRoutes(routeCount: indices.size, quantized: true)
             let (input, routes, inverse) =
                 sorted
                 ? gatherSort(x: expanded, indices: indices) : (expanded, indices, MLXArray())
+            if case .full(let weights) = access {
+                let output = DecodePool.project(
+                    input, slots: routes, weights: weights, sorted: sorted)
+                return sorted ? (output, inverse) : (output.squeezed(axis: -2), nil)
+            }
             let routeIDs = routes.asArray(Int32.self)
-            let tensors = [gate, up, down].flatMap { [$0.weight, $0.scales, $0.biases] }
+            let tensors = self.tensors
             // Stage a sorted prompt one tile at a time. Return its buffers at
             // layer exit instead of retaining prompt storage in the decode cache.
             let staging = sorted && pool != nil ? DecodePool() : nil

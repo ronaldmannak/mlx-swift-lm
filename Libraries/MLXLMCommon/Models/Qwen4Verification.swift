@@ -11,9 +11,53 @@ final class Qwen4RecurrentCache: ArraysCache, KVCacheRoundProviding {
     }
 
     func makeRoundStrategy(slot: Int, maximumPositions: Int) -> (any KVCacheRoundStrategy)? {
-        guard (2 ... 16).contains(maximumPositions), currentLengths == nil, leftPadding == nil
-        else { return nil }
+        guard currentLengths == nil, leftPadding == nil else { return nil }
+        if maximumPositions == 1 { return Qwen4DecodeRound(slot: slot, live: self) }
+        guard (2 ... 16).contains(maximumPositions) else { return nil }
         return Qwen4RecurrentRound(slot: slot, live: self)
+    }
+}
+
+/// Ordinary decode replaces each recurrent array, including both PLE slots.
+/// Keeping the old handles avoids selecting verification kernels for a single row.
+private final class Qwen4DecodeRound: KVCacheRoundStrategy {
+    private struct Before: KVCacheLeafRestorePoint {
+        let arrays: [MLXArray]
+
+        func canRestore(into leaf: KVCache) -> Bool { leaf is Qwen4RecurrentCache }
+
+        @discardableResult
+        func restore(into leaf: KVCache, retaining count: Int) -> Bool {
+            guard let live = leaf as? Qwen4RecurrentCache, count == 0 else { return false }
+            live.state = arrays
+            return true
+        }
+    }
+
+    let slot: Int
+    private let live: Qwen4RecurrentCache
+    private let before: Before
+
+    init?(slot: Int, live: Qwen4RecurrentCache) {
+        let arrays = live.state
+        // Only open on a populated, unpadded decode cache.
+        guard !arrays.isEmpty, arrays.count == live.slotCount else { return nil }
+        self.slot = slot
+        self.live = live
+        self.before = Before(arrays: arrays)
+    }
+
+    var presented: KVCache { live }
+    var writtenPositions: Int { live[0] === before.arrays[0] ? 0 : 1 }
+    var liveOffset: Int { live.offset }
+    var attentionBound: Int? { nil }
+
+    func commit(retaining: Int) {
+        if retaining == 0 { before.restore(into: live, retaining: 0) }
+    }
+
+    func makeRestorePoint(retaining: Int) -> (any KVCacheLeafRestorePoint)? {
+        retaining == 1 ? before : nil
     }
 }
 

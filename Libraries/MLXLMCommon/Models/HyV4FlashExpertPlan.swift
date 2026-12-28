@@ -57,6 +57,7 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
     let layerBytes: Int
     private let layers: [Int: [Tensor]]
     private let planes: [ExpertBank.Plane]
+    private let decodePlanes: [ExpertBank.Plane]
     private let experts: Int
     private let decodeRows: Int
     private let failed = Mutex(false)
@@ -66,6 +67,10 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
     private var decode = [Int: ExpertBank]()
 
     package var readFailed: Bool { failed.withLock { $0 } }
+
+    var retainedBytes: Int {
+        lock.withLock { decode.values.reduce(0) { $0 + $1.byteCount } }
+    }
 
     init(data: Data, files: [URL], cacheBytes: Int) throws {
         func invalid(_ message: String) -> ModelFactoryError {
@@ -130,7 +135,16 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
         let biases = planes[1].stride + planes[3].stride
         self.layerBytes = experts * (stride + biases)
         self.experts = experts
-        self.decodeRows = min(experts, cacheBytes / layers.count / stride)
+        let budget = cacheBytes / layers.count
+        let withBias = min(experts, budget / (stride + biases))
+        // Keep raw rows if two disjoint route sets would churn the bias cache.
+        if let routes = text["num_experts_per_tok"] as? Int, routes > 0, withBias / 2 >= routes {
+            self.decodeRows = withBias
+            self.decodePlanes = [planes[0], planes[1], planes[1], planes[2], planes[3], planes[3]]
+        } else {
+            self.decodeRows = min(experts, budget / stride)
+            self.decodePlanes = planes
+        }
         self.namespaces = names
         self.layers = layers
         self.planes = planes
@@ -140,6 +154,19 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
         lock.withLock {
             busy = false
             lock.broadcast()
+        }
+    }
+
+    /// Multiplication by -8 is exact in BF16 for finite, in-range results.
+    /// Populate just the replaced row while its worker owns both buffers.
+    private static func writeBiases(
+        scales: UnsafeMutableRawBufferPointer, biases: UnsafeMutableRawBufferPointer
+    ) {
+        let source = scales.bindMemory(to: UInt16.self)
+        let target = biases.bindMemory(to: UInt16.self)
+        for i in source.indices {
+            let scale = Float(bitPattern: UInt32(source[i]) << 16)
+            target[i] = UInt16(truncatingIfNeeded: (scale * -8).bitPattern >> 16)
         }
     }
 
@@ -157,8 +184,10 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
         }
         let read: @Sendable (Int, Int, [UnsafeMutableRawBufferPointer]) -> Void = {
             [self] id, first, rows in
-            for (i, row) in rows.enumerated() {
-                let tensor = tensors[first + i]
+            // Each projection has two file planes and an optional in-memory bias.
+            let start = first == 0 ? 0 : 2
+            for (i, row) in rows.prefix(2).enumerated() {
+                let tensor = tensors[start + i]
                 let offset = tensor.spec.offset + id * tensor.stride
                 if !readExpert(
                     tensor.shard.file.fileDescriptor, at: offset, count: row.count,
@@ -168,6 +197,9 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
                         as: UInt8.self, repeating: 0, count: row.count)
                     failed.withLock { $0 = true }
                 }
+            }
+            if rows.count == 3 {
+                Self.writeBiases(scales: rows[1], biases: rows[2])
             }
         }
         return lock.withLock {
@@ -180,9 +212,9 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
             if decoding, ids.count < 4 * decodeRows,
                 ids.count <= decodeRows || Set(ids).count <= decodeRows
             {
-                bank = decode[layer] ?? ExpertBank(capacity: decodeRows, planes: planes)
+                bank = decode[layer] ?? ExpertBank(capacity: decodeRows, planes: decodePlanes)
                 decode[layer] = bank
-                let selected = bank.select(ids, group: 2, read: read)
+                let selected = bank.select(ids, group: decodePlanes.count / 2, read: read)
                 routes = MLXArray(selected.rows.map(Int32.init)).asType(indices.dtype).reshaped(
                     indices.shape)
             } else {
@@ -192,18 +224,20 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
                 bank.fill(Set(ids).map { ($0, $0) }, group: 2, read: read)
                 routes = indices
             }
+            let group = bank.weights.count / 2
             func multiply(_ plane: Int, _ x: MLXArray, _ ids: MLXArray, _ sorted: Bool) -> MLXArray
             {
                 let scale = bank.weights[plane + 1]
                 // The checkpoint stores signed values as unsigned codes offset by eight.
+                let bias = group == 3 ? bank.weights[plane + 2] : scale * -8
                 return MLX.gatherQuantizedMM(
-                    x, bank.weights[plane], scales: scale, biases: scale * -8, rhsIndices: ids,
+                    x, bank.weights[plane], scales: scale, biases: bias, rhsIndices: ids,
                     transpose: true, groupSize: 128, bits: 4, sortedIndices: sorted)
             }
             let result = FusedGateUpSwitchGLU.project(
                 input, indices: routes, quantized: true,
                 gateUp: { multiply(0, $0, $1, $2) }, activate: activate,
-                down: { multiply(2, $0, $1, $2) })
+                down: { multiply(group, $0, $1, $2) })
             if let forward {
                 busy = true
                 forward.hold(result, release: releaseBank)

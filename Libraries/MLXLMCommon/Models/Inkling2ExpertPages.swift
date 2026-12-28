@@ -82,13 +82,14 @@ package struct Inkling2ExpertPages {
         }
     }
 
-    // A single request releases prompt scratch before allocating its decode bank.
-    // Reserve the measured Mini workspace plus slack for the allocator and runtime.
+    // A partial grant can release prompt scratch before allocating the decode bank.
+    // A full grant keeps the immutable layers throughout prefill.
     package static func prefillStep(ceiling: Int, available: Int, decodeBytes: Int) throws -> Int {
         let space = available - (1280 << 20)
+        let resident = decodeBytes == Inkling2ExpertPlan.maximumCacheBytes ? decodeBytes : 0
         guard space >= decodeBytes,
             let step = [4096, 2048, 1024, 512].map({ min($0, ceiling) })
-                .first(where: { (512 << 20) + $0 * (1536 << 10) <= space })
+                .first(where: { resident + (512 << 20) + $0 * (1536 << 10) <= space })
         else { throw invalid("insufficient headroom for this cache or prefill") }
         return step
     }
@@ -172,6 +173,7 @@ package struct Inkling2ExpertPages {
         /// Calls until MLX can give back a dropped bank.
         private var stale = 0
         private var requests = 0
+        private var readbacks = 0
         private var misses = 0
         private var grouped = 0
 
@@ -224,6 +226,7 @@ package struct Inkling2ExpertPages {
                 [
                     "capacityBytes": rows * stride, "decodeRequests": requests,
                     "decodeMisses": misses, "decodeBytes": misses * stride,
+                    "completeLayers": complete.count, "decodeReadbacks": readbacks,
                     "groupedBytes": grouped * stride, "scratchBytes": experts * stride,
                     "trims": trims,
                 ]
@@ -255,19 +258,25 @@ package struct Inkling2ExpertPages {
                 if prefill || forward == nil { eval(output) }
                 return output
             }
-            // Once a layer is complete, indices can stay on the GPU.
-            if fits, let output = lock.withLock({ complete[layer].map(projectComplete) }) {
-                forward?.finish()
-                return output
+            // An immutable bank needs no CPU routes, even on the first visit.
+            // Only the mutable path relies on the next route read to finish prior work.
+            var needsRoutes = true
+            if fits {
+                let output = lock.withLock {
+                    needsRoutes = pressure != .normal || (!prefill && rows != maximum)
+                    return complete[layer].map(projectComplete)
+                }
+                if let output {
+                    forward?.finish()
+                    return output
+                }
             }
-
-            let ids = indices.asArray(Int32.self).map(Int.init)
-            // Reading the next routes normally completes the previous projection.
-            // Still check it explicitly before any bank can be overwritten.
+            let routes = needsRoutes ? indices.asArray(Int32.self) : nil
+            // Release our previous mutable bank before waiting for exclusive access.
             forward?.finish()
-            precondition(ids.allSatisfy { (0 ..< experts).contains($0) })
             return lock.withLock {
                 while busy { lock.wait() }
+                if !prefill && routes != nil { readbacks += 1 }
                 // MLX keeps a dropped bank. It gets there shortly after the last output
                 // that read it is done, so return it one call later.
                 if stale > 0 {
@@ -275,11 +284,9 @@ package struct Inkling2ExpertPages {
                     if stale == 0 { Memory.clearCache() }
                 }
                 if prefill && pressure == .normal { resize(maximum) }
-                // A long prompt touches most experts. Load each layer once if the
-                // grant covers the entire model. Never allocate both kinds of bank.
-                if fits, pressure == .normal, rows == maximum,
-                    !complete.isEmpty || (prefill && indices.size >= 4 * experts)
-                {
+                // Recheck after waiting. Any prompt length can start a fully cached
+                // request, including a single position with no separate prefill.
+                if fits, pressure == .normal, rows == maximum {
                     if let bank = complete[layer] { return projectComplete(bank) }
                     // No forward still owns the mutable banks. Release the decode
                     // allocation before filling layers and reuse any prompt scratch.
@@ -294,6 +301,10 @@ package struct Inkling2ExpertPages {
                     complete[layer] = bank
                     return projectComplete(bank)
                 }
+                // Pressure may have withdrawn the full grant while we waited.
+                if !prefill && routes == nil { readbacks += 1 }
+                let ids = (routes ?? indices.asArray(Int32.self)).map(Int.init)
+                precondition(ids.allSatisfy { (0 ..< experts).contains($0) })
                 let result: MLXArray
                 // Decoding feeds one position per row.
                 if indices.dim(-2) == 1 {

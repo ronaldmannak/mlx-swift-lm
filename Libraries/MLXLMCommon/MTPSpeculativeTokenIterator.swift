@@ -136,6 +136,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     private var observeChatRound: (@Sendable (Qwen4ChatRound) -> Void)?
     /// True when low acceptance or sustained cost retired the chat head before the reply ended.
     @_spi(Pico) public private(set) var qwen4ChatStoppedEarly = false
+    private var retiredChatToken: MLXArray?
+    private var decodeBufferOperations: Int32?
 
     /// Rounds that used a copied proposal and tokens accepted from those proposals.
     public var promptLookupRounds: Int { promptLookup?.copyRounds ?? qwen4CopyRounds }
@@ -426,11 +428,6 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         self.mainCacheStorage = mainCacheStorage
         self.mainState = mainState
         self.continuationToResume = mtpContinuation
-        self.drafterState =
-            mtpContinuation?.state
-            ?? (drafter as? any StatefulMTPDrafterModel)?
-            .makeState(parameters: parameters)
-
         var sampling = parameters
         if let seed = MuseDecodeOptions.benchmarkSeed, parameters.seed == nil,
             drafter is any SampledTreeDrafter
@@ -468,6 +465,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         }
 
         self.maxTokens = parameters.maxTokens
+        if parameters.useModelDecodeCommandBuffers {
+            decodeBufferOperations =
+                (mainModel as? any DecodeCommandBufferProviding)?.decodeBufferOperations
+        }
         // A round presents `blockSize` positions at once, and a sliding layer can only show a
         // query the `maxSize` entries before it. Past that the extra drafts still decode
         // correctly -- masks are position-relative and the staged view is clamped -- but the
@@ -519,6 +520,25 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 reason: "one-token verification requires full-precision append-only KV")
         }
 
+        let needsGreedy = drafter.requiresGreedySampling && parameters.temperature != 0
+        let greedyReason =
+            "the selected block drafter requires temperature == 0; generating without speculation"
+        if singleTokenVerification {
+            // Docling can skip collecting page features and prefilling all three heads.
+            if needsGreedy {
+                switchToPassthrough(reason: greedyReason)
+            } else if let maxTokens, maxTokens <= 1 {
+                passthrough = true
+            }
+        }
+        if singleTokenVerification && passthrough {
+            continuationToResume = nil
+        } else {
+            drafterState =
+                mtpContinuation?.state
+                ?? (drafter as? any StatefulMTPDrafterModel)?.makeState(parameters: parameters)
+        }
+
         // Probe by opening a round at the width rounds will actually use and discarding it,
         // rather than duplicating the leaf classification as a predicate that could drift from
         // it. Hybrid targets with bounded recurrent rollback are the typed
@@ -549,7 +569,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             orderInklingVerification
             || (mainModel as? any MTPChunkedPromptPrefillModel)?.supportsChunkedPromptPrefill
                 == true
-        if ((drafter.requiresPromptPrefill && !(drafter is any WindowedMTPDrafterModel))
+        if ((needsPredictorPrefill && !(drafter is any WindowedMTPDrafterModel))
             || continuationToResume != nil) && !preservesChunking
         {
             // The target must expose one hidden row per prompt token so a
@@ -581,12 +601,13 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         }
         self.promptPrefillTime = Date.timeIntervalSinceReferenceDate - prefillStart
 
-        if drafter.requiresGreedySampling, parameters.temperature != 0 {
-            switchToPassthrough(
-                reason:
-                    "the selected block drafter requires temperature == 0; generating without speculation"
-            )
+        if !singleTokenVerification && needsGreedy {
+            switchToPassthrough(reason: greedyReason)
         }
+    }
+
+    private var needsPredictorPrefill: Bool {
+        drafter.requiresPromptPrefill && !(singleTokenVerification && passthrough)
     }
 
     static let missingSharedKVSourcesReason =
@@ -622,7 +643,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         prefill.prefix?(mainCacheStorage.processedTokenCount)
         let inputLength = input.text.cacheSequenceLength
         let cachePositionBeforePrefill = mainCacheStorage.processedTokenCount
-        let needsFullPromptHidden = drafter.requiresPromptPrefill || continuationToResume != nil
+        let needsFullPromptHidden = needsPredictorPrefill || continuationToResume != nil
 
         let persistentState = persistentTargetState(from: mainState)
         var prefillState = persistentState ?? LMOutput.State()
@@ -820,7 +841,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 return
             }
             drafterState = currentDrafterState
-        } else if drafter.requiresPromptPrefill {
+        } else if needsPredictorPrefill {
             guard cachePositionBeforePrefill == 0 || editPrefix != nil,
                 let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
                 var currentDrafterState = drafterState,
@@ -864,7 +885,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             drafterState = currentDrafterState
             promptLookup?.append(
                 logicalPrompt.asArray(Int32.self) + [y.tokens.item(Int32.self)])
-        } else if cachePositionBeforePrefill > 0,
+        } else if !passthrough, cachePositionBeforePrefill > 0,
             drafter is any StatefulMTPDrafterModel
         {
             switchToPassthrough(
@@ -1771,7 +1792,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     }
 
     /// Returns the next queued token and makes its log probabilities current.
-    private mutating func dequeuePendingToken() -> Int {
+    private mutating func dequeuePendingToken() -> Int? {
+        // Until the last verified token, the previous round still owns the rewind.
+        if qwen4ChatStoppedEarly, pendingIndex + 1 == pendingTokens.count {
+            autoreleasepool { submitRetiredChatStep() }
+            guard failure == nil else { return nil }
+        }
         lastLogProbabilities =
             logProbabilityTopK == nil ? nil : pendingLogProbabilities[pendingIndex]
         let token = pendingTokens[pendingIndex]
@@ -1788,12 +1814,40 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         return step.token
     }
 
+    /// Only a retired chat with private caches can write one token ahead. Stateful
+    /// processors and scored output keep the synchronous passthrough contract.
+    private mutating func submitRetiredChatStep() {
+        guard qwen4ChatStoppedEarly, sampler is ArgMaxSampler,
+            processor == nil || processor is SuppressTokensProcessor,
+            mainState == nil, logProbabilityTopK == nil,
+            kvCachePlan.configuration?.strategy == .fullPrecision,
+            tokenCount + 1 < (maxTokens ?? Int.max),
+            let round = mainCacheStorage.beginRound(maximumPositions: 1)
+        else { return }
+
+        let result = callTarget(y, cache: round.caches, state: nil)
+        let logits = result.logits[0..., -1, 0...]
+        let token = sampler.sample(logits: processor?.process(logits: logits) ?? logits)
+        do {
+            try mainModel.checkGeneration()
+            let state = KVCacheEvaluationPolicy.allState.evaluationState(for: round.caches)
+            try submitTokenEvaluation([token] + state, operations: decodeBufferOperations)
+        } catch {
+            mainCacheStorage.rollback(round)
+            failure = error
+            return
+        }
+        mainCacheStorage.commit(round, retaining: 1)
+        telemetry.recordPlainStep()
+        retiredChatToken = token
+    }
+
     public private(set) var failure: (any Error)?
 
     public mutating func next() -> Int? {
         guard failure == nil else { return nil }
         let token = nextUnchecked()
-        failure = (mainModel as? any CheckedGenerationModel)?.generationFailure
+        failure = failure ?? (mainModel as? any CheckedGenerationModel)?.generationFailure
         return failure == nil ? token : nil
     }
 
@@ -1811,6 +1865,17 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // run. A chat head can also retire with its last verified block queued.
         if pendingIndex < pendingTokens.count {
             return dequeuePendingToken()
+        }
+
+        if let token = retiredChatToken {
+            return autoreleasepool {
+                retiredChatToken = nil
+                y = .init(tokens: token)
+                submitRetiredChatStep()
+                guard failure == nil else { return nil }
+                telemetry.recordGeneratedToken()
+                return token.item(Int.self)
+            }
         }
 
         if passthrough {
@@ -1838,6 +1903,12 @@ extension MTPSpeculativeTokenIterator: GenerationFinalizingTokenIterator {
     mutating func finalizeGeneration() {
         generationStreams.capture()
         defer { processor?.finalizeGeneration() }
+        if retiredChatToken != nil {
+            // Match an interrupted synchronous tail: its last token is still the input.
+            let rewound = mainCacheStorage.rewindLastRound(1)
+            precondition(rewound == 1)
+            retiredChatToken = nil
+        }
         // A fully consumed all-accepted round can still retain the recurrent
         // checkpoint used for early-finalization rollback. Release it even
         // when no committed lookahead remains.

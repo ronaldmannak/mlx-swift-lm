@@ -267,7 +267,8 @@ extension Qwen35DecoderLayer {
         let second = gdn.verifyForward(
             inputLayerNorm(x[0..., 1...]), convState: first.convState, recState: first.recurrent)
         let out = pairedNoemaMLP(x, first: first.output, second: second.output)
-        return [out, first.recurrent] + first.capture.arrays + second.capture.arrays
+        let states = [first.recurrent, first.convState, second.recurrent, second.convState]
+        return [out] + states + first.capture.arrays + second.capture.arrays
     }
 }
 
@@ -323,6 +324,7 @@ extension SabiNoemaModel: DFlash2TargetModel, DFlash2NextTokenTarget, OrderedDFl
             let end = min(i + width, count)
             let paired = end - i == 2
             let input = dflash2Embedding(request.tokens[0..., i ..< end])
+            var firstStates: [(recurrent: MLXArray, conv: MLXArray)] = []
             var slot = 0
             let row = runVisits(
                 input, captureLayers: request.captureLayers, lastOnly: true, paired: paired
@@ -339,7 +341,9 @@ extension SabiNoemaModel: DFlash2TargetModel, DFlash2NextTokenTarget, OrderedDFl
                         }
                         let state = scratch[slot]
                         let output = trace(layer, [x, state.conv, state.recurrent])
-                        let arrays = output.dropFirst(2)
+                        firstStates.append((recurrent: output[1], conv: output[2]))
+                        scratch[slot] = (recurrent: output[3], conv: output[4])
+                        let arrays = output.dropFirst(5)
                         let size = arrays.count / 2
                         captures[slot].append(
                             GatedDeltaCapture(
@@ -379,14 +383,15 @@ extension SabiNoemaModel: DFlash2TargetModel, DFlash2NextTokenTarget, OrderedDFl
                         body: { layer, args in
                             let step = layer.linearLayerDFlashBody(
                                 x: args[0], convState: args[1], recState: args[2])
-                            return [step.out] + step.capture.arrays
+                            return [step.out, step.recurrent, step.convState] + step.capture.arrays
                         })
                 }
                 let state = scratch[slot]
                 let output = trace(layer, [x, state.conv, state.recurrent])
+                scratch[slot] = (recurrent: output[1], conv: output[2])
                 captures[slot].append(
                     GatedDeltaCapture(
-                        arrays: Array(output.dropFirst()), aLog: gdn.aLog, dtBias: gdn.dtBias,
+                        arrays: Array(output.dropFirst(3)), aLog: gdn.aLog, dtBias: gdn.dtBias,
                         initialState: state.recurrent))
                 slot += 1
                 return output[0]
@@ -394,6 +399,7 @@ extension SabiNoemaModel: DFlash2TargetModel, DFlash2NextTokenTarget, OrderedDFl
             let more = acceptance?.advance(row.logits, request: request) ?? true
             if paired, acceptance!.tokens.count < end {
                 // A first-row rejection leaves the second row entirely speculative.
+                scratch = firstStates
                 logits.append(row.logits[0..., ..<1])
                 for layer in taps.indices { taps[layer].append(row.hidden[layer][0..., ..<1]) }
                 for index in captures.indices { captures[index].removeLast() }
@@ -401,16 +407,13 @@ extension SabiNoemaModel: DFlash2TargetModel, DFlash2NextTokenTarget, OrderedDFl
             }
             logits.append(row.logits)
             for layer in taps.indices { taps[layer].append(row.hidden[layer]) }
-            guard more, end < count else { break }
-            for index in scratch.indices {
-                scratch[index] = captures[index].last!.replayInOrder(count: 1)
-            }
+            if !more { break }
         }
         var result = DFlash2VerifyResult(
             logits: concatenated(logits, axis: 1),
             hidden: taps.map { concatenated($0, axis: 1) },
             recurrentCaptures: captures.map { GatedDeltaCapture(orderedRows: $0) })
-        acceptance?.lastRow = captures.map { $0.last! }
+        acceptance?.finalStates = scratch
         result.orderedAcceptance = acceptance
         return result
     }

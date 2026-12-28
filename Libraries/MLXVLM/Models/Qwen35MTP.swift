@@ -59,17 +59,12 @@ final class Qwen35VLMNextNPredictor: Module {
             offset: positionOffset, length: hiddenStates.dim(1),
             batchSize: hiddenStates.dim(0), positionDeltas: positionDeltas)
         for (layer, layerCache) in zip(layers, cache) {
-            let maskMode = createAttentionMask(
-                h: hiddenStates, cache: layerCache, returnArray: true)
-            let attentionMask: MLXArray?
-            if case .array(let arrayMask) = maskMode {
-                attentionMask = arrayMask
-            } else {
-                attentionMask = nil
-            }
+            // Keep causality symbolic for the full shifted prompt. Specialized
+            // caches may still supply a padding or sliding-window mask.
+            let mask = createAttentionMask(h: hiddenStates, cache: layerCache)
             hiddenStates = layer.forward(
                 hiddenStates,
-                attentionMask: attentionMask,
+                attentionMask: mask,
                 ssmMask: nil,
                 cache: layerCache,
                 positionIds: positionIds, checkpointAfter: nil,

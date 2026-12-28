@@ -98,14 +98,51 @@ package struct NemotronHExpertPages {
             self.capacity = capacity
         }
 
+        // A size probe only validates metadata. Loading calls this after the dense weights.
+        package func prepareIfFull() {
+            if capacity == tensors[0].spec.shape[0] { _ = fullBank() }
+        }
+
+        private func fullBank() -> ExpertBank {
+            lock.withLock {
+                if let bank { return bank }
+                let tensors = tensors
+                let complete = ExpertBank(capacity: capacity, planes: tensors.map(\.plane))
+                complete.fill((0 ..< capacity).map { ($0, $0) }, group: 3) { id, first, rows in
+                    for (offset, row) in rows.enumerated() {
+                        tensors[first + offset].read(id, to: row.baseAddress!)
+                    }
+                }
+                self.bank = complete
+                return complete
+            }
+        }
+
         package func callAsFunction(
             _ x: MLXArray, indices: MLXArray, activation: (MLXArray) -> MLXArray
         ) -> MLXArray {
             let expanded = MLX.expandedDimensions(x, axes: [-2, -3])
-            // Keep repeated routes together so a prompt visits each expert once.
-            let sorted = indices.size > capacity
+            let full = capacity == tensors[0].spec.shape[0]
+            // Match NemotronHSwitchMLP for full banks. Group by capacity for eviction.
+            let sorted = indices.size > (full ? 64 : capacity)
             let (input, routes, inverse) =
                 sorted ? gatherSort(x: expanded, indices: indices) : (expanded, indices, MLXArray())
+            if full {
+                // Rows never move, so both projections can use the GPU's expert IDs directly.
+                let weights = fullBank().weights
+                func project(_ input: MLXArray, _ offset: Int) -> MLXArray {
+                    MLX.gatherQuantizedMM(
+                        input, weights[offset], scales: weights[offset + 1],
+                        biases: weights[offset + 2], rhsIndices: routes, transpose: true,
+                        groupSize: 64, bits: 4, sortedIndices: sorted)
+                }
+                var output = project(activation(project(input, 0)), 3)
+                if sorted {
+                    output = scatterUnsort(x: output, invOrder: inverse, shape: indices.shape)
+                }
+                return output.squeezed(axis: -2)
+            }
+
             let ids = routes.asArray(Int32.self).map(Int.init)
             let groups =
                 sorted

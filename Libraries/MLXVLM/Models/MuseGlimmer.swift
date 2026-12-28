@@ -1784,9 +1784,10 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
     }
 
     private func rows(for tokens: MLXArray, state: LMOutput.State?) -> MuseRows {
-        // Keep ordinary and batched decode unchanged even while an assistant is loaded.
+        // A plain step between draft blocks also needs the logical ring order.
+        // Ordinary and batched decode carry no previous draft state.
         guard draftsExactly, RepeatableDecode.isOn, tokens.dim(0) == 1,
-            (2 ... MuseSharedRows.maximumBlockSize).contains(tokens.dim(-1)),
+            (1 ... MuseSharedRows.maximumBlockSize).contains(tokens.dim(-1)),
             state?[mtpEmitFlagKey] == true, state?[mtpLastHiddenStatesKey] != nil
         else { return .any }
         return .verifying

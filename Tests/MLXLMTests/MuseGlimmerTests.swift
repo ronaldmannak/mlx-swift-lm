@@ -1941,7 +1941,18 @@ struct MuseGlimmerForwardTests {
         state[mtpTargetLayerIdsKey] = [1]
         state[mtpLastHiddenStatesKey] = MLXArray.zeros([1, 1, 512])
         var position = 0
-        for (width, retained) in [(8, 8), (16, 1), (5, 5), (3, 2), (8, 8)] {
+        for (width, retained) in [(8, 8), (16, 1), (5, 5), (1, 1), (3, 2), (7, 7)] {
+            if width == 1 {
+                // Adaptive decoding writes a plain step directly into the live ring.
+                let input = MLXArray([tokens[position]]).reshaped(1, 1)
+                let output = RepeatableDecode.$isOn.withValue(true) {
+                    model(.init(tokens: input), cache: cache, state: state)
+                }
+                #expect(arrayEqual(output.logits[0, 0], expected[position]).item(Bool.self))
+                storage.commitProcessedTokens(1)
+                position += 1
+                continue
+            }
             let round = try #require(storage.beginRound(maximumPositions: width))
             // Rows after the retained ones hold wrong guesses.
             let block = (0 ..< width).map { row in

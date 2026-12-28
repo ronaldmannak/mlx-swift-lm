@@ -894,11 +894,17 @@ private final class NemoMoE: Module {
         let latent = nemoProject(down, shortcut, verifying: verifying, decode: decode)
         let y: MLXArray
         if let pages {
-            if x.dim(1) == 1 || (verifying && early != nil) {
-                if early != nil { asyncEval(common, latent) } else { eval(common, latent, indices) }
-            }
             y = pages.project(
-                latent, indices: indices, verifying: verifying, reusePrefill: decode.reusePrefill)
+                latent, indices: indices, verifying: verifying, reusePrefill: decode.reusePrefill
+            ) {
+                if x.dim(1) == 1 || (verifying && early != nil) {
+                    if early != nil {
+                        asyncEval(common, latent)
+                    } else {
+                        eval(common, latent, indices)
+                    }
+                }
+            }
         } else {
             y = experts!(latent, indices: indices)
         }

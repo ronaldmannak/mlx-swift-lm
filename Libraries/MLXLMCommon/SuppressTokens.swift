@@ -37,12 +37,12 @@ public struct SuppressTokensProcessor: LogitProcessor {
     /// configuration that inherits placeholder defaults larger than the
     /// model's vocabulary (e.g. tiny test configs) degrades to a no-op
     /// instead of indexing out of range.
-    private let sortedIds: [Int]
+    fileprivate let sortedIds: [Int]
 
     /// Suppressed vocabulary indices, shaped `[1, N]` for broadcasting
     /// against `[B, vocab]` logits. Fast path used when every ID fits the
     /// logits vocabulary.
-    private let broadcastIndices: MLXArray
+    fileprivate let broadcastIndices: MLXArray
 
     /// `-inf` fill values, shaped `[1, N]` to match `broadcastIndices`.
     private let negInfValues: MLXArray
@@ -165,5 +165,31 @@ struct SuppressTokensSampler: LogitSampler {
 
     func sample(logits: MLXArray) -> MLXArray {
         base.sample(logits: suppressor.process(logits: logits))
+    }
+}
+
+extension LogitSampler {
+    /// Sparse heads can reproduce greedy sampling with a short, fixed exclusion list.
+    /// Leave every other sampler on the full-logits path.
+    package func greedySuppression(vocabularySize: Int, limit: Int)
+        -> (ids: MLXArray?, firstAllowed: Int32)?
+    {
+        if self is ArgMaxSampler { return (nil, 0) }
+        guard let wrapper = self as? SuppressTokensSampler, wrapper.base is ArgMaxSampler else {
+            return nil
+        }
+        let processor = wrapper.suppressor
+        let valid = processor.sortedIds.prefix(limit + 1).prefix { $0 < vocabularySize }
+        guard valid.count <= limit, valid.count < vocabularySize else { return nil }
+        guard !valid.isEmpty else { return (nil, 0) }
+        var first = 0
+        for id in valid {
+            if id != first { break }
+            first += 1
+        }
+        let ids =
+            valid.count == processor.sortedIds.count
+            ? processor.broadcastIndices : processor.broadcastIndices[0..., ..<valid.count]
+        return (ids.asType(.int32), Int32(first))
     }
 }

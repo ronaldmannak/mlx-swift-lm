@@ -1623,7 +1623,7 @@ private final class Qwen4ExpMLP: Module, UnaryLayer {
     }
 }
 
-private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+private final class Qwen4ExpSparseMoeBlock: Module {
     var routeObserver: ((MLXArray) -> Void)?
 
     let topK: Int
@@ -1663,11 +1663,13 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         shardingGroup = group
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        guard !training, x.size == x.dim(-1), shardingGroup == nil, pages == nil,
-            routeObserver == nil
+    func callAsFunction(
+        _ x: MLXArray, access: Qwen4ExpertPages.Access, pending: ExpertForward?
+    ) -> MLXArray {
+        guard !training, x.size == x.dim(-1), shardingGroup == nil, routeObserver == nil,
+            let weights = access.traceInputs
         else {
-            return forward(x)
+            return forward(x, residual: nil, access: access, forward: pending)
         }
         // Decoding runs as one compiled trace, which merges the elementwise steps.
         let fused = fusionState
@@ -1675,18 +1677,14 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
             compiledForward.invalidate()
             tracedWithFusion = fused
         }
-        return compiledForward(self, x)
+        return compiledForward(self, [x] + weights)[0]
     }
 
     private var tracedWithFusion: [Bool]?
     private let compiledForward = CompiledTrace<Qwen4ExpSparseMoeBlock>(
         state: { [$0] + $0.fusedModules }
     ) { block, arguments in
-        [block.forward(arguments[0])]
-    }
-
-    func forward(_ x: MLXArray) -> MLXArray {
-        forward(x, residual: nil)
+        [block.forward(arguments[0], residual: nil, access: .traced(arguments.dropFirst()))]
     }
 
     /// With `residual`, the hyper-connection streams `hyper` with the output injected, as
@@ -1694,6 +1692,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     func forward(
         _ x: MLXArray,
         residual: (hyper: MLXArray, inject: MLXArray, connection: Qwen4ExpGatedResidual)?,
+        access: Qwen4ExpertPages.Access,
         decodeOrder: Bool = false, forward: ExpertForward? = nil,
         profile: Qwen4LayerProfile? = nil
     ) -> MLXArray {
@@ -1754,7 +1753,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         let sorted: (output: MLXArray, inverseOrder: MLXArray)?
         let routed: MLXArray
         if let pages {
-            let result = pages.project(x, indices: indices, forward: forward)
+            let result = pages.project(x, indices: indices, forward: forward, access: access)
             routed = result.output
             sorted = result.inverseOrder.map { (routed, $0) }
         } else if let switchMLP, let shardingGroup {
@@ -2304,10 +2303,13 @@ private final class Qwen4ExpDecoderLayer: Module {
         decodeOrder: Bool = false, forward: ExpertForward? = nil,
         capture: ((MLXArray) -> Void)? = nil
     ) -> MLXArray {
+        // Pass full banks as trace arguments. Captured constants or module state
+        // would retain the first bank after the cache evicted it.
+        let access = mlp.pages?.access(for: h, topK: mlp.topK) ?? .resident
         // Decoding one token runs the layer as compiled traces, which merge the elementwise
         // steps. The attention and its caches stay outside: the caches grow every token.
         if !training, h.dim(1) == 1, convMask == nil, ple == nil, mlp.shardingGroup == nil,
-            mlp.routeObserver == nil, mlp.pages == nil
+            mlp.routeObserver == nil, let weights = access.traceInputs
         {
             // This path has no PLE. Keep compiled decode unchanged and compute the
             // selected mixed input separately, outside the compiled trace.
@@ -2315,10 +2317,11 @@ private final class Qwen4ExpDecoderLayer: Module {
                 capture(attnHyperConnection(h).mixed)
             }
             if isLinear, let cache = cache as? ArraysCache, cache.currentLengths == nil {
-                return decodeLinearLayer(h, cache: cache)
+                return decodeLinearLayer(h, cache: cache, weights: weights)
             }
             if !isLinear, let cache = cache as? CacheList {
-                return decodeAttentionLayer(h, mask: mask, cache: cache, rotary: rotary)
+                return decodeAttentionLayer(
+                    h, mask: mask, cache: cache, rotary: rotary, weights: weights)
             }
         }
         let profile = decodeOrder ? Qwen4LayerProfile(h, layer: index) : nil
@@ -2358,11 +2361,11 @@ private final class Qwen4ExpDecoderLayer: Module {
         // One row outside the layer traces takes the compiled MoE block.
         if x.size == x.dim(-1) {
             // Keep the original separate residual injection for single-row decode.
-            let update = forward.map { mlp.forward(x, residual: nil, forward: $0) } ?? mlp(x)
+            let update = mlp(x, access: access, pending: forward)
             return mlpHyperConnection.injectResidual(h, update, inject!)
         }
         let output = mlp.forward(
-            x, residual: (h, inject!, mlpHyperConnection), decodeOrder: decodeOrder,
+            x, residual: (h, inject!, mlpHyperConnection), access: access, decodeOrder: decodeOrder,
             forward: forward, profile: profile)
         profile?.finish("combine", output)
         return output
@@ -2398,7 +2401,7 @@ private final class Qwen4ExpDecoderLayer: Module {
         let (out, convState, recurrentState) = layer.linearAttn!.forward(
             x, mask: nil, convState: arguments[1], recurrentState: arguments[2], lengths: nil)
         let h = layer.attnHyperConnection.injectResidual(arguments[0], out, inject!)
-        return [layer.mlpBlock(h), convState, recurrentState]
+        return [layer.mlpBlock(h, .traced(arguments.dropFirst(3))), convState, recurrentState]
     }
 
     private let compiledAttentionInput = CompiledTrace<Qwen4ExpDecoderLayer>(
@@ -2412,20 +2415,22 @@ private final class Qwen4ExpDecoderLayer: Module {
         state: { [$0] + $0.fusedModules }
     ) { layer, arguments in
         let h = layer.attnHyperConnection.injectResidual(arguments[0], arguments[1], arguments[2])
-        return [layer.mlpBlock(h)]
+        return [layer.mlpBlock(h, .traced(arguments.dropFirst(3)))]
     }
 
     /// The MoE block with its hyper-connection, inside a layer trace.
-    private func mlpBlock(_ h: MLXArray) -> MLXArray {
+    private func mlpBlock(_ h: MLXArray, _ access: Qwen4ExpertPages.Access) -> MLXArray {
         let (x, inject) = mlpHyperConnection(h)
-        return mlp.forward(x, residual: (h, inject!, mlpHyperConnection))
+        return mlp.forward(x, residual: (h, inject!, mlpHyperConnection), access: access)
     }
 
-    private func decodeLinearLayer(_ h: MLXArray, cache: ArraysCache) -> MLXArray {
+    private func decodeLinearLayer(_ h: MLXArray, cache: ArraysCache, weights: [MLXArray])
+        -> MLXArray
+    {
         validateTraces()
         let initial = linearAttn!.initialStates(batch: h.dim(0), dtype: h.dtype)
         let out = compiledLinearLayer(
-            self, [h, cache[0] ?? initial.conv, cache[1] ?? initial.recurrent])
+            self, [h, cache[0] ?? initial.conv, cache[1] ?? initial.recurrent] + weights)
         cache[0] = out[1]
         cache[1] = out[2]
         cache.advance(1)
@@ -2434,12 +2439,12 @@ private final class Qwen4ExpDecoderLayer: Module {
 
     private func decodeAttentionLayer(
         _ h: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: CacheList,
-        rotary: Qwen4ExpRotary
+        rotary: Qwen4ExpRotary, weights: [MLXArray]
     ) -> MLXArray {
         validateTraces()
         let input = compiledAttentionInput(self, [h])
         let out = selfAttn!(input[0], mask: mask, cache: cache, rotary: rotary)
-        return compiledAttentionOutput(self, [h, out, input[1]])[0]
+        return compiledAttentionOutput(self, [h, out, input[1]] + weights)[0]
     }
 }
 
@@ -2529,6 +2534,10 @@ package final class Qwen4ExpModelInner: Module {
             try layer.linearAttn?.prepareFusedProjection()
             try layer.selfAttn?.prepareFusedProjection()
             try layer.mlp.prepareFusedProjection()
+        }
+        // Keep complete banks inside the load reservation. Pressure can still trim them.
+        for layer in layers {
+            try layer.mlp.pages?.prepareFullBank()
         }
     }
 

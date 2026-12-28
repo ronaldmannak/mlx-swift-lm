@@ -2,10 +2,10 @@
 
 import Foundation
 import MLX
-import MLXLMCommon
 import MLXNN
 import Testing
 
+@testable import MLXLMCommon
 @testable import MLXVLM
 
 // MARK: - Config decode (no MLX kernels required)
@@ -485,6 +485,42 @@ func testMaskedGreedyRoundsBeforeChoosingCanonicalWinner() throws {
 }
 
 @Test
+func testMaskedGreedyWithSuppressedTokensMatchesDenseSampler() throws {
+    let head = Gemma4AssistantMaskedEmbedder(config: orderedSyntheticConfig(topK: 1))
+    try head.update(
+        parameters: ModuleParameters.unflattened([
+            "token_ordering": MLXArray([7, 3, 0, 2, 1, 4, 5, 6] as [Int32]),
+            "centroids.weight": MLXArray((0 ..< 16).map { $0 == 0 ? Float(1) : 0 }, [4, 4]),
+        ]), verify: [])
+    let hidden = MLXArray([1, 0, 0, 0] as [Float], [1, 1, 4]).asType(.bfloat16)
+    // The selected centroid contains IDs 7 and 3 in that order.
+    let cases: [(Float, Float, Set<Int>, UInt32)] = [
+        (2, 1, [7, 99], 3), (2, 1, [99], 7), (1, 1, [0], 3),
+        (2, 1, [0, 1, 3, 7], 2), (-4096, -4096, [0, 1], 2),
+        (-4096, 1, [0, 7], 3),
+    ]
+    for (a, b, excluded, expected) in cases {
+        var weights = Array(repeating: Float(0), count: 8 * 4)
+        weights[7 * 4] = a
+        weights[3 * 4] = b
+        let embedding = Embedding(weight: MLXArray(weights, [8, 4]))
+        let processor = try #require(SuppressTokensProcessor(tokenIds: excluded))
+        let sampler = SuppressTokensSampler(base: ArgMaxSampler(), suppressor: processor)
+        let sparse = try #require(
+            head.greedyTokens(hidden, tiedEmbedding: embedding, sampler: sampler))
+        let dense = sampler.sample(logits: head(hidden, tiedEmbedding: embedding)[0..., -1, 0...])
+        #expect(sparse.shape == [1, 1])
+        #expect(sparse.item(UInt32.self) == dense.item(UInt32.self))
+        #expect(sparse.item(UInt32.self) == expected)
+    }
+
+    let all = try #require(SuppressTokensProcessor(tokenIds: Set(0 ..< 8)))
+    let blocked = SuppressTokensSampler(base: ArgMaxSampler(), suppressor: all)
+    #expect(blocked.greedySuppression(vocabularySize: 8, limit: 8) == nil)
+    #expect(blocked.greedySuppression(vocabularySize: 16, limit: 4) == nil)
+}
+
+@Test
 func testMaskedGreedyAcceptsDuplicateIDsAndDeclinesInvalidRouting() throws {
     let hidden = MLXArray.ones([1, 1, 4])
     let embedding = Embedding(weight: MLXArray.ones([8, 4]))
@@ -941,6 +977,22 @@ func testDraftBlockAcceptsGemma4UnifiedTarget(ordered: Bool) throws {
         blockSize: 3, sampler: sampler)
     #expect(sampler.shapes == [[1, 32], [1, 32]])
     #expect(proposed.asArray(UInt32.self) == reference.asArray(UInt32.self))
+
+    let winner = Int(proposed.asArray(UInt32.self)[0])
+    let processor = try #require(
+        SuppressTokensProcessor(tokenIds: target.suppressedTokenIds.union([winner])))
+    let denseSampler = DenseGreedy()
+    func draft(_ base: any LogitSampler) -> [UInt32] {
+        drafter.draftBlock(
+            target: target, lastToken: MLXArray([Int32(3)]), lastHidden: lastHiddenSlice,
+            sharedKV: sharedKV, positionDeltas: nil, queryOffset: cache.first?.offset ?? 8,
+            blockSize: 3, sampler: SuppressTokensSampler(base: base, suppressor: processor)
+        ).asArray(UInt32.self)
+    }
+    let masked = draft(ArgMaxSampler())
+    #expect(masked == draft(denseSampler))
+    #expect(!masked.contains(UInt32(winner)))
+    #expect(denseSampler.shapes == [[1, 32], [1, 32]])
 }
 
 private final class NonGemmaTarget: Module, LanguageModel, KVCacheDimensionProvider {

@@ -12,8 +12,8 @@ public struct Qwen4ExpertPlan: Sendable, Equatable {
 
     /// Packed weights omitted from the resident model, including the n-gram tables.
     public let offloadedBytes: Int
-    /// Reserve this much additional memory for decode buffers and cached experts.
-    public var bufferBytes: Int { cacheBytes + (14 << 20) }
+    /// A 64-expert prompt tile can coexist with the persistent decode buffer.
+    public var bufferBytes: Int { cacheBytes + ((108 + 14) << 20) }
     private let cacheBytes: Int
 
     /// Enough for every routed expert.

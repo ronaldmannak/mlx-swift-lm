@@ -157,8 +157,8 @@ package struct OrderedDFlash2Acceptance {
     /// Includes a second row discarded when the first proposal misses.
     package private(set) var verifiedRows = 0
     package private(set) var targetModelCalls = 0
-    /// Each capture starts at the recurrent prefix already used to compute the last row.
-    package var lastRow = [GatedDeltaCapture]()
+    /// The verifier already computed these states for the retained rows.
+    package var finalStates: [(recurrent: MLXArray, conv: MLXArray)] = []
 
     package init() {}
 

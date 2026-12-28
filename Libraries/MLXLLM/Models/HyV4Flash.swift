@@ -260,7 +260,7 @@ private final class HyV4FlashBackbone: Module {
         }
     }
 
-    private func memory(_ tokens: MLXArray, history: KVCache) -> HyV4FlashMemory {
+    private func memory(_ tokens: MLXArray, history: KVCache) -> HyV4FlashMemory? {
         guard tables.count == args.engramLayerIds.count else {
             preconditionFailure("Load the Hy4 Engram tables first")
         }
@@ -274,24 +274,32 @@ private final class HyV4FlashBackbone: Module {
 
         let pad = Int32(args.engramPadId)
         let missing = [Int32](repeating: pad, count: HyV4FlashNgrams.history - known)
+        var keep = [Bool]()
+        keep.reserveCapacity(batch * length)
         var windows = [[Int32]]()
         for row in 0 ..< batch {
             var window =
                 missing + recent[row * (known + length) ..< (row + 1) * (known + length)]
+            // Mask only the lookup. Later tokens still hash the media and padding IDs.
+            for id in window.suffix(length) {
+                keep.append(
+                    id != pad && Int(id) != args.imageTokenId && Int(id) != args.videoTokenId)
+            }
             // Slots before a row's first token.
             let unused = (padding.map { Int($0[row]) } ?? 0) - (total - window.count)
             for i in 0 ..< max(0, min(unused, window.count)) { window[i] = pad }
             windows.append(window)
         }
+        guard keep.contains(true) else { return nil }
         let order = tables.keys.sorted()
         let rows = HyV4FlashNgramTable.lookup(
             order.map { layer in
                 let table = tables[layer]!
                 return (table, windows.flatMap { table.ngrams.rows($0[...]) })
-            })
-        let special = [args.imageTokenId, args.videoTokenId, args.engramPadId]
-        let keep = special.map { tokens .!= $0 }.reduce(MLXArray(true)) { $0 & $1 }
-        return HyV4FlashMemory(rows: Dictionary(uniqueKeysWithValues: zip(order, rows)), keep: keep)
+            }, keep: keep.contains(false) ? keep : nil)
+        return HyV4FlashMemory(
+            rows: Dictionary(uniqueKeysWithValues: zip(order, rows)),
+            keep: MLXArray(keep, [batch, length]))
     }
 
     /// - Parameter share: receives the keys of each layer that the drafter reads.
