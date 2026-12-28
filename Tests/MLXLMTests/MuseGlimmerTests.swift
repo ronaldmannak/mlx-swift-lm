@@ -910,6 +910,73 @@ struct MuseGlimmerForwardTests {
         }
     }
 
+    @Test func museWindowPrefillContinuesAfterWrap() throws {
+        let json = Self.tinyJSON.replacingOccurrences(
+            of: #""head_dim": 8"#, with: #""head_dim": 128"#)
+        let model = try withRandomState(MLXRandom.RandomState(seed: 77)) {
+            MuseGlimmer(
+                try JSONDecoder().decode(
+                    MuseGlimmerConfiguration.self, from: Data(json.utf8)))
+        }
+        model.apply { $0.dtype.isFloatingPoint ? $0.asType(.float16) : $0 }
+        let baseline = try model.newCache(parameters: nil)
+        let native = try model.newCache(parameters: nil)
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = true
+        state[mtpTargetLayerIdsKey] = [1, 3]
+        var offset = 0
+        for length in [26, 11, 1] {
+            let input = LMInput(tokens: MLXArray(Int32(1) ... Int32(length)))
+            var options = PrefillParameters(stepSize: 5)
+            let original = try model.prepare(input, cache: baseline, state: state, prefill: options)
+            options.museWindowAttention = true
+            let optimized = try model.prepare(input, cache: native, state: state, prefill: options)
+            guard case .logits(let a) = original, case .logits(let b) = optimized,
+                let first = a.state?[mtpLastHiddenStatesKey],
+                let second = b.state?[mtpLastHiddenStatesKey]
+            else {
+                Issue.record("Expected prefill logits and draft features")
+                return
+            }
+            offset += length
+            #expect(native.allSatisfy { $0.offset == offset })
+            #expect(second.shape == [1, min(7, length), 64])
+            #expect(abs(a.logits - b.logits).max().item(Float.self) < 0.01)
+            #expect(abs(first - second).max().item(Float.self) < 0.01)
+        }
+    }
+
+    @Test func musePromptNormKeepsRoundedResidual() {
+        let random = MLXRandom.RandomState(seed: 174)
+        func make(_ shape: [Int]) -> MLXArray {
+            MLXRandom.normal(shape, dtype: .float16, key: random)
+        }
+        let x = make([1, 7, 6656])
+        let skip = make(x.shape)
+        let gain = make([6656])
+        let other = make([6656])
+        let eps = MLXArray(Float(1e-5))
+        let epsNext = MLXArray(Float(1e-6))
+        func norm(_ input: MLXArray, _ weight: MLXArray, _ e: MLXArray) -> MLXArray {
+            let f = input.asType(.float32)
+            let inv = rsqrt(mean(f * f, axis: -1, keepDims: true) + e)
+            return ((f * inv) * (1 + weight.asType(.float32))).asType(.float16)
+        }
+        for (pair, add) in [(false, false), (false, true), (true, true)] {
+            let result = MusePrefillNorm.kernel(
+                [x, skip, gain, other, eps, epsNext], template: [("Pair", pair), ("Add", add)],
+                grid: (416 * 7, 1, 1), threadGroup: (416, 1, 1),
+                outputShapes: [x.shape, pair ? x.shape : [1]], outputDTypes: [.float16, .float16])
+            let value = norm(x, gain, eps)
+            let residual = add ? value + skip : value
+            #expect(abs(result[0] - residual).max().item(Float.self) < 0.01)
+            if pair {
+                let expected = norm(residual, other, epsNext)
+                #expect(abs(result[1] - expected).max().item(Float.self) < 0.01)
+            }
+        }
+    }
+
     @Test func museGroupedReadsWrappedHistoryWithoutMutation() throws {
         let random = MLXRandom.RandomState(seed: 71)
         func make(_ rows: Int, _ heads: Int = 2) -> MLXArray {

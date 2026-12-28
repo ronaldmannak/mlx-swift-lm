@@ -378,6 +378,7 @@ final class MuseRowLinear: QuantizedLinear {
 private enum MuseRows {
     /// MLX's choice, which depends on the number of rows.
     case any
+    case prefill(window: Bool, fusedNorm: Bool)
     /// Score draft tokens with the projections and key order of one-token decode.
     case verifying
     case tree(MuseTreePass)
@@ -436,7 +437,7 @@ extension MuseGlimmer: SampledTreeTarget {
 
 private func project(_ layer: Linear, _ x: MLXArray, rows: MuseRows) -> MLXArray {
     switch rows {
-    case .any, .tree: layer(x)
+    case .any, .tree, .prefill: layer(x)
     case .verifying: MuseSharedRows.projectBlock(layer, x)
     }
 }
@@ -567,7 +568,13 @@ private class MuseGlimmerTextAttention: Module {
         }
 
         var output: MLXArray
-        if let cache, MuseDecodeOptions.verification.contains(.groupedAttention),
+        if case .prefill(true, _) = rows, isSliding, let ring = cache as? RotatingKVCache {
+            let (k, v) = ring.update(keys: keys, values: values)
+            output = MLXFast.scaledDotProductAttention(
+                queries: queries, keys: k, values: v,
+                scale: scale, windowSize: k.dim(2) > slidingWindow ? slidingWindow : -1,
+                mask: .causal)
+        } else if let cache, MuseDecodeOptions.verification.contains(.groupedAttention),
             let result = verifyGrouped(queries, keys, values, cache: cache, rows: rows)
         {
             output = result
@@ -710,6 +717,71 @@ private class MuseGlimmerTextAttention: Module {
     }
 }
 
+/// One threadgroup per row. Keep the rounded residual in registers while computing
+/// the second centered norm. Width 6656 is exactly four half4 vectors per thread.
+enum MusePrefillNorm {
+    static let kernel = MLXFast.metalKernel(
+        name: "muse_prompt_norm",
+        inputNames: ["src", "skip", "gain", "other", "eps", "epsNext"],
+        outputNames: ["out", "nextOut"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint group = simdgroup_index_in_threadgroup;
+            const uint start = threadgroup_position_in_grid.x * 6656;
+            const uint tid = thread_position_in_threadgroup.x;
+            threadgroup float partial[13];
+            float4 a[4];
+            float sum = 0;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) {
+                int i = start + 4*(tid+416*j);
+                a[j] = float4(src[i],src[i+1],src[i+2],src[i+3]);
+                sum += dot(a[j],a[j]);
+            }
+            #pragma clang loop unroll(full)
+            for (int pass = 0; pass < (Pair ? 2 : 1); pass++) {
+                float total = simd_sum(sum);
+                if (lane == 0) partial[group] = total;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float value = lane < 13 ? partial[lane] : 0;
+                float inv = metal::precise::rsqrt(simd_sum(value)/6656.0f + (pass ? epsNext : eps));
+                if (Pair) threadgroup_barrier(mem_flags::mem_threadgroup);
+                sum = 0;
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 4; ++j) {
+                    int base = 4*(tid+416*j);
+                    #pragma clang loop unroll(full)
+                    for (int c=0;c<4;++c) {
+                        int col = base + c;
+                        int idx = start + col;
+                        float g = pass ? float(other[col]) : float(gain[col]);
+                        half h = half((a[j][c]*inv)*(1.0f+g));
+                        if (pass) {
+                            nextOut[idx] = h;
+                        } else {
+                            if (Add) h = h + skip[idx];
+                            out[idx] = h;
+                            a[j][c] = float(h);
+                        }
+                    }
+                    if (Pair && pass == 0) sum += dot(a[j],a[j]);
+                }
+            }
+            """)
+    fileprivate static func apply(
+        _ x: MLXArray, _ layer: MuseCenteredRMSNorm,
+        adding: MLXArray? = nil, next: MuseCenteredRMSNorm? = nil
+    ) -> [MLXArray] {
+        let other = next ?? layer
+        return kernel(
+            [x, adding ?? x, layer.weight, other.weight, MLXArray(layer.eps), MLXArray(other.eps)],
+            template: [("Pair", next != nil), ("Add", adding != nil)],
+            grid: (416 * (x.size / 6656), 1, 1), threadGroup: (416, 1, 1),
+            outputShapes: [x.shape, next == nil ? [1] : x.shape],
+            outputDTypes: [.float16, .float16])
+    }
+}
+
 private class MuseGlimmerDecoderLayer: Module {
     @ModuleInfo(key: "self_attn") var selfAttention: MuseGlimmerTextAttention
     @ModuleInfo var mlp: MuseGlimmerTextMLP
@@ -747,6 +819,14 @@ private class MuseGlimmerDecoderLayer: Module {
         cache: KVCache?,
         rows: MuseRows
     ) -> MLXArray {
+        if case .prefill(_, true) = rows {
+            let normalized = MusePrefillNorm.apply(x, inputLayerNorm)[0]
+            let attended = selfAttention(normalized, mask: mask, cache: cache, rows: rows)
+            let pair = MusePrefillNorm.apply(
+                attended, postAttentionLayerNorm, adding: x, next: preFeedforwardLayerNorm)
+            return MusePrefillNorm.apply(
+                mlp(pair[1], rows: rows), postFeedforwardLayerNorm, adding: pair[0])[0]
+        }
         var h = postAttentionLayerNorm.addedTo(
             x, selfAttention(inputLayerNorm(x), mask: mask, cache: cache, rows: rows))
         h = postFeedforwardLayerNorm.addedTo(
@@ -819,7 +899,9 @@ private class MuseGlimmerTextModel: Module {
             slidingMask = pass.sliding
         } else {
             fullMask = createAttentionMask(h: h, cache: layerCache[fullAttentionIndex])
-            if let slidingAttentionIndex {
+            if case .prefill(true, _) = rows {
+                slidingMask = .causal
+            } else if let slidingAttentionIndex {
                 slidingMask = createAttentionMask(
                     h: h, cache: layerCache[slidingAttentionIndex],
                     windowSize: config.slidingWindow)
@@ -1642,10 +1724,31 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         let layers = draftLayers(state)
         let start = max(0, totalPositions - config.textConfiguration.slidingWindow + 1)
         var features = [MLXArray]()
+        let text = config.textConfiguration
+        let soloText =
+            (prefill.museWindowAttention || prefill.museFusedNorm)
+            && embeddings.dtype == .float16 && tokens.ndim == 2 && tokens.dim(0) == 1
+            && input.text.mask == nil
+            && input.image == nil && input.video == nil && input.audio == nil
+            && imageFeatures == nil && Device.defaultDevice().deviceType == .gpu
+        // Only plain, chronological windows have exactly the native causal geometry.
+        let native =
+            prefill.museWindowAttention && soloText && text.slidingWindow > 0
+            && text.headDimensions == 128
+            && convertedCache.count == text.layerTypes.count
+            && zip(convertedCache, text.layerTypes).allSatisfy { cache, kind in
+                guard kind == "sliding_attention" else { return true }
+                guard let ring = cache as? RotatingKVCache else { return false }
+                return ring.preservedPrefixTokens == 0 && ring.maxSize == text.slidingWindow
+            }
+        let fused = prefill.museFusedNorm && soloText && text.hiddenSize == 6656
         func forward(_ range: Range<Int>) -> LMOutput {
+            let rows: MuseRows =
+                (native || fused) && range.count > 1
+                ? .prefill(window: native, fusedNorm: fused) : .any
             let output = languageModel(
                 nil, cache: convertedCache, inputEmbedding: embeddings[0..., range, 0...],
-                targetLayers: range.upperBound > start ? layers : [])
+                targetLayers: range.upperBound > start ? layers : [], rows: rows)
             if let taps = output.state?[mtpLastHiddenStatesKey] {
                 let suffix = taps[0..., max(0, start - range.lowerBound)..., 0...]
                 features.append(suffix)
