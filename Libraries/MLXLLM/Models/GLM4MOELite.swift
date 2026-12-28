@@ -501,25 +501,15 @@ public class GLM4MoELiteModel: Module, LLMModel, KVCacheDimensionProvider {
         return lmHead(out)
     }
 
-    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
         var sanitized = weights
+
+        try stackExpertWeights(
+            &sanitized, layers: 0 ..< configuration.hiddenLayers,
+            count: configuration.nRoutedExperts ?? 0)
 
         for l in 0 ..< configuration.hiddenLayers {
             let prefix = "model.layers.\(l)"
-
-            // Stack experts
-            for n in ["gate_proj", "down_proj", "up_proj"] {
-                for k in ["weight", "scales", "biases"] {
-                    let key = "\(prefix).mlp.experts.0.\(n).\(k)"
-                    if sanitized[key] != nil, let nRoutedExperts = configuration.nRoutedExperts {
-                        let toJoin = (0 ..< nRoutedExperts).map { e in
-                            sanitized.removeValue(
-                                forKey: "\(prefix).mlp.experts.\(e).\(n).\(k)")!
-                        }
-                        sanitized["\(prefix).mlp.switch_mlp.\(n).\(k)"] = MLX.stacked(toJoin)
-                    }
-                }
-            }
 
             // Convert kv_b_proj to embed_q and unembed_out
             let attnPrefix = "\(prefix).self_attn"

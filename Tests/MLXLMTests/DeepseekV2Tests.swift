@@ -127,7 +127,7 @@ final class DeepseekV2Tests: XCTestCase {
             weights["\(p).up_proj.weight"] = MLXArray.zeros([moeInter, hidden])
         }
 
-        let out = model.sanitize(weights: weights)
+        let out = try model.sanitize(weights: weights)
 
         XCTAssertNil(out["model.layers.1.mlp.experts.0.gate_proj.weight"])
         let base = "model.layers.1.mlp.switch_mlp"
