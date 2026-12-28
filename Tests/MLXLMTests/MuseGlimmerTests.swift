@@ -884,6 +884,460 @@ struct MuseGlimmerForwardTests {
         #expect(lfm is LFM2DSparkDraftModel)
     }
 
+    @Test func museSpanMatchesMaskedAttention() {
+        let random = MLXRandom.RandomState(seed: 700)
+        func make(_ shape: [Int]) -> MLXArray {
+            MLXRandom.normal(shape, dtype: .float16, key: random)
+        }
+        for width in [4, 8, 16] {
+            let layout = SampledTreeLayout(width: width, deviceRanges: true)
+            for window: Int? in [nil, 8, 2048] {
+                let prefix = window.map { $0 - 1 } ?? 153
+                let q = make([1, width, 32, 128]).swappedAxes(1, 2)
+                let k = make([1, 2, prefix + width, 128])
+                let v = make([1, 2, prefix + width, 128])
+                let scale = Float(1 / sqrt(128.0))
+                let actual = MuseSpanAttention.apply(
+                    q, k, v, scale: scale, depths: layout.positions,
+                    visible: layout.nodeMask(window: window), window: window)
+                let reference = MLXFast.scaledDotProductAttention(
+                    queries: q.asType(.float32), keys: k.asType(.float32),
+                    values: v.asType(.float32),
+                    scale: scale, mask: .array(layout.mask(prefix: prefix, window: window)))
+                let error = abs(actual.asType(.float32) - reference).max().item(Float.self)
+                #expect(error < 0.002)
+            }
+        }
+    }
+
+    @Test func museWindowPrefillContinuesAfterWrap() throws {
+        let json = Self.tinyJSON.replacingOccurrences(
+            of: #""head_dim": 8"#, with: #""head_dim": 128"#)
+        let model = try withRandomState(MLXRandom.RandomState(seed: 77)) {
+            MuseGlimmer(
+                try JSONDecoder().decode(
+                    MuseGlimmerConfiguration.self, from: Data(json.utf8)))
+        }
+        model.apply { $0.dtype.isFloatingPoint ? $0.asType(.float16) : $0 }
+        let baseline = try model.newCache(parameters: nil)
+        let native = try model.newCache(parameters: nil)
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = true
+        state[mtpTargetLayerIdsKey] = [1, 3]
+        var offset = 0
+        for length in [26, 11, 1] {
+            let input = LMInput(tokens: MLXArray(Int32(1) ... Int32(length)))
+            var options = PrefillParameters(stepSize: 5)
+            let original = try model.prepare(input, cache: baseline, state: state, prefill: options)
+            options.museWindowAttention = true
+            let optimized = try model.prepare(input, cache: native, state: state, prefill: options)
+            guard case .logits(let a) = original, case .logits(let b) = optimized,
+                let first = a.state?[mtpLastHiddenStatesKey],
+                let second = b.state?[mtpLastHiddenStatesKey]
+            else {
+                Issue.record("Expected prefill logits and draft features")
+                return
+            }
+            offset += length
+            #expect(native.allSatisfy { $0.offset == offset })
+            #expect(second.shape == [1, min(7, length), 64])
+            #expect(abs(a.logits - b.logits).max().item(Float.self) < 0.01)
+            #expect(abs(first - second).max().item(Float.self) < 0.01)
+        }
+    }
+
+    @Test func musePromptNormKeepsRoundedResidual() {
+        let random = MLXRandom.RandomState(seed: 174)
+        func make(_ shape: [Int]) -> MLXArray {
+            MLXRandom.normal(shape, dtype: .float16, key: random)
+        }
+        let x = make([1, 7, 6656])
+        let skip = make(x.shape)
+        let gain = make([6656])
+        let other = make([6656])
+        let eps = MLXArray(Float(1e-5))
+        let epsNext = MLXArray(Float(1e-6))
+        func norm(_ input: MLXArray, _ weight: MLXArray, _ e: MLXArray) -> MLXArray {
+            let f = input.asType(.float32)
+            let inv = rsqrt(mean(f * f, axis: -1, keepDims: true) + e)
+            return ((f * inv) * (1 + weight.asType(.float32))).asType(.float16)
+        }
+        for (pair, add) in [(false, false), (false, true), (true, true)] {
+            let result = MusePrefillNorm.kernel(
+                [x, skip, gain, other, eps, epsNext], template: [("Pair", pair), ("Add", add)],
+                grid: (416 * 7, 1, 1), threadGroup: (416, 1, 1),
+                outputShapes: [x.shape, pair ? x.shape : [1]], outputDTypes: [.float16, .float16])
+            let value = norm(x, gain, eps)
+            let residual = add ? value + skip : value
+            #expect(abs(result[0] - residual).max().item(Float.self) < 0.01)
+            if pair {
+                let expected = norm(residual, other, epsNext)
+                #expect(abs(result[1] - expected).max().item(Float.self) < 0.01)
+            }
+        }
+    }
+
+    @Test func museGroupedReadsWrappedHistoryWithoutMutation() throws {
+        let random = MLXRandom.RandomState(seed: 71)
+        func make(_ rows: Int, _ heads: Int = 2) -> MLXArray {
+            MLXRandom.normal([1, rows, heads, 128], dtype: .float16, key: random).swappedAxes(1, 2)
+        }
+        for reserve in [0, 16] {
+            let ring = RotatingKVCache(maxSize: 73, step: 32, rewindCapacity: reserve)
+            for _ in 0 ..< 101 { _ = ring.update(keys: make(1), values: make(1)) }
+            let tail = try #require(ring.attentionTail(72))
+            let prior = try #require(ring.logicalView(tail: 72))
+            #expect(tail.2 > 0)
+            for width in [4, 7, 8, 16] {
+                let q = make(width, 32)
+                let k = make(width)
+                let v = make(width)
+                let layout = SampledTreeLayout(width: width, deviceRanges: true)
+                let scale: Float = 1 / sqrt(128)
+                if MuseSpanAttention.hasTensorOps {
+                    let result = try #require(
+                        MuseSpanAttention.groupedOutput(
+                            q, k, v, history: (tail.0, tail.1),
+                            prefix: 72, origin: tail.2, scale: scale, depths: layout.positions,
+                            visible: layout.nodeMask(window: 73), window: 73))
+                    let ref = MLXFast.scaledDotProductAttention(
+                        queries: q.asType(.float32),
+                        keys: concatenated([prior.0, k], axis: 2).asType(.float32),
+                        values: concatenated([prior.1, v], axis: 2).asType(.float32),
+                        scale: scale, mask: .array(layout.mask(prefix: 72, window: 73)))
+                    #expect(abs(result.asType(.float32) - ref).max().item(Float.self) < 0.002)
+                }
+                #expect(ring.offset == 101)
+            }
+            let stage = RotatingStagedKVCache(live: ring)
+            let k = make(8)
+            let v = make(8)
+            stage.stageOnly(keys: k, values: v)
+            #expect(ring.offset == 101)
+            stage.commit(retaining: 3)
+            #expect(ring.offset == 104)
+            let next = try #require(ring.logicalView(tail: 3))
+            #expect(arrayEqual(next.0, k[.ellipsis, ..<3, 0...]).item(Bool.self))
+            #expect(arrayEqual(next.1, v[.ellipsis, ..<3, 0...]).item(Bool.self))
+        }
+        #expect(RotatingKVCache(maxSize: 16, keep: 2).attentionTail(5) == nil)
+    }
+
+    @Test func compactTiedNucleusMatchesFullSampler() throws {
+        let random = MLXRandom.RandomState(seed: 99)
+        let logits = MLXArray([Float(2), 2, 0, -3]).reshaped(1, 4)
+        let sampler = DraftProposalSampler(
+            distribution: TopPSampler(temperature: 1, topP: 0.4, topK: 2),
+            suppressor: nil, randomState: random)
+        let small = MuseTarget(logits, sampler: sampler, compact: true)
+        let full = MuseTarget(logits, sampler: sampler, compact: false)
+        let ids = try #require(small.ids)
+        let dense = putAlong(
+            MLXArray.zeros(like: logits), ids, values: exp(small.law), axis: -1)
+        let compactLaw = dense.asArray(Float.self)
+        let ordinaryLaw = exp(full.law).asArray(Float.self)
+        #expect(compactLaw == ordinaryLaw)
+    }
+
+    @Test func compactNucleusAcrossTopKTies() throws {
+        // The nucleus can retain IDs outside an initial top-two partition.
+        let logits = MLXArray([Float(0), 0, 0, 0, 3, 0, 3, 3, 2, 1, 1, 0], [3, 4])
+        for topP: Float in [1e-9, 0.4, 0.5, 0.95, 1] {
+            let sampler = DraftProposalSampler(
+                distribution: TopPSampler(temperature: 0.8, topP: topP, topK: 2),
+                suppressor: nil, randomState: MLXRandom.RandomState(seed: 99))
+            let small = MuseTarget(logits, sampler: sampler, compact: true)
+            let full = MuseTarget(logits, sampler: sampler, compact: false)
+            let ids = try #require(small.ids)
+            let dense = putAlong(
+                MLXArray.zeros(like: logits), ids, values: exp(small.law), axis: -1)
+            #expect(abs(dense - exp(full.law)).max().item(Float.self) < 0.00001)
+        }
+    }
+
+    @Test func museCompactTargetMatchesFullSupport() {
+        let random = MLXRandom.RandomState(seed: 99)
+        let logits = MLXRandom.normal([64, 1031], key: random)
+        for topP: Float in [0.2, 0.95, 1] {
+            let sampler = DraftProposalSampler(
+                distribution: TopPSampler(temperature: 0.8, topP: topP, topK: 64),
+                suppressor: nil, randomState: random)
+            let small = MuseTarget(logits, sampler: sampler, compact: true)
+            let full = MuseTarget(logits, sampler: sampler, compact: false)
+            let dense = putAlong(
+                MLXArray.zeros(like: logits), small.ids!, values: exp(small.law), axis: -1)
+            #expect(abs(dense - exp(full.law)).max().item(Float.self) < 0.00001)
+        }
+        let sampler = DraftProposalSampler(
+            distribution: TopPSampler(temperature: 1, topP: 0.95, topK: 2), suppressor: nil,
+            randomState: random)
+        let rows = tiled(MLXArray([Float(2), 2, 0, -3]).reshaped(1, 4), repetitions: [2049, 1])
+        let target = MuseTarget(rows, sampler: sampler, compact: true)
+        let drafts = MLXArray.zeros([2048], type: Int32.self) + 3
+        let choices = target.choices(
+            primary: drafts, q: deterministicProposal(drafts: drafts, width: 4), random: random)
+        let values = choices.asArray(Int.self)
+        #expect(values.allSatisfy { $0 == 0 || $0 == 1 })
+        #expect((900 ... 1140).contains(values.filter { $0 == 0 }.count))
+    }
+
+    @Test func museRecursiveSamplingMatchesTarget() {
+        // Enumerate every ordering of three uniform draft tokens equally often.
+        let permutations = [[0, 1, 2], [1, 0, 2], [2, 1, 0], [2, 0, 1], [0, 2, 1], [1, 2, 0]]
+        var laws = [Float]()
+        for order in permutations {
+            for i in 0 ..< 3 {
+                for j in 0 ..< 3 {
+                    laws.append(order[..<i].contains(j) ? -Float.infinity : -log(Float(3 - i)))
+                }
+            }
+        }
+        let n = 6 * 1024
+        let zero = MLXArray.zeros([n + 1], type: Int32.self)
+        let ids = tiled(MLXArray([Int32(0), 1, 2]).reshaped(1, 3), repetitions: [n, 1])
+        let probs = tiled(MLXArray(laws).reshaped(6, 3, 3), repetitions: [1024, 1, 1])
+        let draws = tiled(
+            MLXArray(permutations.flatMap { $0 }.map(Int32.init)).reshaped(6, 3),
+            repetitions: [1024, 1])
+        let b = MuseBranches([zero, zero, zero, zero, ids, probs, draws])
+        // The fourth token is outside the proposal. The first two are filtered out.
+        let logits = tiled(
+            log(MLXArray([Float(0.02), 0.03, 0.4, 0.55])).reshaped(1, 4), repetitions: [n + 1, 1])
+        for compact in [false, true] {
+            let sampler = DraftProposalSampler(
+                distribution: TopPSampler(temperature: 1, topK: 2),
+                suppressor: nil, randomState: MLXRandom.RandomState(seed: 144))
+            let values = b.decide(logits: logits, sampler: sampler, compact: compact).asArray(
+                Int.self)
+            #expect(values.allSatisfy { $0 == 2 || $0 == 3 })
+            let observed = Float(values.filter { $0 == 3 }.count) / Float(values.count)
+            #expect(abs(observed - 0.55 / 0.95) < 0.03)
+        }
+    }
+
+    @Test func museAdaptivePathsAndOverlap() throws {
+        let json = Self.tinyDFlashJSON
+            .replacingOccurrences(of: "\"selector_top_k\":4", with: "\"selector_top_k\":16")
+            .replacingOccurrences(of: "\"block_size\":4", with: "\"block_size\":8")
+        let target = try Self.model()
+        let draft = try MuseGlimmerDFlashDraftModel(configuration: Data(json.utf8))
+        let input = MLXArray([Int32(1), 2, 3, 4, 5, 6, 7, 8, 9])
+        let rng = MLXRandom.RandomState(seed: 77)
+        var state = draft.makeState(parameters: nil)
+        let root = MLXArray([Int32(1)])
+        draft.prepareDrafterState(
+            target: target, promptTokens: input,
+            targetHidden: MLXRandom.normal([1, 9, 64], key: rng), firstBonus: root,
+            positionDeltas: nil,
+            state: &state, sampler: ArgMaxSampler())
+        let b = try #require(
+            draft.adaptiveDraft(target: target, anchor: root, width: 8, state: state, random: rng))
+        let parents = b.parents.asArray(Int.self)
+        let depths = b.depths.asArray(Int.self)
+        let nodes = b.tokens.asArray(Int.self)
+        let drawn = b.draws.asArray(Int.self)
+        let sums = exp(b.logLaws).sum(axis: -1)
+        #expect(abs(sums - 1).max().item(Float.self) < 0.0001)
+        let layout = SampledTreeLayout(width: 8, deviceRanges: true, branches: b)
+        let caches = try target.newCache(parameters: nil)
+        eval(target(input.reshaped(1, -1), cache: caches))
+        let pass = target.scoreTree(
+            b.tokens.reshaped(1, -1), layout: layout, cache: caches, layers: [1, 3])
+        for row in 1 ..< 8 {
+            let parent = parents[row]
+            try #require((0 ..< row).contains(parent))
+            #expect(depths[row] == depths[parent] + 1)
+            let children = Set(drawn[(3 * parent) ..< (3 * parent + 3)])
+            #expect(children.count == 3 && children.contains(nodes[row]))
+            var path = [row]
+            while path.last! > 0 { path.append(parents[path.last!]) }
+            let ids = MLXArray(path.reversed().map(Int32.init))
+            let clean = try target.newCache(parameters: nil)
+            eval(target(input.reshaped(1, -1), cache: clean))
+            let replay = target(b.tokens.take(ids, axis: 0).reshaped(1, -1), cache: clean)
+            #expect(
+                abs(replay - pass.output.logits.take(ids, axis: 1)).max().item(Float.self) < 0.0002)
+        }
+        func run(_ options: MuseDecodeOptions, limit: Int) throws -> [Int] {
+            var p = GenerateParameters(maxTokens: 37, temperature: 1, topP: 0.95, topK: 8)
+            p.useMuseDraftTree = true
+            p.museDecodeOptions = options
+            var it = try MuseDecodeOptions.$benchmarkSeed.withValue(132) {
+                try MTPSpeculativeTokenIterator(
+                    input: LMInput(tokens: input), mainModel: target,
+                    drafter: draft, parameters: p, blockSize: 8, blockSizing: .fixed)
+            }
+            let ids = (0 ..< limit).compactMap { _ in it.next() }
+            #expect(ids.count == limit)
+            #expect(it.adaptiveMuseRounds > 0)
+            if limit == 37 && options.contains(.overlapDraft) {
+                #expect(it.overlappedMuseRounds > 0)
+            }
+            // Each Glimmer call commits its anchor and accepted drafts. A stop
+            // before the bonus leaves the last returned draft in the cache.
+            let stats = try #require(it.speculativeDecodingTelemetry)
+            let committed = stats.targetModelCallCount + it.acceptedCount
+            #expect(it.mainCache.allSatisfy { $0.offset == input.size + committed })
+            it.finalizeGeneration()
+            let expected = input.size + min(limit, committed)
+            #expect(it.mainCacheStorage.processedTokenCount == expected)
+            #expect(it.mainCache.allSatisfy { $0.offset == expected })
+            return ids
+        }
+        let a = try run(.all, limit: 37)
+        let b2 = try run(
+            [.deviceRanges, .compactSampling, .spanAttention, .adaptiveTree], limit: 37)
+        #expect(a == b2)
+        for limit in [2, 5, 7, 13] {
+            let stopped = try run(.all, limit: limit)
+            #expect(stopped == Array(a.prefix(limit)))
+        }
+    }
+
+    @Test func treeScoresMatchEveryPathAcrossWindowWrap() throws {
+        let model = try withRandomState(MLXRandom.RandomState(seed: 42)) { try Self.model() }
+        let layout = SampledTreeLayout(width: 8)
+        let tree = MLXArray([Int32(3), 4, 5, 6, 7, 8, 10, 11]).reshaped(1, 8)
+        for length in [3, 7, 11] {
+            let prompt = MLXArray(0 ..< length).reshaped(1, -1)
+            let caches = try model.newCache(parameters: nil)
+            eval(model(prompt, cache: caches))
+            let pass = model.scoreTree(tree, layout: layout, cache: caches, layers: [1, 3])
+            #expect(caches.allSatisfy { $0.offset == length })
+            #expect(pass.writes.count == caches.count)
+            for path: [Int32] in [[0, 1, 2, 3, 4, 5], [0, 6], [0, 1, 7]] {
+                let indices = MLXArray(path)
+                let clean = try model.newCache(parameters: nil)
+                eval(model(prompt, cache: clean))
+                let reference = model(tree.take(indices, axis: 1), cache: clean)
+                let scores = pass.output.logits.take(indices, axis: 1)
+                #expect(abs(reference - scores).max().item(Float.self) < 0.0001)
+                // Also stop with the last accepted child still queued, as on cancellation.
+                for discard in [0, 1] {
+                    let kept = try model.newCache(parameters: nil)
+                    eval(model(prompt, cache: kept))
+                    let storage = KVCacheStorage(kept, plan: .disabled, processedTokenCount: length)
+                    let round = try #require(storage.beginRound(maximumPositions: 8))
+                    for (cache, pair) in zip(round.caches, pass.writes) {
+                        _ = cache.update(
+                            keys: pair.0.take(indices, axis: 2),
+                            values: pair.1.take(indices, axis: 2))
+                    }
+                    storage.commit(round, retaining: path.count)
+                    #expect(storage.rewindLastRound(discard) == discard)
+                    let count = path.count - discard
+                    #expect(kept.allSatisfy { $0.offset == length + count })
+                    // Compare the visible KV rows exactly, independent of any differences
+                    // between single-token projections and multi-row projections on replay.
+                    for i in kept.indices {
+                        let live = try #require(kept[i].currentKeyValues())
+                        let before = try #require(caches[i].currentKeyValues())
+                        let retained = indices[..<count]
+                        let expectedCount = min(length + count, kept[i].maxSize ?? Int.max)
+                        for (history, pending, actual) in [
+                            (before.0, pass.writes[i].0, live.0),
+                            (before.1, pass.writes[i].1, live.1),
+                        ] {
+                            let expected = concatenated(
+                                [history, pending.take(retained, axis: 2)], axis: 2)
+                            let tail = (-expectedCount)...
+                            try #require(actual.dim(2) >= expectedCount)
+                            #expect(
+                                arrayEqual(
+                                    actual[.ellipsis, tail, 0...], expected[.ellipsis, tail, 0...]
+                                ).item(Bool.self))
+                        }
+                    }
+                    let replay = try model.newCache(parameters: nil)
+                    eval(model(prompt, cache: replay))
+                    eval(model(tree.take(indices[..<count], axis: 1), cache: replay))
+                    let next = MLXArray([Int32(12)]).reshaped(1, 1)
+                    let delta = model(next, cache: replay) - model(next, cache: kept)
+                    let difference = abs(delta).max().item(Float.self)
+                    #expect(difference < 0.0001, "prefix \(length) rows \(path) discard \(discard)")
+                }
+            }
+        }
+    }
+
+    @Test func treeSelectsOnlyTheAcceptedSiblingAndItsBonus() {
+        let layout = SampledTreeLayout(width: 8)
+        let tokens = [3, 4, 5, 6, 7, 8, 10, 11]
+        #expect(layout.path(tokens: tokens, choices: [4, 11, 6, 7, 8, 9, 5, 1]) == [0, 1, 7])
+        #expect(layout.path(tokens: tokens, choices: [10, 5, 6, 7, 8, 9, 5, 1]) == [0, 6])
+        #expect(layout.path(tokens: tokens, choices: [21, 5, 6, 7, 8, 9, 5, 1]) == [0])
+        let p = log(MLXArray([Float(0.1), 0.3, 0.6]).reshaped(1, 3))
+        let q = log(MLXArray([Float(0.5), 0.2, 0.3]).reshaped(1, 3))
+        let residual = exp(SampledTree.residual(p, q))
+        #expect(abs(residual - MLXArray([Float(0), 0.25, 0.75])).max().item(Float.self) < 0.00001)
+        #expect(SampledTree.residual(p, p).asArray(Float.self) == p.asArray(Float.self))
+    }
+
+    @Test func treeSamplingPreservesFilteredTargetFrequencies() {
+        let random = MLXRandom.RandomState(seed: 97)
+        let distribution = TopPSampler(temperature: 0.8, topP: 0.95, topK: 3)
+        let sampler = DraftProposalSampler(
+            distribution: distribution, suppressor: nil, randomState: random)
+        let logits = tiled(MLXArray([Float(0), 1, 0.5, -1]).reshaped(1, 4), repetitions: [4, 1])
+        let target = exp(distribution.logProbabilities(logits: logits)[0]).asArray(Float.self)
+        let proposal = distribution.logProbabilities(
+            logits: MLXArray([Float(1), 0, -1, 0.5, 0, 1, 0.5, -1]).reshaped(2, 4))
+        let trials = 2048
+        var counts = [Int](repeating: 0, count: 4)
+        for _ in 0 ..< trials {
+            let tree = SampledTree(
+                layout: SampledTreeLayout(width: 4), anchor: MLXArray([Int32(3)]),
+                drafts: categorical(proposal, key: random), proposal: proposal, random: random)
+            counts[tree.settle(logits: logits, sampler: sampler).emitted[0]] += 1
+        }
+        for id in counts.indices {
+            #expect(abs(Float(counts[id]) / Float(trials) - target[id]) < 0.05)
+            if target[id] == 0 { #expect(counts[id] == 0) }
+        }
+    }
+
+    @Test func treeRejectsSingletonThenVerifiesSiblingOrCorrection() {
+        let random = MLXRandom.RandomState(seed: 42)
+        let sampler = DraftProposalSampler(
+            distribution: TopPSampler(temperature: 1, topK: 2),
+            suppressor: nil, randomState: random)
+        let drafts = MLXArray([Int32(0), 0])
+        let tree = SampledTree(
+            layout: SampledTreeLayout(width: 4), anchor: MLXArray([Int32(2)]),
+            drafts: drafts, proposal: deterministicProposal(drafts: drafts, width: 3),
+            random: random)
+        #expect(tree.tokens.asArray(Int.self) == [2, 0, 0, 1])
+        for token in [Int32(1), 2] {
+            let logits = deterministicProposal(drafts: MLXArray([token, 0, 0, 2]), width: 3)
+            let choice = tree.settle(logits: logits, sampler: sampler)
+            #expect(choice.rows.asArray(Int.self) == (token == 1 ? [0, 3] : [0]))
+            #expect(choice.emitted == (token == 1 ? [1, 2] : [2]))
+        }
+    }
+
+    @Test func treeUsesOnlyUnseededSampledText() throws {
+        let target = try Self.model()
+        let draft = try MuseGlimmerDFlashDraftModel(configuration: Data(Self.tinyDFlashJSON.utf8))
+        for mode in ["tree", "greedy", "seeded", "lookup", "penalty", "off"] {
+            var p = GenerateParameters(
+                maxTokens: 14, temperature: mode == "greedy" ? 0 : 0.8,
+                topP: 0.95, topK: 4)
+            p.useMuseDraftTree = mode != "off"
+            if mode == "seeded" { p.seed = 29 }
+            if mode == "lookup" { p.usePromptLookup = true }
+            if mode == "penalty" { p.repetitionPenalty = 1.1 }
+            var iterator = try MTPSpeculativeTokenIterator(
+                input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: target,
+                drafter: draft, parameters: p, blockSize: 4)
+            for _ in 0 ..< 14 { #expect(iterator.next() != nil) }
+            #expect(iterator.next() == nil)
+            #expect((iterator.sampledTreeRounds > 0) == (mode == "tree"))
+            #expect(iterator.passthroughReason == nil)
+            iterator.finalizeGeneration()
+            #expect(iterator.mainCache.allSatisfy { $0.offset == 16 })
+        }
+    }
+
     @Test func verifiedEditResumesFeatureWindow() throws {
         let (target, draft) = try withRandomState(MLXRandom.RandomState(seed: 123)) {
             (

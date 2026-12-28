@@ -378,13 +378,66 @@ final class MuseRowLinear: QuantizedLinear {
 private enum MuseRows {
     /// MLX's choice, which depends on the number of rows.
     case any
+    case prefill(window: Bool, fusedNorm: Bool)
     /// Score draft tokens with the projections and key order of one-token decode.
     case verifying
+    case tree(MuseTreePass)
+}
+
+/// Read-only against the live caches. Only the selected path is appended by the iterator.
+private final class MuseTreePass {
+    let depths: MLXArray
+    let visibility: MLXArray
+    let fullVisibility: MLXArray
+    let positions: MLXArray
+    let full: MLXFast.ScaledDotProductAttentionMaskMode
+    let sliding: MLXFast.ScaledDotProductAttentionMaskMode
+    var writes = [(MLXArray, MLXArray)]()
+
+    init(_ layout: SampledTreeLayout, offset: Int, window: Int) {
+        depths = layout.positions
+        positions = depths + Int32(offset)
+        fullVisibility = layout.nodeMask(window: nil)
+        visibility = layout.primary < window ? fullVisibility : layout.nodeMask(window: window)
+        full = .array(layout.mask(prefix: offset, window: nil))
+        sliding = .array(layout.mask(prefix: min(offset, window - 1), window: window))
+    }
+}
+
+extension MuseGlimmer: SampledTreeTarget {
+    package func supportsTree(cache: [KVCache]) -> Bool {
+        let text = config.textConfiguration
+        guard cache.count == text.layerTypes.count, let offset = cache.first?.offset else {
+            return false
+        }
+        return zip(cache, text.layerTypes).allSatisfy { cache, kind in
+            guard cache.offset == offset else { return false }
+            if kind == "sliding_attention" {
+                guard type(of: cache) == RotatingKVCache.self, let ring = cache as? RotatingKVCache
+                else {
+                    return false
+                }
+                return ring.maxSize == text.slidingWindow && ring.preservedPrefixTokens == 0
+            }
+            return type(of: cache) == KVCacheSimple.self
+        }
+    }
+
+    package func scoreTree(
+        _ tokens: MLXArray, layout: SampledTreeLayout, cache: [KVCache],
+        layers: [Int]
+    ) -> (output: LMOutput, writes: [(MLXArray, MLXArray)]) {
+        let pass = MuseTreePass(
+            layout, offset: cache[0].offset,
+            window: config.textConfiguration.slidingWindow)
+        let output = languageModel(tokens, cache: cache, targetLayers: layers, rows: .tree(pass))
+        return (output, pass.writes)
+    }
 }
 
 private func project(_ layer: Linear, _ x: MLXArray, rows: MuseRows) -> MLXArray {
     switch rows {
-    case .any: layer(x)
+    case .any, .tree, .prefill: layer(x)
     case .verifying: MuseSharedRows.projectBlock(layer, x)
     }
 }
@@ -500,21 +553,69 @@ private class MuseGlimmerTextAttention: Module {
         keys = qkNorm(keys).transposed(0, 2, 1, 3)
         values = values.transposed(0, 2, 1, 3)
 
-        if useRope {
+        if useRope, case .tree(let tree) = rows {
+            // Give siblings equal positions by treating nodes as independent one-token rows.
+            func rotate(_ x: MLXArray) -> MLXArray {
+                applyRotaryPosition(rope, to: x.swappedAxes(0, 2), offset: .batch(tree.positions))
+                    .swappedAxes(0, 2)
+            }
+            queries = rotate(queries)
+            keys = rotate(keys)
+        } else if useRope {
             let offset = cache?.ropeOffset
             queries = applyRotaryPosition(rope, to: queries, offset: offset)
             keys = applyRotaryPosition(rope, to: keys, offset: offset)
         }
 
         var output: MLXArray
-        if isSliding, length == 1, let batch = cache as? BatchRotatingKVCache,
+        if case .prefill(true, _) = rows, isSliding, let ring = cache as? RotatingKVCache {
+            let (k, v) = ring.update(keys: keys, values: values)
+            output = MLXFast.scaledDotProductAttention(
+                queries: queries, keys: k, values: v,
+                scale: scale, windowSize: k.dim(2) > slidingWindow ? slidingWindow : -1,
+                mask: .causal)
+        } else if let cache, MuseDecodeOptions.verification.contains(.groupedAttention),
+            let result = verifyGrouped(queries, keys, values, cache: cache, rows: rows)
+        {
+            output = result
+        } else if case .tree(let tree) = rows, let cache {
+            tree.writes.append((keys, values))
+            let history: (MLXArray, MLXArray)?
+            if let ring = cache as? RotatingKVCache {
+                history = ring.logicalView(tail: slidingWindow - 1)
+            } else {
+                history = cache.currentKeyValues()
+            }
+            if let history {
+                keys = concatenated([history.0, keys], axis: 2)
+                values = concatenated([history.1, values], axis: 2)
+            }
+            if MuseDecodeOptions.useSpans, MuseSpanAttention.supported(queries) {
+                output = MuseSpanAttention.apply(
+                    queries, keys, values, scale: scale, depths: tree.depths,
+                    visible: isSliding ? tree.visibility : tree.fullVisibility,
+                    window: isSliding ? slidingWindow : nil)
+            } else {
+                output = MLXFast.scaledDotProductAttention(
+                    queries: queries, keys: keys, values: values, scale: scale, mask: mask)
+            }
+        } else if isSliding, MuseDecodeOptions.useSpans, let cache,
+            cache.offset + length > slidingWindow, MuseSpanAttention.supported(queries)
+        {
+            let (k, v) = cache.update(keys: keys, values: values)
+            let positions = MLXArray.arange(length, dtype: .int32)
+            let visible = greaterEqual(positions.reshaped(-1, 1), positions)
+            output = MuseSpanAttention.apply(
+                queries, k, v, scale: scale, depths: positions,
+                visible: visible, window: slidingWindow)
+        } else if isSliding, length == 1, let batch = cache as? BatchRotatingKVCache,
             let padding = batch.decodePadding(windowSize: slidingWindow)
         {
             // Start the reduction at each row's first real key, as in solo decode.
             let (k, v) = batch.update(keys: keys, values: values)
             output = MLXFast.scaledDotProductAttention(
                 queries: queries, keys: k, values: v, scale: scale, leftPadding: padding)
-        } else if rows == .verifying, let cache = cache as? any RowOrderedKVCache,
+        } else if case .verifying = rows, let cache = cache as? any RowOrderedKVCache,
             cache.canOrderRows
         {
             output = attendRows(
@@ -529,6 +630,69 @@ private class MuseGlimmerTextAttention: Module {
         // Gate is computed from the layer input, not the attention output.
         output = _sigmoidGate(output, project(gateProj, x, rows: rows))
         return project(outputProj, output, rows: rows)
+    }
+
+    /// Read the committed prefix independently of the proposed rows. Only
+    /// settlement is allowed to advance the live ring or append selected nodes.
+    private func verifyGrouped(
+        _ q: MLXArray, _ k: MLXArray, _ v: MLXArray,
+        cache: KVCache, rows: MuseRows
+    ) -> MLXArray? {
+        let width = q.dim(2)
+        let window = isSliding ? slidingWindow : nil
+        let prefix = min(cache.offset, (window ?? Int.max) - 1)
+        guard prefix > 0, MuseSpanAttention.supported(q) else { return nil }
+        let depths: MLXArray
+        let mask: MLXArray
+        let live: KVCache
+        let stage: (any MuseStagedHistory)?
+        if case .tree(let tree) = rows {
+            depths = tree.depths
+            mask = isSliding ? tree.visibility : tree.fullVisibility
+            live = cache
+            stage = nil
+        } else {
+            // Keep native causal SDPA for unmasked chains.
+            guard isSliding, cache.offset + width > slidingWindow, width <= slidingWindow,
+                let ring = cache as? any MuseStagedHistory, ring.stagedCount == 0
+            else { return nil }
+            stage = ring
+            live = ring.live
+            depths = MLXArray.arange(width, dtype: .int32)
+            mask = greaterEqual(depths.reshaped(-1, 1), depths)
+        }
+        let history: (MLXArray, MLXArray)
+        var start = 0
+        if MuseDecodeOptions.verification.contains(.directHistory) {
+            if let ring = live as? RotatingKVCache, isSliding,
+                let tail = ring.attentionTail(prefix)
+            {
+                history = (tail.0, tail.1)
+                start = tail.2
+            } else if !isSliding, live is KVCacheSimple, let view = live.currentKeyValues() {
+                history = view
+            } else {
+                return nil
+            }
+        } else {
+            let prior: (MLXArray, MLXArray)?
+            if let ring = live as? RotatingKVCache {
+                prior = ring.logicalView(tail: prefix)
+            } else {
+                prior = live.currentKeyValues()
+            }
+            guard let prior, prior.0.dim(2) == prefix else { return nil }
+            history = (concatenated([prior.0, k], axis: 2), concatenated([prior.1, v], axis: 2))
+        }
+        guard
+            let result = MuseSpanAttention.groupedOutput(
+                q, k, v, history: history,
+                prefix: prefix, origin: start, scale: scale, depths: depths, visible: mask,
+                window: window)
+        else { return nil }
+        if case .tree(let tree) = rows { tree.writes.append((k, v)) }
+        stage?.stageOnly(keys: k, values: v)
+        return result
     }
 
     /// Attends with the kernel that one-token decode uses. MLX leaves it above 32 grouped
@@ -550,6 +714,71 @@ private class MuseGlimmerTextAttention: Module {
             row = end
         }
         return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 2)
+    }
+}
+
+/// One threadgroup per row. Keep the rounded residual in registers while computing
+/// the second centered norm. Width 6656 is exactly four half4 vectors per thread.
+enum MusePrefillNorm {
+    static let kernel = MLXFast.metalKernel(
+        name: "muse_prompt_norm",
+        inputNames: ["src", "skip", "gain", "other", "eps", "epsNext"],
+        outputNames: ["out", "nextOut"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint group = simdgroup_index_in_threadgroup;
+            const uint start = threadgroup_position_in_grid.x * 6656;
+            const uint tid = thread_position_in_threadgroup.x;
+            threadgroup float partial[13];
+            float4 a[4];
+            float sum = 0;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) {
+                int i = start + 4*(tid+416*j);
+                a[j] = float4(src[i],src[i+1],src[i+2],src[i+3]);
+                sum += dot(a[j],a[j]);
+            }
+            #pragma clang loop unroll(full)
+            for (int pass = 0; pass < (Pair ? 2 : 1); pass++) {
+                float total = simd_sum(sum);
+                if (lane == 0) partial[group] = total;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float value = lane < 13 ? partial[lane] : 0;
+                float inv = metal::precise::rsqrt(simd_sum(value)/6656.0f + (pass ? epsNext : eps));
+                if (Pair) threadgroup_barrier(mem_flags::mem_threadgroup);
+                sum = 0;
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 4; ++j) {
+                    int base = 4*(tid+416*j);
+                    #pragma clang loop unroll(full)
+                    for (int c=0;c<4;++c) {
+                        int col = base + c;
+                        int idx = start + col;
+                        float g = pass ? float(other[col]) : float(gain[col]);
+                        half h = half((a[j][c]*inv)*(1.0f+g));
+                        if (pass) {
+                            nextOut[idx] = h;
+                        } else {
+                            if (Add) h = h + skip[idx];
+                            out[idx] = h;
+                            a[j][c] = float(h);
+                        }
+                    }
+                    if (Pair && pass == 0) sum += dot(a[j],a[j]);
+                }
+            }
+            """)
+    fileprivate static func apply(
+        _ x: MLXArray, _ layer: MuseCenteredRMSNorm,
+        adding: MLXArray? = nil, next: MuseCenteredRMSNorm? = nil
+    ) -> [MLXArray] {
+        let other = next ?? layer
+        return kernel(
+            [x, adding ?? x, layer.weight, other.weight, MLXArray(layer.eps), MLXArray(other.eps)],
+            template: [("Pair", next != nil), ("Add", adding != nil)],
+            grid: (416 * (x.size / 6656), 1, 1), threadGroup: (416, 1, 1),
+            outputShapes: [x.shape, next == nil ? [1] : x.shape],
+            outputDTypes: [.float16, .float16])
     }
 }
 
@@ -590,6 +819,14 @@ private class MuseGlimmerDecoderLayer: Module {
         cache: KVCache?,
         rows: MuseRows
     ) -> MLXArray {
+        if case .prefill(_, true) = rows {
+            let normalized = MusePrefillNorm.apply(x, inputLayerNorm)[0]
+            let attended = selfAttention(normalized, mask: mask, cache: cache, rows: rows)
+            let pair = MusePrefillNorm.apply(
+                attended, postAttentionLayerNorm, adding: x, next: preFeedforwardLayerNorm)
+            return MusePrefillNorm.apply(
+                mlp(pair[1], rows: rows), postFeedforwardLayerNorm, adding: pair[0])[0]
+        }
         var h = postAttentionLayerNorm.addedTo(
             x, selfAttention(inputLayerNorm(x), mask: mask, cache: cache, rows: rows))
         h = postFeedforwardLayerNorm.addedTo(
@@ -655,12 +892,20 @@ private class MuseGlimmerTextModel: Module {
         // Two masks only: one for the full-attention layers and one for the
         // sliding layers, each derived from the first cache of its own kind so
         // the offsets are right.
-        let fullMask = createAttentionMask(h: h, cache: layerCache[fullAttentionIndex])
+        let fullMask: MLXFast.ScaledDotProductAttentionMaskMode
         var slidingMask = MLXFast.ScaledDotProductAttentionMaskMode.none
-        if let slidingAttentionIndex {
-            slidingMask = createAttentionMask(
-                h: h, cache: layerCache[slidingAttentionIndex],
-                windowSize: config.slidingWindow)
+        if case .tree(let pass) = rows {
+            fullMask = pass.full
+            slidingMask = pass.sliding
+        } else {
+            fullMask = createAttentionMask(h: h, cache: layerCache[fullAttentionIndex])
+            if case .prefill(true, _) = rows {
+                slidingMask = .causal
+            } else if let slidingAttentionIndex {
+                slidingMask = createAttentionMask(
+                    h: h, cache: layerCache[slidingAttentionIndex],
+                    windowSize: config.slidingWindow)
+            }
         }
 
         // DFlash-2 reads post-block residuals, before the final normalization.
@@ -1479,10 +1724,31 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         let layers = draftLayers(state)
         let start = max(0, totalPositions - config.textConfiguration.slidingWindow + 1)
         var features = [MLXArray]()
+        let text = config.textConfiguration
+        let soloText =
+            (prefill.museWindowAttention || prefill.museFusedNorm)
+            && embeddings.dtype == .float16 && tokens.ndim == 2 && tokens.dim(0) == 1
+            && input.text.mask == nil
+            && input.image == nil && input.video == nil && input.audio == nil
+            && imageFeatures == nil && Device.defaultDevice().deviceType == .gpu
+        // Only plain, chronological windows have exactly the native causal geometry.
+        let native =
+            prefill.museWindowAttention && soloText && text.slidingWindow > 0
+            && text.headDimensions == 128
+            && convertedCache.count == text.layerTypes.count
+            && zip(convertedCache, text.layerTypes).allSatisfy { cache, kind in
+                guard kind == "sliding_attention" else { return true }
+                guard let ring = cache as? RotatingKVCache else { return false }
+                return ring.preservedPrefixTokens == 0 && ring.maxSize == text.slidingWindow
+            }
+        let fused = prefill.museFusedNorm && soloText && text.hiddenSize == 6656
         func forward(_ range: Range<Int>) -> LMOutput {
+            let rows: MuseRows =
+                (native || fused) && range.count > 1
+                ? .prefill(window: native, fusedNorm: fused) : .any
             let output = languageModel(
                 nil, cache: convertedCache, inputEmbedding: embeddings[0..., range, 0...],
-                targetLayers: range.upperBound > start ? layers : [])
+                targetLayers: range.upperBound > start ? layers : [], rows: rows)
             if let taps = output.state?[mtpLastHiddenStatesKey] {
                 let suffix = taps[0..., max(0, start - range.lowerBound)..., 0...]
                 features.append(suffix)
