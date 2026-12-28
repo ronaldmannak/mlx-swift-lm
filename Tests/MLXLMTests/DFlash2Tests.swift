@@ -1687,6 +1687,52 @@ func testDFlash2NoemaMatchesShortPromptPrefill() throws {
 }
 
 @Test
+func testDFlash2PairedProjectionsMatchSingleTokenBytes() throws {
+    try #require(Device.defaultDevice().deviceType == .gpu)
+    withRandomState(MLXRandom.RandomState(seed: 326)) {
+        for (width, group) in [
+            (5120, 64), (10240, 64), (17408, 64), (40960, 64), (768, 64), (512, 32),
+        ] {
+            let layer = Linear(width, 128, bias: false)
+            layer.apply { $0.asType(.bfloat16) }
+            let q = QuantizedLinear(layer, groupSize: group, bits: 4)
+            let padded = MLXRandom.normal([1, 2, width + 8]).asType(.bfloat16)
+            let x = padded[0..., 0..., ..<width]
+            let rows = (0 ..< 2).map { q(x[0..., $0 ..< ($0 + 1), 0...].contiguous()) }
+            let counter = DFlash2Profile.ProjectionCounter()
+            let pair = DFlash2Profile.$projectionCounter.withValue(counter) {
+                dflash2Projection(q, x)
+            }
+            let count = counter.count.withLock { $0 }
+            #expect(count == (group == 64 && width.isMultiple(of: 512) ? 1 : 0))
+            #expect(pair.asData().data == concatenated(rows, axis: 1).asData().data)
+        }
+    }
+}
+
+@Test
+func testDFlash2PairDiscardsLaterWinnersAndCountsPhysicalRows() {
+    let request = DFlash2VerifyRequest(
+        tokens: MLXArray([Int32(0), 1, 2, 3]).reshaped(1, 4), position: MLXArray([Int32(0)]),
+        positionUpperBound: 0, captureLayers: [])
+    let logits = MLXArray([Float(0), 1, 0, 0, 0, 0, 1, 0]).reshaped(1, 2, 4)
+    var miss = OrderedDFlash2Acceptance()
+    let afterMiss = miss.advance(-logits, request: request)
+    #expect(!afterMiss)
+    #expect(miss.tokens == [0])
+    #expect(miss.verifiedRows == 2)
+    #expect(miss.targetModelCalls == 1)
+    var partial = OrderedDFlash2Acceptance()
+    let afterMatch = partial.advance(logits, request: request)
+    let afterCorrection = partial.advance(logits, request: request)
+    #expect(afterMatch)
+    #expect(!afterCorrection)
+    #expect(partial.tokens == [1, 2, 1])
+    #expect(partial.verifiedRows == 4)
+    #expect(partial.targetModelCalls == 2)
+}
+
+@Test
 func testDFlash2NoemaCommitsAndRewindsOrderedWinners() throws {
     let model = try withRandomState(MLXRandom.RandomState(seed: 11)) { try SabiNoemaTests.model() }
     quantize(model: model, groupSize: 32, bits: 4)

@@ -192,7 +192,22 @@ func pairedQwen4Verification(_ gate: Linear, _ up: Linear, _ x: MLXArray)
     return (outputs[0], outputs[1])
 }
 
-private func sharedProjection(_ q: QuantizedLinear, _ hidden: MLXArray, tile: Int) -> MLXArray? {
+/// DFlash2 reuses the one-token Q4 reduction for two dense rows. Unsupported
+/// layouts must not enter the default multi-row matrix kernel.
+package func dflash2Projection(_ layer: Linear, _ x: MLXArray) -> MLXArray {
+    guard x.ndim == 3, x.dim(0) == 1, x.dim(1) == 2 else { return layer(x) }
+    guard x.dtype == .bfloat16, Device.defaultDevice().deviceType == .gpu,
+        type(of: layer) == QuantizedLinear.self, let q = layer as? QuantizedLinear,
+        q.bits == 4, x.dim(2).isMultiple(of: 512),
+        let shared = sharedProjection(q, x, tile: 2, dflash2: true)
+    else { return decodeOrderProjection(layer, x, decodeOrder: true) }
+    DFlash2Profile.projectionCounter?.count.withLock { $0 += 1 }
+    return shared
+}
+
+private func sharedProjection(
+    _ q: QuantizedLinear, _ hidden: MLXArray, tile: Int, dflash2: Bool = false
+) -> MLXArray? {
     guard q.mode == .affine, q.bits == 8 || q.bits == 6 || q.bits == 4, q.groupSize == 64,
         q.bias == nil, q.globalScale == nil, let biases = q.biases, q.weight.ndim == 2,
         q.weight.dtype == .uint32, q.scales.dtype == hidden.dtype, biases.dtype == hidden.dtype
@@ -204,7 +219,7 @@ private func sharedProjection(_ q: QuantizedLinear, _ hidden: MLXArray, tile: In
         k <= Int(Int32.max) / v, q.weight.dim(1) == (k / 32) * q.bits,
         q.scales.shape == [v, k / 64], biases.shape == q.scales.shape
     else { return nil }
-    if q.bits == 4 {
+    if q.bits == 4 && !dflash2 {
         // The 35B-A3B attention and DeltaNet outputs use eight 512-value qmv_fast
         // steps. The shared expert down projection uses one. Neither has a tail.
         let sharedOutput = v == 2048 && (k == 4096 || k == 512) && Qwen4Verification.expandedQ4

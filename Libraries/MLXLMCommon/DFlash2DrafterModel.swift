@@ -127,6 +127,9 @@ public protocol DFlash2DrafterModel: BaseLanguageModel {
 
 /// One verify pass over `[anchor, draft_1, ..., draft_{S-1}]`.
 public struct DFlash2VerifyRequest {
+    /// Only unfiltered, ordered greedy targets may combine two verification rows.
+    package var pairedRows = false
+
     /// `[1, S]` token ids.
     public var tokens: MLXArray
     /// `[1]` int32 absolute position of `tokens[0]`; may be lazy.
@@ -151,6 +154,9 @@ public struct DFlash2VerifyRequest {
 package struct OrderedDFlash2Acceptance {
     private var inputs = [Int32]()
     package private(set) var tokens = [Int32]()
+    /// Includes a second row discarded when the first proposal misses.
+    package private(set) var verifiedRows = 0
+    package private(set) var targetModelCalls = 0
     /// Each capture starts at the recurrent prefix already used to compute the last row.
     package var lastRow = [GatedDeltaCapture]()
 
@@ -159,7 +165,20 @@ package struct OrderedDFlash2Acceptance {
     /// Continue only if the next proposal matches. The first prediction has already
     /// evaluated the input block, so read all proposals once instead of slicing per row.
     package mutating func advance(_ logits: MLXArray, request: DFlash2VerifyRequest) -> Bool {
-        let winner = argMax(logits, axis: -1).item(Int32.self)
+        let winners = argMax(logits, axis: -1)
+        targetModelCalls += 1
+        verifiedRows += winners.size
+        if winners.size == 1 {
+            return append(winners.item(Int32.self), request: request)
+        }
+        // Synchronize the pair once. A correction invalidates every later prediction.
+        for winner in winners.asArray(Int32.self) {
+            if !append(winner, request: request) { return false }
+        }
+        return true
+    }
+
+    private mutating func append(_ winner: Int32, request: DFlash2VerifyRequest) -> Bool {
         if inputs.isEmpty { inputs = request.tokens.asArray(Int32.self) }
         tokens.append(winner)
         return tokens.count < inputs.count && inputs[tokens.count] == winner
