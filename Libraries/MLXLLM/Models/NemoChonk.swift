@@ -1044,10 +1044,15 @@ final class NemoPredictionLayer: Module {
         CacheList(KVCacheSimple(), NemoIndexerCache(headDim: attention.indexer.dsa.headDim))
     }
 
-    func callAsFunction(_ input: MLXArray, cache: CacheList) -> MLXArray {
-        let residual = input + attention(inputNorm(input), cache: cache)
+    func callAsFunction(_ input: MLXArray, cache: CacheList, lastOnly: Bool = false) -> MLXArray {
+        // Every position updates attention and index history. Only the final
+        // position needs the feed-forward layer when seeding a proposal.
+        let full = input + attention(inputNorm(input), cache: cache)
+        let last = lastOnly && input.dim(1) > 1
+        let residual = last ? full[0..., (-1)..., 0...] : full
+        let shortcut = last ? input[0..., (-1)..., 0...] : input
         let x = postNorm(residual)
-        return residual + mlp(x, shortcut: shortcutNorm?(input) ?? x, early: nil)
+        return residual + mlp(x, shortcut: shortcutNorm?(shortcut) ?? x, early: nil)
     }
 }
 

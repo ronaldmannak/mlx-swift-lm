@@ -7,6 +7,72 @@ import Testing
 @_spi(Pico) @testable import MLXLLM
 
 struct NemoMTPTests {
+    @Test(
+        "Last-row experts preserve dense and sparse prediction history", arguments: [false, true])
+    func lastPredictionRow(shortcut: Bool) throws {
+        let target = try NemoChonkTests.makeModel()
+        let cfg = target.configuration
+        let layer = withRandomState(MLXRandom.RandomState(seed: 14)) {
+            NemoPredictionLayer(cfg, dsa: cfg.dsa, shortcut: shortcut)
+        }
+        layer.train(false)
+        let full = layer.newCache()
+        let last = layer.newCache()
+        var count = 0
+        // Start dense, cross the sparse threshold, then decode one more token.
+        for length in [cfg.dsa.topK, 3, 1] {
+            let input = MLXRandom.normal(
+                [2, length, cfg.hiddenSize], key: MLXRandom.key(UInt64(count)))
+            let expected = layer(input, cache: full)[0..., (-1)..., 0...]
+            let actual = layer(input, cache: last, lastOnly: true)
+            count += length
+            try #require(actual.shape == [2, 1, cfg.hiddenSize])
+            #expect(allClose(actual, expected, rtol: 1e-4, atol: 1e-5).item(Bool.self))
+            let reference = argMax(target.lmHead(expected), axis: -1)
+            #expect(arrayEqual(argMax(target.lmHead(actual), axis: -1), reference).item(Bool.self))
+            if length == 1 { #expect(arrayEqual(actual, expected).item(Bool.self)) }
+            for index in 0 ..< 2 {
+                #expect(last[index].offset == count)
+                try #require(last[index].state.count == full[index].state.count)
+                for (a, b) in zip(last[index].state, full[index].state) {
+                    #expect(arrayEqual(a, b).item(Bool.self))
+                }
+            }
+        }
+    }
+
+    @Test("Deferred Nano proposals match greedy decoding through the first 48 tokens")
+    func first48GreedyTokens() throws {
+        let target = try NemoChonkTests.makeModel()
+        target.train(false)
+        let cfg = target.configuration
+        let head = withRandomState(MLXRandom.RandomState(seed: 7)) {
+            NemoPredictionHead(cfg, dsa: cfg.dsa, shortcut: true, quantization: nil)
+        }
+        head.train(false)
+        let predictor = NemoChonkPredictor(target: target, head: head)
+        let prompt = [3, 17, 5, 9, 22, 41, 8, 30, 12, 7]
+        var ordinary = try TokenIterator(
+            input: LMInput(tokens: MLXArray(prompt.map(Int32.init))), model: target,
+            parameters: GenerateParameters(maxTokens: 48, temperature: 0))
+        let eager = try NemoChonkMTPGreedyIterator(
+            predictor: predictor, prompts: [prompt], policy: .fixed(2), sharedVerification: true,
+            promptChunkSize: 512)
+        let deferred = try NemoChonkMTPGreedyIterator(
+            residentTarget: target, prompt: prompt, policy: .fixed(2), sharedVerification: true,
+            promptChunkSize: 512, editPrefix: nil, captureEditPrompt: false
+        ) { predictor }
+        for _ in 0 ..< 48 {
+            let next = ordinary.next()
+            let expected = try #require(next)
+            #expect(eager.next() == [expected])
+            #expect(deferred.next() == [expected])
+        }
+        #expect(deferred.proposed > 0)
+        #expect(deferred.proposed == eager.proposed)
+        #expect(deferred.accepted == eager.accepted)
+    }
+
     @Test func verifiedEditReusesOnlyTargetPrompt() throws {
         let target = try NemoChonkTests.makeModel()
         target.train(false)
@@ -555,6 +621,45 @@ struct NemoMTPTests {
         #expect(controller.depth == 0)
         run(1, kept: 1, cost: 100)
         #expect(controller.depth == 1)
+    }
+
+    @Test("Promotion to three needs sustained two-draft acceptance")
+    func confirmStrongPair() {
+        var policy = NemoDraftController(limit: 3, resident: true, confirmPair: true)
+        func observe(_ count: Int, kept: Int, cost: UInt64) {
+            for _ in 0 ..< count { policy.observe(kept: kept, nanoseconds: cost) }
+        }
+        observe(9, kept: 1, cost: 100)
+        observe(9, kept: 3, cost: 180)
+        #expect(policy.depth == 2)
+        observe(8, kept: 2, cost: 145)
+        observe(8, kept: 3, cost: 180)
+        #expect(policy.depth == 2)
+        observe(8, kept: 3, cost: 180)
+        #expect(policy.depth == 3)
+        observe(8, kept: 1, cost: 190)
+        #expect(policy.depth == 0)
+    }
+
+    @Test("Discard and failure drain a prediction read without reusing its result")
+    func discardPredictionRead() throws {
+        let target = try NemoChonkTests.makeModel()
+        let other = try NemoChonkTests.makeModel()
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString)
+        let pending = NemoChonkPredictor.Prefetch(target: target, directory: missing)
+        #expect(throws: ModelFactoryError.self) {
+            try pending.take(for: other, useQ4Draft: false)
+        }
+        #expect(throws: CocoaError.self) {
+            try pending.take(for: target, useQ4Draft: false)
+        }
+        pending.discard()
+        let stopped = NemoChonkPredictor.Prefetch(target: target, directory: missing)
+        stopped.discard()
+        #expect(throws: ModelFactoryError.self) {
+            try stopped.take(for: target, useQ4Draft: false)
+        }
     }
 
     @Test func residentDraftsBackOffAndRetry() {

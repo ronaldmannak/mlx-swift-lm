@@ -541,8 +541,16 @@ package func loadCheckpointComponent(
     _ model: BaseLanguageModel, from directory: URL, namespaces: [String],
     quantization: BaseConfiguration.PerLayerQuantization? = nil
 ) throws {
+    let checkpoint = try readCheckpointComponent(from: directory, namespaces: namespaces)
+    try applyCheckpointComponent(checkpoint, to: model, quantization: quantization)
+}
+
+/// Read the selected tensors on the CPU without touching the consuming model.
+package func readCheckpointComponent(from directory: URL, namespaces: [String]) throws
+    -> ModelCheckpoint
+{
     let urls = try safetensorWeightURLs(in: directory)
-    var checkpoint = try loadModelCheckpoint(urls: urls) { key in
+    let checkpoint = try loadModelCheckpoint(urls: urls) { key in
         namespaces.contains { key.hasPrefix($0 + ".") }
     }
     guard !checkpoint.weights.isEmpty else {
@@ -552,6 +560,14 @@ package func loadCheckpointComponent(
                 NSLocalizedDescriptionKey: "Missing checkpoint component \(namespaces)"
             ])
     }
+    return checkpoint
+}
+
+package func applyCheckpointComponent(
+    _ component: ModelCheckpoint, to model: BaseLanguageModel,
+    quantization: BaseConfiguration.PerLayerQuantization? = nil
+) throws {
+    var checkpoint = component
     checkpoint.perLayerQuantization = quantization
     try applyCheckpoint(model.prepareCheckpoint(checkpoint), to: model)
     materializeModelForInference(model)
