@@ -960,6 +960,7 @@ public final class DFlash2DraftModel: Module, DFlash2DrafterModel {
         }
 
         let hidden = x[0..., 1..., 0...]
+        request.profiler?.bodyReady(hidden)
         var logits = projection(hidden)
         logits = logits * config.dflash.outputMultiplier
         if let cap = config.dflash.finalLogitSoftcapping, cap > 0 {
@@ -968,6 +969,7 @@ public final class DFlash2DraftModel: Module, DFlash2DrafterModel {
         if let suppressor = request.suppressedTokens {
             logits = suppressor.process(logits: logits[0]).expandedDimensions(axis: 0)
         }
+        request.profiler?.headReady(logits)
         if recordsIntermediates { lastLogits = logits }
         return (hidden, logits)
     }

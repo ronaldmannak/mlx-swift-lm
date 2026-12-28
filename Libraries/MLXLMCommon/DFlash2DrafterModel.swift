@@ -54,6 +54,7 @@ public struct DFlash2ProposalRequest {
     public var temperature: Float
     /// Token ids the target never emits; drafts skip them.
     public var suppressedTokens: SuppressTokensProcessor?
+    package var profiler: DFlash2Profiler?
 
     public init(
         block: MLXArray, targetHidden: MLXArray, contextPosition: Int, validRows: MLXArray,
