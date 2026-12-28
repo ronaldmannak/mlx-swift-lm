@@ -291,6 +291,127 @@ struct NemoMTPTests {
         #expect((14 ... 16).contains(iterator.roundsByDepth[0]))
     }
 
+    @Test("A drained target prefix joins a live peer exactly once", arguments: [false, true])
+    func transferBatchCache(acceptAll: Bool) throws {
+        let json = NemoChonkTests.configJSON.replacingOccurrences(
+            of: "\"topk\": 4", with: "\"topk\": 64")
+        let cfg = try JSONDecoder().decode(NemoChonkConfiguration.self, from: Data(json.utf8))
+        let target = withRandomState(MLXRandom.RandomState(seed: 0)) { NemoChonkModel(cfg) }
+        let head = withRandomState(MLXRandom.RandomState(seed: 7)) {
+            NemoPredictionHead(cfg, dsa: cfg.dsa, shortcut: true, quantization: nil)
+        }
+        if acceptAll {
+            target.lmHead.update(
+                parameters: ModuleParameters.unflattened([
+                    ("weight", MLXArray.zeros(like: target.lmHead.weight))
+                ]))
+        }
+        target.train(false)
+        head.train(false)
+        let prompt = [3, 7, 11]
+        let iterator = try NemoChonkMTPGreedyIterator(
+            predictor: NemoChonkPredictor(target: target, head: head),
+            prompts: [prompt], policy: .fixed(4))
+        let reference = try target.newCache(parameters: nil)
+        var input = MLXArray(prompt).reshaped(1, -1)
+        func ordinary() -> Int {
+            input = argMax(target(input, cache: reference)[0..., -1, 0...], axis: -1).reshaped(1, 1)
+            return input.item(Int.self)
+        }
+        func take(_ count: Int) -> [KVCache]? {
+            iterator.takeBatchCache(for: target, prefixCount: count, maximumPositions: 64)
+        }
+        #expect(iterator.next() == [ordinary()])
+        #expect(take(prompt.count) == nil)
+        var last = ordinary()
+        #expect(iterator.next() == [last])
+        try #require((iterator.accepted == 4) == acceptAll)
+        iterator.stopDrafting()
+        let count = prompt.count + 1 + iterator.accepted
+        for _ in 0 ..< iterator.accepted {
+            // Even a correct cache offset cannot authorize skipping a verified token.
+            #expect(take(count) == nil)
+            last = ordinary()
+            #expect(iterator.next() == [last])
+        }
+        #expect(take(count - 1) == nil)
+        #expect(
+            iterator.takeBatchCache(for: target, prefixCount: count, maximumPositions: 65) == nil)
+        let cache = try #require(take(count))
+        #expect(take(count) == nil)
+        #expect(iterator.next() == nil)
+        for (actual, expected) in zip(cache, reference) {
+            try #require(actual.state.count == expected.state.count)
+            for (a, b) in zip(actual.state, expected.state) {
+                #expect(arrayEqual(a, b).item(Bool.self))
+            }
+        }
+
+        var batch = BatchTokenIterator(model: target)
+        defer { batch.synchronizeGeneration() }
+        let peer = batch.insert(prompt: [5, 9], maxTokens: 4)
+        _ = try #require(try batch.next())
+        let id = batch.insert(prompt: [last], maxTokens: 8, cache: cache)
+        var tokens = [Int]()
+        var finished = Set<Int>()
+        while let events = try batch.next() {
+            for event in events {
+                switch event {
+                case .token(let row, let token):
+                    if row == id { tokens.append(token) }
+                case .finished(let row, let reason, _):
+                    #expect(reason == .length)
+                    finished.insert(row)
+                case .failed(_, let error): throw error
+                case .prefill: break
+                }
+            }
+        }
+        #expect(finished == Set([peer, id]))
+        #expect(tokens == (0 ..< 8).map { _ in ordinary() })
+    }
+
+    @Test("A rejected handoff leaves the target able to continue")
+    func rejectBatchCache() throws {
+        let target = try NemoChonkTests.makeModel()
+        let other = try NemoChonkTests.makeModel()
+        target.train(false)
+        let cfg = target.configuration
+        let head = NemoPredictionHead(cfg, dsa: cfg.dsa, shortcut: true, quantization: nil)
+        head.train(false)
+        let predictor = NemoChonkPredictor(target: target, head: head)
+        let prompt = [3, 7]
+        for iterator in [
+            try NemoChonkMTPGreedyIterator(predictor: predictor, prompts: [prompt, prompt]),
+            try NemoChonkMTPGreedyIterator(
+                predictor: predictor, prompts: [prompt], policy: .fixed(2),
+                samplingParameters: GenerateParameters(temperature: 0.3)),
+            try NemoChonkMTPGreedyIterator(
+                predictor: predictor, prompts: [prompt], policy: .fixed(2),
+                editPrefix: nil, captureEditPrompt: true),
+        ] {
+            _ = iterator.next()
+            iterator.stopDrafting()
+            #expect(
+                iterator.takeBatchCache(for: target, prefixCount: 2, maximumPositions: 4) == nil)
+            #expect(iterator.next() != nil)
+        }
+        let warm = try NemoChonkMTPGreedyIterator(
+            residentTarget: target, prompt: prompt, policy: .adaptive, sharedVerification: true,
+            promptChunkSize: 4, editPrefix: nil, captureEditPrompt: false
+        ) {
+            Issue.record("Stopping before the first proposal must release the loader")
+            return nil
+        }
+        warm.stopDrafting()
+        #expect(warm.takeBatchCache(for: target, prefixCount: 2, maximumPositions: 4) == nil)
+        #expect(warm.next() != nil)
+        #expect(warm.takeBatchCache(for: other, prefixCount: 2, maximumPositions: 4) == nil)
+        #expect(warm.takeBatchCache(for: target, prefixCount: 2, maximumPositions: 2) == nil)
+        #expect(warm.takeBatchCache(for: target, prefixCount: 2, maximumPositions: 4) != nil)
+        #expect(warm.next() == nil)
+    }
+
     @Test("Stopping drains the verified copy and never proposes its repeating suffix again")
     func stopDraftingWithPendingCopy() throws {
         let target = try NemoChonkTests.makeModel()

@@ -323,7 +323,8 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     public private(set) var promptLookupAccepted = 0
     private var deferredTokens = [MLXArray]()
     private var deferredHidden = [MLXArray]()
-    private let cache: [KVCache]
+    private var cache: [KVCache]
+    private let allowsBatchTransfer: Bool
     // A permanent stop releases the private head and optional Q4 projection with the history.
     private typealias Draft = (predictor: NemoChonkPredictor, seed: MLXArray, history: CacheList)
     private enum Setup {
@@ -463,6 +464,9 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         self.target = target
         rows = prompts.count
         let solo = rows == 1 && target.pages == nil && !target.isTensorParallel
+        allowsBatchTransfer =
+            solo && samplingParameters == nil && !usePromptLookup && editPrefix == nil
+            && !captureEditPrompt
         let environment = ProcessInfo.processInfo.environment
         bulkVerificationHead =
             solo && sharedVerification == nil && environment["MLX_NEMO_BULK_VERIFY_HEAD"] == "1"
@@ -551,6 +555,30 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         deferredHidden.removeAll()
     }
 
+    /// Move the committed prefix to the same target's greedy batch after stopping and
+    /// draining verified tokens. Feed the last emitted token separately, exactly once.
+    /// Include any left padding in the upper bound on positions. Success ends this iterator.
+    @_spi(Pico) public func takeBatchCache(
+        for model: NemoChonkModel, prefixCount: Int, maximumPositions: Int
+    ) -> [KVCache]? {
+        guard allowsBatchTransfer, model === target, !target.isTensorParallel,
+            draft == nil, beginDraft == nil, pending.isEmpty, prefixCount > 0,
+            maximumPositions > prefixCount, maximumPositions <= target.configuration.dsa.topK
+        else { return nil }
+        // Recurrent state has no position counter. Check every attention and index pair.
+        var hasAttention = false
+        for layer in cache {
+            if layer is MambaCache { continue }
+            guard let pair = layer as? CacheList, pair[0].offset == prefixCount,
+                pair[1].offset == prefixCount
+            else { return nil }
+            hasAttention = true
+        }
+        guard hasAttention else { return nil }
+        defer { cache = [] }
+        return cache
+    }
+
     private func propose(
         predictor: NemoChonkPredictor, depth: Int, seed: MLXArray, history: CacheList
     ) -> MLXArray {
@@ -581,6 +609,7 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
     }
 
     public func next() -> [Int]? {
+        guard !cache.isEmpty else { return nil }
         if !pending.isEmpty { return pending.removeFirst() }
         let requested = controller?.depth ?? fixedDepth
         // Adaptive warmup needs only the target. A short reply may never need the head.
