@@ -1694,7 +1694,8 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     func forward(
         _ x: MLXArray,
         residual: (hyper: MLXArray, inject: MLXArray, connection: Qwen4ExpGatedResidual)?,
-        decodeOrder: Bool = false, forward: ExpertForward? = nil
+        decodeOrder: Bool = false, forward: ExpertForward? = nil,
+        profile: Qwen4LayerProfile? = nil
     ) -> MLXArray {
         let projection = training ? gate : router.ready(for: gate) ?? gate
         let logits = qwen4Projection(projection, x.asType(.float32), decodeOrder: decodeOrder)
@@ -1725,6 +1726,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
             topLogits = takeAlong(logits, indices, axis: -1)
         }
         routeObserver?(indices)
+        profile?.finish("routing", indices, topLogits)
         // Keep the shared expert at its original width so its quantized matmuls round
         // like the whole model. Each rank uses only the rows it combines locally.
         let fullShared: MLXArray
@@ -1748,6 +1750,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         }
 
         let shared = outputRows.map { fullShared[.ellipsis, $0] } ?? fullShared
+        profile?.finish("shared", shared, sharedGate)
         let sorted: (output: MLXArray, inverseOrder: MLXArray)?
         let routed: MLXArray
         if let pages {
@@ -1774,6 +1777,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
             preconditionFailure("missing Qwen expert source")
         }
         let order = sorted?.inverseOrder ?? MLXArray.arange(0, indices.size, dtype: .uint32)
+        profile?.finish("experts", routed, order)
 
         let y: MLXArray
         if !training,
@@ -2232,8 +2236,32 @@ private final class Qwen4ExpPLELayer: Module {
 
 // MARK: - Model
 
+/// A diagnostic forward deliberately fences the lazy graph at each boundary.
+private final class Qwen4LayerProfile {
+    private let report: @Sendable (Int, Int, String, Double) -> Void
+    private let index: Int
+    private let rows: Int
+    private var start: TimeInterval
+
+    init?(_ input: MLXArray, layer: Int) {
+        guard let observer = Qwen4Verification.observeLayer else { return nil }
+        report = observer
+        index = layer
+        rows = input.dim(1)
+        eval(input)
+        start = ProcessInfo.processInfo.systemUptime
+    }
+
+    func finish(_ stage: String, _ outputs: MLXArray...) {
+        eval(outputs)
+        report(index, rows, stage, ProcessInfo.processInfo.systemUptime - start)
+        start = ProcessInfo.processInfo.systemUptime
+    }
+}
+
 private final class Qwen4ExpDecoderLayer: Module {
     let isLinear: Bool
+    let index: Int
 
     @ModuleInfo(key: "linear_attn") var linearAttn: Qwen4ExpGatedDeltaNet?
     @ModuleInfo(key: "self_attn") var selfAttn: Qwen4ExpAttention?
@@ -2243,6 +2271,7 @@ private final class Qwen4ExpDecoderLayer: Module {
     @ModuleInfo(key: "mlp_hyper_connection") var mlpHyperConnection: Qwen4ExpGatedResidual
 
     init(_ args: Qwen4ExpTextConfiguration, layerIndex: Int, pages: Qwen4ExpertPages.Layer? = nil) {
+        index = layerIndex
         isLinear = args.layerTypes[layerIndex] == "linear_attention"
         if isLinear {
             _linearAttn.wrappedValue = Qwen4ExpGatedDeltaNet(args)
@@ -2286,6 +2315,7 @@ private final class Qwen4ExpDecoderLayer: Module {
                 return decodeAttentionLayer(h, mask: mask, cache: cache, rotary: rotary)
             }
         }
+        let profile = decodeOrder ? Qwen4LayerProfile(h, layer: index) : nil
         var h = h
         if isLinear {
             let cache = cache.map { cache -> ArraysCache in
@@ -2317,6 +2347,7 @@ private final class Qwen4ExpDecoderLayer: Module {
                 inject!)
         }
 
+        profile?.finish("attention", h)
         let (x, inject) = mlpHyperConnection(h, decodeOrder: decodeOrder)
         // One row outside the layer traces takes the compiled MoE block.
         if x.size == x.dim(-1) {
@@ -2324,9 +2355,11 @@ private final class Qwen4ExpDecoderLayer: Module {
             let update = forward.map { mlp.forward(x, residual: nil, forward: $0) } ?? mlp(x)
             return mlpHyperConnection.injectResidual(h, update, inject!)
         }
-        return mlp.forward(
+        let output = mlp.forward(
             x, residual: (h, inject!, mlpHyperConnection), decodeOrder: decodeOrder,
-            forward: forward)
+            forward: forward, profile: profile)
+        profile?.finish("combine", output)
+        return output
     }
 
     // MARK: Compiled decoding

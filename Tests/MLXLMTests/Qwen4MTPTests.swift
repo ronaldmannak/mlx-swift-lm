@@ -521,6 +521,36 @@ import Testing
         }
     }
 
+    @Test(arguments: [1, 2]) func chatLayerProfilePreservesTokens(depth: Int) throws {
+        let (target, head) = try fixture()
+        let input = LMInput(tokens: MLXArray(Int32(2) ..< 29))
+        var params = try speculativeParameters()
+        params.maxTokens = 9
+        var ordinary = try TokenIterator(input: input, model: target, parameters: params)
+        var expected = [Int]()
+        while let id = ordinary.next() { expected.append(id) }
+        let samples = Mutex<[(Int, Int, String, Double)]>([])
+        params.qwen4ChatDraftCount = depth
+        params.qwen4ChatLayerObserver = { layer, rows, stage, seconds in
+            samples.withLock { $0.append((layer, rows, stage, seconds)) }
+        }
+        var it = try MTPSpeculativeTokenIterator(
+            input: input, mainModel: target, drafter: head, parameters: params, blockSize: 3)
+        #expect(samples.withLock { $0.isEmpty })
+        for id in expected { #expect(it.next() == id) }
+        #expect(it.next() == nil)
+        let records = samples.withLock { $0 }
+        let stages = ["attention", "routing", "shared", "experts", "combine"]
+        try #require(!records.isEmpty && records.count % (4 * stages.count) == 0)
+        #expect(records[0].1 == depth + 1)
+        for (i, record) in records.enumerated() {
+            #expect(record.0 == (i / stages.count) % 4)
+            #expect(record.2 == stages[i % stages.count])
+            #expect(record.3.isFinite && record.3 >= 0)
+        }
+        #expect(Qwen4Verification.observeLayer == nil)
+    }
+
     @Test func chatCostNeedsTwoConsecutiveSlowWindows() throws {
         for rate: Double? in [nil, 0, -1, .infinity, .nan] {
             #expect(Qwen4ChatThroughput(ordinaryTokensPerSecond: rate) == nil)

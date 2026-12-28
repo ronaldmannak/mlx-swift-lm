@@ -351,6 +351,10 @@ public struct GenerateParameters: Sendable {
     /// Receives the input width for each added output or expert pair while constructing the graph.
     @_spi(Pico) public var qwen4ChatProjectionObserver: (@Sendable (Int) -> Void)?
 
+    /// Synchronized diagnostics only. Receives layer, verification rows, stage and seconds.
+    /// Each sample forces evaluation, so do not use this for throughput measurements.
+    @_spi(Pico) public var qwen4ChatLayerObserver: (@Sendable (Int, Int, String, Double) -> Void)?
+
     /// Optional score floor for greedy DSpark proposals on prompt-lookup misses.
     /// Scores are specific to the drafter. Nil or values outside (0, 1] disable trimming.
     @_spi(Pico) public var minimumDSparkConfidence: Float?
