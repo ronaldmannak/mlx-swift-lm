@@ -207,6 +207,73 @@ import Testing
         }
     }
 
+    @Test func routedQ4VerificationMatchesSortedAndSingleTokenExperts() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 137)) {
+            let mlp = SwitchGLU(inputDims: 2048, hiddenDims: 512, numExperts: 9)
+            mlp.apply { $0.asType(.bfloat16) }
+            quantize(model: mlp, groupSize: 64, bits: 4)
+            let assignments: [[UInt32]] = [
+                [8, 0, 2, 4, 6, 1, 5, 3],
+                [3, 0, 7, 8, 6, 1, 2, 4],
+                [7, 5, 0, 4, 2, 8, 1, 3],
+            ]
+            let dispatches = Mutex<[Int]>([])
+            for width in 2 ... 3 {
+                let x = MLXRandom.normal([1, width, 2056]).asType(.bfloat16)[0..., 0..., ..<2048]
+                let ids = MLXArray(assignments.prefix(width).flatMap { $0 }).reshaped(1, width, 8)
+                let rows = (0 ..< width).map { i in
+                    mlp(x[0..., i ..< (i + 1), 0...].contiguous(), ids[0..., i ..< (i + 1), 0...])
+                }
+                let expected = concatenated(rows, axis: 1).asData().data
+                #expect(mlp.sortsRoutes(ids.size))
+                #expect(mlp(x, ids).asData().data == expected)
+                #expect(routedQwen4Verification(mlp, x, indices: ids) == nil)
+                try Qwen4Verification.$chatQ4.withValue(true) {
+                    #expect(routedQwen4Verification(mlp, x, indices: ids) == nil)
+                    try Qwen4Verification.$routedQ4.withValue(true) {
+                        let output = Qwen4Verification.$observeRoutes.withValue({ count in
+                            dispatches.withLock { $0.append(count) }
+                        }) { routedQwen4Verification(mlp, x, indices: ids) }
+                        let direct = try #require(output)
+                        #expect(direct.shape == [1, width, 8, 2048])
+                        #expect(direct.asData().data == expected)
+                    }
+                }
+            }
+            let counts = dispatches.withLock { $0 }
+            #expect(counts == [16, 24])
+        }
+    }
+
+    @Test func routedQ4VerificationRejectsOtherLayouts() {
+        withRandomState(MLXRandom.RandomState(seed: 138)) {
+            let mlp = SwitchGLU(inputDims: 2048, hiddenDims: 512, numExperts: 8)
+            mlp.apply { $0.asType(.bfloat16) }
+            quantize(model: mlp, groupSize: 64, bits: 4)
+            let x = MLXArray.ones([1, 2, 2048], dtype: .bfloat16)
+            let ids = MLXArray.zeros([1, 2, 8], dtype: .uint32)
+            Qwen4Verification.$routedQ4.withValue(true) {
+                #expect(routedQwen4Verification(mlp, x, indices: ids) == nil)
+                Qwen4Verification.$chatQ4.withValue(true) {
+                    let signed = ids.asType(.int32)
+                    #expect(routedQwen4Verification(mlp, x, indices: signed) == nil)
+                    #expect(routedQwen4Verification(mlp, x.asType(.float32), indices: ids) == nil)
+                    for shape in [[1, 1, 8], [1, 4, 8], [2, 2, 8], [1, 2, 4]] {
+                        let hidden = MLXArray.ones([shape[0], shape[1], 2048], dtype: .bfloat16)
+                        let other = MLXArray.zeros(shape, dtype: .uint32)
+                        #expect(routedQwen4Verification(mlp, hidden, indices: other) == nil)
+                    }
+                    let mixed = SwitchGLU(inputDims: 2048, hiddenDims: 512, numExperts: 8)
+                    mixed.apply { $0.asType(.bfloat16) }
+                    quantize(model: mixed, groupSize: 64, bits: 4) { path, _ in
+                        path != "down_proj"
+                    }
+                    #expect(routedQwen4Verification(mixed, x, indices: ids) == nil)
+                }
+            }
+        }
+    }
+
     @Test func shortQ4VerificationIsScopedToChat() throws {
         try withRandomState(MLXRandom.RandomState(seed: 133)) {
             let fusion = Qwen4ExpFusedProjection()
