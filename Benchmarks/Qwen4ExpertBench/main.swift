@@ -42,6 +42,8 @@ private func run() throws {
         guard let mib = Int(value), (0 ... 65536).contains(mib) else { throw Failure.usage }
         Memory.cacheLimit = mib << 20
     }
+    let retention = ProcessInfo.processInfo.environment["QWEN4_BENCH_RETAIN_PREFILL"] ?? "1"
+    guard retention == "0" || retention == "1" else { throw Failure.usage }
     let start = now()
     let pages: Qwen4ExpertPages?
     let decode: Qwen4ExpertPages.DecodeMode?
@@ -63,7 +65,7 @@ private func run() throws {
         }
         pages = try Qwen4ExpertPages(
             directory: directory, configuration: config, quantization: quantization,
-            decode: decode)
+            decode: decode, retainPrefill: retention == "1")
     } else {
         pages = nil
     }
@@ -112,6 +114,7 @@ private func run() throws {
         "layers": config.text.hiddenLayers, "experts": config.text.numExperts,
         "topK": config.text.numExpertsPerTok,
         "loadSeconds": loaded - start, "ttft": first - request,
+        "retainPrefill": retention == "1", "requestSeconds": end - request,
         "decodeTPS": Double(limit - 1) / (end - first),
         // Speed of each full block of 128 tokens. The first blocks include filling the cache.
         "blockTPS": zip([first] + marks, marks).enumerated().map { i, t in

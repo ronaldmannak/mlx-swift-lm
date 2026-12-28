@@ -10,6 +10,8 @@ extension Qwen4ExpertPages {
         /// Slots per layer. The largest step holds every expert.
         static let fullCapacity = 256
         static let steps = [fullCapacity, 192, 128, 96, 64, 48, 32, 16, 8]
+        // Smaller banks turn over too quickly to justify copying the prompt rows.
+        private static let minimumPrefillCapacity = 96
 
         static func capacity(physical: Int, available: Int, budget: Int) -> Int {
             let gib = 1 << 30
@@ -21,6 +23,7 @@ extension Qwen4ExpertPages {
         }
 
         private let budget: Int
+        private let retainPrefill: Bool
         private let limits: @Sendable (Int) -> (physical: Int, available: Int)
         private let lock = NSLock()
         private var pressure = ExpertPressure.normal
@@ -31,16 +34,20 @@ extension Qwen4ExpertPages {
         private var hits = 0
         private var decodeHostReadbacks = 0
         private var fullPrefillLayers = 0
+        private var retainedPrefillLayers = 0
+        private var retainedPrefillRows = 0
         private var trims = 0
         private var replaced = false
         private var monitor: ExpertPressureMonitor?
 
         init(
-            budget: Int, monitor: Bool = true,
+            budget: Int, monitor: Bool = true, retainPrefill: Bool = true,
             limits: @escaping @Sendable (Int) -> (physical: Int, available: Int) = AdaptiveCache
                 .systemLimits
         ) {
             self.budget = budget
+            self.retainPrefill =
+                retainPrefill && budget >= Self.minimumPrefillCapacity * Self.bytesPerSlot
             self.limits = limits
             if monitor {
                 self.monitor = ExpertPressureMonitor { [weak self] in self?.adjust(to: $0) }
@@ -84,10 +91,17 @@ extension Qwen4ExpertPages {
 
         // The caller holds a strong reference through projection. Trimming never
         // changes the contents of a bank that still has work in flight.
-        func pool(for layer: Int, prefill: Bool = false) -> DecodePool? {
-            if prefill && budget < Self.fullCapacity * Self.bytesPerSlot { return nil }
+        func pool(for layer: Int, prefill: Bool = false, retainPrompt: Bool = false) -> DecodePool?
+        {
+            let partialOnly = prefill && budget < Self.fullCapacity * Self.bytesPerSlot
+            let canRetain = retainPrompt && retainPrefill
+            if partialOnly && !canRetain { return nil }
             return lock.withLock {
                 guard pressure != .critical else { return nil }
+                // A partial bank may be seeded once, from the first prompt chunk.
+                // Never replace a warm layer or regrow a bank trimmed under pressure.
+                let fresh = canRetain && pressure == .normal && requests == 0 && pools[layer] == nil
+                if partialOnly && !fresh { return nil }
                 if layer == 0 && replaced {
                     // MLX keeps replaced banks, and `systemLimits` counts them as used.
                     Memory.clearCache()
@@ -107,7 +121,12 @@ extension Qwen4ExpertPages {
                         countdown -= 1
                     }
                 }
-                guard slots > 0, !prefill || slots == Self.fullCapacity else { return nil }
+                guard slots > 0 else { return nil }
+                if prefill && slots != Self.fullCapacity {
+                    guard fresh, slots >= Self.minimumPrefillCapacity, trims == 0 else {
+                        return nil
+                    }
+                }
                 if let pool = pools[layer],
                     pool.capacity == slots || pressure == .warning && pool.capacity < slots
                 {
@@ -123,6 +142,28 @@ extension Qwen4ExpertPages {
                 }
                 pools[layer] = pool
                 return pool
+            }
+        }
+
+        func beginPrefill(_ pool: DecodePool, layer: Int) -> Bool {
+            lock.withLock {
+                guard pressure == .normal, trims == 0, requests == 0, !Task.isCancelled,
+                    pools[layer] === pool
+                else { return false }
+                return pool.beginPrefill()
+            }
+        }
+
+        func finishPrefill(_ seed: ExpertBank.PromptSeed, pool: DecodePool, layer: Int) {
+            lock.withLock {
+                // A pressure event can replace the pool while the tiles are in flight.
+                let keep =
+                    pressure == .normal && trims == 0 && pools[layer] === pool && !Task.isCancelled
+                if keep {
+                    retainedPrefillLayers += 1
+                    retainedPrefillRows += seed.bank.slots.count
+                }
+                pool.finishPrefill(keep ? seed.bank : nil)
             }
         }
 
@@ -158,6 +199,8 @@ extension Qwen4ExpertPages {
                     "hits": hits, "trims": trims,
                     "fullBanks": pools.values.filter { $0.isFull }.count,
                     "fullPrefillLayers": fullPrefillLayers,
+                    "retainedPrefillLayers": retainedPrefillLayers,
+                    "retainedPrefillRows": retainedPrefillRows,
                     "decodeHostReadbacks": decodeHostReadbacks,
                 ]
             }
