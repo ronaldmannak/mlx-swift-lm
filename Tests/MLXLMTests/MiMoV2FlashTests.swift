@@ -33,7 +33,7 @@ final class MiMoV2FlashTests: XCTestCase {
         // 130 rows span two row blocks, scaled by 2 and by 4.
         let values = MLXArray((0 ..< 130).flatMap { _ in [Float(1.5), -0.25] }).reshaped([130, 2])
         let key = "model.layers.0.self_attn.q_proj.weight"
-        let sanitized = model.sanitize(weights: [
+        let sanitized = try model.sanitize(weights: [
             key: toFP8(values),
             key + "_scale_inv": MLXArray([Float(2), 4]).reshaped([2, 1]),
         ])

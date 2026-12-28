@@ -115,7 +115,7 @@ final class GLM4MoERoutingTests: XCTestCase {
         // A leftover MTP layer (index == hiddenLayers) must be dropped.
         weights["model.layers.2.embed_tokens.weight"] = MLXArray.zeros([32, hidden])
 
-        let out = model.sanitize(weights: weights)
+        let out = try model.sanitize(weights: weights)
 
         XCTAssertNil(out["model.layers.1.mlp.experts.0.gate_proj.weight"])
         let base = "model.layers.1.mlp.switch_mlp"
