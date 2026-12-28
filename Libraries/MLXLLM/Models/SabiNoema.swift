@@ -273,6 +273,7 @@ extension SabiNoemaModel: DFlash2TargetModel, DFlash2NextTokenTarget, OrderedDFl
             (recurrent: $0[1]!, conv: $0[0]!)
         }
         var captures = scratch.map { _ in [GatedDeltaCapture]() }
+        var acceptance = stopAtRejection ? OrderedDFlash2Acceptance() : nil
         var logits = [MLXArray]()
         var taps = request.captureLayers.map { _ in [MLXArray]() }
         for i in 0 ..< request.tokens.dim(1) {
@@ -303,21 +304,19 @@ extension SabiNoemaModel: DFlash2TargetModel, DFlash2NextTokenTarget, OrderedDFl
             }
             logits.append(row.logits)
             for layer in taps.indices { taps[layer].append(row.hidden[layer]) }
+            if acceptance?.advance(row.logits, request: request) == false { break }
             guard i + 1 < request.tokens.dim(1) else { break }
-            if stopAtRejection,
-                argMax(row.logits, axis: -1).item(Int.self)
-                    != request.tokens[0, i + 1].item(Int.self)
-            {
-                break
-            }
             for index in scratch.indices {
                 scratch[index] = captures[index].last!.replayInOrder(count: 1)
             }
         }
-        return DFlash2VerifyResult(
+        var result = DFlash2VerifyResult(
             logits: concatenated(logits, axis: 1),
             hidden: taps.map { concatenated($0, axis: 1) },
             recurrentCaptures: captures.map { GatedDeltaCapture(orderedRows: $0) })
+        acceptance?.lastRow = captures.map { $0.last! }
+        result.orderedAcceptance = acceptance
+        return result
     }
 
     public func dflash2Verify(

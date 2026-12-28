@@ -10,18 +10,20 @@ import XCTest
 @testable import MLXVLM
 
 final class Qwen35PrefillLogitsTests: XCTestCase {
-    private func configuration(tied: Bool = false, moe: Bool = false) -> Data {
+    private func configuration(
+        tied: Bool = false, moe: Bool = false, width: Int = 64, vocabulary: Int = 512
+    ) -> Data {
         Data(
             """
             {
-                "model_type": "qwen3_5", "vocab_size": 512,
+                "model_type": "qwen3_5", "vocab_size": \(vocabulary),
                 "image_token_id": 500, "video_token_id": 501,
                 "vision_start_token_id": 502, "vision_end_token_id": 503,
                 "text_config": {
-                    "model_type": "qwen3_5_text", "hidden_size": 64,
+                    "model_type": "qwen3_5_text", "hidden_size": \(width),
                     "num_hidden_layers": 2, "intermediate_size": 128,
                     "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 32,
-                    "vocab_size": 512, "full_attention_interval": 2,
+                    "vocab_size": \(vocabulary), "full_attention_interval": 2,
                     "tie_word_embeddings": \(tied), "linear_num_value_heads": 2,
                     "linear_num_key_heads": 1, "linear_key_head_dim": 32,
                     "linear_value_head_dim": 32, "linear_conv_kernel_dim": 4,
@@ -32,7 +34,7 @@ final class Qwen35PrefillLogitsTests: XCTestCase {
                         "partial_rotary_factor": 1.0, "type": "default"}
                 },
                 "vision_config": {"model_type": "qwen3_vl", "depth": 1,
-                    "hidden_size": 32, "intermediate_size": 64, "out_hidden_size": 64,
+                    "hidden_size": 32, "intermediate_size": 64, "out_hidden_size": \(width),
                     "num_heads": 2, "patch_size": 16, "spatial_merge_size": 2,
                     "temporal_patch_size": 2, "num_position_embeddings": 64}
             }
@@ -136,6 +138,118 @@ final class Qwen35PrefillLogitsTests: XCTestCase {
             try XCTUnwrap(expected.state?[mtpLastHiddenStatesKey]))
         XCTAssertEqual(actual.state?[mtpSharedKVOffsetsKey], expected.state?[mtpSharedKVOffsetsKey])
         equalCache(a, b)
+    }
+
+    func testQwen35MTPPrefillProfile() throws {
+        guard let profile = ProjectionProfile.requested else {
+            throw XCTSkip("Set PICO_PROJECTION_PROFILE to check or time")
+        }
+        // Use the two-layer hybrid fixture with a wider projection and a full vocabulary.
+        let width = 512
+        let vocabulary = 248_320
+        let config = try JSONDecoder().decode(
+            MLXLLM.Qwen35Configuration.self,
+            from: configuration(width: width, vocabulary: vocabulary))
+        for pass in profile.passes {
+            for bits in [4, 8] {
+                try autoreleasepool {
+                    let model = withRandomState(MLXRandom.RandomState(seed: 17)) {
+                        Qwen35Model(config)
+                    }
+                    prepareWeights(model, bits: bits)
+                    model.train(false)
+                    // Balanced chunking leaves one tail row for the longer prompt (control).
+                    for count in [512, 2048] {
+                        try compareMTPPrefill(pass, model: model, bits: bits, count: count)
+                    }
+                }
+            }
+        }
+    }
+
+    private func compareMTPPrefill(
+        _ pass: ProjectionProfile, model: Qwen35Model, bits: Int, count: Int
+    ) throws {
+        let width = model.configuration.hiddenSize
+        let vocabulary = model.vocabularySize
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = true
+
+        struct Result {
+            let logits: MLXArray
+            let hidden: MLXArray
+            let cache: [KVCache]
+        }
+
+        func requireEqual(_ a: MLXArray, _ b: MLXArray, _ label: String) throws {
+            guard a.shape == b.shape, a.dtype == b.dtype, arrayEqual(a, b).item(Bool.self)
+            else { throw ProjectionProfile.Failure(label) }
+        }
+
+        let head = try XCTUnwrap(model.languageModel.lmHead)
+        let step = 512
+        let tail = count == step ? count : 1
+        let probe = MLXArray.zeros([1, tail, width], dtype: .bfloat16)
+        let projected = quantizedVocabularyProjectionInput(probe, projection: head)
+            .dim(1)
+        guard projected == (tail == 1 ? 1 : 64) else {
+            throw ProjectionProfile.Failure(
+                "Unexpected projection rows: \(projected)")
+        }
+        let input = LMInput(tokens: text(count).tokens[0])
+        eval(input.text.tokens)
+        let label =
+            "model=qwen35 dtype=q\(bits) prompt=\(count) step=\(step) width=\(width) vocab=\(vocabulary) tail=\(tail) projected=\(projected)"
+        try pass.compare(
+            label, reference: "all_logits", candidate: "last_logit",
+            run: { optimized -> Result in
+                let cache = try model.newCache(parameters: nil)
+                var prefill = PrefillParameters(stepSize: step)
+                prefill.mtpLastLogitOnly = optimized
+                guard
+                    case .logits(let output) = try model.prepare(
+                        input, cache: cache, state: state, prefill: prefill),
+                    output.logits.shape == [1, optimized ? 1 : tail, vocabulary],
+                    let hidden = output.state?[mtpLastHiddenStatesKey],
+                    hidden.shape == [1, count, width],
+                    output.state?[mtpSharedKVOffsetsKey] == [
+                        "full_attention": count
+                    ]
+                else {
+                    throw ProjectionProfile.Failure(
+                        "\(label) unexpected MTP output")
+                }
+                eval(output.logits, hidden, cache)
+                return Result(
+                    logits: output.logits[0..., -1, 0...], hidden: hidden,
+                    cache: cache)
+            },
+            verify: { expected, actual in
+                let sampler = ArgMaxSampler()
+                let first = sampler.sample(logits: expected.logits).item(
+                    UInt32.self)
+                let second = sampler.sample(logits: actual.logits).item(UInt32.self)
+                guard first == second else {
+                    throw ProjectionProfile.Failure(
+                        "\(label) token \(first) != \(second)")
+                }
+                try requireEqual(
+                    expected.logits, actual.logits, "\(label) last logits")
+                try requireEqual(
+                    expected.hidden, actual.hidden, "\(label) hidden rows")
+                guard expected.cache.count == actual.cache.count else {
+                    throw ProjectionProfile.Failure("\(label) cache count")
+                }
+                for (a, b) in zip(expected.cache, actual.cache) {
+                    guard a.offset == b.offset, a.state.count == b.state.count
+                    else {
+                        throw ProjectionProfile.Failure("\(label) cache layout")
+                    }
+                    for (u, v) in zip(a.state, b.state) {
+                        try requireEqual(u, v, "\(label) cache contents")
+                    }
+                }
+            })
     }
 
     func testMTPPrefillKeepsAllHiddenRowsAndOnlyTheLastLogit() throws {

@@ -1686,6 +1686,50 @@ func testDFlash2NoemaMatchesShortPromptPrefill() throws {
 }
 
 @Test
+func testDFlash2NoemaCommitsAndRewindsOrderedWinners() throws {
+    let model = try withRandomState(MLXRandom.RandomState(seed: 11)) { try SabiNoemaTests.model() }
+    quantize(model: model, groupSize: 32, bits: 4)
+    try model.prepare()
+    eval(model)
+    let prompt = MLXArray([Int32(3), 17, 42, 8])
+    let parameters = GenerateParameters(maxTokens: 5, temperature: 0)
+    let reference = try model.newCache(parameters: parameters)
+    let first = model.nextTokenLogits(
+        .init(tokens: prompt.reshaped(1, -1)), cache: reference, state: nil)
+    var expected = [argMax(first.logits[0, -1], axis: -1).item(Int32.self)]
+    for _ in 0 ..< 4 {
+        let logits = model(MLXArray([expected.last!]).reshaped(1, 1), cache: reference)
+        expected.append(argMax(logits, axis: -1).item(Int32.self))
+    }
+
+    // A fully matched round commits the anchor and three drafts. Cancelling
+    // after one drained draft must restore the state before the second.
+    for drained in [2, 5] {
+        let drafter = MockDrafter(script: [Array(expected[1 ... 3])])
+        drafter.geometry = model.dflash2Geometry
+        let cache = try model.newCache(parameters: parameters)
+        var iterator = try DFlash2SpeculativeTokenIterator(
+            input: LMInput(tokens: prompt), mainModel: model, drafter: drafter, mainCache: cache,
+            parameters: parameters)
+        defer { iterator.synchronizeGeneration() }
+        for token in expected.prefix(drained) {
+            let actual = iterator.next()
+            #expect(actual == Int(token))
+        }
+        #expect(iterator.proposedCount == 3)
+        #expect(iterator.acceptedCount == min(drained - 1, 3))
+        #expect(cache.allSatisfy { $0.offset == prompt.size + 4 })
+        iterator.finalizeGeneration()
+        let kept = min(drained, 4)
+        #expect(cache.allSatisfy { $0.offset == prompt.size + kept })
+        if drained == 2 {
+            let logits = model(MLXArray([expected[2]]).reshaped(1, 1), cache: cache)
+            #expect(argMax(logits, axis: -1).item(Int32.self) == expected[3])
+        }
+    }
+}
+
+@Test
 func testDFlash2IteratorReportsPrefixAndProgress() throws {
     let reports = PrefillReports()
     var parameters = GenerateParameters(maxTokens: 4)

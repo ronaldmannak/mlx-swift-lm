@@ -137,6 +137,75 @@ import Testing
         }
     }
 
+    @Test(arguments: [512, 4096])
+    func shortQ4OutputProjectionsMatchSingleTokens(inputs: Int) throws {
+        try withRandomState(MLXRandom.RandomState(seed: 134)) {
+            let layer = q4(2048, inputs: inputs)
+            for width in 2 ... 3 {
+                let padded = MLXRandom.normal([1, width, inputs + 8]).asType(.bfloat16)
+                let x = padded[0..., 0..., ..<inputs]
+                let rows = (0 ..< width).map { layer(x[0..., $0 ..< ($0 + 1), 0...].contiguous()) }
+                let expected = concatenated(rows, axis: 1).asData().data
+                try Qwen4Verification.$chatQ4.withValue(true) {
+                    #expect(sharedVerificationProjection(layer, x, bits: 4) == nil)
+                    try Qwen4Verification.$expandedQ4.withValue(true) {
+                        let shared = try #require(sharedVerificationProjection(layer, x, bits: 4))
+                        #expect(shared.asData().data == expected)
+                        let verified = qwen4Projection(layer, x, decodeOrder: true)
+                        #expect(verified.asData().data == expected)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func pairedQ4SharedExpertMatchesSingleTokens() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 135)) {
+            let gate = q4(512)
+            let up = q4(512)
+            for width in 2 ... 3 {
+                let x = MLXRandom.normal([1, width, 2056]).asType(.bfloat16)[0..., 0..., ..<2048]
+                let rows = (0 ..< width).map { x[0..., $0 ..< ($0 + 1), 0...].contiguous() }
+                let expectedGate = concatenated(rows.map { gate($0) }, axis: 1)
+                let expectedUp = concatenated(rows.map { up($0) }, axis: 1)
+                try Qwen4Verification.$chatQ4.withValue(true) {
+                    #expect(pairedQwen4Verification(gate, up, x) == nil)
+                    try Qwen4Verification.$pairQ4.withValue(true) {
+                        let pair = try #require(pairedQwen4Verification(gate, up, x))
+                        #expect(pair.gate.asData().data == expectedGate.asData().data)
+                        #expect(pair.up.asData().data == expectedUp.asData().data)
+                        let expected = swiGLU(expectedGate, expectedUp)
+                        #expect(swiGLU(pair.gate, pair.up).asData().data == expected.asData().data)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func pairedQ4SharedExpertRequiresBothProjectionsAndChat() {
+        withRandomState(MLXRandom.RandomState(seed: 136)) {
+            let layer = q4(512)
+            let x = MLXArray.ones([1, 2, 2048], dtype: .bfloat16)
+            Qwen4Verification.$pairQ4.withValue(true) {
+                #expect(pairedQwen4Verification(layer, layer, x) == nil)
+                Qwen4Verification.$chatQ4.withValue(true) {
+                    let wrongGroup = q4(512, groupSize: 32)
+                    let floatLayer = QuantizedLinear(
+                        Linear(2048, 512, bias: false), groupSize: 64, bits: 4)
+                    #expect(pairedQwen4Verification(layer, wrongGroup, x) == nil)
+                    #expect(pairedQwen4Verification(floatLayer, layer, x) == nil)
+                    #expect(pairedQwen4Verification(q4(256), layer, x) == nil)
+                    #expect(pairedQwen4Verification(layer, q4(512, inputs: 1024), x) == nil)
+                    #expect(pairedQwen4Verification(layer, layer, x.asType(.float32)) == nil)
+                    for shape in [[1, 1, 2048], [1, 4, 2048], [2, 2, 2048], [1, 2, 512]] {
+                        let other = MLXArray.ones(shape, dtype: .bfloat16)
+                        #expect(pairedQwen4Verification(layer, layer, other) == nil)
+                    }
+                }
+            }
+        }
+    }
+
     @Test func shortQ4VerificationIsScopedToChat() throws {
         try withRandomState(MLXRandom.RandomState(seed: 133)) {
             let fusion = Qwen4ExpFusedProjection()
@@ -174,7 +243,13 @@ import Testing
             #expect(sharedVerificationProjection(q4(65), x, bits: 4) == nil)
             #expect(sharedVerificationProjection(q4(64, groupSize: 32), x, bits: 4) == nil)
             let narrow = MLXArray.ones([1, 2, 512], dtype: .bfloat16)
-            #expect(sharedVerificationProjection(q4(64, inputs: 512), narrow, bits: 4) == nil)
+            Qwen4Verification.$expandedQ4.withValue(true) {
+                #expect(sharedVerificationProjection(q4(64, inputs: 512), narrow, bits: 4) == nil)
+                let other = MLXArray.ones([1, 2, 1024], dtype: .bfloat16)
+                #expect(sharedVerificationProjection(q4(2048, inputs: 1024), other, bits: 4) == nil)
+                let wide = MLXArray.ones([1, 4, 512], dtype: .bfloat16)
+                #expect(sharedVerificationProjection(q4(2048, inputs: 512), wide, bits: 4) == nil)
+            }
         }
     }
 
@@ -433,7 +508,7 @@ import Testing
     }
 
     private struct ChatScript: LogitProcessor {
-        var supportsDraftReplay: Bool { true }
+        var supportsDraftReplay = true
         var matches: Range<Int> = 8 ..< 10
         var sampled = 0
         func prompt(_ prompt: MLXArray) {}
@@ -704,5 +779,51 @@ import Testing
         #expect(throws: ModelFactoryError.self) {
             try head.prepareCheckpoint(.init(weights: [:]))
         }
+    }
+
+    @Test(arguments: [0, 1, 2]) func greedyCopyCommitsOnlyVerifiedIDs(accepted: Int) throws {
+        let (target, _) = try fixture()
+        quantize(model: target, groupSize: 64, bits: 6) { path, _ in path == "lm_head" }
+        let plan = try #require(
+            Qwen4Proposals(head: target.mtpVocabulary, count: 64, copyEnabled: true))
+        let head = Qwen4MTPHead(try configuration(), deltaNorms: false, proposals: plan)
+        head.apply { $0.dtype.isFloatingPoint ? $0.asType(.bfloat16) : $0 }
+        head.train(false)
+
+        // The first target token (1) completes a six-token suffix. Copy two
+        // proposals, replacing the first mismatch or the position after both.
+        let prefix: [Int32] = [10, 11, 12, 13, 14]
+        var source = prefix + [1, 2, 3, 4]
+        source[6 + accepted] = 42
+        let prompt = source + prefix
+        let input = LMInput(tokens: MLXArray(prompt))
+        let params = try speculativeParameters()
+        func run(replay: Bool) throws -> MTPSpeculativeTokenIterator {
+            var iterator = try MTPSpeculativeTokenIterator(
+                input: input, mainModel: target, drafter: head, parameters: params,
+                blockSize: 3,
+                components: GenerationComponents {
+                    ChatScript(supportsDraftReplay: replay, matches: 0 ..< 0)
+                })
+            for expected in 1 ... (accepted + 2) { #expect(iterator.next() == expected) }
+            return iterator
+        }
+
+        // A non-replayable processor retains the per-row verification and commit path.
+        let reference = try run(replay: false)
+        let batched = try run(replay: true)
+        #expect(batched.qwen4CopyRounds == 1)
+        #expect(batched.qwen4CopyAccepted == accepted)
+        #expect(batched.mainCacheStorage.processedTokenCount == prompt.count + accepted + 1)
+        #expect(batched.drafterState?.nextPosition == prompt.count + accepted + 1)
+        let seed = try #require(batched.drafterState?.seedHidden)
+        let expectedSeed = try #require(reference.drafterState?.seedHidden)
+        #expect(arrayEqual(seed, expectedSeed).item(Bool.self))
+        let stats = try #require(batched.speculativeDecodingTelemetry)
+        #expect(stats == reference.speculativeDecodingTelemetry)
+        #expect(stats.roundCount == 1 && stats.targetModelCallCount == 1)
+        #expect(stats.draftModelCallCount == 0 && stats.draftTokenCount == 2)
+        #expect(stats.acceptedDraftTokenCount == accepted)
+        #expect(stats.targetVerifiedTokenCount == 3 && stats.emittedTokenCount == accepted + 2)
     }
 }

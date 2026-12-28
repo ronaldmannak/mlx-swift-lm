@@ -158,7 +158,7 @@ extension Qwen4MTPHead {
 }
 
 /// The predictor drafts autoregressively. The target verifies the entire block once.
-extension Qwen4MTPHead: VariableMTPDrafter {
+extension Qwen4MTPHead: VariableMTPDrafter, GreedyPrefixMTPDrafter {
     public var maximumBlockSize: Int? { proposals?.copyEnabled == true ? 16 : 8 }
     public var requiresSharedTargetKV: Bool { false }
     public var requiresPromptPrefill: Bool { true }
@@ -261,6 +261,18 @@ extension Qwen4MTPHead: VariableMTPDrafter {
             }
         }
         return concatenated(tokens, axis: 1)
+    }
+
+    package func commitGreedyPrefix(
+        target: any LanguageModel, targetHidden: MLXArray, tokens: [Int],
+        state: inout MTPDrafterState
+    ) {
+        // The verifier already read these IDs. Rebuilding them from the drafts
+        // would require another synchronization for the edit history.
+        let ids = tokens.map { Int32($0) }
+        state.qwen4Context?.append(ids, accepted: ids.count - 1)
+        absorb(
+            target as! Qwen4ExpModel, MLXArray(ids), targetHidden[0..., ..<ids.count, 0...], &state)
     }
 
     public func commitDrafterState(

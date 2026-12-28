@@ -386,6 +386,66 @@ struct Gemma4AssistantCompatibilityTests {
 
 // MARK: - MaskedEmbedder forward (use_ordered_embeddings)
 
+@Suite(.enabled(if: ProjectionProfile.requested != nil))
+struct Gemma4ShortlistProfileTests {
+    @Test
+    func testGemma4ShortlistProfile() throws {
+        let profile = try #require(ProjectionProfile.requested)
+        let width = 1024
+        let vocabulary = 262_144
+        let rows = 32
+        let config = orderedSyntheticConfig(
+            hidden: width, vocab: vocabulary, centroids: 2048, topK: 32)
+        let (head, weight, hidden) = withRandomState(MLXRandom.RandomState(seed: 74)) {
+            (
+                Gemma4AssistantMaskedEmbedder(config: config),
+                MLXRandom.normal([vocabulary, width]).asType(.bfloat16),
+                MLXRandom.normal([rows, 1, width]).asType(.bfloat16)
+            )
+        }
+        // Odd stride permutes the power-of-two vocabulary across centroid boundaries.
+        let order = (0 ..< vocabulary).map { Int32(($0 * 8191 + 17) % vocabulary) }
+        try head.update(
+            parameters: ModuleParameters.unflattened(["token_ordering": MLXArray(order)]),
+            verify: [])
+        head.apply { $0.dtype == .float32 ? $0.asType(.bfloat16) : $0 }
+        let dense = Embedding(weight: weight)
+        let packed = QuantizedEmbedding(weight: weight, groupSize: 64, bits: 4)
+        // Each draft step projects just one row.
+        let inputs = (0 ..< rows).map { hidden[$0 ..< ($0 + 1)] }
+        eval(head, dense, packed, inputs)
+        let embeddings: [(String, Embedding)] = [("bf16", dense), ("q4", packed)]
+        for pass in profile.passes {
+            for (dtype, embedding) in embeddings {
+                try pass.compare(
+                    "model=gemma4 dtype=\(dtype) rows=\(rows) width=\(width) vocab=\(vocabulary) shortlist=4096",
+                    reference: "masked_scatter", candidate: "shortlist",
+                    run: { optimized in
+                        var tokens = [UInt32]()
+                        for input in inputs {
+                            let id: MLXArray
+                            if optimized {
+                                guard let token = head.greedyTokens(input, tiedEmbedding: embedding)
+                                else {
+                                    throw ProjectionProfile.Failure("Shortlist path unavailable")
+                                }
+                                id = token
+                            } else {
+                                let logits = head(input, tiedEmbedding: embedding)
+                                id = ArgMaxSampler().sample(logits: logits)
+                            }
+                            tokens.append(id.item(UInt32.self))
+                        }
+                        return tokens
+                    },
+                    verify: { expected, actual in
+                        try #require(expected == actual)
+                    })
+            }
+        }
+    }
+}
+
 private func expectCandidateParity(
     _ head: Gemma4AssistantMaskedEmbedder, hidden: MLXArray, embedding: Embedding
 ) throws {

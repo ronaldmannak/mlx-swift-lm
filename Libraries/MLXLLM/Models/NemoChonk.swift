@@ -1102,7 +1102,9 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
     let configuration: NemoChonkConfiguration
 
     let pages: NemoExpertPages?
-    public convenience init(_ args: NemoChonkConfiguration) { self.init(args, pages: nil) }
+    public convenience init(_ args: NemoChonkConfiguration) {
+        self.init(args, pages: nil, decode: .resident(args))
+    }
     init(_ args: NemoChonkConfiguration, pages: NemoExpertPages?, decode: NanoDecode = .stock) {
         self.decode = decode
         self.pages = pages

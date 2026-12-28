@@ -506,6 +506,13 @@ final class RicursiveTests: XCTestCase {
             let startID = tokens[0, 3].item(Int32.self)
             let matched = verify(MLXArray([startID, firstID]).reshaped(1, 2), start: 3, upper: 6)
             let secondID = argMax(matched.logits[0, 1], axis: -1).item(Int32.self)
+            XCTAssertNil(matched.orderedAcceptance)
+            let accepted = model.verifyInOrder(
+                .init(
+                    tokens: MLXArray([startID, firstID]).reshaped(1, 2),
+                    position: MLXArray([Int32(3)]), positionUpperBound: 6, captureLayers: [0, 4]),
+                cache: scratch, stopAtRejection: true)
+            XCTAssertEqual(accepted.orderedAcceptance?.tokens, [firstID, secondID])
             for prefix in 0 ... 1 {
                 let wrong = (prefix == 0 ? firstID : secondID) == 0 ? Int32(1) : Int32(0)
                 let ids = [startID] + (prefix == 0 ? [] : [firstID]) + [wrong, wrong]
@@ -515,6 +522,8 @@ final class RicursiveTests: XCTestCase {
                         positionUpperBound: 6, captureLayers: [0, 4]),
                     cache: scratch, stopAtRejection: true)
                 XCTAssertEqual(result.logits.dim(1), prefix + 1)
+                XCTAssertEqual(
+                    result.orderedAcceptance?.tokens, prefix == 0 ? [firstID] : [firstID, secondID])
                 XCTAssertTrue(
                     arrayEqual(result.logits, matched.logits[0..., ..<(prefix + 1)]).item(Bool.self)
                 )
