@@ -1732,8 +1732,8 @@ func testDFlash2PairDiscardsLaterWinnersAndCountsPhysicalRows() {
     #expect(partial.targetModelCalls == 2)
 }
 
-@Test
-func testDFlash2NoemaCommitsAndRewindsOrderedWinners() throws {
+@Test(arguments: [false, true])
+func testDFlash2NoemaCommitsAndRewindsOrderedWinners(paired: Bool) throws {
     let model = try withRandomState(MLXRandom.RandomState(seed: 11)) { try SabiNoemaTests.model() }
     quantize(model: model, groupSize: 32, bits: 4)
     try model.prepare()
@@ -1759,12 +1759,14 @@ func testDFlash2NoemaCommitsAndRewindsOrderedWinners() throws {
         let drafter = MockDrafter(script: [Array(expected[1 ... 3])])
         drafter.geometry = model.dflash2Geometry
         let cache = try model.newCache(parameters: parameters)
-        var iterator = try DFlash2Profile.$onUpdate.withValue(enabled ? observer : nil) {
-            try DFlash2SpeculativeTokenIterator(
-                input: LMInput(tokens: prompt), mainModel: model, drafter: drafter,
-                mainCache: cache,
-                parameters: parameters)
+        var iterator = try DFlash2Profile.$pairedRows.withValue(paired) {
+            try DFlash2Profile.$onUpdate.withValue(enabled ? observer : nil) {
+                try DFlash2SpeculativeTokenIterator(
+                    input: LMInput(tokens: prompt), mainModel: model, drafter: drafter,
+                    mainCache: cache, parameters: parameters)
+            }
         }
+        #expect(iterator.speculativeDecodingTelemetry?.targetModelCallCount == (paired ? 2 : 4))
         defer { iterator.synchronizeGeneration() }
         for token in expected.prefix(drained) {
             let actual = iterator.next()

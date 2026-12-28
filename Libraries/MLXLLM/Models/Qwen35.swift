@@ -542,11 +542,12 @@ final class Qwen35GatedDeltaNet: Module {
         )
     }
 
-    /// `forward` over an unmasked DFlash2 verify block, returning a capture
-    /// instead of the new recurrent state. Traceable: the capture is outputs.
+    /// Return the unmasked state for the next ordered row and a capture for prefix replay.
     func verifyForward(
         _ x: MLXArray, convState: MLXArray, recState: MLXArray
-    ) -> (output: MLXArray, convState: MLXArray, capture: GatedDeltaCapture) {
+    ) -> (
+        output: MLXArray, convState: MLXArray, capture: GatedDeltaCapture, recurrent: MLXArray
+    ) {
         let batch = x.dim(0)
         let length = x.dim(1)
         let (qkv, z, b, a) = projectInputs(x, batch: batch, sequence: length)
@@ -570,12 +571,15 @@ final class Qwen35GatedDeltaNet: Module {
             k: convSplit[1].reshaped(batch, length, numKHeads, headKDim))
         let v = convSplit[2].reshaped(batch, length, numVHeads, headVDim)
 
-        let (out, _) = gatedDeltaUpdate(
+        let (out, recurrent) = gatedDeltaUpdate(
             q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias, state: recState)
         let capture = GatedDeltaCapture(
             convInput: convInput, q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias,
             initialState: recState)
-        return (outProj(norm(out, gate: z).reshaped(batch, length, -1)), newConvState, capture)
+        return (
+            outProj(norm(out, gate: z).reshaped(batch, length, -1)), newConvState, capture,
+            recurrent
+        )
     }
 
     /// The S == 1 depthwise conv as elementwise multiply-adds, so `compile`
@@ -965,11 +969,18 @@ final class Qwen35DecoderLayer: Module {
     private func decodeAttentionLayer(
         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache
     ) -> MLXArray {
+        let (attention, gate) = decodeAttentionStep(x, mask: mask, cache: cache)
+        return compiledAttentionPost(self, [x, attention, gate])[0]
+    }
+
+    func decodeAttentionStep(
+        _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache
+    ) -> (attention: MLXArray, gate: MLXArray) {
         let projected = compiledAttentionPre(self, [x])
         let attention = attentionCacheStep(
             queries: projected[0], keys: projected[2], values: projected[3],
             cache: cache, mask: mask)
-        return compiledAttentionPost(self, [x, attention, projected[1]])[0]
+        return (attention, projected[1])
     }
 
     /// The part of a full-attention decode step that cannot be traced: rope
@@ -1032,7 +1043,7 @@ final class Qwen35DecoderLayer: Module {
     func linearLayerDFlashBody(x: MLXArray, convState: MLXArray, recState: MLXArray) -> (
         out: MLXArray, convState: MLXArray, capture: GatedDeltaCapture
     ) {
-        let (r, newConvState, capture) = linearAttn!.verifyForward(
+        let (r, newConvState, capture, _) = linearAttn!.verifyForward(
             inputLayerNorm(x), convState: convState, recState: recState)
         let h = x + r
         return (h + mlpForward(postAttentionLayerNorm(h)), newConvState, capture)
