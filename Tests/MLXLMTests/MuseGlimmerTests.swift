@@ -956,6 +956,38 @@ struct MuseGlimmerForwardTests {
         #expect(RotatingKVCache(maxSize: 16, keep: 2).attentionTail(5) == nil)
     }
 
+    @Test func compactTiedNucleusMatchesFullSampler() throws {
+        let random = MLXRandom.RandomState(seed: 99)
+        let logits = MLXArray([Float(2), 2, 0, -3]).reshaped(1, 4)
+        let sampler = DraftProposalSampler(
+            distribution: TopPSampler(temperature: 1, topP: 0.4, topK: 2),
+            suppressor: nil, randomState: random)
+        let small = MuseTarget(logits, sampler: sampler, compact: true)
+        let full = MuseTarget(logits, sampler: sampler, compact: false)
+        let ids = try #require(small.ids)
+        let dense = putAlong(
+            MLXArray.zeros(like: logits), ids, values: exp(small.law), axis: -1)
+        let compactLaw = dense.asArray(Float.self)
+        let ordinaryLaw = exp(full.law).asArray(Float.self)
+        #expect(compactLaw == ordinaryLaw)
+    }
+
+    @Test func compactNucleusAcrossTopKTies() throws {
+        // The nucleus can retain IDs outside an initial top-two partition.
+        let logits = MLXArray([Float(0), 0, 0, 0, 3, 0, 3, 3, 2, 1, 1, 0], [3, 4])
+        for topP: Float in [1e-9, 0.4, 0.5, 0.95, 1] {
+            let sampler = DraftProposalSampler(
+                distribution: TopPSampler(temperature: 0.8, topP: topP, topK: 2),
+                suppressor: nil, randomState: MLXRandom.RandomState(seed: 99))
+            let small = MuseTarget(logits, sampler: sampler, compact: true)
+            let full = MuseTarget(logits, sampler: sampler, compact: false)
+            let ids = try #require(small.ids)
+            let dense = putAlong(
+                MLXArray.zeros(like: logits), ids, values: exp(small.law), axis: -1)
+            #expect(abs(dense - exp(full.law)).max().item(Float.self) < 0.00001)
+        }
+    }
+
     @Test func museCompactTargetMatchesFullSupport() {
         let random = MLXRandom.RandomState(seed: 99)
         let logits = MLXRandom.normal([64, 1031], key: random)

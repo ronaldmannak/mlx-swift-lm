@@ -41,16 +41,13 @@ struct MuseTarget {
             law = sampler.distribution.logProbabilities(logits: logits)
             return
         }
-        let full = logSoftmax(logits.asType(.float32))
-        let selection = argPartition(-full, kth: k - 1, axis: -1)[.ellipsis, ..<k]
-        let top = takeAlong(full, selection, axis: -1)
+        // Partitioning first can discard the token that survives a tied nucleus cutoff.
+        let filtered = s.filters.applyTopP(logSoftmax(logits.asType(.float32)))
+        let selection = argPartition(-filtered, kth: k - 1, axis: -1)[.ellipsis, ..<k]
+        let top = takeAlong(filtered, selection, axis: -1)
         let rank = argSort(-top, axis: -1)
         ids = takeAlong(selection, rank, axis: -1).asType(.int32)
-        var values = takeAlong(top, rank, axis: -1)
-        if let threshold = s.filters.topP {
-            let mass = exp(values)
-            values = which(cumsum(mass, axis: -1) - mass .< threshold, values, -Float.infinity)
-        }
+        let values = takeAlong(top, rank, axis: -1)
         law = logSoftmax(values * (1 / s.temp))
     }
 

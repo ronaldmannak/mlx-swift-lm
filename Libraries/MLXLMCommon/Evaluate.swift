@@ -686,12 +686,8 @@ struct SamplingFilters {
 
     /// The log probabilities with the filtered tokens at `-inf`.
     func apply(_ logProbabilities: MLXArray) -> MLXArray {
-        var logprobs = logProbabilities
-
         // Apply filters in Python mlx-lm order: top_p → min_p → top_k.
-        if let topP {
-            logprobs = applyTopP(logprobs, topP: topP)
-        }
+        var logprobs = applyTopP(logProbabilities)
         if let minP {
             logprobs = applyMinP(logprobs, minP: minP)
         }
@@ -703,7 +699,8 @@ struct SamplingFilters {
 
     /// Keep tokens whose cumulative probability exceeds `1 - topP` (nucleus sampling).
     /// Matches `apply_top_p` from `mlx_lm/sample_utils.py`.
-    private func applyTopP(_ logprobs: MLXArray, topP: MLXArray) -> MLXArray {
+    func applyTopP(_ logprobs: MLXArray) -> MLXArray {
+        guard let topP else { return logprobs }
         let sortedIndices = argSort(logprobs, axis: -1)
         let sortedLogprobs = takeAlong(logprobs, sortedIndices, axis: -1)
         let sortedProbs = exp(sortedLogprobs)
