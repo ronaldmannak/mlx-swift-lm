@@ -519,7 +519,11 @@ struct HyV4FlashTests {
             // Three rows with different padding, one of them shorter than the indexer's top-k
             // and one that starts a token group where the others do not.
             let prompts = [26, 9, 19]
-            let rows = prompts.map { Array(Self.tokens[(30 - $0)...]) }
+            var rows = prompts.map { Array(Self.tokens[(30 - $0)...]) }
+            // Different Engram masks in the same one- and three-token calls.
+            rows[0][prompts[0] + 1] = 310
+            rows[1][prompts[1] + 3] = 311
+            rows[2][prompts[2] + 4] = 2
             let expected = try zip(rows, prompts).map { tokens, prompt in
                 try logits(model, tokens, chunks: [prompt, tokens.count - prompt])[prompt...]
             }
@@ -702,8 +706,14 @@ struct HyV4FlashTests {
         let expected = try shardingLogits(whole)
         let batch = MLXArray(Array(Self.tokens.prefix(16))).reshaped(2, 8)
         let expectedBatch = whole(batch, cache: nil)
-        // The second grant fits just three experts, the number selected by one token.
-        for budget in [0, 160 << 10] {
+        // Keep six raw slots until the grant covers two disjoint triples with biases.
+        let groups = tiny.latent * tiny.moeWidth * 3 / 128
+        let minimum = 3 * groups * 66
+        let budgets = [
+            (0, 0), (minimum, minimum), (2 * minimum, 2 * minimum),
+            (7 * groups * 66, 6 * groups * 68),
+        ]
+        for (budget, retained) in budgets {
             let plan = try HyV4FlashExpertPlan.prepare(in: directory, cacheBytes: budget)
             let resident = whole.parameters().flattened().filter { $0.0.contains(".mlp.experts.") }
             #expect(plan.offloadedBytes == resident.reduce(0) { $0 + $1.1.nbytes })
@@ -733,6 +743,8 @@ struct HyV4FlashTests {
             }
             let first = project(0).asData().data
             let second = project(3).asData().data
+            #expect(pages.retainedBytes == retained)
+            #expect(pages.retainedBytes <= budget)
             let forward = ExpertForward()
             let before = project(0, forward)
             #expect(!ready(before))
@@ -745,7 +757,11 @@ struct HyV4FlashTests {
             #expect(after.asData().data == second)
             // The same shape can mean two decode rows or a two-token prompt.
             let inputs = MLXArray.ones([2, 128], dtype: .bfloat16)
-            for routes in [[1, 0, 2, 2, 0, 1], [0, 3, 1, 4, 5, 0]] {
+            // Compare mixed hits and replacements to the uncached MLX bias calculation.
+            for routes in [
+                [1, 0, 2, 2, 0, 1], [1, 7, 2, 2, 7, 1], [0, 3, 1, 4, 5, 0],
+                [7, 2, 1, 1, 2, 7],
+            ] {
                 let indices = MLXArray(routes).reshaped(2, 3)
                 func result(_ decoding: Bool) -> Data {
                     pages.project(inputs, indices: indices, layer: 1, decoding: decoding) {
@@ -850,6 +866,41 @@ struct HyV4FlashTests {
         }
     }
 
+    @Test func maskedEngramSkipsOnlyMaskedReads() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent(
+                UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: file) }
+            // Only the middle token needs a row past the truncated end of the file.
+            try MLXArray([1, 2, 3, 4]).asType(.bfloat16).asData().data.write(to: file)
+            let ngrams = HyV4FlashNgrams(
+                tokenMap: [0, 1], multipliers: [1, 3, 5], sizes: [[3], [3]], padId: 0)
+            let table = try HyV4FlashNgramTable(
+                ngrams: ngrams, file: file,
+                span: SafetensorSpan(name: "rows", byteCount: 12, byteOffset: 0), width: 1)
+            let requests = [(table: table, rows: [0, 3, 2, 4, 1, 3])]
+            let output = HyV4FlashNgramTable.lookup(requests, keep: [true, false, true])
+            #expect(output[0].asArray(Float.self) == [1, 4, 0, 0, 2, 4])
+            #expect(!table.readFailed)
+            _ = HyV4FlashNgramTable.lookup(requests)
+            #expect(table.readFailed)
+        }
+    }
+
+    @Test func maskedEngramChunkPreservesHistory() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let tiny = TinyHyV4Flash(layers: 2, engramSizes: [2: [[101, 103], [107, 109]]])
+            let model = try tiny.model()
+            let tokens: [Int32] = [7, 8, 310, 311, 2, 9, 10]
+            let whole = try logits(model, tokens, chunks: [tokens.count])
+            let cache = try model.newCache(parameters: nil)
+            let split = try logits(model, tokens, chunks: [2, 3, 2], cache: cache)
+            let first = try #require(cache.first as? CacheList)
+            #expect(first[2].state[0].asArray(Int32.self) == tokens)
+            #expect(largestDifference(whole, split) < 1e-4)
+        }
+    }
+
     @Test func truncatedEngramFailsGeneration() throws {
         try Device.withDefaultDevice(.cpu) {
             let tiny = TinyHyV4Flash()
@@ -871,6 +922,8 @@ struct HyV4FlashTests {
             let handle = try FileHandle(forWritingTo: file)
             defer { try? handle.close() }
             try handle.truncate(atOffset: 0)
+            _ = try logits(model, [310, 311, 2], chunks: [3])
+            #expect(model.generationFailure == nil)
             #expect(throws: HyV4FlashError.self) {
                 _ = try TokenIterator(
                     input: LMInput(tokens: MLXArray([7, 8])), model: model, parameters: .init())

@@ -31,7 +31,9 @@ public struct LFM3TreeDecoder {
 
     private var state: LFM3TreeState
     private var drafterState: DFlash2DrafterState
-    private var round: Round!
+    private var round: Round?
+    /// Includes a pipelined pass whose output the caller may never request.
+    package private(set) var scheduledRounds = 0
     /// Position of the anchor of `round`.
     private var anchorPosition: Int
 
@@ -113,24 +115,50 @@ public struct LFM3TreeDecoder {
 
     /// The next tokens: the accepted drafts, then one of the target's own.
     public mutating func next() -> [Int] {
-        let current = round!
+        next(remainingTokens: .max).tokens
+    }
+
+    /// Return at most `remainingTokens`, including the first stop token if present.
+    /// Once either limit is reached, later calls return no tokens.
+    public mutating func next(
+        remainingTokens: Int, stopTokens: Set<Int> = []
+    ) -> (tokens: [Int], accepted: Int) {
+        guard let current = round, remainingTokens > 0 else {
+            round = nil
+            return ([], 0)
+        }
         let outcome = current.tree.accept(current.choices)
         asyncEval(outcome.packed)
 
         let rows = current.choices.dim(0)
+        // Keep the pipeline full until this round could exhaust the output budget.
+        let pipeline = remainingTokens > rows
+        if pipeline { advance(current, outcome) }
+
+        let packed = outcome.packed.asArray(Int32.self).map(Int.init)
+        let kept = packed[0]
+        let limit = min(kept, remainingTokens)
+        let stop =
+            stopTokens.isEmpty ? nil : packed[1 ... limit].firstIndex(where: stopTokens.contains)
+        let count = stop ?? limit
+        let result = (Array(packed[1 ... count]), min(kept - 1, count))
+        guard stop == nil, kept < remainingTokens else {
+            round = nil
+            return result
+        }
+        if !pipeline { advance(current, outcome) }
+        resolveDrafter(newest: rows, valid: kept)
+        anchorPosition += kept
+        return result
+    }
+
+    private mutating func advance(_ current: Round, _ outcome: DFlash2DraftTree.Outcome) {
         state.commit(current.pass, path: outcome.path, at: anchorPosition)
         build(
             anchor: outcome.next,
             features: take(current.pass.features, outcome.path.rows, axis: 1),
             featurePosition: anchorPosition, valid: outcome.path.kept,
-            bounds: (anchorPosition + 1) ... (anchorPosition + rows))
-
-        // The round's one wait for the GPU.
-        let packed = outcome.packed.asArray(Int32.self).map(Int.init)
-        let kept = packed[0]
-        resolveDrafter(newest: rows, valid: kept)
-        anchorPosition += kept
-        return Array(packed[1 ... kept])
+            bounds: (anchorPosition + 1) ... (anchorPosition + current.choices.dim(0)))
     }
 
     /// Draft after `anchor` and start the target's pass over the tree.
@@ -164,6 +192,7 @@ public struct LFM3TreeDecoder {
             target.projectLogits(pass.hidden)[0], positions: position + tree.layout.depths,
             bounds: bounds)
         asyncEval(choices)
+        scheduledRounds += 1
         round = Round(tree: tree, pass: pass, choices: choices)
     }
 

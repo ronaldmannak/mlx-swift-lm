@@ -867,6 +867,11 @@ extension NemotronHModel {
         let model = NemotronHModel(args, pages: pages)
         try loadWeights(
             modelDirectory: directory, model: model, perLayerQuantization: quantization)
+        // Materialize complete layers while the loader still holds its memory reservation.
+        for layer in pages.layers.values {
+            try Task.checkCancellation()
+            layer.prepareIfFull()
+        }
         return model
     }
 }

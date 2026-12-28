@@ -494,11 +494,12 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         captureEditPrompt: Bool, confirmPair: Bool = false, lastOnly: Bool = false
     ) throws {
         if let p = samplingParameters {
-            guard p.temperature.isFinite, p.temperature > 0,
+            guard prompts.count == 1, !target.isTensorParallel,
+                p.temperature.isFinite, p.temperature > 0,
                 p.seed == nil, p.processor() == nil, p.logProbabilities == nil
             else {
                 throw ModelFactoryError.invalidConfiguration(
-                    "Expected unseeded sampling without penalties")
+                    "Nemo sampling requires one prompt, one rank, no seed and no penalties")
             }
             targetSampler = p.sampler()
         } else {

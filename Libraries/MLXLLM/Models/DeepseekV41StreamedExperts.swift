@@ -186,6 +186,39 @@ final class DeepseekV41StreamedExperts {
         private var staging = Data()
         var monitor: ExpertPressureMonitor?
 
+        // Pack a small overflow in plane order, using the same space as the two
+        // eight-row staging buffers below. Each plane becomes a single MLX array.
+        func overflow(_ ids: [Int], projections: [Projection]) -> [MLXArray] {
+            let tensors = projections.flatMap { [$0.weight, $0.scales, $0.biases] }
+            var required = 0
+            let offsets = tensors.map { tensor in
+                defer { required += ids.count * tensor.stride }
+                return required
+            }
+            return lock.withLock {
+                if staging.count < required { staging = Data(count: required) }
+                return staging.withUnsafeMutableBytes { (storage: UnsafeMutableRawBufferPointer) in
+                    nonisolated(unsafe) let base = storage.baseAddress!
+                    DispatchQueue.concurrentPerform(iterations: ids.count * 3) { job in
+                        let row = job / 3
+                        let start = (job % 3) * 3
+                        for i in start ..< start + 3 {
+                            let stride = tensors[i].stride
+                            let target = base + offsets[i] + row * stride
+                            tensors[i].fill(ids[row], into: .init(start: target, count: stride))
+                        }
+                    }
+                    // MLX owns a copy before another layer can reuse staging.
+                    return tensors.enumerated().map { i, tensor in
+                        let bytes = Data(
+                            bytesNoCopy: base + offsets[i], count: ids.count * tensor.stride,
+                            deallocator: .none)
+                        return MLXArray(bytes, [ids.count] + tensor.shape, dtype: tensor.dtype)
+                    }
+                }
+            }
+        }
+
         func load(_ ids: [Int], projections: [Projection]) -> [Expert] {
             guard !ids.isEmpty else { return [] }
             if projections[0].weight.mapping != nil {
@@ -321,22 +354,35 @@ final class DeepseekV41StreamedExperts {
             return Expert(gate: packed(0), up: packed(3), down: packed(6))
         }
 
-        // Larger groups use the ordinary compact projection. Preserve the
-        // decoder's rows and match the reader's mapped or typed representation.
-        private func lookup(_ id: Int, mapped: Bool) -> Expert? {
-            guard let bank, let row = bank.slots[id] else { return nil }
-            return Self.expert(
-                bank.weights.map { mapped ? $0[row].view(dtype: .uint8).flattened() : $0[row] })
+        // A decode or verification step can need more distinct experts than fit.
+        // Keep all its hits and admit as many misses as possible. Remaining misses
+        // stay transient. A full set of hits can go straight to compact projection.
+        private func admission(_ ids: [Int]) -> [Int] {
+            guard capacity > 0 else { return [] }
+            guard ids.count > capacity else { return ids }
+            let resident = ids.filter { bank?.slots[$0] != nil }
+            guard resident.count < capacity else { return [] }
+            var room = capacity - resident.count
+            var cold = ids.filter { bank?.slots[$0] == nil }
+            if let hot = heat?.protectedIDs(capacity: capacity), !hot.isEmpty {
+                // The compact projection lets us leave hot, unrouted rows in place.
+                let routed = Set(ids)
+                for id in hot where bank?.slots[id] != nil && !routed.contains(id) { room -= 1 }
+                guard room > 0 else { return [] }
+                cold = cold.filter { hot.contains($0) } + cold.filter { !hot.contains($0) }
+            }
+            return resident + Array(cold.prefix(room))
         }
 
         func projectBank(
             _ ids: [Int], fill: Bool, projections: [Projection],
             direct: (Expert, [Int32]) -> MLXArray, compact: ([Expert]) -> MLXArray,
-            load: ([Int]) -> [Expert]
+            reader: Reader
         ) -> MLXArray {
             lock.withLock {
-                let output: MLXArray
-                if fill && capacity >= ids.count {
+                let admitted = fill ? admission(ids) : []
+                var inserted = 0
+                if !admitted.isEmpty {
                     // Only new experts overwrite rows.
                     eval(pending)
                     pending = []
@@ -351,27 +397,58 @@ final class DeepseekV41StreamedExperts {
                     }
                     let bank = bank!
                     if tensors[0].mapping != nil {
-                        let cold = ids.filter { bank.slots[$0] == nil }
+                        let cold = admitted.filter { bank.slots[$0] == nil }
                         DispatchQueue.concurrentPerform(iterations: tensors.count) { i in
                             tensors[i].advise(cold)
                         }
                     }
-                    let selection = bank.select(ids, heat: heat, group: 3) { id, first, rows in
+                    let selection = bank.select(admitted, heat: heat, group: 3) { id, first, rows in
                         for (i, row) in rows.enumerated() { tensors[first + i].fill(id, into: row) }
                     }
-                    hits += ids.count - selection.loaded
-                    misses += selection.loaded
-                    output = direct(Self.expert(bank.weights), selection.rows.map(Int32.init))
+                    inserted = selection.loaded
+                    if admitted.count == ids.count {
+                        hits += ids.count - inserted
+                        misses += inserted
+                        let output = direct(
+                            Self.expert(bank.weights), selection.rows.map(Int32.init))
+                        pending.append(output)
+                        return output
+                    }
+                }
+
+                // Let the last group run while this one loads. Reassemble the original
+                // expert order and count newly admitted rows as misses exactly once.
+                if pending.count > 1 { eval(pending.removeFirst()) }
+                let resident = ids.map { bank?.slots[$0] }
+                let cold = ids.indices.compactMap { resident[$0] == nil ? ids[$0] : nil }
+                hits += ids.count - cold.count - inserted
+                misses += cold.count + inserted
+                let output: MLXArray
+                if fill, let bank, !cold.isEmpty, cold.count <= 16,
+                    bank.capacity + cold.count == ids.count
+                {
+                    // Append the misses once per plane, avoiding nine slices per hit.
+                    // Keep router order by remapping IDs instead of moving resident rows.
+                    let extra = reader.overflow(cold, projections: projections)
+                    let weights = zip(bank.weights, extra).map { concatenated([$0, $1]) }
+                    var next = bank.capacity
+                    let rows = resident.map { row -> Int32 in
+                        if let row { return Int32(row) }
+                        defer { next += 1 }
+                        return Int32(next)
+                    }
+                    output = direct(Self.expert(weights), rows)
                 } else {
-                    // Let the last group run while this one loads.
-                    if pending.count > 1 { eval(pending.removeFirst()) }
                     let mapped = projections[0].weight.mapping != nil
-                    let resident = ids.map { lookup($0, mapped: mapped) }
-                    let cold = ids.indices.compactMap { resident[$0] == nil ? ids[$0] : nil }
-                    hits += ids.count - cold.count
-                    misses += cold.count
-                    var loaded = load(cold).makeIterator()
-                    output = compact(resident.map { $0 ?? loaded.next()! })
+                    var loaded = reader.load(cold, projections: projections).makeIterator()
+                    output = compact(
+                        resident.map { row in
+                            guard let row, let bank else { return loaded.next()! }
+                            return Self.expert(
+                                bank.weights.map {
+                                    mapped ? $0[row].view(dtype: .uint8).flattened() : $0[row]
+                                })
+                        })
                 }
                 if bank != nil { pending.append(output) }
                 return output
@@ -650,7 +727,7 @@ final class DeepseekV41StreamedExperts {
                     return run(x, weights, ids: ids, sorted: false, metal: false) { key, _ in
                         bank[keyPath: key]
                     }
-                }, compact: compact, load: load)
+                }, compact: compact, reader: reader)
         }
         return compact(cache.experts(for: unique, retain: retain, load: load))
     }

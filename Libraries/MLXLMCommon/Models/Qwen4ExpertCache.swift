@@ -8,12 +8,13 @@ extension Qwen4ExpertPages {
     final class AdaptiveCache: @unchecked Sendable {
         static let bytesPerSlot = 40 * 3 * (512 + 32 + 32) * 1024
         /// Slots per layer. The largest step holds every expert.
-        static let steps = [256, 192, 128, 96, 64, 48, 32, 16, 8]
+        static let fullCapacity = 256
+        static let steps = [fullCapacity, 192, 128, 96, 64, 48, 32, 16, 8]
 
         static func capacity(physical: Int, available: Int, budget: Int) -> Int {
             let gib = 1 << 30
             // Retain no experts on 16 GiB. Use at most a quarter of spare MLX headroom.
-            let tier = physical >= 24 * gib ? 256 : 0
+            let tier = physical >= 24 * gib ? fullCapacity : 0
             let headroom = max(0, available - 2 * gib) / 4
             let limit = min(budget, headroom) / bytesPerSlot
             return steps.first { $0 <= min(limit, tier) } ?? 0
@@ -28,6 +29,8 @@ extension Qwen4ExpertPages {
         private var countdown = 0
         private var requests = 0
         private var hits = 0
+        private var decodeHostReadbacks = 0
+        private var fullPrefillLayers = 0
         private var trims = 0
         private var replaced = false
         private var monitor: ExpertPressureMonitor?
@@ -67,7 +70,12 @@ extension Qwen4ExpertPages {
                 // One layer at a time, so shrinking needs little extra memory. Leave
                 // the banks that had not grown yet. A copy of `pools` would hold them all.
                 for layer in Array(pools.keys) where pools[layer]!.capacity > target {
-                    pools[layer] = pools[layer]!.resized(to: target)
+                    // Full banks have no recency order. Release them without copying.
+                    if pools[layer]!.capacity == Self.fullCapacity {
+                        pools.removeValue(forKey: layer)
+                    } else {
+                        pools[layer] = pools[layer]!.resized(to: target)
+                    }
                     Memory.clearCache()
                 }
             }
@@ -76,8 +84,9 @@ extension Qwen4ExpertPages {
 
         // The caller holds a strong reference through projection. Trimming never
         // changes the contents of a bank that still has work in flight.
-        func pool(for layer: Int) -> DecodePool? {
-            lock.withLock {
+        func pool(for layer: Int, prefill: Bool = false) -> DecodePool? {
+            if prefill && budget < Self.fullCapacity * Self.bytesPerSlot { return nil }
+            return lock.withLock {
                 guard pressure != .critical else { return nil }
                 if layer == 0 && replaced {
                     // MLX keeps replaced banks, and `systemLimits` counts them as used.
@@ -98,16 +107,20 @@ extension Qwen4ExpertPages {
                         countdown -= 1
                     }
                 }
-                guard slots > 0 else { return nil }
+                guard slots > 0, !prefill || slots == Self.fullCapacity else { return nil }
                 if let pool = pools[layer],
                     pool.capacity == slots || pressure == .warning && pool.capacity < slots
                 {
                     return pool
                 }
                 replaced = replaced || pools[layer] != nil
-                let pool =
-                    pools[layer]?.resized(to: slots)
-                    ?? DecodePool(persistent: true, slots: slots)
+                // Full banks always start in expert-ID order, even after growing an LRU.
+                let pool: DecodePool
+                if slots != Self.fullCapacity, let previous = pools[layer] {
+                    pool = previous.resized(to: slots)
+                } else {
+                    pool = DecodePool(persistent: true, slots: slots)
+                }
                 pools[layer] = pool
                 return pool
             }
@@ -129,12 +142,23 @@ extension Qwen4ExpertPages {
             }
         }
 
+        func recordDecodeReadback() {
+            lock.withLock { decodeHostReadbacks += 1 }
+        }
+
+        func recordFullPrefill() {
+            lock.withLock { fullPrefillLayers += 1 }
+        }
+
         var statistics: [String: Int] {
             lock.withLock {
                 [
                     "slotsPerLayer": slots, "layers": pools.count,
                     "capacityBytes": slots * Self.bytesPerSlot, "requests": requests,
                     "hits": hits, "trims": trims,
+                    "fullBanks": pools.values.filter { $0.isFull }.count,
+                    "fullPrefillLayers": fullPrefillLayers,
+                    "decodeHostReadbacks": decodeHostReadbacks,
                 ]
             }
         }

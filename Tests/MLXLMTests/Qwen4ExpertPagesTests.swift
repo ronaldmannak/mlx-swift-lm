@@ -4,6 +4,7 @@
 import Cmlx
 import Foundation
 import MLX
+import MLXNN
 import XCTest
 
 @testable import MLXLMCommon
@@ -14,7 +15,10 @@ final class Qwen4ExpertPagesTests: XCTestCase {
     private let count = 65
     private let width = 128
 
-    private func file(overlap: Bool = false, truncated: Bool = false) throws -> URL {
+    private func file(overlap: Bool = false, truncated: Bool = false, experts: Int? = nil) throws
+        -> URL
+    {
+        let count = experts ?? self.count
         let url = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
         addTeardownBlock { try FileManager.default.removeItem(at: url) }
         // Start on an odd byte and give every expert a distinct packed matrix.
@@ -246,6 +250,108 @@ final class Qwen4ExpertPagesTests: XCTestCase {
         XCTAssertNil(cache.pool(for: 0))
         XCTAssertEqual(cache.statistics["layers"], 0)
         XCTAssertEqual(cache.statistics["trims"], 1)
+    }
+
+    func testFullBankReusesPromptWeightsAndKeepsDecodeRoutesOnDevice() throws {
+        let p = try projection(file(experts: 256))
+        let reference = Pages.Layer(
+            gate: p, up: p, down: p, pool: Pages.DecodePool(persistent: true))
+        let cache = Pages.AdaptiveCache(
+            budget: 256 * Pages.AdaptiveCache.bytesPerSlot, monitor: false
+        ) { _ in (128 << 30, 100 << 30) }
+        var layer = reference
+        layer.cache = cache
+        try layer.prepareFullBank()
+        XCTAssertEqual(cache.statistics["fullBanks"], 1)
+        XCTAssertEqual(cache.statistics["requests"], 0)
+        weak var first: MLXArray?
+        // Exercise both sides of GatherQMM's sorted matrix threshold, then
+        // repeated experts in single-row and batched decode.
+        for (batch, length) in [(1, 20), (1, 129), (1, 1), (4, 1)] {
+            let x = MLXRandom.normal([batch, length, width], key: MLXRandom.key(2))
+                .asType(.bfloat16)
+            var routes = (0 ..< batch * length * 8).map { Int32(($0 * 37) % 256) }
+            routes[0] = 255
+            routes[2] = 255
+            let indices = MLXArray(routes).reshaped(batch, length, 8)
+            let expected = reference.project(x, indices: indices)
+            let access = layer.access(for: x, topK: 8)
+            let weights = try XCTUnwrap(access.traceInputs)
+            XCTAssertEqual(weights.count, 9)
+            if length == 20 { first = weights.first }
+            XCTAssertTrue(first === weights.first)
+            let result = layer.project(x, indices: indices, access: access)
+            XCTAssertEqual(result.output.shape, expected.output.shape)
+            XCTAssertEqual(result.output.asData().data, expected.output.asData().data)
+            XCTAssertEqual(
+                result.inverseOrder?.asArray(Int32.self), expected.inverseOrder?.asArray(Int32.self)
+            )
+        }
+        XCTAssertEqual(cache.statistics["fullBanks"], 1)
+        XCTAssertEqual(cache.statistics["fullPrefillLayers"], 2)
+        XCTAssertEqual(cache.statistics["decodeHostReadbacks"], 0)
+        XCTAssertEqual(cache.statistics["requests"], 40)
+        XCTAssertEqual(cache.statistics["hits"], 40)
+    }
+
+    private final class ProjectionTrace: Module {
+        let layer: Pages.Layer
+
+        init(_ layer: Pages.Layer) {
+            self.layer = layer
+            super.init()
+        }
+
+        let trace = CompiledTrace<ProjectionTrace> { owner, inputs in
+            let access = Pages.Access.traced(inputs.dropFirst(2))
+            return [owner.layer.project(inputs[0], indices: inputs[1], access: access).output]
+        }
+    }
+
+    func testCompiledFullBankSurvivesEvictionAndUsesFreshWeightsAfterGrowth() throws {
+        let p = try projection(file(experts: 256))
+        let cache = Pages.AdaptiveCache(
+            budget: 256 * Pages.AdaptiveCache.bytesPerSlot, monitor: false
+        ) { _ in (128 << 30, 100 << 30) }
+        let layer = Pages.Layer(
+            gate: p, up: p, down: p, pool: Pages.DecodePool(persistent: true), cache: cache)
+        let owner = ProjectionTrace(layer)
+        let x = MLXArray.ones([1, 1, width], dtype: .bfloat16)
+        let ids = MLXArray([Int32(255), 19, 19, 0, 1, 7, 88, 123]).reshaped(1, 1, 8)
+        let reference = Pages.Layer(gate: p, up: p, down: p)
+        let expected = reference.project(x, indices: ids).output.asData().data
+        try layer.prepareFullBank()
+        XCTAssertEqual(cache.statistics["fullBanks"], 1)
+        XCTAssertEqual(cache.statistics["requests"], 0)
+        weak var first: MLXArray?
+        func pending() throws -> MLXArray {
+            let weights = try XCTUnwrap(layer.access(for: x, topK: 8).traceInputs)
+            first = weights.first
+            return owner.trace(owner, [x, ids] + weights)[0]
+        }
+        let lazy = try pending()
+        XCTAssertNotNil(first)
+        cache.adjust(to: .warning)
+        XCTAssertEqual(cache.statistics["slotsPerLayer"], 128)
+        XCTAssertEqual(cache.statistics["fullBanks"], 0)
+        XCTAssertNil(first)
+        // Put high IDs in low-numbered slots before growing back to a full bank.
+        XCTAssertEqual(layer.project(x, indices: ids).output.asData().data, expected)
+        XCTAssertEqual(lazy.asData().data, expected)
+        XCTAssertEqual(cache.statistics["decodeHostReadbacks"], 1)
+        cache.adjust(to: .normal)
+        for _ in 0 ..< 64 { _ = cache.pool(for: 0) }
+        var weights = try XCTUnwrap(layer.access(for: x, topK: 8).traceInputs)
+        let grown = owner.trace(owner, [x, ids] + weights)[0]
+        // A different gate of the same shape catches traces holding stale constants.
+        weights[0] = MLXArray.zeros(weights[0].shape, dtype: weights[0].dtype)
+        let changed = owner.trace(owner, [x, ids] + weights)[0]
+        cache.adjust(to: .critical)
+        XCTAssertEqual(cache.statistics["layers"], 0)
+        XCTAssertEqual(grown.asData().data, expected)
+        XCTAssertNotEqual(changed.asData().data, expected)
+        XCTAssertEqual(layer.project(x, indices: ids).output.asData().data, expected)
+        XCTAssertEqual(cache.statistics["decodeHostReadbacks"], 2)
     }
 
     func testEvictionProtectsLaterRoutesAndPreservesDuplicates() {

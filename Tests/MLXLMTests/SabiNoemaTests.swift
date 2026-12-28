@@ -199,7 +199,7 @@ extension SabiNoemaTests {
         try #require(result.logits.shape == [1, 2, 128])
         let ordered = try #require(result.orderedAcceptance)
         #expect(ordered.tokens == [accepted, correction])
-        try #require(ordered.lastRow.count == recurrent.count)
+        try #require(ordered.finalStates.count == recurrent.count)
         #expect(result.hidden.count == 5)
         #expect(result.hidden.allSatisfy { $0.shape == [1, 2, 64] })
         #expect(argMax(result.logits, axis: -1).asArray(Int32.self) == [accepted, correction])
@@ -210,7 +210,7 @@ extension SabiNoemaTests {
         for (i, entry) in recurrent.enumerated() {
             for (a, b) in zip(states[i], entry.state) { #expect(arrayEqual(a, b).item(Bool.self)) }
             let replay = result.recurrentCaptures[i].replay(validCount: MLXArray(Int32(2)))
-            let final = ordered.lastRow[i].replayInOrder(count: 1)
+            let final = ordered.finalStates[i]
             #expect(arrayEqual(final.conv, replay.conv).item(Bool.self))
             #expect(arrayEqual(final.recurrent, replay.recurrent).item(Bool.self))
             entry[0] = final.conv
@@ -272,12 +272,12 @@ extension SabiNoemaTests {
             let count = prompt.dim(1) + kept
             let recurrent = cache.compactMap { $0 as? MambaCache }
             try #require(result.recurrentCaptures.count == recurrent.count)
-            try #require(accepted.lastRow.count == recurrent.count)
+            try #require(accepted.finalStates.count == recurrent.count)
             for (i, entry) in recurrent.enumerated() {
                 let capture = result.recurrentCaptures[i]
                 #expect(capture.q.dim(1) == kept)
                 let replay = capture.replay(validCount: MLXArray(Int32(kept)))
-                let final = accepted.lastRow[i].replayInOrder(count: 1)
+                let final = accepted.finalStates[i]
                 #expect(arrayEqual(final.conv, replay.conv).item(Bool.self))
                 #expect(arrayEqual(final.recurrent, replay.recurrent).item(Bool.self))
                 entry[0] = final.conv

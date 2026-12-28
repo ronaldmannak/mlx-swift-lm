@@ -3,11 +3,11 @@
 import CoreImage
 import Foundation
 import MLX
-import MLXLMCommon
 import MLXNN
 import Testing
 import os
 
+@testable import MLXLMCommon
 @testable import MLXVLM
 
 /// A tokenizer that gives one id to each known token in a text and has a fixed chat template.
@@ -1246,6 +1246,36 @@ struct GraniteDoclingTests {
         }
     }
 
+    @Test("A page with no usable draft skips all predictor state", arguments: [true, false])
+    func mtpSkipsUnusedPageFeatures(sample: Bool) throws {
+        try Device.withDefaultDevice(.cpu) {
+            let target = try tinyModel(router: false, fineRoute: false)
+            let draft = try GraniteDoclingMTPDraftModel(
+                modelType: "granite_docling_mtp", configuration: draftConfig(target))
+            let page = input(tiles: 2, tokensPerTile: 4)
+            let parameters = GenerateParameters(
+                maxTokens: sample ? 8 : 1, temperature: sample ? 0.6 : 0,
+                prefill: .init(stepSize: 5), seed: 77)
+            var ordinary = try TokenIterator(input: page, model: target, parameters: parameters)
+            var assisted = try MTPSpeculativeTokenIterator(
+                input: page, mainModel: target, drafter: draft, parameters: parameters, blockSize: 4
+            )
+            defer {
+                ordinary.synchronizeGeneration()
+                assisted.synchronizeGeneration()
+            }
+            #expect(assisted.mainState == nil)
+            #expect(assisted.drafterState == nil)
+            #expect((assisted.passthroughReason != nil) == sample)
+            while let token = ordinary.next() { #expect(assisted.next() == token) }
+            #expect(assisted.next() == nil)
+            #expect(assisted.proposedDraftTokens == 0)
+            #expect(
+                assisted.mainCacheStorage.processedTokenCount == page.text.tokens.size
+                    + assisted.tokenCount - 1)
+        }
+    }
+
     @Test("Docling avoids multiple one-token writes into a staged rotating cache")
     func mtpRotatingCache() throws {
         try Device.withDefaultDevice(.cpu) {
@@ -1262,6 +1292,8 @@ struct GraniteDoclingTests {
                 input: prompt, mainModel: target, drafter: draft, parameters: parameters,
                 blockSize: 4)
             defer { assisted.synchronizeGeneration() }
+            #expect(assisted.drafterState == nil)
+            #expect(assisted.mainState == nil)
             var actual = [Int]()
             while let token = assisted.next() { actual.append(token) }
             #expect(assisted.passthroughReason != nil)

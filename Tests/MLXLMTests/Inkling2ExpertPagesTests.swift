@@ -219,6 +219,41 @@ final class Inkling2ExpertPagesTests: XCTestCase {
         XCTAssertEqual(pool.statistics["decodeMisses"], 12)
     }
 
+    func testFullGrantPromotesOnFirstVisitEvenWithAShortPrompt() throws {
+        let (tensors, _) = try fixture(0)
+        let stride = tensors.reduce(0) { $0 + $1.stride }
+        let small = Pages.Pool(layout: tensors, cacheBytes: 8 * stride, layerCount: 1)
+        func layer(_ pool: Pages.Pool) -> Pages.Layer {
+            Pages.Layer(index: 0, tensors: tensors, pool: pool, gateCap: 4, upCap: 25)
+        }
+        // Even seven tokens fall below the old threshold of 64 routes for this fixture.
+        for length in [1, 2, 7] {
+            let pool = Pages.Pool(layout: tensors, cacheBytes: 16 * stride, layerCount: 1)
+            let x = MLXArray.ones([1, length, 128], dtype: .bfloat16)
+            let ids = MLXArray((0 ..< length * 8).map { Int32($0 % 8) }).reshaped(1, length, 8)
+            let expected = layer(small)(x, indices: ids).asData().data
+            let forward = Pages.Forward()
+            let lazy = ids + 0
+            let result = layer(pool)(x, indices: lazy, forward: forward)
+            if length == 1 {
+                var ready = false
+                XCTAssertEqual(_mlx_array_is_available(&ready, lazy.ctx), 0)
+                XCTAssertFalse(ready)
+            }
+            XCTAssertEqual(pool.statistics["completeLayers"], 1)
+            XCTAssertEqual(result.asData().data, expected)
+            // The other half of the layer must already be resident.
+            let next = MLXArray(8 ..< 16).reshaped(1, 1, 8)
+            let one = x[0 ..< 1, 0 ..< 1]
+            let decoded = layer(pool)(one, indices: next, forward: forward)
+            XCTAssertEqual(decoded.asData().data, layer(small)(one, indices: next).asData().data)
+            XCTAssertEqual(pool.statistics["groupedBytes"], 16 * stride)
+            XCTAssertEqual(pool.statistics["decodeReadbacks"], 0)
+            XCTAssertEqual(pool.statistics["decodeMisses"], 0)
+            XCTAssertEqual(pool.statistics["decodeRequests"], length == 1 ? 16 : 8)
+        }
+    }
+
     func testLongPromptAfterShortDecode() throws {
         let (tensors, _) = try fixture(0)
         let stride = tensors.reduce(0) { $0 + $1.stride }
@@ -250,7 +285,10 @@ final class Inkling2ExpertPagesTests: XCTestCase {
         let decoded = call(1, pool: reference, forward: nil).asData().data
         let expected = call(8, pool: reference, forward: nil).asData().data
         let first = Pages.Forward()
+        pool.adjust(to: .critical)
         let pending = call(1, pool: pool, forward: first)
+        XCTAssertEqual(pool.statistics["decodeReadbacks"], 1)
+        pool.adjust(to: .normal)
         let prompt = call(8, pool: pool, forward: first)
         first.finish()
         XCTAssertEqual(pending.asData().data, decoded)
@@ -259,6 +297,9 @@ final class Inkling2ExpertPagesTests: XCTestCase {
         XCTAssertEqual(call(1, pool: pool, forward: nil).asData().data, decoded)
         XCTAssertEqual(pool.statistics["capacityBytes"], 8 * stride)
         pool.adjust(to: .normal)
+        XCTAssertEqual(call(1, pool: pool, forward: nil).asData().data, decoded)
+        XCTAssertEqual(pool.statistics["completeLayers"], 0)
+        XCTAssertEqual(pool.statistics["decodeReadbacks"], 3)
         DispatchQueue.concurrentPerform(iterations: 2) { _ in
             let result = call(8, pool: pool, forward: nil)
             XCTAssertEqual(result.asData().data, expected)
@@ -357,6 +398,12 @@ final class Inkling2ExpertPagesTests: XCTestCase {
             try Pages.prefillStep(ceiling: 512, available: 9 * gib, decodeBytes: 4 * gib), 512)
         XCTAssertThrowsError(
             try Pages.prefillStep(ceiling: 4096, available: 5 * gib, decodeBytes: 4 * gib))
+        let full = Inkling2ExpertPlan.maximumCacheBytes
+        XCTAssertEqual(
+            try Pages.prefillStep(ceiling: 4096, available: full + 4 * gib, decodeBytes: full), 1024
+        )
+        XCTAssertThrowsError(
+            try Pages.prefillStep(ceiling: 4096, available: full + 2 * gib, decodeBytes: full))
     }
 
     func testPlanRejectsMissingExperts() throws {

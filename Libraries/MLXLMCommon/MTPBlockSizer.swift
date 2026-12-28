@@ -50,9 +50,9 @@ struct MTPBlockSizer {
     /// Recent round times, indexed by the number of drafted tokens.
     private var roundTimes: [[Duration]]
 
-    // Start wide for parallel drafts. Switch to measured costs after
-    // pricing the smallest parallel block or when acceptance drops.
+    // Start wide, then check narrower blocks even when the accepted prefix stays long.
     private let parallelDraft: Bool
+    private var rounds = 0
 
     init(maximumBlockSize: Int, parallelDraft: Bool = false) {
         precondition(maximumBlockSize >= 2, "an MTP round verifies at least one draft")
@@ -72,6 +72,7 @@ struct MTPBlockSizer {
     ///   - accepted: the drafts the round kept.
     ///   - duration: the time from the start of the round to its emitted tokens.
     mutating func record(drafted: Int, accepted: Int, duration: Duration) {
+        rounds += 1
         let fade = pow(1 - Self.memory, Double(accepted + 1))
         kept = kept * fade + Double(accepted)
         rejected = rejected * fade + (accepted < drafted ? 1 : 0)
@@ -97,10 +98,11 @@ struct MTPBlockSizer {
                 }
                 width = half
             }
-            // One success and one rejection per round keep the estimate just
-            // above half. Price a single draft and plain steps at the width floor.
-            if width == 4 && roundTimes[width - 1].count >= Self.minimumTimedRounds {
-                return roundTimes[1].count < Self.minimumTimedRounds ? 2 : 1
+            // The assumed premium can otherwise win forever without a shorter measurement.
+            if width == 4 || rounds >= 6 {
+                while width > 1 && roundTimes[width - 1].count >= Self.minimumTimedRounds {
+                    width /= 2
+                }
             }
             return width
         }

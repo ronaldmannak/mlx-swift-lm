@@ -463,7 +463,7 @@ public enum Qwen35Language {
 
         func callAsFunction(
             _ x: MLXArray,
-            mask: MLXArray?,
+            mask: MLXFast.ScaledDotProductAttentionMaskMode,
             cache: KVCache?,
             positionIds: MLXArray?
         ) -> MLXArray {
@@ -505,7 +505,7 @@ public enum Qwen35Language {
             queries initialQueries: MLXArray,
             keys initialKeys: MLXArray,
             values: MLXArray,
-            mask: MLXArray?,
+            mask: MLXFast.ScaledDotProductAttentionMaskMode,
             cache: KVCache?,
             positionIds providedPositionIds: MLXArray?
         ) -> MLXArray {
@@ -528,18 +528,13 @@ public enum Qwen35Language {
             (queries, keys) = applyMultimodalRotaryPosEmb(
                 q: queries, k: keys, cos: cosValues, sin: sinValues)
 
-            // The mask is sized for the keys the cache presents; slicing it to
-            // an offset-derived length would misalign it after eviction.
-            let attentionMask: MLXFast.ScaledDotProductAttentionMaskMode =
-                mask.map { .array($0) } ?? .none
-
             return attentionWithCacheUpdate(
                 queries: queries,
                 keys: keys,
                 values: values,
                 cache: cache,
                 scale: scale,
-                mask: attentionMask
+                mask: mask
             )
         }
 
@@ -1025,7 +1020,7 @@ public enum Qwen35Language {
         ) -> MLXArray {
             forward(
                 x,
-                attentionMask: attentionMask,
+                attentionMask: attentionMask.map { .array($0) } ?? .none,
                 ssmMask: ssmMask,
                 cache: cache,
                 positionIds: positionIds,
@@ -1035,19 +1030,23 @@ public enum Qwen35Language {
 
         func forward(
             _ x: MLXArray,
-            attentionMask: MLXArray?,
+            attentionMask: MLXFast.ScaledDotProductAttentionMaskMode,
             ssmMask: MLXArray?,
             cache: KVCache?,
             positionIds: MLXArray?,
             checkpointAfter: Int?,
             allowCompiledDecode: Bool, mtpSeedOnly: Bool = false
         ) -> MLXArray {
-            let canCompile =
-                allowCompiledDecode && allowsCompiledDecode && !training
-                && supportsExactCompiledDecode(x.dtype)
-                && x.dim(0) == 1 && x.dim(1) == 1
-                && attentionMask == nil && ssmMask == nil && checkpointAfter == nil
-                && supportsCompiledDecode
+            let canCompile: Bool
+            if case .none = attentionMask {
+                canCompile =
+                    allowCompiledDecode && allowsCompiledDecode && !training
+                    && supportsExactCompiledDecode(x.dtype)
+                    && x.dim(0) == 1 && x.dim(1) == 1
+                    && ssmMask == nil && checkpointAfter == nil && supportsCompiledDecode
+            } else {
+                canCompile = false
+            }
 
             if canCompile, isLinear, let mambaCache = cache as? MambaCache,
                 mambaCache[0] != nil, mambaCache[1] != nil
@@ -1146,7 +1145,7 @@ public enum Qwen35Language {
                 queries: queries,
                 keys: keys,
                 values: values,
-                mask: nil,
+                mask: .none,
                 cache: cache,
                 positionIds: positionIds)
         }
@@ -1296,7 +1295,7 @@ public enum Qwen35Language {
                 if type(of: layer) == DecoderLayer.self {
                     hiddenStates = layer.forward(
                         hiddenStates,
-                        attentionMask: faMask,
+                        attentionMask: faMask.map { .array($0) } ?? .none,
                         ssmMask: layerSSMMask,
                         cache: cacheArray?[index],
                         positionIds: positionIds,

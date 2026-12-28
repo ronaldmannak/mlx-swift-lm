@@ -1,5 +1,6 @@
 // Copyright © 2025 Apple Inc.
 
+import Cmlx
 import Foundation
 import MLX
 import MLXLMCommon
@@ -149,6 +150,46 @@ public class NemotronHTests: XCTestCase {
         // Keep all outputs lazy while the cache is reused.
         let actual = prompts.map { streamed($0, cache: nil).asType(.float32) }
         assertClose(actual, whole, tolerance: 0.03, "streamed Nemotron-H")
+    }
+
+    func testCascadeFullBankMatchesResidentAcrossSortBoundary() throws {
+        let (directory, resident, bytes) = try expertCheckpoint()
+        try loadWeights(
+            modelDirectory: directory, model: resident, quantization: .init(groupSize: 64, bits: 4))
+        let prompts = [
+            MLXArray(1 ..< 33).reshaped(1, 32), MLXArray(1 ..< 34).reshaped(1, 33),
+            MLXArray([Int32(25)]).reshaped(1, 1), MLXArray(30 ..< 34).reshaped(4, 1),
+        ]
+        // Leave the graphs unevaluated until after the streamed model goes out of scope.
+        let outputs: [MLXArray]
+        do {
+            let streamed = try NemotronHModel.streaming(directory: directory, cacheBytes: bytes)
+            XCTAssertFalse(
+                streamed.parameters().flattened().contains { $0.0.contains(".switch_mlp.") })
+            outputs = prompts.map { streamed($0, cache: nil) }
+        }
+        for (input, output) in zip(prompts, outputs) {
+            XCTAssertTrue(arrayEqual(output, resident(input, cache: nil)).item(Bool.self))
+        }
+    }
+
+    func testCascadeFullBankKeepsRouteIDsLazy() throws {
+        let (directory, _, bytes) = try expertCheckpoint()
+        let pages = try NemotronHExpertPages(
+            directory: directory,
+            quantization: .init(
+                quantization: .init(groupSize: 64, bits: 4), perLayerQuantization: [:]),
+            layouts: [(0, 64, 192, 4, 2)], cacheBytes: bytes)
+        let layer = try XCTUnwrap(pages.layers[0])
+        let x = MLXArray.ones([1, 1, 64], dtype: .bfloat16)
+        for _ in 0 ..< 2 {
+            let ids = argSort(MLXArray([Float(3), 2])).reshaped(1, 1, 2)
+            let output = layer(x, indices: ids, activation: { $0 })
+            var ready = false
+            XCTAssertEqual(_mlx_array_is_available(&ready, ids.ctx), 0)
+            XCTAssertFalse(ready, "Reading even a cache hit on the CPU synchronizes decoding")
+            eval(output)
+        }
     }
 
     func testStreamedExpertsRequireEveryPlane() throws {

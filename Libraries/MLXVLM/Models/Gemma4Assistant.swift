@@ -110,18 +110,33 @@ public final class Gemma4AssistantMaskedEmbedder: Module {
 
     /// Greedy proposals alone can skip the vocabulary-sized scatter. Centroid order
     /// is arbitrary, so an argmax over the candidate indices would break ties differently.
-    func greedyTokens(_ hiddenStates: MLXArray, tiedEmbedding: Embedding) -> MLXArray? {
+    func greedyTokens(
+        _ hiddenStates: MLXArray, tiedEmbedding: Embedding,
+        sampler: any LogitSampler = ArgMaxSampler()
+    ) -> MLXArray? {
+        // Bound the candidate × exclusion comparison to the small multimodal marker set.
         guard topK < numCentroids,
+            let suppression = sampler.greedySuppression(vocabularySize: vocabSize, limit: 8),
             let candidates = candidates(hiddenStates, tiedEmbedding: tiedEmbedding)
         else { return nil }
 
-        let maximum = candidates.logits.max(axis: -1, keepDims: true)
-        let winners = MLX.where(candidates.logits .== maximum, candidates.ids, Int32.max)
+        var logits = candidates.logits
+        if let ids = suppression.ids {
+            let blocked = (candidates.ids.expandedDimensions(axis: -1) .== ids).any(axis: -1)
+            logits = MLX.where(blocked, MLXArray(-Float.infinity, dtype: logits.dtype), logits)
+        }
+        let maximum = logits.max(axis: -1, keepDims: true)
+        let winners = MLX.where(logits .== maximum, candidates.ids, Int32.max)
         let lowest = winners.min(axis: -1)
-        // In low precision, subtracting one can leave the mask tied with every
-        // selected score. Dense argmax then returns the first vocabulary ID.
+        // If all candidates are blocked or tied with the rounded fill, the first
+        // unblocked vocabulary ID wins. An all -inf row ties at zero.
         let beatsMask = maximum.squeezed(axis: -1) .> candidates.mask
-        return MLX.where(beatsMask, lowest, Int32(0)).asType(.uint32)
+        if suppression.firstAllowed == 0 {
+            return MLX.where(beatsMask, lowest, Int32(0)).asType(.uint32)
+        }
+        let fallback = MLX.where(
+            candidates.mask .== -Float.infinity, Int32(0), suppression.firstAllowed)
+        return MLX.where(beatsMask, lowest, fallback).asType(.uint32)
     }
 
     private func candidates(_ hiddenStates: MLXArray, tiedEmbedding: Embedding)
@@ -430,8 +445,8 @@ public final class Gemma4AssistantDraftModel: Module, MTPDrafterModel {
             )
             hPrev = newHidden
             let nextTok: MLXArray
-            if sampler is ArgMaxSampler,
-                let greedy = maskedEmbedding?.greedyTokens(h, tiedEmbedding: model.embedTokens)
+            if let greedy = maskedEmbedding?.greedyTokens(
+                h, tiedEmbedding: model.embedTokens, sampler: sampler)
             {
                 nextTok = greedy[0..., -1]
             } else {

@@ -47,6 +47,11 @@ extension NemoChonkModel {
         try loadWeights(
             modelDirectory: directory, model: model, perLayerQuantization: base.perLayerQuantization
         )
+        // Materialize complete Nano banks while the loader still holds its reservation.
+        for layer in pages.layers.keys.sorted() {
+            try Task.checkCancellation()
+            pages.layers[layer]?.prepareFullBank()
+        }
         return model
     }
     package func savePackingProfile(_ config: NemoFlashPacking, cacheBytes: Int) throws {
@@ -64,6 +69,7 @@ extension NemoChonkModel {
             let direct = layer.directStats
             return [
                 id, stats.0, stats.1, stats.2, layer.activeRecords, direct.0, direct.1, direct.3,
+                layer.gpuDecodeRoutes,
             ]
         }
     }

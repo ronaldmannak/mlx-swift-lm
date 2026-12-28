@@ -195,7 +195,19 @@ final class NemoExpertPages {
         let pressure: Pressure
         let tensors: [Tensor]
         let format: Format
-        let prefetch: Bool
+        private let earlyRouting: Bool
+        private let eligibleBytes: Int?
+        private var fullBytes: Int? {
+            guard let total = eligibleBytes else { return nil }
+            if budget >= total { return total }
+            // A skewed split may completely cover only the hottest layers.
+            guard let grant = flashCache?.settledGrant(layerID), grant >= total else { return nil }
+            return total
+        }
+        var prefetch: Bool {
+            guard earlyRouting, let fullBytes else { return earlyRouting }
+            return pressure.adjust(fullBytes) < fullBytes
+        }
         let bytes: Int
         let limit: Float
         let budget: Int
@@ -206,6 +218,10 @@ final class NemoExpertPages {
         let file: NemoExpertFile?
         let lock = NSLock()
         private var bank: ExpertBank?
+        private var complete = false
+        private var fullDecodeBytes = 0
+        private var gpuRoutes = 0
+        var gpuDecodeRoutes: Int { lock.withLock { gpuRoutes } }
         private var direct: DirectBank?
         private var directEnabled = false
         private var directCalls = 0
@@ -230,7 +246,7 @@ final class NemoExpertPages {
             prefetch: Bool, limit: Float,
             pressure: Pressure, pack: Bool = false, store: URL? = nil, build: Bool = false,
             prepared: NemoExpertFile? = nil, calibrate: Bool = false, layerID: Int = 0,
-            flashCache: NemoFlashCache? = nil
+            flashCache: NemoFlashCache? = nil, allowFullBank: Bool = false
         ) {
             self.layerID = layerID
             self.flashCache = flashCache
@@ -247,7 +263,11 @@ final class NemoExpertPages {
             self.format = format
             bytes = tensors.reduce(0) { $0 + $1.stride }
             self.budget = budget
-            self.prefetch = prefetch
+            let total = bytes * tensors[0].shape[0]
+            eligibleBytes =
+                allowFullBank && !pack && prepared == nil && !calibrate
+                ? total : nil
+            self.earlyRouting = prefetch
             self.limit = limit
         }
 
@@ -256,7 +276,7 @@ final class NemoExpertPages {
         }
 
         var staged: (prefill: Int, decode: Int) {
-            lock.withLock { (prefillBytes, misses * bytes - savedBytes) }
+            lock.withLock { (prefillBytes, misses * bytes - savedBytes + fullDecodeBytes) }
         }
 
         // Bound temporary packed records even if prefill touches every expert.
@@ -283,6 +303,7 @@ final class NemoExpertPages {
         /// Drop the decode storage. The caller evaluated `previous`.
         private func retire() {
             previous = nil
+            complete = false
             stale = stale || bank != nil || direct != nil
             bank = nil
             direct = nil
@@ -296,9 +317,59 @@ final class NemoExpertPages {
             stale = false
         }
 
+        private func makeBank(_ capacity: Int) -> ExpertBank {
+            ExpertBank(
+                capacity: capacity,
+                planes: tensors.map { .init(shape: Array($0.shape.dropFirst()), dtype: $0.dtype) })
+        }
+
+        func prepareFullBank() {
+            guard let eligibleBytes, budget >= eligibleBytes else { return }
+            _ = fullWeights(prompt: true, routes: 0)
+        }
+
+        // A complete bank uses checkpoint order and is never overwritten. A lazy gather
+        // retains the arrays if pressure retires the bank before the gather runs.
+        private func fullWeights(prompt: Bool, routes: Int) -> [MLXArray]? {
+            guard let fullBytes else { return nil }
+            return lock.withLock {
+                clearStale()
+                guard pressure.adjust(fullBytes) == fullBytes else {
+                    if complete { retire() }
+                    return nil
+                }
+                if !complete {
+                    let available = Memory.memoryLimit - Memory.activeMemory - Memory.cacheMemory
+                    guard available >= (2 << 30) + 2 * fullBytes else { return nil }
+                    if let previous { eval(previous) }
+                    retire()
+                    let parts = tensors
+                    let count = parts[0].shape[0]
+                    let loaded = makeBank(count)
+                    _ = loaded.select(Array(0 ..< count), group: parts.count, workers: 8) {
+                        id, _, rows in
+                        Self.copy(id, to: rows, parts: parts, file: nil)
+                    }
+                    if prompt { prefillBytes += fullBytes } else { fullDecodeBytes += fullBytes }
+                    guard pressure.adjust(fullBytes) == fullBytes else {
+                        stale = true
+                        return nil
+                    }
+                    bank = loaded
+                    complete = true
+                }
+                if !prompt {
+                    // Count routed positions, including duplicates, without reading the IDs.
+                    requests += routes
+                    gpuRoutes += routes
+                }
+                return bank?.weights
+            }
+        }
+
         func project(
             _ latent: MLXArray, indices: MLXArray, verifying: Bool = false,
-            reusePrefill: Bool = false
+            reusePrefill: Bool = false, beforeReadback: () -> Void = {}
         ) -> MLXArray {
             func run(_ input: MLXArray, _ weights: [MLXArray], _ routes: MLXArray) -> MLXArray {
                 var x = expandedDimensions(input, axes: [-2, -3])
@@ -337,26 +408,39 @@ final class NemoExpertPages {
                 eval(output)
                 return output
             }
+            let prompt = latent.dim(1) != 1 && !verifying
+            if let weights = fullWeights(prompt: prompt, routes: indices.size) {
+                return run(latent, weights, indices)
+            }
+            beforeReadback()
             let ids = indices.asArray(Int32.self).map(Int.init)
             let distinct = Set(ids).count
-            let prompt = latent.dim(1) != 1 && !verifying
+            func grant() -> Int {
+                fullBytes ?? flashCache?.grant(layerID) ?? self.budget
+            }
+            if prompt {
+                lock.withLock {
+                    flashCache?.observe(
+                        layerID, ids: ids, rows: latent.dim(0), file: directEnabled ? file : nil)
+                }
+                // A first sample can qualify this layer for a complete bank.
+                if let eligibleBytes, budget < eligibleBytes,
+                    let weights = fullWeights(prompt: true, routes: indices.size)
+                {
+                    return run(latent, weights, indices)
+                }
+            }
             // MLX can switch to a matrix kernel at four routes per expert. A larger
             // bank changes that ratio, so retain compact staging at this cutoff.
             if prompt && (!reusePrefill || distinct <= ids.count / 4) {
                 lock.withLock {
                     clearStale()
                     prefillBytes += distinct * bytes
-                    if let flashCache {
-                        flashCache.observe(
-                            layerID, ids: ids, rows: latent.dim(0), file: directEnabled ? file : nil
-                        )
-                        // A new prompt may be the first call after a pressure event.
-                        // Release over-budget decode storage before staging its union.
-                        let held = direct?.storage.count ?? bank?.byteCount ?? 0
-                        if held > 0 && held > pressure.adjust(flashCache.grant(layerID)) {
-                            if let previous { eval(previous) }
-                            retire()
-                        }
+                    // Release over-budget decode storage before staging the prompt.
+                    let held = direct?.storage.count ?? bank?.byteCount ?? 0
+                    if held > 0 && held > pressure.adjust(grant()) {
+                        if let previous { eval(previous) }
+                        retire()
                     }
                 }
                 return transient(ids)
@@ -369,10 +453,9 @@ final class NemoExpertPages {
                 if let count = trace?.count, count < 512, latent.dim(1) == 1 { trace?.append(ids) }
                 let available = max(
                     0, Memory.memoryLimit - Memory.activeMemory - Memory.cacheMemory)
-                // The Flash cache has one fixed grant shared by all
-                // layers. Allow each bank to grow once when there is headroom,
-                // since every partial resize discards the LRU and its contents.
-                let budget = flashCache?.grant(layerID) ?? self.budget
+                // The shared split caps the sum across layers. Leave room for
+                // the old and new allocations during a resize.
+                let budget = grant()
                 let headroom =
                     max(0, available - (2 << 30)) / (flashCache == nil ? 2 * layerCount : 2)
                 if directEnabled, let file, latent.dim(1) == 1, latent.dim(2) == 1536,
@@ -440,6 +523,7 @@ final class NemoExpertPages {
                     512, min(pressure.adjust(budget), (bank?.byteCount ?? 0) + headroom) / bytes)
                 // An oversized prompt must leave the active decode rows intact.
                 if prompt && target < distinct {
+                    if let bank, bank.capacity > target { retire() }
                     prefillBytes += distinct * bytes
                     return transient(ids)
                 }
@@ -460,11 +544,7 @@ final class NemoExpertPages {
                 }
                 if bank?.capacity != target {
                     retire()
-                    bank = ExpertBank(
-                        capacity: target,
-                        planes: tensors.map {
-                            .init(shape: Array($0.shape.dropFirst()), dtype: $0.dtype)
-                        })
+                    bank = makeBank(target)
                 }
                 func cached(_ input: MLXArray, ids: [Int], count: Int) -> MLXArray {
                     let bank = bank!
@@ -631,7 +711,7 @@ final class NemoExpertPages {
         let flashCache = flashCachePolicy.map {
             NemoFlashCache(
                 policy: $0, count: layout.layerCount, budget: budget,
-                stride: first.reduce(0) { $0 + $1.stride })
+                stride: first.reduce(0) { $0 + $1.stride }, nano: layout.width == 4096)
         }
         for (i, tensors) in parts {
             let env = ProcessInfo.processInfo.environment
@@ -645,7 +725,8 @@ final class NemoExpertPages {
                 limit: args.squaredReluTanhClampScale, pressure: pressure,
                 pack: layout.width == 7168 && packLayers.contains(i), store: store,
                 build: env["MLX_NEMO_PACK_BUILD"] == "1", prepared: ready[i],
-                calibrate: adaptive?.calibrate == true, layerID: i, flashCache: flashCache)
+                calibrate: adaptive?.calibrate == true, layerID: i, flashCache: flashCache,
+                allowFullBank: layout.width == 4096)
         }
         self.layers = layers
     }

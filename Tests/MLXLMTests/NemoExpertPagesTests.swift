@@ -56,6 +56,66 @@ struct NemoExpertPagesTests {
         return (tensors, keys, x, routes)
     }
 
+    @Test(arguments: [NemoExpertPages.Format.mxfp4, .affine3], [1, 2])
+    func completeNanoBankKeepsRoutesOnDevice(format: NemoExpertPages.Format, rows: Int) throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (tensors, _, x, routes) = try expertFixture(
+            url: url, rows: rows, packing: false, format: format)
+        let bytes = tensors.reduce(0) { $0 + $1.stride }
+        let pressure = NemoExpertPages.Pressure()
+        func layer(_ capacity: Int) -> NemoExpertPages.Layer {
+            NemoExpertPages.Layer(
+                tensors: tensors, format: format, budget: capacity * bytes, layerCount: 1,
+                prefetch: true, limit: 16, pressure: pressure, allowFullBank: true)
+        }
+        let expected = layer(0).project(x, indices: routes)
+        let partial = layer(11)
+        partial.prepareFullBank()
+        #expect(partial.stats.2 == 0)
+        let full = layer(12)
+        full.prepareFullBank()
+        #expect(full.stats.2 == 12 * bytes)
+        #expect(full.gpuDecodeRoutes == 0)
+        var reads = 0
+        let prompt = full.project(x, indices: routes) { reads += 1 }
+        let verified = full.project(x, indices: routes, verifying: true) { reads += 1 }
+        let tail = x[0..., 4..., 0...]
+        let ids = routes[0..., 4..., 0...]
+        let pending = full.project(tail, indices: ids) { reads += 1 }
+        #expect(reads == 0)
+        #expect(!full.prefetch)
+        #expect(full.activeRecords == 12)
+        #expect(full.stats.2 == 12 * bytes)
+        #expect(full.stats.1 == 0)
+        #expect(full.gpuDecodeRoutes == routes.size + ids.size)
+        #expect(full.staged.prefill == 12 * bytes)
+        #expect(full.staged.decode == 0)
+
+        // Retire the bank while three lazy outputs still reference it.
+        pressure.update(.warning)
+        #expect(full.prefetch)
+        let reduced = full.project(tail, indices: ids) { reads += 1 }
+        #expect(reads == 1)
+        #expect(full.stats.2 == 6 * bytes)
+        pressure.update(.critical)
+        let uncached = full.project(x, indices: routes, reusePrefill: true) { reads += 1 }
+        #expect(reads == 2)
+        #expect(full.stats.2 == 0)
+        pressure.update(.normal)
+        let restored = full.project(tail, indices: ids) { reads += 1 }
+        #expect(reads == 2)
+        #expect(full.activeRecords == 12)
+        #expect(full.staged.decode == 16 * bytes)
+        for value in [prompt, verified, uncached] {
+            #expect(arrayEqual(value, expected).item(Bool.self))
+        }
+        for value in [pending, reduced, restored] {
+            #expect(arrayEqual(value, expected[0..., 4..., 0...]).item(Bool.self))
+        }
+    }
+
     @Test(arguments: [1, 2])
     func promptExpertsSurviveIntoDecode(rows: Int) throws {
         let url = FileManager.default.temporaryDirectory
@@ -95,6 +155,27 @@ struct NemoExpertPagesTests {
         #expect(small.staged.prefill == 16 * bytes)
         #expect(arrayEqual(first, small.project(last, indices: ids)).item(Bool.self))
         #expect(small.stats.1 == 4)
+    }
+
+    @Test func nanoFirstPromptKeepsItsBank() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (tensors, _, x, routes) = try expertFixture(url: url, rows: 1, packing: false)
+        let bytes = tensors.reduce(0) { $0 + $1.stride }
+        let cache = NemoFlashCache(
+            policy: .frequencyMLX, count: 2, budget: 400 * bytes, stride: bytes, nano: true)
+        let layer = NemoExpertPages.Layer(
+            tensors: tensors, budget: 200 * bytes, layerCount: 2, prefetch: true, limit: 16,
+            pressure: NemoExpertPages.Pressure(), layerID: 0, flashCache: cache)
+        let prompt = layer.project(x, indices: routes, reusePrefill: true)
+        #expect(layer.stats.2 == 200 * bytes)
+        cache.observe(1, ids: [1], file: nil)
+        let tail = layer.project(
+            x[0..., 4..., 0...], indices: routes[0..., 4..., 0...], reusePrefill: true)
+        #expect(layer.stats.2 == 200 * bytes)
+        #expect(layer.staged.decode == 0)
+        #expect(arrayEqual(tail, prompt[0..., 4..., 0...]).item(Bool.self))
     }
 
     @Test(arguments: [1, 2], [false, true])
@@ -555,6 +636,49 @@ extension NemoExpertPagesTests {
             spans.select([5, 4, 2, 1], sizes: sizes, heat: preference)?.offsets == [0, 48, 32, 16])
     }
 
+    @Test(arguments: [2_752_512, 3_342_336])
+    func nanoAllocatesSurplusAfterFirstPrefill(stride: Int) {
+        let count = 28
+        let cache = NemoFlashCache(
+            policy: .frequencyMLX, count: count, budget: 32 << 30, stride: stride, nano: true)
+        let hot = Array(0 ..< 320)
+        let cold = Array(repeating: 1, count: 320)
+        cache.observe(0, ids: hot, file: nil)
+        let initial = cache.grant(0)
+        #expect(initial == 512 * stride)
+        for i in 1 ..< count { cache.observe(i, ids: cold, file: nil) }
+        let grants = (0 ..< count).map { cache.grant($0) / stride }
+        #expect(grants[0] > grants[1])
+        #expect(grants[0] * stride == initial)
+        #expect(grants.allSatisfy { (160 ... 512).contains($0) })
+        #expect(grants.reduce(0, +) == cache.equalRows * count)
+        cache.observe(0, ids: cold, file: nil)
+        #expect(cache.grant(0) == grants[0] * stride)
+        let small = NemoFlashCache(
+            policy: .frequencyMLX, count: 2, budget: 200 * stride, stride: stride, nano: true)
+        small.observe(0, ids: hot, file: nil)
+        small.observe(1, ids: cold, file: nil)
+        #expect(small.grant(0) == 100 * stride && small.grant(1) == 100 * stride)
+    }
+
+    @Test func nanoOnlineSplitPreservesEveryBudget() {
+        for equal in 0 ... 512 {
+            let cache = NemoFlashCache(
+                policy: .frequencyMLX, count: 28, budget: equal * 28, stride: 1, nano: true)
+            var spent = 0
+            for layer in 0 ..< 28 {
+                if layer % 3 != 0 {
+                    cache.observe(layer, ids: Array(0 ..< (layer % 2 == 0 ? 320 : 80)), file: nil)
+                }
+                let grant = cache.grant(layer)
+                #expect((min(160, equal) ... 512).contains(grant))
+                #expect(cache.settledGrant(layer) == grant)
+                spent += grant
+            }
+            #expect(spent == equal * 28)
+        }
+    }
+
     @Test func adaptiveFlashRecyclesSurplusAndKeepsFloor() {
         typealias Demand = NemoFlashCache.Demand
         let samples = [
@@ -601,7 +725,8 @@ extension NemoExpertPagesTests {
     }
 
     #if canImport(Darwin)
-    @Test func flashReleasesAndRebuildsBanksUnderPressure() throws {
+    @Test(arguments: [false, true])
+    func flashReleasesAndRebuildsBanksUnderPressure(reuse: Bool) throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString + ".safetensors")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -621,7 +746,7 @@ extension NemoExpertPagesTests {
         let reduced = decode()
         #expect(layer.stats.2 == 4 * bytes)
         pressure.update(.critical)
-        eval(layer.project(x, indices: routes))
+        eval(layer.project(x, indices: routes, reusePrefill: reuse))
         #expect(layer.stats.2 == 0)
         let uncached = decode()
         #expect(layer.stats.2 == 0)

@@ -22,21 +22,24 @@ final class NemoFlashCache: @unchecked Sendable {
     let count: Int
     let equalRows: Int
     let stride: Int
+    private let nano: Bool
     private let lock = NSLock()
     private var samples = [Int: Demand]()
     private var split: [Int: Int]?
+    private var nanoRows = [Int: Int]()
 
-    init(policy: NemoFlashCachePolicy, count: Int, budget: Int, stride: Int) {
+    init(policy: NemoFlashCachePolicy, count: Int, budget: Int, stride: Int, nano: Bool = false) {
         self.policy = policy
         self.count = count
         self.stride = stride
+        self.nano = nano
         equalRows = min(512, budget / count / stride)
     }
 
     func observe(_ layer: Int, ids: [Int], rows: Int = 1, file: NemoExpertFile?) {
         guard policy.learns else { return }
         lock.withLock {
-            guard split == nil, samples[layer] == nil else { return }
+            guard split == nil, samples[layer] == nil, nanoRows[layer] == nil else { return }
             // Flash routes ten experts per position. Bound the sample so a long
             // prompt cannot saturate every layer's working-set estimate.
             let indices: Set<Int>
@@ -54,6 +57,10 @@ final class NemoFlashCache: @unchecked Sendable {
             } else {
                 indices = Set(ids.prefix(320))
             }
+            if nano {
+                _ = assignNanoRows(layer, distinct: indices.count)
+                return
+            }
             guard let file else {
                 samples[layer] = Demand(workingRows: indices.count, maximumRows: 512)
                 return
@@ -66,9 +73,33 @@ final class NemoFlashCache: @unchecked Sendable {
         }
     }
 
+    // Commit the grant once so the first decode can reuse the prompt bank.
+    // Keep ten slots for each of up to sixteen rows in every remaining layer.
+    private func assignNanoRows(_ layer: Int, distinct: Int) -> Int {
+        if let rows = nanoRows[layer] { return rows }
+        let left = count - nanoRows.count
+        precondition(left > 0)
+        let remaining = count * equalRows - nanoRows.values.reduce(0, +)
+        let floor = min(equalRows, 16 * 10)
+        let average = (remaining + left / 2) / left
+        let bonus = distinct > floor ? (average - floor) * distinct / 320 : 0
+        let minimum = max(floor, remaining - (left - 1) * 512)
+        // Limit what early hot layers can take from the last layers.
+        let reserve = equalRows - (min(equalRows - floor, 512 - equalRows) + 1) / 2
+        let maximum = min(512, remaining - (left - 1) * reserve)
+        let rows = min(maximum, max(minimum, average + bonus))
+        nanoRows[layer] = rows
+        return rows
+    }
+
+    func settledGrant(_ layer: Int) -> Int? {
+        lock.withLock { nanoRows[layer].map { $0 * stride } }
+    }
+
     func grant(_ layer: Int) -> Int {
         guard policy.learns else { return equalRows * stride }
         return lock.withLock {
+            if nano { return assignNanoRows(layer, distinct: 0) * stride }
             if split == nil {
                 // Single-position starts may have no usable prefill at all.
                 split =
@@ -80,9 +111,7 @@ final class NemoFlashCache: @unchecked Sendable {
         }
     }
 
-    /// Preserve the 32 GiB control allocation at every layer. Divide additional
-    /// whole rows in proportion to demand beyond that floor. Recycle excess
-    /// space after a layer reaches the size of its complete expert set.
+    /// Flash protects the 32 GiB control and distributes the surplus by demand.
     static func allocate(_ samples: [Int: Demand], equal: Int, floor: Int) -> [Int: Int] {
         let base = min(equal, floor)
         let order = samples.keys.sorted()

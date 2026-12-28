@@ -256,6 +256,39 @@ final class DeepseekV41MoETests: XCTestCase {
         #endif
         for (mapped, uncached) in readers {
             options.uncached = uncached
+            // A cold bank smaller than one route union should still fill every slot.
+            // The last two cases cover 16 packed overflow rows and 17 transient rows.
+            for (rows, slots) in [(1, 1), (2, 2), (2, 3), (10, 4), (10, 3)] {
+                let partial = try DeepseekV41StreamedExperts.load(
+                    config, directory: directory, cacheBytes: slots * 3840, prefill: .fast,
+                    mapped: mapped, options: options)[0]
+                func step(_ start: Int) -> MLXArray {
+                    let range = start ..< start + rows
+                    return partial(x[range], ids[range], scores[range], batchRows: rows)
+                }
+                let first = step(0)
+                XCTAssertEqual(partial.statistics.cached, slots)
+                XCTAssertEqual(partial.statistics.hits, 0)
+                XCTAssertEqual(partial.statistics.misses, 2 * rows)
+                let again = step(0)
+                XCTAssertEqual(partial.statistics.hits, slots)
+                XCTAssertEqual(partial.statistics.misses, 4 * rows - slots)
+                let replaced = step(rows)
+                XCTAssertEqual(partial.statistics.hits, slots)
+                if rows == 2 {
+                    // The hits come after the misses in router order.
+                    let overlap = step(1)
+                    XCTAssertEqual(partial.statistics.hits, slots + 2)
+                    XCTAssertLessThan(
+                        abs(overlap - expected[1 ..< 3]).max().item(Float.self), 0.001)
+                }
+                partial.adjustCache(to: .critical)
+                XCTAssertEqual(partial.statistics.cached, 0)
+                XCTAssertLessThan(abs(first - expected[..<rows]).max().item(Float.self), 0.001)
+                XCTAssertLessThan(abs(again - first).max().item(Float.self), 0.001)
+                XCTAssertLessThan(
+                    abs(replaced - expected[rows ..< 2 * rows]).max().item(Float.self), 0.001)
+            }
             let bank = try DeepseekV41StreamedExperts.load(
                 config, directory: directory, cacheBytes: 4 * 3840, prefill: .fast,
                 mapped: mapped, options: options)[0]
@@ -336,6 +369,15 @@ final class DeepseekV41MoETests: XCTestCase {
             request(0)
             XCTAssertEqual(reader.statistics.hits - before, 2)
             XCTAssertEqual(reader.statistics.cached, 4)
+            if persistent {
+                // A union too large for the bank can borrow transient rows while
+                // keeping previously protected experts for the next step.
+                let cold = MLXArray(6 ..< 12).asType(.int32).reshaped(3, 2)
+                eval(reader(x[..<3], cold, scores[..<3], batchRows: 3))
+                let after = reader.statistics.hits
+                request(0)
+                XCTAssertEqual(reader.statistics.hits - after, 2)
+            }
         }
 
         // Batched decode steps and short blocks that check drafts also fill the slots.

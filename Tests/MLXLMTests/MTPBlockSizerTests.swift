@@ -58,6 +58,25 @@ struct MTPBlockSizerTests {
         #expect(narrow.filter { $0 == 2 }.count >= 192)
     }
 
+    @Test(arguments: [8, 16])
+    func parallelDraftPricesNarrowerBlocksWithSustainedAcceptance(maximum: Int) {
+        var sizer = MTPBlockSizer(maximumBlockSize: maximum, parallelDraft: true)
+        let widths = (0 ..< 256).map { _ in
+            let width = sizer.blockSize
+            let cost = width == 1 ? 10 : width <= 4 ? 24 : 80
+            sizer.record(
+                drafted: width - 1, accepted: min(3, width - 1), duration: .milliseconds(cost))
+            return width
+        }
+        #expect(widths.prefix(16).contains(1))
+        #expect(widths.prefix(16).contains(4))
+        #expect(widths.filter { $0 == 4 }.count >= 192)
+
+        var cheap = MTPBlockSizer(maximumBlockSize: maximum, parallelDraft: true)
+        let full = Self.run(64, on: &cheap) { $0 }
+        #expect(full.suffix(32).allSatisfy { $0 == maximum })
+    }
+
     @Test func parallelDraftUsesPrefixSurvivalBeforePlainSteps() {
         var sizer = MTPBlockSizer(maximumBlockSize: 16, parallelDraft: true)
         let widths = Self.run(6, on: &sizer) { $0 }

@@ -240,6 +240,42 @@ struct LFM3DraftTreeTests {
         #expect(throws: ModelFactoryError.self) { try make(features, context: context) }
     }
 
+    @Test(arguments: [Float(0), 0.6])
+    func boundedTreeDoesNotScheduleAnUnusedFinalPass(temperature: Float) throws {
+        let model = try target()
+        let draft = drafter()
+        func make() throws -> LFM3TreeDecoder {
+            let cache = try model.newCache(parameters: nil)
+            let prompt = MLXArray(Int32(1) ... 11).reshaped(1, -1)
+            let rows = model.replayHidden(prompt, cache: cache, layers: draft.targetLayerIds)
+            return try LFM3TreeDecoder(
+                anchor: 7, features: rows.features, cache: cache, target: model, drafter: draft,
+                temperature: temperature, randomState: MLXRandom.RandomState(seed: 5))
+        }
+        var control = try make()
+        var expected = [Int]()
+        while expected.count < 25 { expected += control.next() }
+        for limit in [1, 4, 16, 25] {
+            var tree = try make()
+            var actual = [Int]()
+            var consumed = 0
+            while actual.count < limit {
+                let batch = tree.next(remainingTokens: limit - actual.count)
+                try #require(!batch.tokens.isEmpty)
+                actual += batch.tokens
+                consumed += 1
+            }
+            #expect(actual == Array(expected.prefix(limit)))
+            #expect(tree.scheduledRounds == consumed)
+            let after = tree.next()
+            #expect(after.isEmpty)
+        }
+        var stopping = try make()
+        let first = stopping.next(remainingTokens: 16, stopTokens: [expected[0]])
+        #expect(first.tokens == [expected[0]])
+        #expect(stopping.scheduledRounds == 1)
+    }
+
     /// Whatever the drafter proposes, output must be the target's own: its likeliest token,
     /// or the one that one-token decoding draws with the same seed. The drafter's context
     /// can come from a saved prompt.
