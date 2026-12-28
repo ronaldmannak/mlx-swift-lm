@@ -528,13 +528,21 @@ func inkling2UsesKernels() -> Bool {
     Device.defaultDevice().deviceType == .gpu
 }
 
-/// Depth attention in one kernel. `blocks` `[K, ..., D]` and `partial` `[..., D]` are
+/// Depth attention. `blocks` `[K, ..., D]` and `partial` `[..., D]` are
 /// float32 and also the values; `query` is `[Q, D]`. Returns `[..., Q, D]`.
 func inkling2DepthAttentionKernel(
     blocks: MLXArray, partial: MLXArray, query: MLXArray, scale: Float
 ) -> MLXArray {
     let D = partial.dim(-1)
     let Q = query.dim(0)
+    // The kernel holds a sum per block and query. Keep the lane order on wide rows.
+    if D > 3072, blocks.dim(0) > 8, Q > 1 {
+        let readouts = (0 ..< Q).map { i in
+            inkling2DepthAttentionKernel(
+                blocks: blocks, partial: partial, query: query[i ..< i + 1], scale: scale)
+        }
+        return concatenated(readouts, axis: -2)
+    }
     let threads = rowThreads(D)
     let rows = partial.size / D
     return Inkling2Kernels.shared.depthAttention(

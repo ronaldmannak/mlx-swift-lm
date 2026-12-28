@@ -86,6 +86,9 @@ struct Inkling2DepthMixTests {
         #expect(arrayEqual(result.residual, base).item(Bool.self))
         #expect(maxDifference(result.normed, normed) < 2e-5)
         #expect(maxDifference(result.readout, expected) < 5e-5)
+        let reference = inkling2DepthAttention(
+            blocks: blocks, partial: normed, query: query, useKernel: false)
+        #expect(maxDifference(result.readout, reference) < 5e-5)
         #expect(result.normalizedReadout == nil)
         #expect(result.state == nil)
     }
