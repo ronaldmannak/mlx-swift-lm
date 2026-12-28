@@ -220,26 +220,12 @@ public class OlmoEModel: Module, LLMModel, KVCacheDimensionProvider {
         }
     }
 
-    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
         var sanitized = filterLMHeadWeights(
             from: weights, tiedWordEmbeddings: configuration.tieWordEmbeddings)
-        if sanitized["model.layers.0.mlp.experts.0.up_proj.weight"] == nil {
-            return sanitized
-        }
-        for l in 0 ..< configuration.hiddenLayers {
-            let prefix = "model.layers.\(l)"
-            for n in ["up_proj", "down_proj", "gate_proj"] {
-                for k in ["weight", "scales", "biases"] {
-                    let key = "\(prefix).mlp.experts.0.\(n).\(k)"
-                    if sanitized[key] != nil {
-                        let toJoin = (0 ..< configuration.numExperts).map { e in
-                            sanitized.removeValue(forKey: "\(prefix).mlp.experts.\(e).\(n).\(k)")!
-                        }
-                        sanitized["\(prefix).mlp.switch_mlp.\(n).\(k)"] = MLX.stacked(toJoin)
-                    }
-                }
-            }
-        }
+        try stackExpertWeights(
+            &sanitized, layers: 0 ..< configuration.hiddenLayers,
+            count: configuration.numExperts)
         return sanitized
     }
 }
