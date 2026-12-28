@@ -413,7 +413,7 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
         return lmHead(out)
     }
 
-    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
         func dequant(weight raw: MLXArray, scaleInv: MLXArray) -> MLXArray {
             // FP8 checkpoints store E4M3 bytes as uint8. Decode them before scaling, as
             // mlx-lm does.
@@ -437,6 +437,10 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
         for (key, value) in weights {
             if key.contains("weight_scale_inv") {
                 let weightKey = key.replacingOccurrences(of: "_scale_inv", with: "")
+                if key.contains(".experts.") {
+                    try validateExpertFP8Scale(
+                        value, weight: weights[weightKey], weightKey: weightKey)
+                }
                 if let weight = weights[weightKey] {
                     newWeights[weightKey] = dequant(weight: weight, scaleInv: value)
                 }
@@ -447,22 +451,9 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
 
         var sanitizedWeights = newWeights.isEmpty ? weights : newWeights
 
-        for layerIndex in 0 ..< configuration.hiddenLayers {
-            let prefix = "model.layers.\(layerIndex)"
-            for (_, projName) in [("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")] {
-                for key in ["weight", "scales", "biases"] {
-                    let firstKey = "\(prefix).mlp.experts.0.\(projName).\(key)"
-                    if sanitizedWeights[firstKey] != nil {
-                        let toJoin = (0 ..< (configuration.nRoutedExperts ?? 1)).map {
-                            sanitizedWeights.removeValue(
-                                forKey: "\(prefix).mlp.experts.\($0).\(projName).\(key)")!
-                        }
-                        sanitizedWeights["\(prefix).mlp.switch_mlp.\(projName).\(key)"] =
-                            MLX.stacked(toJoin)
-                    }
-                }
-            }
-        }
+        try stackExpertWeights(
+            &sanitizedWeights, layers: 0 ..< configuration.hiddenLayers,
+            count: configuration.nRoutedExperts ?? 0)
 
         return sanitizedWeights.filter { key, _ in
             !key.hasPrefix("model.mtp")
