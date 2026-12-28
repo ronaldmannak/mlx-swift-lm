@@ -299,32 +299,15 @@ public class Qwen3MoEModel: Module, LLMModel, KVCacheDimensionProvider, InputOnl
         return .init(logits: callAsFunction(input.tokens, cache: cache))
     }
 
-    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
         var sanitizedWeights = weights
 
         sanitizedWeights = filterLMHeadWeights(
             from: sanitizedWeights, tiedWordEmbeddings: configuration.tieWordEmbeddings)
 
-        // a pipeline stage may not hold layer 0
-        let unstacked = sanitizedWeights.keys.contains {
-            $0.hasSuffix(".mlp.experts.0.up_proj.weight")
-        }
-        if !unstacked {
-            return sanitizedWeights
-        }
-
-        for l in 0 ..< configuration.hiddenLayers {
-            let prefix = "model.layers.\(l)"
-            for n in ["up_proj", "down_proj", "gate_proj"] {
-                if sanitizedWeights["\(prefix).mlp.experts.0.\(n).weight"] != nil {
-                    let toJoin = (0 ..< configuration.numExperts).map { e in
-                        sanitizedWeights.removeValue(
-                            forKey: "\(prefix).mlp.experts.\(e).\(n).weight")!
-                    }
-                    sanitizedWeights["\(prefix).mlp.switch_mlp.\(n).weight"] = MLX.stacked(toJoin)
-                }
-            }
-        }
+        try stackExpertWeights(
+            &sanitizedWeights, layers: 0 ..< configuration.hiddenLayers,
+            count: configuration.numExperts)
 
         return sanitizedWeights
     }

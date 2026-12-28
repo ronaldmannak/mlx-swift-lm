@@ -381,23 +381,11 @@ public class DeepseekV2Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
         lmHead(model(inputs, cache: cache))
     }
 
-    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
         var newWeights = weights
-        for l in 0 ..< config.numHiddenLayers {
-            let prefix = "model.layers.\(l)"
-            for projName in ["gate_proj", "down_proj", "up_proj"] {
-                for key in ["weight", "scales", "biases"] {
-                    let firstKey = "\(prefix).mlp.experts.0.\(projName).\(key)"
-                    if weights[firstKey] != nil {
-                        let joined = (0 ..< (config.nRoutedExperts ?? 1)).map {
-                            newWeights.removeValue(
-                                forKey: "\(prefix).mlp.experts.\($0).\(projName).\(key)")!
-                        }
-                        newWeights["\(prefix).mlp.switch_mlp.\(projName).\(key)"] = stacked(joined)
-                    }
-                }
-            }
-        }
+        try stackExpertWeights(
+            &newWeights, layers: 0 ..< config.numHiddenLayers,
+            count: config.nRoutedExperts ?? 1)
         return newWeights.filter { key, _ in !key.contains("rotary_emb.inv_freq") }
     }
 

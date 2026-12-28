@@ -358,27 +358,15 @@ public class GLM4MoEModel: Module, LLMModel, KVCacheDimensionProvider {
         return model.embedTokens.asLinear(out)
     }
 
-    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
         var sanitized = weights
 
         sanitized = filterLMHeadWeights(
             from: sanitized, tiedWordEmbeddings: configuration.tieWordEmbeddings)
 
-        for l in 0 ..< configuration.hiddenLayers {
-            let prefix = "model.layers.\(l)"
-            for n in ["gate_proj", "down_proj", "up_proj"] {
-                for k in ["weight", "scales", "biases"] {
-                    let key = "\(prefix).mlp.experts.0.\(n).\(k)"
-                    if sanitized[key] != nil, let nRoutedExperts = configuration.nRoutedExperts {
-                        let toJoin = (0 ..< nRoutedExperts).map { e in
-                            sanitized.removeValue(
-                                forKey: "\(prefix).mlp.experts.\(e).\(n).\(k)")!
-                        }
-                        sanitized["\(prefix).mlp.switch_mlp.\(n).\(k)"] = MLX.stacked(toJoin)
-                    }
-                }
-            }
-        }
+        try stackExpertWeights(
+            &sanitized, layers: 0 ..< configuration.hiddenLayers,
+            count: configuration.nRoutedExperts ?? 0)
 
         let mptLayerPrefix = "model.layers.\(configuration.hiddenLayers)"
         sanitized = sanitized.filter { !($0.key.hasPrefix(mptLayerPrefix)) }

@@ -273,7 +273,9 @@ class MoEGate: Module {
         // mlx-lm's reference gate. Accumulate this small routing projection in
         // float32 and round once to the activation dtype before scoring.
         let hiddenStates: MLXArray
-        if x.dtype == .bfloat16, weight.dtype == .bfloat16, Device.defaultDevice().deviceType == .cpu {
+        if x.dtype == .bfloat16, weight.dtype == .bfloat16,
+            Device.defaultDevice().deviceType == .cpu
+        {
             hiddenStates = x.asType(.float32).matmul(weight.asType(.float32).T).asType(.bfloat16)
         } else {
             hiddenStates = x.matmul(weight.T)
@@ -454,7 +456,7 @@ public class DeepseekV3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
         return layerIndex >= args.numHiddenLayers
     }
 
-    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
         var newWeights: [String: MLXArray] = [:]
 
         func dequant(weight raw: MLXArray, scaleInv: MLXArray) -> MLXArray {
@@ -477,6 +479,10 @@ public class DeepseekV3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
         for (key, value) in weights {
             if key.contains("weight_scale_inv") {
                 let weightKey = key.replacingOccurrences(of: "_scale_inv", with: "")
+                if key.contains(".experts.") {
+                    try validateExpertFP8Scale(
+                        value, weight: weights[weightKey], weightKey: weightKey)
+                }
                 if let weight = weights[weightKey] {
                     let dequantized = dequant(weight: weight, scaleInv: value)
                     newWeights[weightKey] = dequantized
@@ -486,22 +492,9 @@ public class DeepseekV3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
             }
         }
 
-        for l in 0 ..< args.numHiddenLayers {
-            let prefix = "model.layers.\(l)"
-            for (_, projName) in [("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")] {
-                for key in ["weight", "scales", "biases"] {
-                    let firstKey = "\(prefix).mlp.experts.0.\(projName).\(key)"
-                    if newWeights[firstKey] != nil {
-                        // The decoded experts, without their per-expert keys.
-                        let joined = (0 ..< (args.nRoutedExperts ?? 1)).map {
-                            newWeights.removeValue(
-                                forKey: "\(prefix).mlp.experts.\($0).\(projName).\(key)")!
-                        }
-                        newWeights["\(prefix).mlp.switch_mlp.\(projName).\(key)"] = stacked(joined)
-                    }
-                }
-            }
-        }
+        try stackExpertWeights(
+            &newWeights, layers: 0 ..< args.numHiddenLayers,
+            count: args.nRoutedExperts ?? 1)
 
         return newWeights.filter { key, _ in
             !isMultiTokenPredictionLayer(key) && !key.contains("rotary_emb.inv_freq")
