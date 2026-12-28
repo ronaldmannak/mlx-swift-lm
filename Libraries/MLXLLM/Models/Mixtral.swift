@@ -242,31 +242,15 @@ public class MixtralModel: Module, LLMModel, KVCacheDimensionProvider {
         return model.embedTokens.asLinear(out)
     }
 
-    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
         var sanitizedWeights = weights
 
         sanitizedWeights = filterLMHeadWeights(
             from: sanitizedWeights, tiedWordEmbeddings: configuration.tieWordEmbeddings)
 
-        if sanitizedWeights["model.layers.0.block_sparse_moe.experts.0.w1.weight"] == nil {
-            return sanitizedWeights
-        }
-
-        for l in 0 ..< configuration.hiddenLayers {
-            let prefix = "model.layers.\(l)"
-            for (n, m) in [("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")] {
-                for k in ["weight", "scales", "biases"] {
-                    if sanitizedWeights["\(prefix).block_sparse_moe.experts.0.\(n).\(k)"] != nil {
-                        let toJoin = (0 ..< configuration.numLocalExperts).map { e in
-                            sanitizedWeights.removeValue(
-                                forKey: "\(prefix).block_sparse_moe.experts.\(e).\(n).\(k)")!
-                        }
-                        sanitizedWeights["\(prefix).block_sparse_moe.switch_mlp.\(m).\(k)"] =
-                            MLX.stacked(toJoin)
-                    }
-                }
-            }
-        }
+        try stackExpertWeights(
+            &sanitizedWeights, layers: 0 ..< configuration.hiddenLayers,
+            count: configuration.numLocalExperts, layout: .blockSparse)
 
         return sanitizedWeights
     }
