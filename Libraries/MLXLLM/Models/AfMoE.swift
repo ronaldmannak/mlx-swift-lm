@@ -525,7 +525,7 @@ public class AfMoEModel: Module, LLMModel, KVCacheDimensionProvider {
         return out
     }
 
-    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
         var sanitizedWeights = weights
 
         // Remove unused precomputed rotary freqs
@@ -534,24 +534,11 @@ public class AfMoEModel: Module, LLMModel, KVCacheDimensionProvider {
         sanitizedWeights = filterLMHeadWeights(
             from: sanitizedWeights, tiedWordEmbeddings: configuration.tieWordEmbeddings)
 
-        // Stack expert weights for SwitchGLU
-        for l in 0 ..< configuration.hiddenLayers {
-            if l < configuration.numDenseLayers {
-                continue
-            }
-            let prefix = "model.layers.\(l)"
-            for n in ["up_proj", "down_proj", "gate_proj"] {
-                for k in ["weight", "scales", "biases"] {
-                    if sanitizedWeights["\(prefix).mlp.experts.0.\(n).\(k)"] != nil {
-                        let toJoin = (0 ..< configuration.numExperts).map { e in
-                            sanitizedWeights.removeValue(
-                                forKey: "\(prefix).mlp.experts.\(e).\(n).\(k)")!
-                        }
-                        sanitizedWeights["\(prefix).mlp.experts.\(n).\(k)"] = MLX.stacked(toJoin)
-                    }
-                }
-            }
-        }
+        try stackExpertWeights(
+            &sanitizedWeights,
+            layers: min(configuration.numDenseLayers, configuration.hiddenLayers)
+                ..< configuration.hiddenLayers,
+            count: configuration.numExperts, layout: .afMoE)
 
         return sanitizedWeights
     }

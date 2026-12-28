@@ -78,7 +78,7 @@ final class DeepseekV3Tests: XCTestCase {
 
     func testSanitizeDropsPredictionLayerAfterDeepseekV3Stack() throws {
         let model = DeepseekV3Model(try makeConfig(numHiddenLayers: 61))
-        let sanitized = model.sanitize(weights: [
+        let sanitized = try model.sanitize(weights: [
             "model.layers.60.self_attn.q_proj.weight": MLXArray.zeros([1]),
             "model.layers.61.self_attn.q_proj.weight": MLXArray.zeros([1]),
         ])
@@ -89,7 +89,7 @@ final class DeepseekV3Tests: XCTestCase {
 
     func testSanitizeUsesConfiguredLayerCount() throws {
         let model = DeepseekV3Model(try makeConfig(numHiddenLayers: 78))
-        let sanitized = model.sanitize(weights: [
+        let sanitized = try model.sanitize(weights: [
             "model.layers.61.self_attn.q_proj.weight": MLXArray.zeros([1]),
             "model.layers.77.self_attn.q_proj.weight": MLXArray.zeros([1]),
             "model.layers.78.self_attn.q_proj.weight": MLXArray.zeros([1]),
@@ -106,7 +106,7 @@ final class DeepseekV3Tests: XCTestCase {
         // 130 rows span two row blocks, scaled by 2 and by 4.
         let values = MLXArray((0 ..< 130).flatMap { _ in [Float(1.5), -0.25] }).reshaped([130, 2])
         let key = "model.layers.0.self_attn.q_a_proj.weight"
-        let sanitized = model.sanitize(weights: [
+        let sanitized = try model.sanitize(weights: [
             key: toFP8(values),
             key + "_scale_inv": MLXArray([Float(2), 4]).reshaped([2, 1]),
         ])
@@ -128,7 +128,7 @@ final class DeepseekV3Tests: XCTestCase {
             weights[key] = toFP8(values)
             weights[key + "_scale_inv"] = MLXArray([Float(expert + 1)]).reshaped([1, 1])
         }
-        let sanitized = model.sanitize(weights: weights)
+        let sanitized = try model.sanitize(weights: weights)
 
         let stacked = try XCTUnwrap(sanitized["model.layers.1.mlp.switch_mlp.gate_proj.weight"])
         let expected = (1 ... 4).flatMap { scale in [1.5, -0.25, 0.5, 2].map { $0 * Float(scale) } }

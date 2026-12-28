@@ -53,7 +53,7 @@ final class MixtralTests: XCTestCase {
             weights["\(p).w3.weight"] = MLXArray.zeros([inter, hidden])
         }
 
-        let out = model.sanitize(weights: weights)
+        let out = try model.sanitize(weights: weights)
 
         // Per-expert keys are consumed; stacked switch_mlp keys appear with an
         // expert axis prepended, mapped w1->gate, w2->down, w3->up.
