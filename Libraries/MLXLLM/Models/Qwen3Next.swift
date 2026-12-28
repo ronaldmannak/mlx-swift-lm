@@ -897,7 +897,7 @@ public class Qwen3NextModel: Module, LLMModel, KVCacheDimensionProvider {
         }
     }
 
-    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
         var sanitizedWeights = weights
 
         sanitizedWeights = filterLMHeadWeights(
@@ -908,23 +908,11 @@ public class Qwen3NextModel: Module, LLMModel, KVCacheDimensionProvider {
             sanitizedWeights[key] = nil
         }
 
-        if sanitizedWeights["model.layers.0.mlp.experts.0.up_proj.weight"] == nil {
-            return sanitizedWeights
-        }
-
-        for l in 0 ..< configuration.hiddenLayers {
-            let prefix = "model.layers.\(l).mlp"
-            for n in ["up_proj", "down_proj", "gate_proj"] {
-                let key = "\(prefix).experts.0.\(n).weight"
-                if sanitizedWeights[key] != nil {
-                    let toJoin = (0 ..< configuration.numExperts).map { e in
-                        sanitizedWeights.removeValue(
-                            forKey: "\(prefix).experts.\(e).\(n).weight")!
-                    }
-                    sanitizedWeights["\(prefix).switch_mlp.\(n).weight"] = MLX.stacked(toJoin)
-                }
-            }
-        }
+        guard
+            try stackExpertWeights(
+                &sanitizedWeights, layers: 0 ..< configuration.hiddenLayers,
+                count: configuration.numExperts)
+        else { return sanitizedWeights }
 
         let normSuffixes = [
             ".input_layernorm.weight",

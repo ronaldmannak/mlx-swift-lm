@@ -34,7 +34,7 @@ final class Qwen3MoESanitizeTests: XCTestCase {
     func testTiedEmbeddingsRemoveEveryQuantizedLMHeadTensor() throws {
         let model = Qwen3MoEModel(try makeConfig(tieWordEmbeddings: true))
         let value = MLXArray.zeros([1])
-        let sanitized = model.sanitize(weights: [
+        let sanitized = try model.sanitize(weights: [
             "lm_head.weight": value,
             "lm_head.scales": value,
             "lm_head.biases": value,
@@ -48,7 +48,7 @@ final class Qwen3MoESanitizeTests: XCTestCase {
     func testUntiedEmbeddingsPreserveQuantizedLMHeadTensors() throws {
         let model = Qwen3MoEModel(try makeConfig(tieWordEmbeddings: false))
         let value = MLXArray.zeros([1])
-        let sanitized = model.sanitize(weights: [
+        let sanitized = try model.sanitize(weights: [
             "lm_head.weight": value,
             "lm_head.scales": value,
             "lm_head.biases": value,
