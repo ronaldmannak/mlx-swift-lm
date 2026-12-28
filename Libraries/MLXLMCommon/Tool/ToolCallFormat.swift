@@ -85,6 +85,7 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
 
     /// XML function format used by Nemotron, Qwen3 Coder, Qwen3 Next, and similar models.
     /// Example: `<tool_call><function=name><parameter=key>value</parameter></function></tool_call>`
+    /// MiMo Distill also writes JSON arguments inside the function tags.
     case xmlFunction = "xml_function"
 
     /// Qwen 3.5's XML function format with a framed Hermes-JSON compatibility dialect.
@@ -207,6 +208,9 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
         if self == .dsmlV41 { return DeepseekV41ToolCallParser.frameEnd(in: text) }
         if self == .hyV4 { return HyV4ToolCallParser.frameEnd(in: text) }
         if endTag == ToolCallFrameScanner.endTag {
+            if self == .xmlFunction, let frame = XMLFunctionParser.jsonFrame(in: text) {
+                return frame.end
+            }
             return ToolCallFrameScanner.frameEnd(in: text)
         }
         return text.range(of: endTag).map(\.upperBound)
