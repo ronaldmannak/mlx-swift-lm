@@ -109,6 +109,7 @@ public final class SabiNoemaModel: Module, LLMModel, KVCacheDimensionProvider {
 
     private let mediaRoPE: Qwen4ExpMRoPE
     private let verifyLinear = KeyedCompiledTraces<Int, Qwen35DecoderLayer>()
+    private let verifyPair = KeyedCompiledTraces<Int, Qwen35DecoderLayer>()
 
     init(_ config: Qwen35TextConfiguration) {
         mediaRoPE = Qwen4ExpMRoPE(dimensions: 64, base: config.ropeTheta, sections: [11, 11, 10])
@@ -154,7 +155,7 @@ public final class SabiNoemaModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 
     private func runVisits(
-        _ input: MLXArray, captureLayers: [Int], lastOnly: Bool = false,
+        _ input: MLXArray, captureLayers: [Int], lastOnly: Bool = false, paired: Bool = false,
         step: (Qwen35DecoderLayer, MLXArray, Int) -> MLXArray
     ) -> (logits: MLXArray, hidden: [MLXArray]) {
         let model = languageModel.model
@@ -166,7 +167,21 @@ public final class SabiNoemaModel: Module, LLMModel, KVCacheDimensionProvider {
             if visit >= 16 && visit <= 80 && visit.isMultiple(of: 4) {
                 bank.append(x)
                 normalized.append(router.normalized(x))
-                if visit >= 48 { x = router.route(bank, normalized, site: (visit - 48) / 4) }
+                if visit >= 48 {
+                    let site = (visit - 48) / 4
+                    if paired {
+                        // Keep the FP32 routing projections and depth reductions at one row.
+                        let rows = (0 ..< 2).map { i in
+                            let row = i ..< (i + 1)
+                            return router.route(
+                                bank.map { $0[0..., row] }, normalized.map { $0[0..., row] },
+                                site: site)
+                        }
+                        x = concatenated(rows, axis: 1)
+                    } else {
+                        x = router.route(bank, normalized, site: site)
+                    }
+                }
                 // Sabi's vllm-loopres reports layer 47 after the exit router.
                 if visit == 80 && captureLayers.contains(47) { captured[47] = x }
             }
@@ -178,8 +193,10 @@ public final class SabiNoemaModel: Module, LLMModel, KVCacheDimensionProvider {
         }
         let head = languageModel.lmHead!
         let hidden = model.norm(x)
-        let logits = head(
-            lastOnly ? quantizedVocabularyProjectionInput(hidden, projection: head) : hidden)
+        let logits =
+            paired
+            ? dflash2Projection(head, hidden)
+            : head(lastOnly ? quantizedVocabularyProjectionInput(hidden, projection: head) : hidden)
         return (logits, captureLayers.map { captured[$0]! })
     }
 
@@ -230,6 +247,30 @@ extension SabiNoemaModel: BatchDecodableModel, ResumablePrefillModel, TensorPara
     }
 }
 
+extension Qwen35DecoderLayer {
+    // Noema only has dense MLPs. Share the weights while retaining one-token reductions.
+    fileprivate func pairedNoemaMLP(_ x: MLXArray, first: MLXArray, second: MLXArray) -> MLXArray {
+        let dense = mlp as! Qwen3NextMLP
+        let h = x + concatenated([first, second], axis: 1)
+        let input = postAttentionLayerNorm(h)
+        let gate = dflash2Projection(dense.gateProj, input)
+        let up = dflash2Projection(dense.upProj, input)
+        return h + dflash2Projection(dense.downProj, swiGLU(gate, up))
+    }
+
+    fileprivate func pairedNoemaLinear(_ x: MLXArray, conv: MLXArray, recurrent: MLXArray)
+        -> [MLXArray]
+    {
+        let gdn = linearAttn!
+        let first = gdn.verifyForward(
+            inputLayerNorm(x[0..., ..<1]), convState: conv, recState: recurrent)
+        let second = gdn.verifyForward(
+            inputLayerNorm(x[0..., 1...]), convState: first.convState, recState: first.recurrent)
+        let out = pairedNoemaMLP(x, first: first.output, second: second.output)
+        return [out, first.recurrent] + first.capture.arrays + second.capture.arrays
+    }
+}
+
 extension SabiNoemaModel: DFlash2TargetModel, DFlash2NextTokenTarget, OrderedDFlash2Target {
     // The drafter targets 64 physical blocks. Cache state follows all 96 visits.
     public var dflash2Geometry: DFlash2Geometry { languageModel.dflash2Geometry }
@@ -276,11 +317,59 @@ extension SabiNoemaModel: DFlash2TargetModel, DFlash2NextTokenTarget, OrderedDFl
         var acceptance = stopAtRejection ? OrderedDFlash2Acceptance() : nil
         var logits = [MLXArray]()
         var taps = request.captureLayers.map { _ in [MLXArray]() }
-        for i in 0 ..< request.tokens.dim(1) {
-            let input = dflash2Embedding(request.tokens[0..., i ..< (i + 1)])
+        let width = stopAtRejection && request.pairedRows && !languageModel.model.isSharded ? 2 : 1
+        let count = request.tokens.dim(1)
+        for i in stride(from: 0, to: count, by: width) {
+            let end = min(i + width, count)
+            let paired = end - i == 2
+            let input = dflash2Embedding(request.tokens[0..., i ..< end])
             var slot = 0
-            let row = runVisits(input, captureLayers: request.captureLayers, lastOnly: true) {
-                layer, x, visit in
+            let row = runVisits(
+                input, captureLayers: request.captureLayers, lastOnly: true, paired: paired
+            ) { layer, x, visit in
+                if paired {
+                    if let gdn = layer.linearAttn {
+                        let trace = verifyPair.trace(Self.visits[visit]) {
+                            CompiledTrace<Qwen35DecoderLayer>(
+                                state: { [$0] + $0.linearAttn!.fusedProjectionTraceState },
+                                body: { layer, args in
+                                    layer.pairedNoemaLinear(
+                                        args[0], conv: args[1], recurrent: args[2])
+                                })
+                        }
+                        let state = scratch[slot]
+                        let output = trace(layer, [x, state.conv, state.recurrent])
+                        let arrays = output.dropFirst(2)
+                        let size = arrays.count / 2
+                        captures[slot].append(
+                            GatedDeltaCapture(
+                                arrays: Array(arrays.prefix(size)), aLog: gdn.aLog,
+                                dtBias: gdn.dtBias, initialState: state.recurrent))
+                        captures[slot].append(
+                            GatedDeltaCapture(
+                                arrays: Array(arrays.suffix(size)), aLog: gdn.aLog,
+                                dtBias: gdn.dtBias, initialState: output[1]))
+                        slot += 1
+                        return output[0]
+                    }
+                    // Each query attends to precisely its own prefix without a mask.
+                    let first = layer.decodeAttentionStep(
+                        x[0..., ..<1], mask: .none, cache: cache[visit])
+                    let second = layer.decodeAttentionStep(
+                        x[0..., 1...], mask: .none, cache: cache[visit])
+                    let trace = verifyPair.trace(Self.visits[visit]) {
+                        CompiledTrace<Qwen35DecoderLayer> { layer, args in
+                            let attention = layer.selfAttn!
+                            let a = attention.mergeHeadsAndProject(
+                                attention: args[1], gate: args[2])
+                            let b = attention.mergeHeadsAndProject(
+                                attention: args[3], gate: args[4])
+                            return [layer.pairedNoemaMLP(args[0], first: a, second: b)]
+                        }
+                    }
+                    return trace(
+                        layer, [x, first.attention, first.gate, second.attention, second.gate])[0]
+                }
                 guard let gdn = layer.linearAttn else {
                     return layer(x, attentionMask: .none, ssmMask: nil, cache: cache[visit])
                 }
@@ -302,10 +391,17 @@ extension SabiNoemaModel: DFlash2TargetModel, DFlash2NextTokenTarget, OrderedDFl
                 slot += 1
                 return output[0]
             }
+            let more = acceptance?.advance(row.logits, request: request) ?? true
+            if paired, acceptance!.tokens.count < end {
+                // A first-row rejection leaves the second row entirely speculative.
+                logits.append(row.logits[0..., ..<1])
+                for layer in taps.indices { taps[layer].append(row.hidden[layer][0..., ..<1]) }
+                for index in captures.indices { captures[index].removeLast() }
+                break
+            }
             logits.append(row.logits)
             for layer in taps.indices { taps[layer].append(row.hidden[layer]) }
-            if acceptance?.advance(row.logits, request: request) == false { break }
-            guard i + 1 < request.tokens.dim(1) else { break }
+            guard more, end < count else { break }
             for index in scratch.indices {
                 scratch[index] = captures[index].last!.replayInOrder(count: 1)
             }

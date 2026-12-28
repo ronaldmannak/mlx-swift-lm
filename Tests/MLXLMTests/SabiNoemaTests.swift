@@ -224,6 +224,79 @@ extension SabiNoemaTests {
         #expect(abs(actual - expected).max().item(Float.self) < MatmulPrecision.splitTolerance)
     }
 
+    @Test func pairedDFlashPreservesTheOrdinaryPrefix() throws {
+        let model = try withRandomState(MLXRandom.RandomState(seed: 11)) { try Self.model() }
+        quantize(model: model, groupSize: 32, bits: 4)
+        try model.prepare()
+        eval(model)
+        let prompt = MLXArray([Int32(3), 17, 42, 8]).reshaped(1, -1)
+        let layers = [5, 19, 33, 47, 61]
+        let reference = try model.newCache(parameters: nil)
+        eval(model(prompt, cache: reference))
+        var inputs: [Int32] = [29]
+        var logits = [MLXArray]()
+        var taps = layers.map { _ in [MLXArray]() }
+
+        // Reject at either position in the first pair, then accept both and score an odd tail.
+        for kept in 1 ... 3 {
+            let row = model.dflash2Prefill(
+                MLXArray([inputs.last!]).reshaped(1, 1), cache: reference, captureLayers: layers)
+            inputs.append(argMax(row.logits, axis: -1).item(Int32.self))
+            logits.append(row.logits)
+            for index in taps.indices { taps[index].append(row.hidden[index]) }
+
+            var tokens = Array(inputs.prefix(kept))
+            if kept < 3 { tokens.append((inputs[kept] + 1) % 128) }
+            if kept == 1 { tokens.append(7) }
+            let cache = try model.newCache(parameters: nil)
+            eval(model(prompt, cache: cache))
+            let offsets = cache.map(\.offset)
+            var request = DFlash2VerifyRequest(
+                tokens: MLXArray(tokens).reshaped(1, -1),
+                position: MLXArray([Int32(prompt.dim(1))]), positionUpperBound: prompt.dim(1) + 2,
+                captureLayers: layers)
+            request.pairedRows = true
+            let result = model.verifyInOrder(request, cache: cache, stopAtRejection: true)
+            let accepted = try #require(result.orderedAcceptance)
+            #expect(accepted.targetModelCalls == (kept + 1) / 2)
+            #expect(accepted.verifiedRows == max(2, kept))
+            #expect(accepted.tokens == Array(inputs.dropFirst()))
+            #expect(cache.map(\.offset) == offsets)
+            #expect(arrayEqual(result.logits, concatenated(logits, axis: 1)).item(Bool.self))
+            try #require(result.hidden.count == taps.count)
+            for (actual, expected) in zip(result.hidden, taps) {
+                #expect(arrayEqual(actual, concatenated(expected, axis: 1)).item(Bool.self))
+            }
+
+            // Compare the normal fast commit and cancellation replay with ordinary decode.
+            let count = prompt.dim(1) + kept
+            let recurrent = cache.compactMap { $0 as? MambaCache }
+            try #require(result.recurrentCaptures.count == recurrent.count)
+            try #require(accepted.lastRow.count == recurrent.count)
+            for (i, entry) in recurrent.enumerated() {
+                let capture = result.recurrentCaptures[i]
+                #expect(capture.q.dim(1) == kept)
+                let replay = capture.replay(validCount: MLXArray(Int32(kept)))
+                let final = accepted.lastRow[i].replayInOrder(count: 1)
+                #expect(arrayEqual(final.conv, replay.conv).item(Bool.self))
+                #expect(arrayEqual(final.recurrent, replay.recurrent).item(Bool.self))
+                entry[0] = final.conv
+                entry[1] = final.recurrent
+                entry.offset = count
+            }
+            for case let entry as KVCacheSimple in cache { entry.commitRows(count: count) }
+            for (actual, expected) in zip(cache, reference) {
+                #expect(actual.offset == count)
+                // Ordinary Mamba.advance only tracks padding. Attention tracks absolute offsets.
+                if expected is KVCacheSimple { #expect(actual.offset == expected.offset) }
+                try #require(actual.state.count == expected.state.count)
+                for (a, b) in zip(actual.state, expected.state) {
+                    #expect(arrayEqual(a, b).item(Bool.self))
+                }
+            }
+        }
+    }
+
     @Test func dflashReplaysOnlyTheAcceptedPrefixAcrossBothPasses() throws {
         let model = try withRandomState(MLXRandom.RandomState(seed: 11)) { try Self.model() }
         quantize(model: model, groupSize: 32, bits: 4)
