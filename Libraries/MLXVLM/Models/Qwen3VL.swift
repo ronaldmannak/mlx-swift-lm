@@ -1379,7 +1379,7 @@ enum Qwen3VLLanguage {
                 if let embeds = deepstackEmbeds, index < embeds.count,
                     let deepstackIndices
                 {
-                    hidden = applyDeepstack(
+                    hidden = Self.applyDeepstack(
                         hiddenStates: hidden,
                         visualIndices: deepstackIndices,
                         visualEmbeds: embeds[index])
@@ -1389,16 +1389,15 @@ enum Qwen3VLLanguage {
             return finalNorm ? norm(hidden) : hidden
         }
 
-        private func applyDeepstack(
+        static func applyDeepstack(
             hiddenStates: MLXArray,
             visualIndices: MLXArray,
             visualEmbeds: MLXArray
         ) -> MLXArray {
-            let result = hiddenStates
-            result[0..., visualIndices, 0...] =
-                result[0..., visualIndices, 0...] + visualEmbeds
-
-            return result
+            // Visual positions are flat across the batch, just as in the embedding scatter.
+            let rows = hiddenStates.reshaped(-1, hiddenStates.dim(-1))
+            rows[visualIndices] = rows[visualIndices] + visualEmbeds
+            return rows.reshaped(hiddenStates.shape)
         }
     }
 
@@ -1760,45 +1759,65 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
         languageModel.model.layers
     }
 
-    static func mergeInputIdsWithImageFeatures(
-        imageFeatures: MLXArray,
-        inputEmbeds: MLXArray,
-        inputIds: MLXArray,
-        imageTokenIndex: Int,
-        videoTokenIndex: Int
-    ) throws -> (MLXArray, [Int]) {
-        let imageMask = (inputIds .== MLXArray(imageTokenIndex))
-        let videoMask = (inputIds .== MLXArray(videoTokenIndex))
-        let specialMask = (imageMask .|| videoMask)
+    /// Chunked prefill slices visual rows in prompt order. The tower emits images before videos.
+    struct VisualRows {
+        let indices: [Int]
+        private let featureOrder: MLXArray?
 
-        // Flat positions of the visual tokens, the same indexing `applyDeepstack` scatters
-        // by. Everything below derives from these: broadcasting the mask across the hidden
-        // dimension only to read it back would download `batch * seq * hidden` bools.
-        let visualIndices = nonZero(specialMask)
-
-        let hiddenSize = inputEmbeds.dim(-1)
-        guard visualIndices.count * hiddenSize == imageFeatures.size else {
-            throw Qwen3VLError.featureTokenMismatch(
-                expected: visualIndices.count, actual: imageFeatures.dim(0))
+        init(
+            inputIds: MLXArray, imageToken: Int, videoToken: Int,
+            imageFrames: [THW]?, videoFrames: [THW]?, mergeSize: Int
+        ) throws {
+            func count(_ frames: [THW]?) -> Int {
+                (frames ?? []).reduce(0) { $0 + $1.product / (mergeSize * mergeSize) }
+            }
+            let images = count(imageFrames)
+            let videos = count(videoFrames)
+            let tags = MLX.where(
+                inputIds .== videoToken, MLXArray(UInt8(2)),
+                (inputIds .== imageToken).asType(.uint8))
+            var indices = [Int]()
+            var order = [Int32]()
+            var image = 0
+            var video = 0
+            for (index, tag) in tags.asArray(UInt8.self).enumerated() where tag != 0 {
+                indices.append(index)
+                if tag == 1 {
+                    if videos > 0 { order.append(Int32(image)) }
+                    image += 1
+                } else {
+                    if images > 0 { order.append(Int32(images + video)) }
+                    video += 1
+                }
+            }
+            guard image == images else {
+                throw Qwen3VLError.featureTokenMismatch(expected: image, actual: images)
+            }
+            guard video == videos else {
+                throw Qwen3VLError.featureTokenMismatch(expected: video, actual: videos)
+            }
+            self.indices = indices
+            // Skip the gather for a single modality and already ordered mixed prompts.
+            featureOrder = order.indices.contains { order[$0] != Int32($0) } ? MLXArray(order) : nil
         }
-        guard !visualIndices.isEmpty else { return (inputEmbeds, visualIndices) }
 
-        // Scatter over a [batch * seq, hidden] view so one row index places a whole embedding.
-        let result = inputEmbeds.reshaped([-1, hiddenSize])
-        result[MLXArray(visualIndices.map { Int32($0) }), 0...] =
-            imageFeatures.reshaped([visualIndices.count, hiddenSize])
-
-        return (result.reshaped(inputEmbeds.shape), visualIndices)
-    }
-
-    private static func nonZero(_ mask: MLXArray) -> [Int] {
-        let values = mask.asArray(Bool.self)
-        var indices: [Int] = []
-        indices.reserveCapacity(values.count)
-        for (idx, value) in values.enumerated() where value {
-            indices.append(idx)
+        func ordered(_ features: MLXArray, like embeddings: MLXArray) throws -> MLXArray {
+            let width = embeddings.dim(-1)
+            guard features.shape == [indices.count, width] else {
+                throw Qwen3VLError.featureTokenMismatch(
+                    expected: indices.count, actual: features.dim(0))
+            }
+            let rows = features.asType(embeddings.dtype)
+            return featureOrder.map { rows[$0] } ?? rows
         }
-        return indices
+
+        func replacing(_ embeddings: MLXArray, with features: MLXArray) throws -> MLXArray {
+            let rows = try ordered(features, like: embeddings)
+            guard !indices.isEmpty else { return embeddings }
+            let result = embeddings.reshaped(-1, embeddings.dim(-1))
+            result[MLXArray(indices.map(Int32.init))] = rows
+            return result.reshaped(embeddings.shape)
+        }
     }
 
     private func combinedFrames(
@@ -1809,14 +1828,6 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
         if let imageFrames { frames.append(contentsOf: imageFrames) }
         if let videoFrames { frames.append(contentsOf: videoFrames) }
         return frames
-    }
-
-    private func cumulativeSplitIndices(from sizes: [Int]) -> [Int] {
-        var sum = 0
-        return sizes.dropLast().map { size in
-            sum += size
-            return sum
-        }
     }
 
     /// The vision tower, the image→token merge, and the per-layer deepstack
@@ -1865,26 +1876,15 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
         let inputIds = tokens.ndim == 1 ? tokens[.newAxis, 0...] : tokens
         let textEmbeds = languageModel.model.embedTokens(inputIds)
         let (visionHidden, deepstackOutputs) = visionModel(pixelValues, gridTHW: framesList)
-        let mergeSize = config.visionConfiguration.spatialMergeSize
-        let splits = framesList.map { $0.product / (mergeSize * mergeSize) }
-        let splitIndices = cumulativeSplitIndices(from: splits)
-        let featureSlices = visionHidden.split(indices: splitIndices)
-        let flattenedFeatures = concatenated(featureSlices).asType(textEmbeds.dtype)
-
-        let (mergedEmbeds, visualIndices) = try Self.mergeInputIdsWithImageFeatures(
-            imageFeatures: flattenedFeatures,
-            inputEmbeds: textEmbeds,
-            inputIds: inputIds,
-            imageTokenIndex: config.imageTokenIndex,
-            videoTokenIndex: config.videoTokenIndex)
-
-        result.inputEmbeddings = mergedEmbeds
-        result.visualIndices = visualIndices
-
+        let rows = try VisualRows(
+            inputIds: inputIds, imageToken: config.imageTokenIndex,
+            videoToken: config.videoTokenIndex, imageFrames: result.imageFrames,
+            videoFrames: result.videoFrames, mergeSize: config.visionConfiguration.spatialMergeSize)
+        result.inputEmbeddings = try rows.replacing(textEmbeds, with: visionHidden)
+        result.visualIndices = rows.indices
         if !deepstackOutputs.isEmpty {
-            result.deepstackEmbeds = deepstackOutputs.map { layerFeatures in
-                let slices = layerFeatures.split(indices: splitIndices)
-                return concatenated(slices).asType(textEmbeds.dtype)
+            result.deepstackEmbeds = try deepstackOutputs.map {
+                try rows.ordered($0, like: textEmbeds)
             }
         }
 
