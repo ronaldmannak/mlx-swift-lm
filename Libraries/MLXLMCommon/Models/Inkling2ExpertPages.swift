@@ -42,7 +42,7 @@ package struct Inkling2ExpertPages {
         readMode: ReadMode = .mapped
     ) throws {
         let text = configuration.text
-        guard configuration.modelType == "inkling2_loop", text.loop != nil,
+        guard configuration.modelType == "inkling2_loop", let loop = text.loop,
             text.hiddenLayers == 24, text.routedExperts == 128, text.expertsPerToken == 8,
             text.hiddenSize == 2304, text.intermediateSize == 1152,
             ((27 << 20) ... Inkling2ExpertPlan.maximumCacheBytes).contains(cacheBytes)
@@ -72,7 +72,9 @@ package struct Inkling2ExpertPages {
             try Self.take(&tensors, name: name, quantization: quantization)
         }
         guard tensors.isEmpty else { throw Self.invalid("unexpected routed weights") }
-        let byLayer = try Self.allocatePools(weights, cacheBytes: cacheBytes, readMode: readMode)
+        let byLayer = try Self.allocatePools(
+            weights, cacheBytes: cacheBytes, readMode: readMode,
+            pinned: Self.pinnedLayers(loop: loop, cacheBytes: cacheBytes, readMode: readMode))
         var seen = Set<ObjectIdentifier>()
         pools = byLayer.filter { seen.insert(ObjectIdentifier($0)).inserted }
         for pool in pools { pool.monitorPressure() }
@@ -88,9 +90,9 @@ package struct Inkling2ExpertPages {
 
     // A bank's planes have fixed strides. Share it only across layers with identical
     // packed shapes. Reserve one top-8 route per layout before splitting spare bytes.
-    static func allocatePools(_ weights: [[Tensor]], cacheBytes: Int, readMode: ReadMode) throws
-        -> [Pool]
-    {
+    static func allocatePools(
+        _ weights: [[Tensor]], cacheBytes: Int, readMode: ReadMode, pinned: Range<Int> = 0 ..< 0
+    ) throws -> [Pool] {
         let layouts = Dictionary(grouping: weights.indices) { i in weights[i].map { $0.spec.shape }
         }
         let groups = layouts.values.map { indices in
@@ -110,10 +112,31 @@ package struct Inkling2ExpertPages {
             let slots = 8 + spare * (capacity - 8) / max(1, full - minimum)
             let pool = Pool(
                 layout: weights[indices[0]], cacheBytes: slots * stride, readMode: readMode,
-                layerCount: indices.count)
+                layerIndices: indices, pinned: pinned)
             for i in indices { result[i] = pool }
         }
         return weights.indices.map { result[$0]! }
+    }
+
+    // Mini visits the core three times per token. Keep a measured prefix
+    // resident and leave the rest of the grant for on-demand reads.
+    static func pinnedLayers(
+        loop: Inkling2LoopConfiguration, cacheBytes: Int, readMode: ReadMode
+    ) -> Range<Int> {
+        let full = Inkling2ExpertPlan.maximumCacheBytes
+        guard readMode == .positional, loop.core == 6 ..< 18, loop.passes == 3,
+            cacheBytes < full
+        else { return 0 ..< 0 }
+
+        let count: Int
+        switch cacheBytes {
+        case (8 << 30)...: return loop.core
+        case (6 << 30)...: count = 10
+        case (full / 2)...: count = 6
+        case (4 << 30)...: count = 2
+        default: return 0 ..< 0
+        }
+        return loop.coreStart ..< (loop.coreStart + count)
     }
 
     // A partial grant can release prompt scratch before allocating the decode bank.
@@ -171,19 +194,34 @@ package struct Inkling2ExpertPages {
                 transpose: true, groupSize: 64, bits: bits, sortedIndices: sorted)
         }
 
+        func decodeWeights(batchSize: Int, topK: Int, forward: Forward?) -> [MLXArray]? {
+            guard let weights = pool.decodeWeights(layer: index, requests: batchSize * topK)
+            else { return nil }
+            // Releasing a mutable bank takes the same lock as the lookup.
+            forward?.finish()
+            return weights
+        }
+
+        func project(
+            _ x: MLXArray, indices: MLXArray, weights: [MLXArray],
+            orderRows: Bool = false, prompt: Bool = false
+        ) -> MLXArray {
+            // Only prompts report sorted routes. MLX selects that kernel by bank size.
+            Inkling2Experts.project(
+                x, indices: indices, quantized: true,
+                gateCap: gateCap, upCap: upCap, orderRows: orderRows,
+                gateUp: { Self.project(weights[0 ..< 3], $0, $1, $2 && prompt) },
+                down: { Self.project(weights[3 ..< 6], $0, $1, $2 && prompt) })
+        }
+
         func callAsFunction(
             _ x: MLXArray, indices: MLXArray, orderRows: Bool = false, forward: Forward? = nil
         ) -> MLXArray {
             pool.withWeights(layer: index, tensors: tensors, x, indices: indices, forward: forward)
             {
                 bank, x, routes, prompt in
-                // MLX picks its sorted kernel from the number of rows in the bank, which can
-                // be small while decoding. Only prompts report sorted routes.
-                Inkling2Experts.project(
-                    x, indices: routes, quantized: true,
-                    gateCap: gateCap, upCap: upCap, orderRows: orderRows,
-                    gateUp: { Self.project(bank.weights[0 ..< 3], $0, $1, $2 && prompt) },
-                    down: { Self.project(bank.weights[3 ..< 6], $0, $1, $2 && prompt) })
+                project(
+                    x, indices: routes, weights: bank.weights, orderRows: orderRows, prompt: prompt)
             }
         }
     }
@@ -201,7 +239,8 @@ package struct Inkling2ExpertPages {
         fileprivate let experts: Int
         fileprivate let stride: Int
         private var rows: Int
-        private let layerCount: Int
+        private let fits: Bool
+        private let pinned: Set<Int>
         // Whole layers are immutable. MLX can keep using them after a pressure trim.
         private var complete = [Int: ExpertBank]()
         private var decode: ExpertBank?
@@ -209,18 +248,23 @@ package struct Inkling2ExpertPages {
         /// Calls until MLX can give back a dropped bank.
         private var stale = 0
         private var requests = 0
+        private var traceVisits = 0
         private var readbacks = 0
         private var misses = 0
         private var grouped = 0
 
         init(
-            layout: [Tensor], cacheBytes: Int, readMode: ReadMode = .mapped, layerCount: Int = 0
+            layout: [Tensor], cacheBytes: Int, readMode: ReadMode = .mapped,
+            layerIndices: [Int] = [], pinned: Range<Int> = 0 ..< 0
         ) {
-            self.layerCount = layerCount
             self.readMode = readMode
             experts = layout[0].spec.shape[0]
             stride = layout.reduce(0) { $0 + $1.stride }
             maximum = max(8, cacheBytes / stride)
+            fits = !layerIndices.isEmpty && maximum >= layerIndices.count * experts
+            // Layer IDs are global. Reserve only this layout's share, leaving one mutable route.
+            let limit = (maximum - 8) / experts
+            self.pinned = fits ? [] : Set(layerIndices.filter(pinned.contains).prefix(limit))
             rows = maximum
         }
 
@@ -261,11 +305,23 @@ package struct Inkling2ExpertPages {
             lock.withLock {
                 [
                     "capacityBytes": rows * stride, "decodeRequests": requests,
+                    "mutableBytes": decode?.byteCount ?? 0,
                     "decodeMisses": misses, "decodeBytes": misses * stride,
                     "completeLayers": complete.count, "decodeReadbacks": readbacks,
                     "groupedBytes": grouped * stride, "scratchBytes": experts * stride,
-                    "trims": trims,
+                    "decodeTraceVisits": traceVisits, "trims": trims,
                 ]
+            }
+        }
+
+        /// A trim can drop the bank while an in-flight trace still owns its arrays.
+        func decodeWeights(layer: Int, requests count: Int) -> [MLXArray]? {
+            guard fits || pinned.contains(layer) else { return nil }
+            return lock.withLock {
+                guard let bank = complete[layer] else { return nil }
+                requests += count
+                traceVisits += 1
+                return bank.weights
             }
         }
 
@@ -286,7 +342,6 @@ package struct Inkling2ExpertPages {
                 }
             }
             let prefill = indices.dim(-2) != 1
-            let fits = layerCount > 0 && maximum >= layerCount * experts
             func projectComplete(_ bank: ExpertBank) -> MLXArray {
                 if !prefill { requests += indices.size }
                 let output = project(bank, x, indices, prefill)
@@ -294,12 +349,14 @@ package struct Inkling2ExpertPages {
                 if prefill || forward == nil { eval(output) }
                 return output
             }
-            // An immutable bank needs no CPU routes, even on the first visit.
-            // Only the mutable path relies on the next route read to finish prior work.
+            // Partial grants first fill whole layers at decode. Subsequent prompts
+            // can reuse them without reading routes on the CPU.
+            let mayPromote = fits || (!prefill && pinned.contains(layer))
             var needsRoutes = true
-            if fits {
+            if fits || pinned.contains(layer) {
                 let output = lock.withLock {
-                    needsRoutes = pressure != .normal || (!prefill && rows != maximum)
+                    needsRoutes =
+                        !mayPromote || pressure != .normal || (!prefill && rows != maximum)
                     return complete[layer].map(projectComplete)
                 }
                 if let output {
@@ -322,11 +379,10 @@ package struct Inkling2ExpertPages {
                 if prefill && pressure == .normal { resize(maximum) }
                 // Recheck after waiting. Any prompt length can start a fully cached
                 // request, including a single position with no separate prefill.
-                if fits, pressure == .normal, rows == maximum {
+                if mayPromote, pressure == .normal, rows == maximum {
                     if let bank = complete[layer] { return projectComplete(bank) }
-                    // No forward still owns the mutable banks. Release the decode
-                    // allocation before filling layers and reuse any prompt scratch.
-                    if decode != nil {
+                    // Only a full grant replaces the shared bank.
+                    if fits, decode != nil {
                         decode = nil
                         Memory.clearCache()
                     }
@@ -345,11 +401,13 @@ package struct Inkling2ExpertPages {
                 // Decoding feeds one position per row.
                 if indices.dim(-2) == 1 {
                     prompt = nil
-                    let bank = decode ?? ExpertBank(capacity: rows, planes: planes)
+                    let reserved = rows == maximum ? pinned.count * experts : 0
+                    let bank = decode ?? ExpertBank(capacity: rows - reserved, planes: planes)
                     decode = bank
                     let keys = ids.map { layer * experts + $0 }
                     let count = indices.dim(-1)
-                    let groups = expertRowGroups(keys, rows: keys.count / count, capacity: rows)
+                    let groups = expertRowGroups(
+                        keys, rows: keys.count / count, capacity: bank.capacity)
                     var outputs = [MLXArray]()
                     for group in groups {
                         // Finish a group before the next one replaces its experts.
