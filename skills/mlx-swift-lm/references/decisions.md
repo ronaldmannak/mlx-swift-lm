@@ -37,6 +37,7 @@ full reference, with the precision notes.
 | `fastino/GLiDE-0.4B` (bfloat16) | text, JSON | 0.79 GB |
 | `fastino/GLiNER2.5-multi-Decide` (float32) | text, JSON | 1.1 GB |
 | `pratikgx/NVIDIA-Nemotron-3.5-Decision-8B-mlx-4bit` | text, JSON | 4.8 GB |
+| `pratikgx/bison-1-MLX-4bit` | text, JSON | 17.3 GB |
 
 GLiNER uses the question name as the task and appends the instructions and option
 descriptions. It scores all questions together, so they can influence one another.
@@ -51,6 +52,8 @@ added tokens.
   `VLMModelFactory` loads d1-3B as a plain LFM2-VL chat model.
 - Keep OneJev’s `decision_config.json` beside `config.json` so the factory recognizes it.
 - Keep Nemotron’s `decision.json`. It runs a separate bidirectional pass per question.
+- Keep Bison’s `readout.json`. Use the text conversion with Baseten’s attention overrides.
+  The tokenizer determines whether 26 or 256 answer labels fit.
 
 ## Loading
 

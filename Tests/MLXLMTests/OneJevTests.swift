@@ -34,7 +34,7 @@ struct OneJevTests {
         #expect(abs(probabilities[1] - 0.73105858) < 1e-7)
     }
 
-    private struct SlotTokenizer: Tokenizer {
+    struct SlotTokenizer: Tokenizer {
         func encode(text: String, addSpecialTokens: Bool) -> [Int] {
             if let index = OneJevPrompt.labels.firstIndex(of: text) { return [index] }
             return text.utf8.map { 256 + Int($0) }
