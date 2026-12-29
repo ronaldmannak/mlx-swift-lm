@@ -28,7 +28,9 @@ struct QwenDecisionConfig: Decodable {
     }
 }
 
-final class QwenDecision: Module, DecisionModel, InputOnlyEmbeddingsProviding {
+final class QwenDecision: Module, DecisionModel, InputOnlyEmbeddingsProviding,
+    AdditionalWeightFilesProviding
+{
     let config: Qwen35Configuration.TextConfiguration
     let format: any QwenDecisionFormat
     @ModuleInfo(key: "language_model") var backbone: Qwen35DecisionBackbone
@@ -52,8 +54,22 @@ final class QwenDecision: Module, DecisionModel, InputOnlyEmbeddingsProviding {
         try format.validate(tokenizer, vocabulary: config.vocabularySize)
     }
 
+    var additionalWeightFiles: [String] {
+        (format as? Decider)?.flash == true ? ["readout.safetensors"] : []
+    }
+
     // Mammoth keeps the original Hugging Face text keys and convolution layout.
     func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
+        if let decider = format as? Decider, decider.flash {
+            var mapped = weights
+            guard let table = mapped.removeValue(forKey: "weight"),
+                table.shape == [decider.codes.codes.count, config.hiddenSize]
+            else {
+                throw DecisionError.unsupportedModel("Invalid Decider Flash readout")
+            }
+            mapped["language_model.lm_head.weight"] = table
+            return mapped
+        }
         guard format is BaseLabs, weights["model.language_model.embed_tokens.weight"] != nil else {
             return weights
         }
