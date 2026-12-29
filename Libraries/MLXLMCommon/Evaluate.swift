@@ -759,9 +759,11 @@ public struct CategoricalSampler: LogitDistributionSampler {
     }
 
     public func sample(logits: MLXArray) -> MLXArray {
-        return withRandomState(randomState) {
-            categorical(logits * (1 / temp))
-        }
+        sample(logits: logits, key: randomState.next())
+    }
+
+    func sample(logits: MLXArray, key: MLXArray) -> MLXArray {
+        categorical(logits * (1 / temp), key: key)
     }
 
     public func logProbabilities(logits: MLXArray) -> MLXArray {
@@ -2150,18 +2152,16 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
             mainTokens = sampler.sample(logits: verifyLogits)
         }
 
-        // Compare and accept proposed tokens
-        eval(mainTokens, draftTokens)
-        let mainTokensList = mainTokens.asArray(Int.self)
-        let draftTokensList = concatenated(draftTokens).asArray(Int.self)
+        // Resolve drafts and target samples together, before widening any IDs in Swift.
+        let ids = concatenated(draftTokens + [mainTokens]).asArray(UInt32.self)
         var accepted = 0
         for i in 0 ..< numDraft {
-            guard mainTokensList[i] == draftTokensList[i] else {
+            guard ids[numDraft + i] == ids[i] else {
                 break
             }
 
             processor?.didSample(token: draftTokens[i])
-            pendingTokens.append(mainTokensList[i])
+            pendingTokens.append(Int(ids[i]))
             accepted += 1
         }
 
@@ -2169,7 +2169,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         // (either the correction token or the bonus token if all drafts matched)
         let finalToken = mainTokens[accepted ... accepted]
         processor?.didSample(token: finalToken)
-        pendingTokens.append(mainTokensList[accepted])
+        pendingTokens.append(Int(ids[numDraft + accepted]))
         recordLogProbabilities(
             of: [mainTokens[0 ... accepted]], model: [modelLogits[0 ... accepted]],
             processed: [verifyLogits[0 ... accepted]])
