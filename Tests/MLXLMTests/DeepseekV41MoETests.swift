@@ -148,6 +148,19 @@ final class DeepseekV41MoETests: XCTestCase {
     }
 
     func testStreamedOMLXExpertsMatchResident() throws {
+        try checkStreamedOMLXExperts(bits: [2, 2, 2])
+    }
+
+    func testThreeBitStreamedOMLXExpertsMatchResident() throws {
+        try checkStreamedOMLXExperts(bits: [3, 3, 3])
+    }
+
+    func testMixedStreamedOMLXExpertsMatchResident() throws {
+        try checkStreamedOMLXExperts(bits: [2, 3, 2])
+    }
+
+    private func checkStreamedOMLXExperts(bits: [Int]) throws {
+        let rowBytes = bits.reduce(0) { $0 + 64 * 64 * $1 / 8 + 64 * 4 }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
             UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -162,11 +175,11 @@ final class DeepseekV41MoETests: XCTestCase {
         var packed = [String: MLXArray]()
         for (offset, name) in ["w1", "w2", "w3"].enumerated() {
             let key = "language_model.layers.0.ffn.experts." + name
-            layout[key] = ["bits": 2, "mode": "affine", "group_size": 64]
+            layout[key] = ["bits": bits[offset], "mode": "affine", "group_size": 64]
             let values = ((MLXArray(0 ..< (expertCount * 64 * 64)) * (7 + offset)) % 23).asType(
                 .float32)
             let matrix = ((values - 11) / 64).reshaped(expertCount, 64, 64).asType(.bfloat16)
-            let (w, s, b) = MLX.quantized(matrix, groupSize: 64, bits: 2)
+            let (w, s, b) = MLX.quantized(matrix, groupSize: 64, bits: bits[offset])
             let shard = name + ".safetensors"
             let tensors = [
                 key + ".weight": w, key + ".scales": s, key + ".biases": try XCTUnwrap(b),
@@ -221,7 +234,7 @@ final class DeepseekV41MoETests: XCTestCase {
                 input, try XCTUnwrap(packed[key + ".weight"]),
                 scales: try XCTUnwrap(packed[key + ".scales"]),
                 biases: try XCTUnwrap(packed[key + ".biases"]), rhsIndices: ids, transpose: true,
-                groupSize: 64, bits: 2)
+                groupSize: 64, bits: try XCTUnwrap(config.omlx?.quantizedModules[key]?.bits))
         }
         let input = MLX.expandedDimensions(x, axes: [-2, -3])
         let hidden = try clampedSwiGLU(project(input, "w1"), project(input, "w3"), limit: 1)
@@ -229,7 +242,7 @@ final class DeepseekV41MoETests: XCTestCase {
             (hidden * scores[.ellipsis, .newAxis, .newAxis]).asType(x.dtype))
         let expected = try project(weighted, "w2").squeezed(axis: -2).asType(.float32).sum(axis: -2)
         XCTAssertGreaterThan(abs(expected).max().item(Float.self), 0)
-        for budget in [0, 3840, 3840 * expertCount] {
+        for budget in [0, rowBytes, rowBytes * expertCount] {
             let experts = try DeepseekV41StreamedExperts.load(
                 config, directory: directory, cacheBytes: budget)[0]
             // A later miss may evict the first batch before its lazy graph runs.
@@ -240,7 +253,7 @@ final class DeepseekV41MoETests: XCTestCase {
             XCTAssertLessThan(abs(expected[1 ..< 2] - other).max().item(Float.self), 0.001)
             let repeated = experts(x[1 ..< 2], ids[1 ..< 2], scores[1 ..< 2])
             XCTAssertLessThan(abs(other - repeated).max().item(Float.self), 0.001)
-            XCTAssertEqual(experts.statistics.hits, min(2, budget / 3840))
+            XCTAssertEqual(experts.statistics.hits, min(2, budget / rowBytes))
             for count in [1, 35, 1] {
                 let actual = experts(x[..<count], ids[..<count], scores[..<count])
                 XCTAssertEqual(actual.shape, [count, 64])
@@ -253,7 +266,7 @@ final class DeepseekV41MoETests: XCTestCase {
         optimized.shareEngramInputs = true
         optimized.seedPrompt = true
         let seeded = try DeepseekV41StreamedExperts.load(
-            config, directory: directory, cacheBytes: 4 * 3840, options: optimized)[0]
+            config, directory: directory, cacheBytes: 4 * rowBytes, options: optimized)[0]
         let unsigned = ids.asType(.uint32)
         let scan = seeded(x, unsigned, scores)
         XCTAssertLessThan(abs(scan - expected).max().item(Float.self), 0.001)
@@ -288,7 +301,7 @@ final class DeepseekV41MoETests: XCTestCase {
             // The last two cases cover 16 packed overflow rows and 17 transient rows.
             for (rows, slots) in [(1, 1), (2, 2), (2, 3), (10, 4), (10, 3)] {
                 let partial = try DeepseekV41StreamedExperts.load(
-                    config, directory: directory, cacheBytes: slots * 3840, prefill: .fast,
+                    config, directory: directory, cacheBytes: slots * rowBytes, prefill: .fast,
                     mapped: mapped, options: options)[0]
                 func step(_ start: Int) -> MLXArray {
                     let range = start ..< start + rows
@@ -318,7 +331,7 @@ final class DeepseekV41MoETests: XCTestCase {
                     abs(replaced - expected[rows ..< 2 * rows]).max().item(Float.self), 0.001)
             }
             let bank = try DeepseekV41StreamedExperts.load(
-                config, directory: directory, cacheBytes: 4 * 3840, prefill: .fast,
+                config, directory: directory, cacheBytes: 4 * rowBytes, prefill: .fast,
                 mapped: mapped, options: options)[0]
             func two(_ start: Int) -> MLXArray {
                 let range = start ..< start + 2
@@ -359,7 +372,7 @@ final class DeepseekV41MoETests: XCTestCase {
         for persistent in [false, true] {
             sampled.persistent = persistent
             let reader = try DeepseekV41StreamedExperts.load(
-                config, directory: directory, cacheBytes: 4 * 3840,
+                config, directory: directory, cacheBytes: 4 * rowBytes,
                 prefill: .fast, options: sampled)[0]
             eval(reader(x, ids, scores))
             XCTAssertEqual(reader.statistics.cached, 0)
@@ -379,7 +392,7 @@ final class DeepseekV41MoETests: XCTestCase {
             policy.persistent = persistent
             policy.frequency = true
             let reader = try DeepseekV41StreamedExperts.load(
-                config, directory: directory, cacheBytes: 4 * 3840, options: policy)[0]
+                config, directory: directory, cacheBytes: 4 * rowBytes, options: policy)[0]
             func request(_ start: Int) {
                 let routes = MLXArray([Int32(start), Int32(start + 1)], [1, 2])
                 eval(reader(x[..<1], routes, scores[..<1]))
@@ -412,7 +425,7 @@ final class DeepseekV41MoETests: XCTestCase {
         // Seventeen rows of two routes cross the serial grouping threshold.
         for (rows, batch) in [(17, 17), (6, 1)] {
             let reader = try DeepseekV41StreamedExperts.load(
-                config, directory: directory, cacheBytes: 64 * 3840, options: .slots)[0]
+                config, directory: directory, cacheBytes: 64 * rowBytes, options: .slots)[0]
             func step() -> MLXArray {
                 reader(x[..<rows], ids[..<rows], scores[..<rows], batchRows: batch)
             }
@@ -433,7 +446,7 @@ final class DeepseekV41MoETests: XCTestCase {
             policy.persistent = persistent
             policy.frequency = frequency
             let reader = try DeepseekV41StreamedExperts.load(
-                config, directory: directory, cacheBytes: 8 * 3840, options: policy)[0]
+                config, directory: directory, cacheBytes: 8 * rowBytes, options: policy)[0]
             func hits(_ start: Int) -> Int {
                 let before = reader.statistics.hits
                 let routes = MLXArray([Int32(start), Int32(start + 1)], [1, 2])
@@ -458,7 +471,7 @@ final class DeepseekV41MoETests: XCTestCase {
 
         // Two decode rows share four slots. A warning keeps only the hotter row.
         let adaptive = try DeepseekV41StreamedExperts.load(
-            config, directory: directory, cacheBytes: 4 * 3840, prefill: .fast)[0]
+            config, directory: directory, cacheBytes: 4 * rowBytes, prefill: .fast)[0]
         let inFlight = adaptive(x[..<2], ids[..<2], scores[..<2])
         XCTAssertEqual(adaptive.statistics.cached, 4)
         adaptive.adjustCache(to: .warning)
@@ -487,7 +500,7 @@ final class DeepseekV41MoETests: XCTestCase {
         // Exercise the public streaming initializer with the same tiny checkpoint.
         // A full prompt crosses the batch threshold and decode reuses its KV cache.
         let tiledModel = try DeepseekV41Model(
-            config, streamingExpertsAt: directory, expertCacheBytes: 3840, prefill: .tiled)
+            config, streamingExpertsAt: directory, expertCacheBytes: rowBytes, prefill: .tiled)
         try loadWeights(modelDirectory: directory, model: tiledModel)
         func greedy(_ model: DeepseekV41Model) throws -> [Int] {
             model.train(false)
@@ -506,7 +519,7 @@ final class DeepseekV41MoETests: XCTestCase {
         XCTAssertEqual(serialIDs.count, 8)
         XCTAssertEqual(try greedy(tiledModel), serialIDs)
         let fastBank = try DeepseekV41Model(
-            config, streamingExpertsAt: directory, expertCacheBytes: 4 * 3840, prefill: .tiled,
+            config, streamingExpertsAt: directory, expertCacheBytes: 4 * rowBytes, prefill: .tiled,
             mapExpertPages: false, options: optimized)
         try loadWeights(modelDirectory: directory, model: fastBank)
         XCTAssertEqual(try greedy(fastBank), serialIDs)
@@ -516,7 +529,8 @@ final class DeepseekV41MoETests: XCTestCase {
         // Page windows must outlive the reader and remain valid after cache eviction.
         func mappedOutput(_ routes: MLXArray) throws -> MLXArray {
             let pages = try DeepseekV41StreamedExperts.load(
-                config, directory: directory, cacheBytes: 4 * 3840, prefill: .fast, mapped: true)[0]
+                config, directory: directory, cacheBytes: 4 * rowBytes, prefill: .fast, mapped: true
+            )[0]
             let pending = pages(x[..<2], routes, scores[..<2])
             pages.adjustCache(to: .critical)
             XCTAssertEqual(pages.statistics.cached, 0)
@@ -537,7 +551,8 @@ final class DeepseekV41MoETests: XCTestCase {
         XCTAssertEqual(try greedy(mappedModel), serialIDs)
         for mapped in [false, true] {
             let bank = try DeepseekV41Model(
-                config, streamingExpertsAt: directory, expertCacheBytes: 4 * 3840, prefill: .tiled,
+                config, streamingExpertsAt: directory, expertCacheBytes: 4 * rowBytes,
+                prefill: .tiled,
                 mapExpertPages: mapped, options: options)
             try loadWeights(modelDirectory: directory, model: bank)
             XCTAssertEqual(try greedy(bank), serialIDs)
@@ -546,7 +561,7 @@ final class DeepseekV41MoETests: XCTestCase {
 
         // Repeated routes make the sorted quantized matrix kernel eligible.
         let grouped = try DeepseekV41StreamedExperts.load(
-            config, directory: directory, cacheBytes: 3840, prefill: .fast)[0]
+            config, directory: directory, cacheBytes: rowBytes, prefill: .fast)[0]
         let repeats = 5
         let actual = grouped(
             tiled(x, repetitions: [repeats, 1]), tiled(ids, repetitions: [repeats, 1]),
@@ -555,6 +570,15 @@ final class DeepseekV41MoETests: XCTestCase {
         XCTAssertLessThan(abs(referenceRows - actual).max().item(Float.self), 0.001)
         XCTAssertEqual(grouped.statistics.misses, expertCount)
 
+        // A valid affine descriptor cannot reinterpret a differently packed shard.
+        layout["language_model.layers.0.ffn.experts.w1"] = [
+            "bits": bits[0] == 2 ? 3 : 2, "mode": "affine", "group_size": 64,
+        ]
+        json["omlx_deepseek_v41"] = ["version": 1, "quantized_modules": layout]
+        let mismatched = try JSONDecoder().decode(
+            DeepseekV41Configuration.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertThrowsError(
+            try DeepseekV41Model(mismatched, streamingExpertsAt: directory, expertCacheBytes: 0))
         try JSONEncoder().encode(["weight_map": ["invalid": "missing"]]).write(to: index)
         XCTAssertThrowsError(
             try DeepseekV41Model(config, streamingExpertsAt: directory, expertCacheBytes: 0))

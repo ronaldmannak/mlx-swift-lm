@@ -208,7 +208,7 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
         }
     }
 
-    /// Opt in to file-backed oQ2e experts before calling loadWeights on the same directory.
+    /// Opt in to file-backed 2- or 3-bit affine experts before calling loadWeights on the same directory.
     /// The byte limit covers cached expert tensors only. Keep checkpoint files unchanged.
     /// Batched prefill uses matrix kernels for long prompts. Rounding can change greedy output.
     public convenience init(

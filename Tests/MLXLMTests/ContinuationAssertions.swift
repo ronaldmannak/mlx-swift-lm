@@ -479,6 +479,42 @@ struct ContinuationAssertions {
         }
     }
 
+    /// A single temporal group uses the same patches and coordinates as an image.
+    /// Encode both as images in prompt order to get an independent reference.
+    func assertVideoBeforeImage<M: LanguageModel>(
+        _ model: M, videoTokenId: Int32, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        try withRandomState(MLXRandom.RandomState(seed: 31)) {
+            let first = image()
+            let second = image()
+            let both = LMInput.ProcessedImage(
+                pixels: concatenated([first.pixels, second.pixels]),
+                frames: (first.frames ?? []) + (second.frames ?? []))
+            let run = imageRun()
+            let prefix = textTokens(5)
+            let suffix = concatenated([textTokens(7), run, textTokens(6)], axis: 1)
+            let (expected, _) = try prefill(
+                model, concatenated([prefix, run, suffix], axis: 1), image: both,
+                cache: try model.newCache(parameters: nil))
+
+            let videoRun = MLX.where(run .== MLXArray(imageTokenId), MLXArray(videoTokenId), run)
+            let mixed = LMInput(
+                text: .init(tokens: concatenated([prefix, videoRun, suffix], axis: 1)),
+                image: second, video: .init(pixels: first.pixels, frames: first.frames))
+            // Three-token windows split both four-token visual runs, including DeepStack rows.
+            for stepSize in [1024, 3] {
+                let (actual, _) = try lastLogits(
+                    model.prepare(
+                        mixed, cache: try model.newCache(parameters: nil), state: nil,
+                        prefill: .init(stepSize: stepSize)))
+                XCTAssertLessThanOrEqual(
+                    maxAbsDiff(actual, expected), MatmulPrecision.splitTolerance,
+                    "video before image changed the logits at stepSize \(stepSize)",
+                    file: file, line: line)
+            }
+        }
+    }
+
     /// A decode step after an image prefill runs the fused `RoPE` at cache offset plus rope
     /// delta. It must match the same token prefilled with the image in one forward, which
     /// builds its M-RoPE cos/sin from position ids. The prompt is shorter than one prefill

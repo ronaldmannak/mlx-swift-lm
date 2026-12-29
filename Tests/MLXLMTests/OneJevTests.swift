@@ -73,16 +73,17 @@ struct OneJevTests {
 
     @Test func visualTokensReplaceOnlyTheirEmbeddingRows() throws {
         let ids = MLXArray([Int32(1), 500, 7, 501, 500, 8], [2, 3])
-        let features = MLXArray([Float(1), 2, 3, 4, 5, 6], [3, 2])
-        let (result, indices) = try Qwen3VL.mergeInputIdsWithImageFeatures(
-            imageFeatures: features, inputEmbeds: .zeros([2, 3, 2]), inputIds: ids,
-            imageTokenIndex: 500, videoTokenIndex: 501)
-        #expect(indices == [1, 3, 4])
+        // Both images precede the video in the vision tower output.
+        let features = MLXArray([Float(1), 2, 5, 6, 3, 4], [3, 2])
+        let rows = try Qwen3VL.VisualRows(
+            inputIds: ids, imageToken: 500, videoToken: 501,
+            imageFrames: [THW(1, 2, 2), THW(1, 2, 2)],
+            videoFrames: [THW(1, 2, 2)], mergeSize: 2)
+        let result = try rows.replacing(.zeros([2, 3, 2]), with: features)
+        #expect(rows.indices == [1, 3, 4])
         #expect(result.asArray(Float.self) == [0, 0, 1, 2, 0, 0, 3, 4, 5, 6, 0, 0])
         #expect(throws: (any Error).self) {
-            _ = try Qwen3VL.mergeInputIdsWithImageFeatures(
-                imageFeatures: features, inputEmbeds: .zeros([2, 3, 2]), inputIds: ids,
-                imageTokenIndex: 500, videoTokenIndex: 502)
+            try rows.replacing(.zeros([2, 3, 2]), with: features[..<2])
         }
     }
 
