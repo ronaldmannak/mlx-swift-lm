@@ -11,7 +11,8 @@ import XCTest
 final class Inkling2ExpertPagesTests: XCTestCase {
     private typealias Pages = Inkling2ExpertPages
 
-    private func fixture(_ layer: Int) throws -> ([Pages.Tensor], [MLXArray]) {
+    private func fixture(_ layer: Int, bits: [Int] = [3, 3]) throws -> ([Pages.Tensor], [MLXArray])
+    {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString).appendingPathExtension("safetensors")
         addTeardownBlock { try FileManager.default.removeItem(at: url) }
@@ -20,7 +21,8 @@ final class Inkling2ExpertPagesTests: XCTestCase {
         var names = [String]()
         for (projection, rows) in [("w13", 256), ("w2", 128)] {
             let matrix = (MLXRandom.normal([16, rows, 128]) * 0.1).asType(.bfloat16)
-            let (w, s, b) = quantized(matrix, groupSize: 64, bits: 3)
+            let (w, s, b) = quantized(
+                matrix, groupSize: 64, bits: bits[projection == "w13" ? 0 : 1])
             arrays += [w, s, try XCTUnwrap(b)]
             names += ["weight", "scales", "biases"].map { prefix + projection + "." + $0 }
         }
@@ -31,6 +33,46 @@ final class Inkling2ExpertPagesTests: XCTestCase {
             Pages.Tensor(shard: shard, spec: try XCTUnwrap(shard.header[name]))
         }
         return (tensors, arrays)
+    }
+
+    func testMixedPoolsRespectBudgetAndProjectionWidths() throws {
+        let bits = [[2, 3], [2, 2], [2, 3]]
+        let fixtures = try bits.enumerated().map { try fixture($0, bits: $1) }
+        let weights = fixtures.map { $0.0 }
+        let strides = weights.map { row in row.reduce(0) { $0 + $1.stride } }
+        let minimum = 8 * (strides[0] + strides[1])
+        let full = 16 * strides.reduce(0, +)
+        XCTAssertThrowsError(
+            try Pages.allocatePools(weights, cacheBytes: minimum - 1, readMode: .mapped))
+        for budget in [minimum, full / 2, full] {
+            let pools = try Pages.allocatePools(weights, cacheBytes: budget, readMode: .positional)
+            XCTAssertTrue(pools[0] === pools[2])
+            XCTAssertFalse(pools[0] === pools[1])
+            let used = pools.prefix(2).reduce(0) { $0 + ($1.statistics["capacityBytes"] ?? 0) }
+            XCTAssertLessThanOrEqual(used, budget)
+            if budget == full { XCTAssertEqual(used, full) }
+            for i in [0, 1, 2, 0] {
+                let layer = Pages.Layer(
+                    index: i, tensors: weights[i], pool: pools[i], gateCap: 4, upCap: 25)
+                let arrays = fixtures[i].1
+                for length in [2, 1] {
+                    let x = MLXArray.ones([1, length, 128], dtype: .bfloat16)
+                    let ids = MLXArray(0 ..< (8 * length)).reshaped(1, length, 8)
+                    func project(_ p: Int, _ x: MLXArray, _ ids: MLXArray, _ sorted: Bool)
+                        -> MLXArray
+                    {
+                        gatherQuantizedMM(
+                            x, arrays[p], scales: arrays[p + 1], biases: arrays[p + 2],
+                            rhsIndices: ids, transpose: true, groupSize: 64, bits: bits[i][p / 3],
+                            sortedIndices: sorted)
+                    }
+                    let reference = Inkling2Experts.project(
+                        x, indices: ids, quantized: true, gateCap: 4, upCap: 25,
+                        gateUp: { project(0, $0, $1, $2) }, down: { project(3, $0, $1, $2) })
+                    XCTAssertEqual(layer(x, indices: ids).asData().data, reference.asData().data)
+                }
+            }
+        }
     }
 
     func testSharedPoolFinishesProjectionsBeforeReturning() throws {
@@ -442,12 +484,12 @@ final class Inkling2ExpertPagesTests: XCTestCase {
     func testRejectsWrongShapeAndQuantization() throws {
         let (layout, _) = try fixture(0)
         let name = "model.layers.0.mlp.experts"
-        for bits in [3, 4] {
+        for bits in [2, 3, 4] {
             var weights = [name + ".w13.weight": layout[0]]
             let q = BaseConfiguration.PerLayerQuantization(
                 quantization: .init(groupSize: 64, bits: bits), perLayerQuantization: [:])
             XCTAssertThrowsError(try Pages.take(&weights, name: name, quantization: q)) { error in
-                let reason = bits == 3 ? "invalid tensor" : "expected 3-bit"
+                let reason = bits <= 3 ? "invalid tensor" : "expected 2- or 3-bit"
                 XCTAssertTrue(error.localizedDescription.contains(reason))
             }
         }

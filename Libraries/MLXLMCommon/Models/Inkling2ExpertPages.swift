@@ -9,7 +9,7 @@ import Darwin
 import Glibc
 #endif
 
-/// Inference-only reader for local, immutable oQ3e Mini shards. One pool per model.
+/// Inference-only reader for local, immutable affine Mini shards. One pool per packed layout.
 package struct Inkling2ExpertPages {
     package enum ReadMode: String, Sendable {
         case mapped, positional, uncached
@@ -25,8 +25,12 @@ package struct Inkling2ExpertPages {
     let layers: [Layer]
     package let decodeBudget: Int
     package let namespaces: [String]
-    private let pool: Pool
-    package var statistics: [String: Int] { pool.statistics }
+    private let pools: [Pool]
+    var scratchBytes: Int { pools.reduce(0) { $0 + $1.experts * $1.stride } }
+    var minimumCacheBytes: Int { pools.reduce(0) { $0 + 8 * $1.stride } }
+    package var statistics: [String: Int] {
+        pools.reduce(into: [:]) { $0.merge($1.statistics, uniquingKeysWith: +) }
+    }
 
     static func invalid(_ detail: String) -> ModelFactoryError {
         .invalidConfiguration("Inkling 2 expert pages: \(detail)")
@@ -68,18 +72,48 @@ package struct Inkling2ExpertPages {
             try Self.take(&tensors, name: name, quantization: quantization)
         }
         guard tensors.isEmpty else { throw Self.invalid("unexpected routed weights") }
-        let pool = Pool(
-            layout: weights[0], cacheBytes: cacheBytes, readMode: readMode,
-            layerCount: weights.count)
-        pool.monitorPressure()
-        self.pool = pool
-        decodeBudget = cacheBytes
+        let byLayer = try Self.allocatePools(weights, cacheBytes: cacheBytes, readMode: readMode)
+        var seen = Set<ObjectIdentifier>()
+        pools = byLayer.filter { seen.insert(ObjectIdentifier($0)).inserted }
+        for pool in pools { pool.monitorPressure() }
+        decodeBudget = min(
+            cacheBytes, weights.reduce(0) { $0 + $1.reduce(0) { $0 + $1.spec.count } })
         namespaces = names
         layers = weights.enumerated().map { index, tensors in
             Layer(
-                index: index, tensors: tensors, pool: pool, gateCap: text.gateSoftcap,
+                index: index, tensors: tensors, pool: byLayer[index], gateCap: text.gateSoftcap,
                 upCap: text.upSoftcap)
         }
+    }
+
+    // A bank's planes have fixed strides. Share it only across layers with identical
+    // packed shapes. Reserve one top-8 route per layout before splitting spare bytes.
+    static func allocatePools(_ weights: [[Tensor]], cacheBytes: Int, readMode: ReadMode) throws
+        -> [Pool]
+    {
+        let layouts = Dictionary(grouping: weights.indices) { i in weights[i].map { $0.spec.shape }
+        }
+        let groups = layouts.values.map { indices in
+            let layout = weights[indices[0]]
+            let stride = layout.reduce(0) { $0 + $1.stride }
+            let capacity = indices.count * layout[0].spec.shape[0]
+            return (indices, stride, capacity)
+        }
+        let minimum = groups.reduce(0) { $0 + 8 * $1.1 }
+        let full = groups.reduce(0) { $0 + $1.1 * $1.2 }
+        guard cacheBytes >= minimum else {
+            throw invalid("insufficient storage for all expert layouts")
+        }
+        let spare = min(full, cacheBytes) - minimum
+        var result = [Int: Pool]()
+        for (indices, stride, capacity) in groups {
+            let slots = 8 + spare * (capacity - 8) / max(1, full - minimum)
+            let pool = Pool(
+                layout: weights[indices[0]], cacheBytes: slots * stride, readMode: readMode,
+                layerCount: indices.count)
+            for i in indices { result[i] = pool }
+        }
+        return weights.indices.map { result[$0]! }
     }
 
     // A partial grant can release prompt scratch before allocating the decode bank.
@@ -102,12 +136,12 @@ package struct Inkling2ExpertPages {
         for (projection, input) in [("w13", 2304), ("w2", 1152)] {
             let path = name + "." + projection
             guard let q = quantization.quantization(layer: path), q.mode == .affine,
-                q.bits == 3, q.groupSize == 64
-            else { throw invalid("expected 3-bit affine groups of 64 at \(path)") }
+                q.bits == 2 || q.bits == 3, q.groupSize == 64
+            else { throw invalid("expected 2- or 3-bit affine groups of 64 at \(path)") }
             for part in ["weight", "scales", "biases"] {
                 let key = path + "." + part
                 let packed = part == "weight"
-                let width = packed ? input * 3 / 32 : input / 64
+                let width = packed ? input * q.bits / 32 : input / 64
                 guard let tensor = tensors.removeValue(forKey: key),
                     tensor.spec.shape == [128, 2304, width],
                     tensor.spec.dtype == (packed ? "U32" : "BF16"),
@@ -130,9 +164,11 @@ package struct Inkling2ExpertPages {
             _ weights: ArraySlice<MLXArray>, _ input: MLXArray, _ routes: MLXArray, _ sorted: Bool
         ) -> MLXArray {
             let part = Array(weights)
+            // The loader checked the packed width against the descriptor for this projection.
+            let bits = part[0].dim(-1) * 32 / input.dim(-1)
             return MLX.gatherQuantizedMM(
                 input, part[0], scales: part[1], biases: part[2], rhsIndices: routes,
-                transpose: true, groupSize: 64, bits: 3, sortedIndices: sorted)
+                transpose: true, groupSize: 64, bits: bits, sortedIndices: sorted)
         }
 
         func callAsFunction(
@@ -162,8 +198,8 @@ package struct Inkling2ExpertPages {
         private var trims = 0
         private var monitor: ExpertPressureMonitor?
         private let readMode: ReadMode
-        private let experts: Int
-        private let stride: Int
+        fileprivate let experts: Int
+        fileprivate let stride: Int
         private var rows: Int
         private let layerCount: Int
         // Whole layers are immutable. MLX can keep using them after a pressure trim.
