@@ -236,19 +236,23 @@ private final class CandidateSelector: Module {
 
     /// Each row follows its best path, or draws one when its sampler records proposals.
     func callAsFunction(
-        _ hidden: MLXArray, logits: MLXArray, anchor: MLXArray, samplers: [any LogitSampler]
+        _ hidden: MLXArray, logits: MLXArray, anchor: MLXArray, samplers: [any LogitSampler],
+        gatherSuccessors: Bool = false
     ) -> MLXArray {
         let drawing = samplers.map { $0 as? DraftProposalSampler }
         let start = logits.dim(-1) - topK
         let candidates = argPartition(logits, kth: start, axis: -1)[.ellipsis, start...]
         let unary = takeAlong(logits, candidates, axis: -1)
+        // Successor codes are independent of the preceding pick. Only the scores are serial.
+        let codes = gatherSuccessors ? successor(candidates) : nil
         let projected = projection(hidden)
         var previous = anchor.reshaped(-1)
         var path = [MLXArray]()
         for i in 0 ..< hidden.dim(1) {
             let ids = candidates[0..., i]
             let weights = (predecessor(previous) * projected[0..., i]).expandedDimensions(axis: 1)
-            let scores = unary[0..., i] + (weights * successor(ids)).sum(axis: -1)
+            let code = codes?[0..., i] ?? successor(ids)
+            let scores = unary[0..., i] + (weights * code).sum(axis: -1)
             var next = takeAlong(ids, argMax(scores, axis: -1, keepDims: true), axis: -1)
             if drawing.contains(where: { $0 != nil }) {
                 next = concatenated(
@@ -397,7 +401,8 @@ public final class MuseGlimmerDFlashDraftModel: Module, GroupedWindowDraft, Wind
         let anchor = lastToken.reshaped(-1, 1)
         let hidden = predict(muse, anchor: anchor, blockSize: blockSize, state: state)
         let drafts = selector(
-            hidden, logits: muse.draftLogits(hidden), anchor: anchor, samplers: [sampler])
+            hidden, logits: muse.draftLogits(hidden), anchor: anchor, samplers: [sampler],
+            gatherSuccessors: muse.draftsExactly && blockSize == 4 && sampler is ArgMaxSampler)
         asyncEval(drafts)
         return drafts
     }

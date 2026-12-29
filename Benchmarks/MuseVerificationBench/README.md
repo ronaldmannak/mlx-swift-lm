@@ -21,7 +21,16 @@ match. Missing proposals and silent passthrough fail the run. The first token
 is timed separately. Decode timing includes the final synchronization. Check
 thermal state and competing GPU work before using the rates.
 
-## What reproduced on the M5 Max
+## Exact greedy verification
+
+Set `MUSE_EXACT=1` for the text-only greedy path with `enableExactDrafting()`.
+It requires a compatible target, assistant and GPU. By default it runs ordinary
+decode and fixed widths 4, 8 and 16. Keep `ordinary` first when narrowing
+`MUSE_MODES` so each result compares its tokens against native decode.
+Use `MUSE_CHECK=1` for an untimed check. Do not combine exact mode with trees
+or sampled edits.
+
+## What reproduced on the M5 Max without exact drafting
 
 With the fixture above, widths 2, 4 and 8 disagreed at index 48. Width 16
 matched all 97 IDs. Adaptive sizing also diverged on the initial test, but its

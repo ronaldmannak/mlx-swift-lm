@@ -6,7 +6,7 @@ import MLXNN
 
 /// Scores each draft token with the same rounding as a single ordinary decode step.
 enum MuseSharedRows {
-    /// The kernel is as fast as MLX's up to this many rows, and much slower beyond it.
+    /// Each SIMD group shares weights across at most four rows to limit register use.
     static let maximumRows = 4
 
     private struct Shape: Hashable {
@@ -25,6 +25,7 @@ enum MuseSharedRows {
         source: """
             // Lane and step order match MLX's one-row qmv_fast kernel.
             int first = threadgroup_position_in_grid.x * 4;
+            int start = threadgroup_position_in_grid.y * R;
             int lane = thread_index_in_simdgroup;
             float acc[4][R] = {};
             for (int k = lane * 16; k < K; k += 512) {
@@ -43,7 +44,7 @@ enum MuseSharedRows {
                         q[j] = half4((ushort4(packed[j][l]) >> ushort4(0, 4, 8, 12)) & 15);
             #pragma clang loop unroll(full)
                     for (int t = 0; t < R; t++) {
-                        half4 v = ((const device half4 *)(x + t * K + k))[l];
+                        half4 v = ((const device half4 *)(x + (start + t) * K + k))[l];
                         sums[t] += float(v.x) + float(v.y) + float(v.z) + float(v.w);
             #pragma clang loop unroll(full)
                         for (int j = 0; j < 4; j++)
@@ -62,7 +63,7 @@ enum MuseSharedRows {
             for (int j = 0; j < 4; j++)
                 for (int t = 0; t < R; t++) {
                     float sum = simd_sum(acc[j][t]);
-                    if (lane == 0) out[t * N + first + j] = half(sum);
+                    if (lane == 0) out[(start + t) * N + first + j] = half(sum);
                 }
             """)
 
@@ -81,6 +82,8 @@ enum MuseSharedRows {
     /// Share weights only where the small kernel matches an unpadded projection.
     static func projectBlock(_ layer: Linear, _ x: MLXArray) -> MLXArray {
         guard x.dim(1) > 1 else { return layer(x) }
+        // Dispatch full tiles together. Keep the unpadded split for uneven or unsupported blocks.
+        if x.dim(1) > maximumRows, let result = project(layer, x) { return result }
         return split(x, by: maximumRows) { part in
             project(layer, part) ?? split(part, by: 1) { layer($0) }
         }
@@ -115,17 +118,20 @@ enum MuseSharedRows {
     /// Returns `nil` when the layer or the chip needs MLX's own kernel.
     static func project(_ layer: Linear, _ x: MLXArray) -> MLXArray? {
         guard Device.defaultDevice().deviceType == .gpu, x.ndim == 3, x.dim(0) == 1,
-            (2 ... maximumRows).contains(x.dim(1)), x.dtype == .float16,
+            (2 ... maximumBlockSize).contains(x.dim(1)), x.dtype == .float16,
+            x.dim(1) <= maximumRows || x.dim(1).isMultiple(of: maximumRows),
             type(of: layer) == QuantizedLinear.self || type(of: layer) == MuseRowLinear.self,
             let q = layer as? QuantizedLinear, q.mode == .affine, q.bits == 4, q.bias == nil,
             q.globalScale == nil, let biases = q.biases, q.weight.ndim == 2,
             q.weight.dtype == .uint32, q.scales.dtype == .float16, biases.dtype == .float16
         else { return nil }
+        // Cache the kernel check by tile size. repeatsBlocks also checks the full 16-row grid.
         let shape = Shape(
-            inputs: x.dim(2), outputs: q.weight.dim(0), groupSize: q.groupSize, rows: x.dim(1))
+            inputs: x.dim(2), outputs: q.weight.dim(0), groupSize: q.groupSize,
+            rows: min(x.dim(1), maximumRows))
         guard shape.inputs > 0, shape.inputs.isMultiple(of: 512),
-            shape.outputs.isMultiple(of: 8), shape.groupSize.isMultiple(of: 16),
-            shape.inputs <= Int(Int32.max) / shape.outputs,
+            shape.outputs > 0, shape.outputs.isMultiple(of: 8), shape.groupSize.isMultiple(of: 16),
+            shape.inputs <= Int(Int32.max) / max(shape.outputs, x.dim(1)),
             q.weight.dim(1) == shape.inputs / 8,
             q.scales.shape == [shape.outputs, shape.inputs / shape.groupSize],
             biases.shape == q.scales.shape, matchesOneRow(q, shape)
@@ -140,8 +146,8 @@ enum MuseSharedRows {
                 ("K", shape.inputs), ("N", shape.outputs), ("G", shape.groupSize),
                 ("R", shape.rows),
             ],
-            grid: (32 * (shape.outputs / 4), 1, 1), threadGroup: (32, 1, 1),
-            outputShapes: [[1, shape.rows, shape.outputs]], outputDTypes: [.float16])[0]
+            grid: (32 * (shape.outputs / 4), x.dim(1) / shape.rows, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[1, x.dim(1), shape.outputs]], outputDTypes: [.float16])[0]
     }
 
     /// MLX picks its one-row kernel by chip, so compare once for each shape before relying on it.
