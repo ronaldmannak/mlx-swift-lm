@@ -521,9 +521,10 @@ public struct BatchTokenIterator {
             processor?.finalizeGeneration()
         }
         pending.removeAll { removed.contains($0.row.id) }
+        lazy var extractor = BatchRowExtractor(cache)
         for index in rows.indices where removed.contains(rows[index].id) {
             if invalidation == nil && captureIDs.contains(rows[index].id) {
-                snapshots.append(captureRow(at: index))
+                snapshots.append(captureRow(at: index, using: extractor))
             }
             rows[index].processor?.finalizeGeneration()
         }
@@ -897,6 +898,7 @@ public struct BatchTokenIterator {
         let tokens = try step()
         var events: [BatchEvent] = []
         var keep: [Int] = []
+        lazy var extractor = BatchRowExtractor(cache)
         for (index, token) in tokens.enumerated() {
             let id = rows[index].id
             rows[index].generated += 1
@@ -911,7 +913,7 @@ public struct BatchTokenIterator {
                 events.append(.finished(id: id, reason: .length, stopToken: nil))
             }
             if ids.contains(id) {
-                snapshots.append(captureRow(at: index))
+                snapshots.append(captureRow(at: index, using: extractor))
             }
             end(rows[index])
         }
@@ -921,7 +923,9 @@ public struct BatchTokenIterator {
         return events
     }
 
-    private func captureRow(at index: Int) -> BatchRowCacheSnapshot {
+    private func captureRow(at index: Int, using extractor: BatchRowExtractor)
+        -> BatchRowCacheSnapshot
+    {
         let row = rows[index]
         let rowState: LMOutput.State?
         if rows.count == 1 {
@@ -933,8 +937,7 @@ public struct BatchTokenIterator {
         } else {
             rowState = nil
         }
-        let snapshot = PromptCacheSnapshot(
-            cache: cache.map { $0.extract(index) }, state: rowState)
+        let snapshot = PromptCacheSnapshot(cache: extractor.extract(index), state: rowState)
         return BatchRowCacheSnapshot(
             id: row.id, snapshot: snapshot,
             processedPositionCount: row.promptPositionCount + row.generated)
@@ -1343,13 +1346,9 @@ public struct BatchTokenIterator {
         // cache, so its layers' shapes are known now: a row they cannot satisfy fails.
         var rowCache = rowCache
         try cachePlan.applyAndValidate(to: &rowCache)
-        // Checked, so a prefill that fails to evaluate fails this row alone: its cache is its
-        // own until it joins.
-        try checkedEval(rowCache)
-        try checkedEval(logits)
-        if let stateModel, let rowState {
-            try checkedEval(stateModel.generationStateArrays(rowState))
-        }
+        // Submit all prefill roots together while evaluation failures still affect only this row.
+        let stateArrays = rowState.flatMap { stateModel?.generationStateArrays($0) } ?? []
+        try checkedEval(rowCache, logits, stateArrays)
 
         // Capture a reusable, ordinary checkpoint before splitting the active row.
         var promptSnapshot =

@@ -449,6 +449,10 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
     /// ``RotatingKVCache`` with this cache's window, step and capacity origin. A row whose
     /// padding covers every written position comes back empty.
     public func extract(_ index: Int) -> any KVCache {
+        extract(index, padding: nil, offset: nil)
+    }
+
+    func extract(_ index: Int, padding: Int32?, offset: Int32?) -> any KVCache {
         // An array index past the rows would read another row's metadata; check it first, as
         // mlx-vlm's BatchKVCache.extract does:
         // https://github.com/Blaizzy/mlx-vlm/blob/dcea787/mlx_vlm/models/cache.py#L1730-L1736
@@ -457,8 +461,8 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
             lengths == nil,
             "BatchRotatingKVCache.extract takes finalized rows; finalize a ragged prefill first")
         let cache = RotatingKVCache(maxSize: window, step: step)
-        let padding = Int(leftPadding[index].item(Int32.self))
-        let rowOffset = max(0, Int(batchOffset[index].item(Int32.self)))
+        let padding = Int(padding ?? leftPadding[index].item(Int32.self))
+        let rowOffset = max(0, Int(offset ?? batchOffset[index].item(Int32.self)))
         var rowIdx = min(rowOffset, window)
 
         if let keys, let values {

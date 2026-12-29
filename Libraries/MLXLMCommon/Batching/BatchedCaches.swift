@@ -292,12 +292,50 @@ extension ArraysCache: BatchableKVCache {
     }
 }
 
+/// Reuse one read of the rotating layers' metadata for every snapshot taken before filtering.
+struct BatchRowExtractor {
+    private let layers: [any BatchableKVCache]
+    private var starts: [ObjectIdentifier: Int] = [:]
+    private let metadata: [Int32]
+
+    init(_ layers: [any BatchableKVCache]) {
+        self.layers = layers
+        var arrays = [MLXArray]()
+        var start = 0
+        for leaf in KVCacheTree.leaves(in: layers) {
+            guard let rotating = leaf.cache as? BatchRotatingKVCache else { continue }
+            starts[ObjectIdentifier(rotating)] = start
+            arrays.append(rotating.leftPadding)
+            arrays.append(rotating.batchOffset)
+            start += 2 * rotating.batchSize
+        }
+        metadata = arrays.isEmpty ? [] : concatenated(arrays).asArray(Int32.self)
+    }
+
+    func extract(_ index: Int) -> [KVCache] {
+        func row(_ layer: any BatchableKVCache) -> any KVCache {
+            if let list = layer as? CacheList {
+                return CacheList(caches: list.batchedChildren.map(row))
+            }
+            if let rotating = layer as? BatchRotatingKVCache,
+                let start = starts[ObjectIdentifier(rotating)]
+            {
+                return rotating.extract(
+                    index, padding: metadata[start + index],
+                    offset: metadata[start + rotating.batchSize + index])
+            }
+            return layer.extract(index)
+        }
+        return layers.map(row)
+    }
+}
+
 // MARK: - Composite caches
 
 extension CacheList: BatchableKVCache {
     /// The children as batched caches, as ``merge(_:)-swift.type.method`` makes them.
     /// ``validateExtension(other:)`` refuses a child that is not one by throwing.
-    private var batchedChildren: [any BatchableKVCache] {
+    fileprivate var batchedChildren: [any BatchableKVCache] {
         children.map { child in
             guard let child = child as? any BatchableKVCache else {
                 preconditionFailure(

@@ -320,6 +320,23 @@ struct BatchTokenIteratorTests {
         }
     }
 
+    @Test("A failing generation-state root rejects only its own prefill")
+    func failedRowStateEvaluation() throws {
+        try Device.withDefaultDevice(.cpu) {
+            var iterator = BatchTokenIterator(model: FailingPrefillStateModel(), maxTokens: 3)
+            let active = iterator.insert(prompt: [1])
+            #expect(tokenIDs(try iterator.next()) == [active])
+            let joining = iterator.insert(prompts: [[2], [3]])
+            let step = try #require(
+                try iterator.next(capturingPromptCachesFor: Set(joining), finalCachesFor: []))
+            #expect(failures(step.events).map(\.id) == [joining[0]])
+            #expect(failures(step.events).first?.error is MLXError)
+            #expect(step.promptCaches.map(\.id) == [joining[1]])
+            #expect(tokenIDs(step.events) == [active, joining[1]])
+            #expect(try collect(&iterator, uids: [active, joining[1]]) == [[0], [0, 0]])
+        }
+    }
+
     @Test("A first row whose supplied cache lacks the model's layers fails before its prefill")
     func firstRowLayerCount() throws {
         try Device.withDefaultDevice(.cpu) {
@@ -1926,6 +1943,60 @@ struct BatchTokenIteratorTests {
         }
     }
 
+    @Test(
+        "Snapshots share a metadata read across nested windows and independently offset rows",
+        arguments: [false, true])
+    func captureMultipleRotatingRows(remove: Bool) throws {
+        try Device.withDefaultDevice(.cpu) {
+            func caches() -> [KVCache] {
+                [
+                    RotatingKVCache(maxSize: 3),
+                    CacheList(KVCacheSimple(), RotatingKVCache(maxSize: 5)),
+                ]
+            }
+            func seed(_ outer: [Float], _ inner: [Float]) throws -> [KVCache] {
+                let layers = caches()
+                let list = try #require(layers[1] as? CacheList)
+                for (layer, tokens) in [(layers[0], outer), (list[0], inner), (list[1], inner)] {
+                    let keys = MLXArray(tokens).reshaped([1, 1, tokens.count, 1])
+                    _ = layer.update(keys: keys, values: keys)
+                }
+                return layers
+            }
+            let model = BatchTextOnlyModel(preparation: .tokens, cacheFactory: caches)
+            var iterator = BatchTokenIterator(model: model, maxTokens: 3)
+            let limit = remove ? 3 : 1
+            let first = iterator.insert(
+                prompt: [6], maxTokens: limit, cache: try seed([1, 2, 3, 4, 5], [2, 3]))
+            let survivor = iterator.insert(prompt: [10, 11])
+            let last = iterator.insert(
+                prompt: [8], maxTokens: limit, cache: try seed([7], [1, 2, 3, 4, 5, 6, 7]))
+            let step = try #require(try iterator.next(capturingFinalCachesFor: [first, last]))
+            let captured =
+                remove
+                ? iterator.remove([last, first], capturingFinalCachesFor: [first, last])
+                : step.caches
+            #expect(captured.map(\.id) == [first, last])
+            #expect(iterator.ids == [survivor])
+            #expect(try collect(&iterator, uids: [survivor]) == [[13, 14]])
+            for row in captured {
+                let outer = try #require(row.snapshot.cache[0] as? RotatingKVCache)
+                let list = try #require(row.snapshot.cache[1] as? CacheList)
+                let inner = try #require(list[1] as? RotatingKVCache)
+                #expect(outer.offset == (row.id == first ? 7 : 3))
+                #expect(inner.offset == (row.id == first ? 4 : 9))
+                #expect(list[0].offset == inner.offset)
+                let outerKeys = try #require(outer.state.first)
+                let innerKeys = try #require(inner.state.first)
+                #expect(
+                    outerKeys.asArray(Float.self) == (row.id == first ? [5, 6, 7] : [7, 8, 9]))
+                #expect(
+                    innerKeys.asArray(Float.self)
+                        == (row.id == first ? [2, 3, 6, 7] : [5, 6, 7, 8, 9]))
+            }
+        }
+    }
+
     @Test("A rotating snapshot preserves logical progress beyond its retained window")
     func captureWrappedRotatingCache() throws {
         try Device.withDefaultDevice(.cpu) {
@@ -2764,6 +2835,33 @@ private class FailingForwardModel: Module, LanguageModel {
     }
 
     func newCache(parameters: GenerateParameters?) -> [KVCache] { [KVCacheSimple()] }
+}
+
+/// The second prompt's prefill-only state fails independently of its logits and cache.
+private final class FailingPrefillStateModel: FailingForwardModel, BatchedGenerationStateProviding {
+    private static let root = LMOutput.Key<MLXArray>("batch-test.prefill-state")
+
+    override func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        guard input.text.tokens.item(Int32.self) == 2 else { return .tokens(input.text) }
+        let output = callAsFunction(input.text[text: .newAxis], cache: cache, state: state)
+        var prefillState = LMOutput.State()
+        prefillState[Self.root] = MLXArray.zeros([1 << 20, 1 << 20, 1 << 10], dtype: .uint8).sum()
+        return .logits(LMOutput(logits: output.logits, state: prefillState))
+    }
+
+    func mergeGenerationStates(_ states: [LMOutput.State], rowCounts: [Int]) -> LMOutput.State {
+        .init()
+    }
+
+    func selectGenerationState(_ state: LMOutput.State, batchIndices: MLXArray) -> LMOutput.State {
+        .init()
+    }
+
+    func generationStateArrays(_ state: LMOutput.State) -> [MLXArray] {
+        state[Self.root].map { [$0] } ?? []
+    }
 }
 
 /// ``FailingForwardModel`` with resumable prefill and no chunks: the whole prompt goes through
