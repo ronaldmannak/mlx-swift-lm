@@ -71,6 +71,7 @@ public final class VLMProcessorLoadingRegistry: @unchecked Sendable {
     public static let shared = VLMProcessorLoadingRegistry(resolvers: [
         Qwen35ProcessorLoadingResolver(),
         DeepseekV41ProcessorResolver(),
+        MiniAndGlimmerProcessorResolver(),
         ModelTypeProcessorResolver(processorTypes: [
             "mistral3": "Mistral3Processor",
             "gemma4_unified": "Gemma4UnifiedProcessor",
@@ -159,5 +160,44 @@ public struct Qwen35ProcessorLoadingResolver: VLMProcessorLoadingResolver {
         return VLMProcessorConfiguration(
             data: try JSONEncoder().encode(processorConfiguration),
             processorType: "Qwen3VLProcessor")
+    }
+}
+
+/// Reuse the native image defaults only for exports with the original patch geometry.
+/// Explicit processor files always take precedence.
+public struct MiniAndGlimmerProcessorResolver: VLMProcessorLoadingResolver {
+    public init() {}
+
+    public func fallbackProcessorConfiguration(
+        for context: VLMProcessorLoadingContext
+    ) throws -> VLMProcessorConfiguration? {
+        guard ["muse_glimmer", "inkling2_loop"].contains(context.modelType),
+            let root = try JSONSerialization.jsonObject(with: context.configurationData)
+                as? [String: Any],
+            let vision = root["vision_config"] as? [String: Any],
+            root["model_type"] as? String == context.modelType
+        else { return nil }
+        let type: String
+        if context.modelType == "muse_glimmer" {
+            guard let info = root["optiq_vision"] as? [String: Any],
+                info["sidecar"] as? String == "optiq/optiq_vision.safetensors",
+                root["image_token_id"] as? Int == 200092,
+                vision["patch_size"] as? Int == 14, vision["merge_size"] as? Int == 2,
+                vision["patch_temporal"] as? Int == 2
+            else { return nil }
+            type = "MuseGlimmerProcessor"
+        } else {
+            guard let text = root["text_config"] as? [String: Any],
+                text["num_hidden_layers"] as? Int == 24, text["hidden_size"] as? Int == 2304,
+                let q = root["quantization"] as? [String: Any], q["bits"] as? Int == 4,
+                q["group_size"] as? Int == 64, q["mode"] as? String == "affine",
+                (root["image_token_id"] ?? 200054) as? Int == 200054,
+                vision["native_patch_size"] as? Int == 20,
+                vision["adapter_merge_size"] as? Int == 2,
+                vision["temporal_patch_size"] as? Int == 2
+            else { return nil }
+            type = "Inkling2Processor"
+        }
+        return .init(data: Data(#"{"image_processor":{}}"#.utf8), processorType: type)
     }
 }
