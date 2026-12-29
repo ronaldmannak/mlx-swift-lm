@@ -202,6 +202,7 @@ Load these with `DecisionModelFactory` from `MLXDecisions`. See [decisions.md](d
 | `gemma4` with Baseten block attention and `readout.json` | `pratikgx/bison-1-MLX-4bit` for text and JSON. |
 | Qwen3.5 9B with BaseLabs block attention and readout.json | `0x36/elephant-1-9B-MLX-4bit` for text and JSON. |
 | Qwen3.5 27B with BaseLabs block attention and readout.json | `sergolsub/mammoth-v1-27B-MLX-4bit` for text and JSON. |
+| Perplexity Decider v1.3 with joint_config.json and a compact decision head | `mlx-community/pplx-decider-v1.3-4bit` for text and JSON. |
 | `d1_omni` | LiquidAI d1-omni-600M: decisions about text, JSON, and images or audio. Decisions only. |
 
 LiquidAI's MLX conversions load the same way, for example `LiquidAI/d1-3B-MLX-4bit`, the

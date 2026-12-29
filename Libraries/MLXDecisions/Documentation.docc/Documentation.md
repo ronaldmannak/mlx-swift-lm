@@ -353,6 +353,7 @@ decision model.
 | [pratikgx/bison-1-MLX-4bit](https://huggingface.co/pratikgx/bison-1-MLX-4bit) | `gemma4` with Baseten block attention and `readout.json` | text, JSON | 4-bit |
 | [0x36/elephant-1-9B-MLX-4bit](https://huggingface.co/0x36/elephant-1-9B-MLX-4bit) | Qwen3.5 9B with BaseLabs block attention and readout.json | text, JSON | 4-bit |
 | [sergolsub/mammoth-v1-27B-MLX-4bit](https://huggingface.co/sergolsub/mammoth-v1-27B-MLX-4bit) | Qwen3.5 27B with BaseLabs block attention and readout.json | text, JSON | 4-bit |
+| [mlx-community/pplx-decider-v1.3-4bit](https://huggingface.co/mlx-community/pplx-decider-v1.3-4bit) | Perplexity Decider v1.3 with joint_config.json and a compact decision head | text, JSON | 4-bit |
 
 All supported models answer choice, score, and bool questions.
 
