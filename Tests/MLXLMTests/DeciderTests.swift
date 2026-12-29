@@ -39,4 +39,29 @@ struct DeciderTests {
         #expect(b.inputTokens == 2 * a.inputTokens)
         #expect(b.answers.last?.probabilities == a.answers.first?.probabilities)
     }
+
+    @Test func flashReadsEveryMarkerWithItsOwnOptionCount() throws {
+        let flash = Decider(
+            codes: .init(
+                codes: codes.codes, token_ids: codes.token_ids, temperature: 1,
+                attention_mode: codes.attention_mode, pooling: "last", format_version: 2,
+                base_model: "Qwen/Qwen3.5-4B", prompt_format: nil), joint: joint)
+        let tokenizer = VocabTokenizer(
+            vocabulary: [], specialTokens: ["<|fim_suffix|>": 20, "<|fim_middle|>": 21])
+        let request = DecisionRequest(
+            state: "x",
+            questions: [
+                "a": .bool("Paid?"), "b": .score("Rate", levels: ["low", "medium", "high"]),
+            ])
+        let batch = try flash.packed(request, state: "x", tokenizer: tokenizer)
+        #expect(batch.counts == [2, 3])
+        #expect(batch.markers.count == 2)
+        #expect(batch.markers[0] < batch.markers[1])
+        let c = try Qwen35ContinuationTests.makeModel(tied: true).config.textConfiguration
+        let model = QwenDecision(c, format: flash)
+        #expect(model.additionalWeightFiles == ["readout.safetensors"])
+        #expect(throws: DecisionError.self) { try model.sanitize(weights: [:]) }
+        let mapped = try model.sanitize(weights: ["weight": .ones([255, c.hiddenSize])])
+        #expect(mapped["language_model.lm_head.weight"]?.shape == [255, c.hiddenSize])
+    }
 }
