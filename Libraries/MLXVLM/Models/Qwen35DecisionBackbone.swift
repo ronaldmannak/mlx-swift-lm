@@ -26,11 +26,13 @@ package final class Qwen35DecisionBackbone: Module {
         }
     }
 
-    package func hidden(_ tokens: MLXArray, cache: [KVCache]? = nil) throws -> MLXArray {
+    package func hidden(_ tokens: MLXArray, cache: [KVCache]? = nil, mask: MLXArray? = nil) throws
+        -> MLXArray
+    {
         var h = embedding(tokens)
         for (index, layer) in model.layers.enumerated() {
             try Task.checkCancellation()
-            h = layer(h, attentionMask: nil, ssmMask: nil, cache: cache?[index], positionIds: nil)
+            h = layer(h, attentionMask: mask, ssmMask: nil, cache: cache?[index], positionIds: nil)
         }
         return model.norm(h)
     }

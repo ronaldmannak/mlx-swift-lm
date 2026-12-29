@@ -34,6 +34,7 @@ final class QwenDecision: Module, DecisionModel, InputOnlyEmbeddingsProviding,
     let config: Qwen35Configuration.TextConfiguration
     let format: any QwenDecisionFormat
     @ModuleInfo(key: "language_model") var backbone: Qwen35DecisionBackbone
+    let head: ValenMixer?
     var inputOnlyEmbeddings: [Embedding] { [backbone.embedding] }
     var excludedCheckpointNamespaces: [String] { ["vision_tower", "model.visual"] }
     var decisionCapabilities: DecisionCapabilities {
@@ -45,6 +46,7 @@ final class QwenDecision: Module, DecisionModel, InputOnlyEmbeddingsProviding,
     init(_ config: Qwen35Configuration.TextConfiguration, format: any QwenDecisionFormat) {
         self.config = config
         self.format = format
+        head = format is Valen ? ValenMixer(hidden: config.hiddenSize) : nil
         _backbone.wrappedValue = Qwen35DecisionBackbone(
             config, rows: format.readoutRows(vocabulary: config.vocabularySize))
         super.init()
@@ -55,11 +57,13 @@ final class QwenDecision: Module, DecisionModel, InputOnlyEmbeddingsProviding,
     }
 
     var additionalWeightFiles: [String] {
-        (format as? Decider)?.flash == true ? ["readout.safetensors"] : []
+        if format is Valen { return ["heads.safetensors"] }
+        return (format as? Decider)?.flash == true ? ["readout.safetensors"] : []
     }
 
     // Mammoth keeps the original Hugging Face text keys and convolution layout.
     func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
+        if format is Valen { return ValenMixer.remap(weights) }
         if let decider = format as? Decider, decider.flash {
             var mapped = weights
             guard let table = mapped.removeValue(forKey: "weight"),
