@@ -52,6 +52,39 @@ final class QwenDecision: Module, DecisionModel, InputOnlyEmbeddingsProviding {
         try format.validate(tokenizer, vocabulary: config.vocabularySize)
     }
 
+    // Mammoth keeps the original Hugging Face text keys and convolution layout.
+    func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
+        guard format is BaseLabs, weights["model.language_model.embed_tokens.weight"] != nil else {
+            return weights
+        }
+        let norms = [
+            ".input_layernorm.weight", ".post_attention_layernorm.weight",
+            "model.norm.weight", ".q_norm.weight", ".k_norm.weight",
+        ]
+        let raw = weights.contains { $0.key.hasSuffix("conv1d.weight") && $0.value.dim(-1) != 1 }
+        var result = [String: MLXArray]()
+        for (name, value) in weights {
+            let key: String
+            if name.hasPrefix("model.language_model.") {
+                key = "language_model.model." + name.dropFirst("model.language_model.".count)
+            } else if name.hasPrefix("lm_head.") {
+                key = "language_model." + name
+            } else if name.hasPrefix("model.visual.") {
+                continue
+            } else {
+                key = name
+            }
+            if name.hasSuffix("conv1d.weight"), value.dim(-1) != 1 {
+                result[key] = value.movedAxis(source: 2, destination: 1)
+            } else if raw && value.ndim == 1 && norms.contains(where: key.hasSuffix) {
+                result[key] = value + MLXArray(1, dtype: value.dtype)
+            } else {
+                result[key] = value
+            }
+        }
+        return result
+    }
+
     func tokens(_ ids: [Int], limit: Int) throws -> MLXArray {
         let maximum = min(limit, config.maxPositionEmbeddings)
         guard ids.count <= maximum else {
