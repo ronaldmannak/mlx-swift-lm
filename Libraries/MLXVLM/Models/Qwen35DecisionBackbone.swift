@@ -34,4 +34,36 @@ package final class Qwen35DecisionBackbone: Module {
         }
         return model.norm(h)
     }
+
+    /// GLiDE 27B takes two half steps through each trained middle block.
+    /// Each evaluation starts with fresh recurrent state.
+    package func recurrentReadout(_ tokens: MLXArray, blocks: [ClosedRange<Int>]) throws -> MLXArray
+    {
+        func run(_ input: MLXArray, _ range: ClosedRange<Int>) throws -> MLXArray {
+            var h = input
+            for index in range {
+                try Task.checkCancellation()
+                h = model.layers[index](
+                    h, attentionMask: nil, ssmMask: nil, cache: nil, positionIds: nil)
+                if tokens.dim(1) > 2048 { eval(h) }
+            }
+            return h
+        }
+        var h = embedding(tokens)
+        var i = 0
+        while i < model.layers.count {
+            if let block = blocks.first(where: { $0.lowerBound == i }) {
+                for _ in 0 ..< 2 {
+                    let next = try run(h, block)
+                    let x = h.asType(.float32)
+                    h = (x + 0.5 * (next.asType(.float32) - x)).asType(h.dtype)
+                }
+                i = block.upperBound + 1
+            } else {
+                h = try run(h, i ... i)
+                i += 1
+            }
+        }
+        return model.norm(h[0, -1].asType(.float32))
+    }
 }
