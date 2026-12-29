@@ -2007,7 +2007,10 @@ public final class Inkling2TextModel: Module {
         // 8-token verify on Inkling 2 Mini. Training traces the whole graph instead.
         let pipelines = !training && (2 ... 16).contains(embeddings.dim(1))
 
-        let forward = layers.first?.mlp.pages.map { _ in Inkling2ExpertPages.Forward() }
+        let pages = layers.first?.mlp.pages
+        let forward = pages.map { _ in Inkling2ExpertPages.Forward() }
+        // Submit the repeated core in groups of eight while building the next group.
+        let overlap = !training && embeddings.dim(1) == 1 && pages?.pool.pipelinesDecode == true
         defer { forward?.finish() }
 
         var visit = 0
@@ -2041,7 +2044,9 @@ public final class Inkling2TextModel: Module {
                     h, blocks: blocks, cache: visitCache, mask: mask, messages: messages,
                     decodeOrder: decodeOrder, forward: forward)
                 visit += 1
-                if pipelines, visit.isMultiple(of: 4) {
+                if (pipelines && visit.isMultiple(of: 4))
+                    || (overlap && (14 ... 42).contains(visit) && (visit - 6).isMultiple(of: 8))
+                {
                     asyncEval(h)
                 }
             }

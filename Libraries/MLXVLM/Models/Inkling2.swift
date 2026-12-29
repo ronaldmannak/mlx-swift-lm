@@ -265,7 +265,7 @@ public final class Inkling2VLM: Module, VLMModel {
     @ModuleInfo(key: "model") public var model: Inkling2VLMBackbone
     @ModuleInfo(key: "lm_head") var lmHead: Linear
 
-    private let expertNamespaces: [String]
+    package let inkling2Pages: Inkling2ExpertPages?
 
     public var vocabularySize: Int { configuration.text.unpaddedVocabularySize }
     public var toolCallFormat: ToolCallFormat? { .inkling }
@@ -277,7 +277,7 @@ public final class Inkling2VLM: Module, VLMModel {
 
     package init(_ config: Inkling2Configuration, pages: Inkling2ExpertPages?) {
         configuration = config
-        expertNamespaces = pages?.namespaces ?? []
+        inkling2Pages = pages
         _model.wrappedValue = Inkling2VLMBackbone(config, pages: pages)
         _lmHead.wrappedValue = Linear(
             config.text.hiddenSize, config.text.vocabularySize, bias: false)
@@ -354,7 +354,7 @@ public final class Inkling2VLM: Module, VLMModel {
             chunkShortPrompts: true)
     }
 
-    public var excludedCheckpointNamespaces: [String] { expertNamespaces }
+    public var excludedCheckpointNamespaces: [String] { inkling2Pages?.namespaces ?? [] }
 
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
         try Inkling2Checkpoint.prepare(
@@ -571,3 +571,5 @@ extension Inkling2VLM: PreparedInputSplitting {
             image: suffix.image.map { .init(pixels: $0.pixels.flattened(), frames: $0.frames) })
     }
 }
+
+extension Inkling2VLM: Inkling2ExpertLoading {}
