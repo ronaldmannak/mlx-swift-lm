@@ -52,6 +52,20 @@ func inkling2FusedDepthMix(
                 || normWeight.shape == [queries, dimensions]
         else { return nil }
     }
+    // Large block sets can lower the kernel's thread limit below a wide RMS row.
+    // Keep the native reductions separate on these shapes.
+    if dimensions > 3072, k > 8 {
+        guard let base, convolution == nil else { return nil }
+        let residual = base.asType(.float32)
+        let normed = inkling2UnitRMS(residual)
+        let readout = inkling2DepthAttention(blocks: blocks, partial: normed, query: query)
+        let normalized = normWeight.map {
+            (inkling2UnitRMS(readout, eps: eps) * $0.asType(.float32)).asType(outputType)
+        }
+        return Inkling2FusedDepthMixResult(
+            residual: residual, normed: normed, readout: readout,
+            normalizedReadout: normalized, state: nil)
+    }
     let dummy = MLXArray([Float(0)])
     let depthThreads = min(1024, max(32, dimensions / 8 / 32 * 32))
     let rmsThreads = ((dimensions + 3) / 4 + 31) / 32 * 32
