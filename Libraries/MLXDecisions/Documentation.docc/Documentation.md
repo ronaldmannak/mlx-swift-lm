@@ -1,6 +1,6 @@
 # ``MLXDecisions``
 
-Load decision models that answer typed questions about a state in one forward pass.
+Load decision models that answer typed questions about a state without generating text.
 
 ## Overview
 
@@ -48,9 +48,17 @@ reads them. With `.vision` in `ModelConfiguration.excludedComponents`, d1-3B loa
 vision tower. `capabilities` still lists images, and a request with images throws
 `OnDemandComponentError.unavailable(.vision)`.
 
+## Nemotron 3.5 Decision 8B
+
+Use the [4-bit MLX conversion](https://huggingface.co/pratikgx/NVIDIA-Nemotron-3.5-Decision-8B-mlx-4bit)
+with its `decision.json` and tokenizer files. The text-only accuracy layout runs a
+separate bidirectional pass for each question. It reads candidate probabilities
+at the final mask token. A question longer than the configured limit throws.
+Reserved control tokens in user input also cause an error.
+
 ## Checking A Checkpoint
 
-`supports(_:)` checks `config.json` and, for ModernBERT or Qwen3.5, `decision_config.json`.
+`supports(_:)` checks `config.json` and, for ModernBERT or Qwen3.5, `decision_config.json`. Nemotron requires `decision.json`.
 
 ```swift
 if try DecisionModelFactory.shared.supports(directory) {
@@ -92,7 +100,7 @@ Each question has a name, unique within the request. There are three kinds of qu
 
 - **Choice** picks one of at least two options. The option label is the answer. Labels must
   be unique and not empty. An option can also have a description.
-- **Score** rates on 2 to 10 levels for d1, 2 to 255 for GLiDE, up to 256 for OneJev,
+- **Score** rates on 2 to 10 levels for d1, 2 to 255 for GLiDE, up to 256 for OneJev and Nemotron,
   or at least 2 for GLiNER,
   lowest first. The model reads the level descriptions.
 - **Bool** answers yes or no. `whenTrue` and `whenFalse` optionally say what each answer
@@ -216,7 +224,7 @@ Answers come back in request order. `response["name"]` finds one by its question
 `confidence` is the probability of the most probable option. Probabilities are not rounded.
 `response.inputTokens` counts input positions as the model's reference counts them. OneJev and d1-3B
 count the shared state and images once. d1-omni counts the image or audio prefix again for
-each question, although it reads a shared prefix once.
+each question, although it reads a shared prefix once. Nemotron reads and counts the state for each question.
 
 ## Token Budget
 
@@ -307,7 +315,7 @@ the reload. The buffers a request allocates while it runs are not part of `memor
 
 The models can also report the following errors.
 
-- `inputTooLong` means the request exceeds OneJev’s position limits.
+- `inputTooLong` means the request exceeds the model’s position limit.
 - `imagesWithAudio`: d1-omni reads images or audio, not both.
 - `mediaTooLong`: the images leave too little room for the text.
 - `optionsDoNotFit`: the options of a question do not fit in the context.
@@ -331,8 +339,9 @@ decision model.
 | [fastino/GLiDE-0.4B](https://huggingface.co/fastino/GLiDE-0.4B) | `modernbert` with GLiDE encoder metadata | text, JSON | bfloat16 |
 | [OmniJev/OneJev1.6-0.8B](https://huggingface.co/OmniJev/OneJev1.6-0.8B) | `qwen3_5` with `format_id` set to `onejev-slot-v2` in `decision_config.json` | text, JSON, images | bfloat16 |
 | [fastino/GLiNER2.5-multi-Decide](https://huggingface.co/fastino/GLiNER2.5-multi-Decide) | `gliner2` boundary classifier with mDeBERTa-v3-base | text, JSON | float32 |
+| [pratikgx/NVIDIA-Nemotron-3.5-Decision-8B-mlx-4bit](https://huggingface.co/pratikgx/NVIDIA-Nemotron-3.5-Decision-8B-mlx-4bit) | `ministral3` with `NemotronForDecision` and `decision.json` | text, JSON | 4-bit |
 
-All five models answer choice, score, and bool questions.
+All supported models answer choice, score, and bool questions.
 
 GLiDE needs `decision_config.json`, `readout.safetensors` and the root encoder tokenizer.
 It renders one prompt per question using the checkpoint's option codes. A prompt over

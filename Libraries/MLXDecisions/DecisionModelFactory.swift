@@ -83,13 +83,14 @@ public final class DecisionModelFactory: Sendable {
 
     /// Whether `directory` holds a decision checkpoint this factory loads.
     ///
-    /// Reads `config.json` and, for ModernBERT or Qwen3.5, `decision_config.json` to
-    /// select a model. Loading also requires compatible weights and a tokenizer.
+    /// Reads the model configuration and any required decision metadata.
+    /// Loading also requires compatible weights and a tokenizer.
     ///
     /// - Parameter directory: Directory containing the model configuration.
     /// - Returns: `false` when the configuration names no supported decision model.
     /// - Throws: `ModelFactoryError` when `config.json` is missing or malformed, or when a
-    ///   ModernBERT `decision_config.json` is present but malformed.
+    ///   ModernBERT `decision_config.json` is present but malformed. Invalid Nemotron
+    ///   metadata throws a decoding error.
     public func supports(_ directory: URL) throws -> Bool {
         try loadDescriptor(ResolvedModelConfiguration(directory: directory)).architecture != nil
     }
@@ -140,6 +141,13 @@ public final class DecisionModelFactory: Sendable {
             let model = try OneJev(base, processor: processor, tokenizer: context.tokenizer)
             return DecisionModelContainer(model: model, tokenizer: context.tokenizer)
                 .decisionContainer(modelID: modelID)
+        case .nemotron:
+            guard let config = descriptor.nemotron, let format = descriptor.nemotronFormat else {
+                throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
+            }
+            return try await loadDecisionModel(
+                resolved: resolved, modelID: modelID, using: tokenizerLoader
+            ) { _ in try NemotronDecision(config, format: format) }
         case .gliner:
             return try await loadDecisionModel(
                 resolved: resolved, modelID: modelID, using: tokenizerLoader
@@ -226,6 +234,13 @@ public final class DecisionModelFactory: Sendable {
             throw ModelFactoryError.configurationFileError(
                 url.lastPathComponent, resolved.name, error)
         }
+        if descriptor.nemotron?.supported == true {
+            let url = resolved.modelDirectory.appending(component: "decision.json")
+            if let data = try? Data(contentsOf: url) {
+                descriptor.nemotronFormat = try JSONDecoder().decode(
+                    NemotronDecisionFormat.self, from: data)
+            }
+        }
         if descriptor.modelType == "qwen3_5" {
             struct DecisionConfig: Decodable {
                 let format_id: String
@@ -261,6 +276,7 @@ enum DecisionArchitecture: Sendable, Equatable {
     /// OneJev reads answer labels from the tied Qwen3.5 embedding table.
     case oneJev
     case gliner
+    case nemotron
 }
 
 /// The configuration fields that select a decision architecture.
@@ -269,6 +285,8 @@ struct DecisionDescriptor: Decodable, Sendable {
     var autoModel: String?
     var glide: GLiDEConfiguration?
     var formatID: String?
+    var nemotron: NemotronDecisionConfiguration?
+    var nemotronFormat: NemotronDecisionFormat?
     private var supportsGLiNER = false
 
     /// The decision architecture to load.
@@ -280,6 +298,8 @@ struct DecisionDescriptor: Decodable, Sendable {
             glide?.supported == true ? .glide : nil
         case "qwen3_5" where formatID == "onejev-slot-v2":
             .oneJev
+        case "ministral3" where nemotron?.supported == true && nemotronFormat?.supported == true:
+            .nemotron
         case "gliner2":
             supportsGLiNER ? .gliner : nil
         case "d1_omni":
@@ -306,6 +326,9 @@ struct DecisionDescriptor: Decodable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         modelType = try container.decode(String.self, forKey: .modelType)
+        if modelType == "ministral3" {
+            nemotron = try? NemotronDecisionConfiguration(from: decoder)
+        }
         if modelType == "gliner2" {
             supportsGLiNER = (try? GLiNERConfiguration(from: decoder))?.supported == true
         }
