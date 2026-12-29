@@ -15,15 +15,12 @@ struct MaskSnapshot {
     /// Captures a snapshot of the current mask state.
     ///
     /// - Parameters:
-    ///   - sampleMask: Bitmask pointer from `MaskResult.mask` (rebound
-    ///     to `UnsafePointer<UInt32>`), or nil when the mask needs no
-    ///     application (unconditional splice).
-    ///   - vocabSize: Number of valid bits in the mask. Determines how many
-    ///     UInt32 words to read: `(vocabSize + 31) / 32`.
+    ///   - sampleMask: Packed words from `MaskResult.mask`, or nil for an unconditional splice.
+    ///   - vocabSize: Number of valid bits, capped by the available words.
     ///   - tokenIndex: The current token generation index.
     ///   - isStop: Whether the grammar has reached a stop state.
     static func capture(
-        sampleMask: UnsafePointer<UInt32>?,
+        sampleMask: [Int32]?,
         vocabSize: Int,
         tokenIndex: Int,
         isStop: Bool = false
@@ -49,13 +46,15 @@ struct MaskSnapshot {
     // MARK: - Private
 
     /// FNV-1a hash over the UInt32 words of the bitmask.
-    private static func computeHash(mask: UnsafePointer<UInt32>, vocabSize: Int) -> String {
-        let wordCount = (vocabSize + 31) / 32
+    private static func computeHash(mask: [Int32], vocabSize: Int) -> String {
+        let validBits = min(max(vocabSize, 0), mask.count * 32)
+        let wordCount = (validBits + 31) / 32
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325  // FNV-1a offset basis
         let prime: UInt64 = 0x100_0000_01b3  // FNV-1a prime
 
-        for i in 0 ..< wordCount {
-            let word = mask[i]
+        // Preserve the diagnostic format by hashing the entire final word, including padding bits.
+        for packed in mask.prefix(wordCount) {
+            let word = UInt32(bitPattern: packed)
             // Hash each byte of the UInt32 word
             for shift in stride(from: 0, to: 32, by: 8) {
                 let byte = UInt64((word >> shift) & 0xFF)
