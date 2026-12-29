@@ -351,6 +351,7 @@ decision model.
 | [fastino/GLiNER2.5-multi-Decide](https://huggingface.co/fastino/GLiNER2.5-multi-Decide) | `gliner2` boundary classifier with mDeBERTa-v3-base | text, JSON | float32 |
 | [pratikgx/NVIDIA-Nemotron-3.5-Decision-8B-mlx-4bit](https://huggingface.co/pratikgx/NVIDIA-Nemotron-3.5-Decision-8B-mlx-4bit) | `ministral3` with `NemotronForDecision` and `decision.json` | text, JSON | 4-bit |
 | [pratikgx/bison-1-MLX-4bit](https://huggingface.co/pratikgx/bison-1-MLX-4bit) | `gemma4` with Baseten block attention and `readout.json` | text, JSON | 4-bit |
+| [0x36/elephant-1-9B-MLX-4bit](https://huggingface.co/0x36/elephant-1-9B-MLX-4bit) | Qwen3.5 9B with BaseLabs block attention and readout.json | text, JSON | 4-bit |
 
 All supported models answer choice, score, and bool questions.
 

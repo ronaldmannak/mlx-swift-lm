@@ -141,6 +141,13 @@ public final class DecisionModelFactory: Sendable {
             let model = try OneJev(base, processor: processor, tokenizer: context.tokenizer)
             return DecisionModelContainer(model: model, tokenizer: context.tokenizer)
                 .decisionContainer(modelID: modelID)
+        case .qwenDecision:
+            guard let config = descriptor.qwen, let format = descriptor.qwenFormat else {
+                throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
+            }
+            return try await loadDecisionModel(
+                resolved: resolved, modelID: modelID, using: tokenizerLoader
+            ) { _ in QwenDecision(config.text_config, format: format) }
         case .bison:
             guard let config = descriptor.bison else {
                 throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
@@ -256,6 +263,17 @@ public final class DecisionModelFactory: Sendable {
             }
         }
         if descriptor.modelType == "qwen3_5" {
+            if let config = descriptor.qwen, config.supported {
+                let directory = resolved.modelDirectory
+                let readout = directory.appending(component: "readout.json")
+                if let layout = descriptor.baseLabs, let data = try? Data(contentsOf: readout),
+                    let head = try? JSONDecoder().decode(
+                        BisonConfiguration.Readout.self, from: data),
+                    layout.supports(config.text_config, readout: head)
+                {
+                    descriptor.qwenFormat = layout
+                }
+            }
             struct DecisionConfig: Decodable {
                 let format_id: String
             }
@@ -292,6 +310,7 @@ enum DecisionArchitecture: Sendable, Equatable {
     case gliner
     case nemotron
     case bison
+    case qwenDecision
 }
 
 /// The configuration fields that select a decision architecture.
@@ -300,6 +319,9 @@ struct DecisionDescriptor: Decodable, Sendable {
     var autoModel: String?
     var glide: GLiDEConfiguration?
     var formatID: String?
+    var qwen: QwenDecisionConfig?
+    var qwenFormat: (any QwenDecisionFormat)?
+    var baseLabs: BaseLabs?
     var bison: BisonConfiguration?
     var bisonReadout: BisonConfiguration.Readout?
     var nemotron: NemotronDecisionConfiguration?
@@ -315,6 +337,8 @@ struct DecisionDescriptor: Decodable, Sendable {
             glide?.supported == true ? .glide : nil
         case "qwen3_5" where formatID == "onejev-slot-v2":
             .oneJev
+        case "qwen3_5" where qwenFormat != nil:
+            .qwenDecision
         case "gemma4":
             if let bison, let bisonReadout, bison.supports(bisonReadout) { .bison } else { nil }
         case "ministral3" where nemotron?.supported == true && nemotronFormat?.supported == true:
@@ -345,6 +369,10 @@ struct DecisionDescriptor: Decodable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         modelType = try container.decode(String.self, forKey: .modelType)
+        if modelType == "qwen3_5" {
+            qwen = try? QwenDecisionConfig(from: decoder)
+            baseLabs = try? BaseLabs(from: decoder)
+        }
         if modelType == "gemma4" {
             bison = try? BisonConfiguration(from: decoder)
         }
