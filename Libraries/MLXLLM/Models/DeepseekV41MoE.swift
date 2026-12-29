@@ -150,6 +150,8 @@ final class DeepseekV41MoE: Module {
         let input = training ? reduceGradients?(x) ?? x : x
         let flat = input.reshaped(-1, x.dim(-1))
         let (indices, weights) = gate(flat, imageMask: imageMask)
+        let overlap = streamed?.overlapShared == true && !training && x.dim(1) == 1
+        if overlap { asyncEval(indices) }
         let projected: MLXArray
         if roundsInputs, let streamed, streamed.prefill.mode(for: flat.dim(0)) != .serial,
             DeepseekV41Metal.canRound(flat)
@@ -158,6 +160,8 @@ final class DeepseekV41MoE: Module {
         } else {
             projected = roundsInputs ? deepseekV41RoundFP8(flat) : flat
         }
+        let early = overlap ? sharedExperts(projected) : nil
+        if let early { asyncEval(early) }
         let routed: MLXArray
         if let experts {
             routed = experts(projected, indices, weights)
@@ -166,7 +170,7 @@ final class DeepseekV41MoE: Module {
         } else {
             preconditionFailure("Missing routed experts")
         }
-        let partial = routed + sharedExperts(projected).asType(.float32)
+        let partial = routed + (early ?? sharedExperts(projected)).asType(.float32)
         // Each rank has part of every expert. Reduce once, before adding the residual.
         let output = shardingGroup.map { MLXDistributed.allSum(partial, group: $0) } ?? partial
         return output.reshaped(x.shape).asType(x.dtype)

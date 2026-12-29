@@ -247,6 +247,34 @@ final class DeepseekV41MoETests: XCTestCase {
                 XCTAssertLessThan(abs(expected[..<count] - actual).max().item(Float.self), 0.001)
             }
         }
+        var optimized = DeepseekV41Model.ExpertOptions.slots
+        optimized.leanDecode = true
+        optimized.overlapShared = true
+        optimized.shareEngramInputs = true
+        optimized.seedPrompt = true
+        let seeded = try DeepseekV41StreamedExperts.load(
+            config, directory: directory, cacheBytes: 4 * 3840, options: optimized)[0]
+        let unsigned = ids.asType(.uint32)
+        let scan = seeded(x, unsigned, scores)
+        XCTAssertLessThan(abs(scan - expected).max().item(Float.self), 0.001)
+        XCTAssertEqual(seeded.statistics.cached, 4)
+        XCTAssertEqual(seeded.counters[2], 4)
+        let firstInput = x[..<1]
+        let firstIDs = unsigned[..<1]
+        let held = (0 ..< 12).map { _ in seeded(firstInput, firstIDs, scores[..<1]) }
+        XCTAssertEqual(seeded.counters[0], 12)
+        XCTAssertLessThan(seeded.counters[1], 12)
+        let replace = seeded(x[4 ..< 6], unsigned[4 ..< 6], scores[4 ..< 6], batchRows: 2)
+        XCTAssertLessThan(abs(replace - expected[4 ..< 6]).max().item(Float.self), 0.001)
+        for output in held {
+            XCTAssertLessThan(abs(output - expected[..<1]).max().item(Float.self), 0.001)
+        }
+        seeded.adjustCache(to: .critical)
+        XCTAssertEqual(seeded.statistics.cached, 0)
+        seeded.adjustCache(to: .normal)
+        eval(seeded(x, unsigned, scores))
+        XCTAssertEqual(seeded.counters[2], 8)
+
         var options = DeepseekV41Model.ExpertOptions()
         options.persistent = true
         #if os(macOS)
@@ -477,6 +505,12 @@ final class DeepseekV41MoETests: XCTestCase {
         let serialIDs = try greedy(model)
         XCTAssertEqual(serialIDs.count, 8)
         XCTAssertEqual(try greedy(tiledModel), serialIDs)
+        let fastBank = try DeepseekV41Model(
+            config, streamingExpertsAt: directory, expertCacheBytes: 4 * 3840, prefill: .tiled,
+            mapExpertPages: false, options: optimized)
+        try loadWeights(modelDirectory: directory, model: fastBank)
+        XCTAssertEqual(try greedy(fastBank), serialIDs)
+        XCTAssertEqual(try greedy(fastBank), serialIDs)
 
         #if os(macOS)
         // Page windows must outlive the reader and remain valid after cache eviction.

@@ -4,6 +4,17 @@ import Foundation
 import MLX
 import MLXNN
 
+/// Share a single host snapshot across Engram layers in this forward only.
+struct DeepseekV41EngramInput {
+    let ids: [Int32]
+    let prefix: [Int32]
+
+    init(tokens: MLXArray, history: MLXArray?) {
+        ids = tokens.asArray(Int32.self)
+        prefix = history?.asArray(Int32.self) ?? []
+    }
+}
+
 /// The hash history belongs to the request's cache. No state here depends on batch order.
 struct DeepseekV41Ngrams {
     let tokenMap: [Int]
@@ -73,12 +84,15 @@ struct DeepseekV41Ngrams {
     }
 
     /// Row-major indices for [batch, length, (maxNgram - 1) * heads].
-    func indices(tokens: MLXArray, history: MLXArray?) -> [Int] {
+    func indices(tokens: MLXArray, history: MLXArray?, input: DeepseekV41EngramInput? = nil)
+        -> [Int]
+    {
         let (batch, length) = tokens.shape2
         let previous = history?.dim(1) ?? 0
         precondition(history == nil || history?.dim(0) == batch)
-        let ids = tokens.asArray(Int32.self)
-        let prefix = history?.asArray(Int32.self) ?? []
+        let snapshot = input ?? DeepseekV41EngramInput(tokens: tokens, history: history)
+        let ids = snapshot.ids
+        let prefix = snapshot.prefix
         var indices = [Int]()
         indices.reserveCapacity(batch * length * primes.count)
         for row in 0 ..< batch {
@@ -245,8 +259,10 @@ private struct EngramTable {
         self.scales = scales
     }
 
-    func lookup(tokens: MLXArray, history: MLXArray?) -> MLXArray {
-        let ids = ngrams.indices(tokens: tokens, history: history)
+    func lookup(tokens: MLXArray, history: MLXArray?, input: DeepseekV41EngramInput? = nil)
+        -> MLXArray
+    {
+        let ids = ngrams.indices(tokens: tokens, history: history, input: input)
         return dequantized(
             weight.gather(ids), scales: scales.gather(ids), biases: biases?.gather(ids),
             groupSize: groupSize, bits: bits, mode: mode
@@ -279,10 +295,12 @@ final class DeepseekV41Engram: Module {
     }
 
     func callAsFunction(
-        _ x: MLXArray, tokens: MLXArray, history: MLXArray?, imageMask: MLXArray? = nil
+        _ x: MLXArray, tokens: MLXArray, history: MLXArray?, imageMask: MLXArray? = nil,
+        input: DeepseekV41EngramInput? = nil
     ) -> MLXArray {
         guard let table else { preconditionFailure("Load the DeepSeek-V4.1 Engram tables first") }
-        let embeddings = table.lookup(tokens: tokens, history: history).asType(x.dtype)
+        let embeddings = table.lookup(tokens: tokens, history: history, input: input).asType(
+            x.dtype)
         let kv = wkv(deepseekV41RoundFP8(embeddings)).asType(.float32)
         let width = config.hcMult * config.hiddenSize
         let key = kv[.ellipsis, ..<width].reshaped(x.shape)
