@@ -145,7 +145,16 @@ public struct TokenizerLoaderMacro: ExpressionMacro {
                         //
                         // import Tokenizers
                         //
-                        let upstream = try await Tokenizers.AutoTokenizer.from(modelFolder: directory)
+                        let upstream: any Tokenizers.Tokenizer
+                        do {
+                            upstream = try await Tokenizers.AutoTokenizer.from(modelFolder: directory)
+                        } catch Tokenizers.TokenizerError.unsupportedTokenizer("DebertaV2Tokenizer") {
+                            guard let files = try MLXHuggingFace._glinerTokenizerFiles(in: directory) else {
+                                throw Tokenizers.TokenizerError.unsupportedTokenizer("DebertaV2Tokenizer")
+                            }
+                            upstream = try Tokenizers.PreTrainedTokenizer(
+                                tokenizerConfig: .init(files.config), tokenizerData: .init(files.data))
+                        }
                         return #adaptHuggingFaceTokenizer(upstream)
                     }
                 }
