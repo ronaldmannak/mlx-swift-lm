@@ -517,9 +517,6 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
             : (concatenates && rotated ? window : idx) - window + (concatenates ? 1 : 0)
         // A ragged prefill presents every position it keeps; otherwise at most the window.
         let offset = lengths == nil ? min(window - 1, written) : retained - trimSize
-        let rinds = MLXArray(Int32(0) ..< Int32(offset + n))[.newAxis]
-        let linds = MLXArray(Int32(offset) ..< Int32(offset + n))[0..., .newAxis]
-        var mask = (linds .>= rinds) & (linds .< rinds + Int32(windowSize))
 
         var padding = leftPadding
         if trimSize > 0 {
@@ -531,7 +528,8 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
         if wraps {
             padding = MLX.maximum(padding - 1, MLXArray(Int32(0)))
         }
-        mask = mask & (rinds .>= padding[0..., .newAxis, .newAxis, .newAxis])
+        var mask = createCausalMask(
+            n: n, offset: offset, windowSize: windowSize, leftPadding: padding)
         if wraps {
             let position = idx >= window ? 0 : idx
             mask = MLX.roll(mask, shift: position + 1, axis: -1)

@@ -15,12 +15,13 @@ struct NemoBatchTests {
         #expect(!index.copy().state.isEmpty)
     }
 
-    @Test func unequalPrefixes() throws {
+    @Test("Padded decode matches solo rows at and beyond the sparse cutoff", arguments: [3, 4, 7])
+    func unequalPrefixes(longer: Int) throws {
         let model = try NemoChonkTests.makeModel()
         let a = try model.newCache(parameters: nil)
         let b = try model.newCache(parameters: nil)
         let x = NemoChonkTests.tokens
-        eval(model(x[0..., ..<2], cache: a), model(x[0..., ..<7], cache: b))
+        eval(model(x[0..., ..<2], cache: a), model(x[0..., ..<longer], cache: b))
         let merged = try a.indices.map { try mergeCaches([a[$0], b[$0]]) }
         let one = MLXArray([Int32(5)]).reshaped(1, 1)
         let together = model(concatenated([one, one]), cache: merged)
