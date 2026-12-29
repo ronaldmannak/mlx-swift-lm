@@ -201,7 +201,7 @@ struct NemoExpertPagesTests {
             NemoExpertPages.Layer(
                 tensors: tensors, format: .affine3, budget: bytes * count, layerCount: 1,
                 prefetch: true, limit: 16, pressure: NemoExpertPages.Pressure(),
-                allowFullBank: true, partialPolicy: .gpuHeat)
+                allowFullBank: true, partialPolicy: .cpuLRU)
         }
         let repeated = concatenated(Array(repeating: routes[0..., ..<1, 0...], count: 5), axis: 1)
         let resident = layer(12).project(x, indices: repeated, reusePrefill: true)
