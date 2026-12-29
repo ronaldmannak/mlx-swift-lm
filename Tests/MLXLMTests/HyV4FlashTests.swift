@@ -706,6 +706,15 @@ struct HyV4FlashTests {
         let expected = try shardingLogits(whole)
         let batch = MLXArray(Array(Self.tokens.prefix(16))).reshaped(2, 8)
         let expectedBatch = whole(batch, cache: nil)
+        func projected(_ model: HyV4FlashModel) -> MLXArray {
+            let ids = batch[0 ..< 1]
+            let positions = broadcast(MLXArray(0 ..< 8).reshaped(1, 8, 1), to: [1, 8, 3])
+            let rows = TensorParallelImageInput(
+                features: MLXArray.ones([2, 64], dtype: .bfloat16), indices: [1, 5], positions: nil)
+            return model.mediaLogits(
+                ids, media: rows, positions: positions, cache: [], lastOnly: false)
+        }
+        let expectedMedia = projected(whole)
         // Keep six raw slots until the grant covers two disjoint triples with biases.
         let groups = tiny.latent * tiny.moeWidth * 3 / 128
         let minimum = 3 * groups * 66
@@ -777,6 +786,7 @@ struct HyV4FlashTests {
                 #expect(largestDifference(a, b) < 1e-4)
             }
             #expect(largestDifference(model(batch, cache: nil), expectedBatch) < 1e-4)
+            #expect(largestDifference(projected(model), expectedMedia) < 1e-4)
             #expect(model.generationFailure == nil)
             let group = try MLXDistributed.initialize()
             #expect(throws: HyV4FlashError.self) { try model.shard(group: group) }
