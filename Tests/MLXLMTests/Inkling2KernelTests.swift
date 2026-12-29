@@ -523,7 +523,7 @@ struct Inkling2KernelTests {
         let query = MLXRandom.normal([1, 8, 1, 128]).asType(.bfloat16)
         let bias = MLXRandom.normal([1, 1, 8, window]).asType(.bfloat16)
         let sinks = MLXRandom.normal([1, 1, 8]).asType(.bfloat16)
-        #expect(rows.needsCompactAttention(width: k.dim(2)))
+        #expect(rows.needsCompactAttention(width: k.dim(2), cache: ring))
         let result = rows.attend(
             attention, cache: ring, queries: query, keys: k, values: v, positionBias: bias,
             sinks: sinks, positions: position, stored: updated)

@@ -31,6 +31,30 @@ struct BatchRotatingKVCacheTests {
         }
     }
 
+    @Test("Solo ring origins follow prefilled rows through copies, joins and filtering")
+    func mergedRingOrigins() throws {
+        let short = RotatingKVCache(maxSize: 8, keep: 0)
+        append(0 ..< 5, to: short)
+        let long = RotatingKVCache(maxSize: 8, keep: 0)
+        append(0 ..< 6, to: long)
+        append(6 ..< 11, to: long)
+        append(11 ..< 12, to: long)
+        let batch = try RotatingKVCache.merge([long, short])
+        let copy = try #require(batch.copy() as? BatchRotatingKVCache)
+        let peer = RotatingKVCache(maxSize: 8, keep: 0)
+        append(0 ..< 14, to: peer)
+        copy.extend(other: try RotatingKVCache.merge([peer]))
+        #expect(copy.mergedRingOrigins == [3, 0, 6])
+        copy.filter(batchIndices: MLXArray([Int32(2), 0]))
+        #expect(copy.mergedRingOrigins == [6, 3])
+        copy.filter(batchIndices: MLXArray([Int32(1)]))
+        #expect(copy.mergedRingOrigins == [3])
+        #expect(batch.mergedRingOrigins == [3, 0])
+        let chunk = MLXArray.ones([1, 1, 2, 1])
+        _ = copy.update(keys: chunk, values: chunk)
+        #expect(copy.mergedRingOrigins == nil)
+    }
+
     @Test("Rotating merge dispatches through the BatchableKVCache type")
     func protocolSurface() throws {
         #expect(try mergeCaches([RotatingKVCache(maxSize: 8)]) is BatchRotatingKVCache)

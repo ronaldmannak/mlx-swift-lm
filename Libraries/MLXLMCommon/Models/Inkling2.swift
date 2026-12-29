@@ -1813,7 +1813,9 @@ package final class Inkling2DecoderLayer: Module {
             L == 1 && orderedVerification && !Inkling2Verification.ordered
             && B == 1 && x.dtype == .bfloat16
             && supportsOrderedAttention && (ring.map { $0.offset > $0.window } ?? false)
-        if let rows = cache.decodeRows, rows.needsCompactAttention(width: keys.dim(2)) {
+        if let rows = cache.decodeRows,
+            rows.needsCompactAttention(width: keys.dim(2), cache: cache.keyValues)
+        {
             attended = rows.attend(
                 attention, cache: cache.keyValues, queries: input[1], keys: keys, values: values,
                 positionBias: input[4], sinks: input[5], positions: positions, stored: stored)

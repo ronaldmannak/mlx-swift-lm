@@ -34,25 +34,37 @@ package struct Inkling2DecodeRows {
         lengths = offsets.map { Int($0) + 1 }
     }
 
-    func needsCompactAttention(width: Int) -> Bool {
-        lengths.contains { $0 < width }
+    private func shift(row: Int, width: Int, cache: KVCache) -> Int {
+        guard let ring = cache as? BatchRotatingKVCache else { return 0 }
+        let start = ring.ringWriteIndex ?? 0
+        guard lengths[row] >= width else { return -start }
+        guard let origins = ring.mergedRingOrigins else { return 0 }
+        // Long and chunked prefills can start the solo ring at a nonzero origin.
+        let solo = (lengths[row] - origins[row]) % width
+        return solo - start
     }
 
-    /// Masking the left padding still changes SDPA's reduction order. Remove
-    /// those columns from the forward while leaving the shared cache intact.
+    func needsCompactAttention(width: Int, cache: KVCache) -> Bool {
+        lengths.indices.contains {
+            lengths[$0] < width || shift(row: $0, width: width, cache: cache) != 0
+        }
+    }
+
+    /// SDPA reduction order depends on both padding and the physical ring
+    /// layout. Reorder only the attention inputs, leaving the batch intact.
     func attend(
         _ attention: Inkling2Attention, cache: KVCache, queries: MLXArray,
         keys: MLXArray, values: MLXArray, positionBias: MLXArray, sinks: MLXArray,
         positions: MLXArray, stored: MLXArray
     ) -> MLXArray {
         let width = keys.dim(2)
-        let start = (cache as? BatchRotatingKVCache)?.ringWriteIndex
         let outputs = lengths.indices.map { row in
             let range = row ..< row + 1
+            let rotation = shift(row: row, width: width, cache: cache)
             func live(_ array: MLXArray, axis: Int) -> MLXArray {
                 let slice = array[range]
-                guard lengths[row] < width else { return slice }
-                let ordered = start.map { MLX.roll(slice, shift: -$0, axis: axis) } ?? slice
+                let ordered = rotation == 0 ? slice : MLX.roll(slice, shift: rotation, axis: axis)
+                guard lengths[row] < width else { return ordered }
                 let first = width - lengths[row]
                 return axis == 1 ? ordered[0..., first...] : ordered[.ellipsis, first..., 0...]
             }

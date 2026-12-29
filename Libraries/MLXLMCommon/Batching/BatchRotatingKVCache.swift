@@ -33,12 +33,14 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
 
     /// Slot of the oldest key when decoding a ring out of temporal order.
     var ringWriteIndex: Int? { rotated && idx < window ? idx : nil }
-    // A merged, prefilled row has no padding in the incoming query.
-    private var mergedPrefill = false
+
+    /// Solo ring origins saved before merging independently prefilled rows
+    /// into one chronologically ordered buffer.
+    private(set) var mergedRingOrigins: [Int]?
 
     /// Only for a model constructing its own single-token sliding mask.
     package func decodePadding(windowSize: Int) -> MLXArray? {
-        guard mergedPrefill, lengths == nil, !rotated, idx == written,
+        guard mergedRingOrigins != nil, lengths == nil, !rotated, idx == written,
             written < min(window, windowSize)
         else { return nil }
         return leftPadding
@@ -129,6 +131,8 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
 
         batchOffset = batchOffset + Int32(keys.dim(2))
         written += keys.dim(2)
+        // A new multi-token prefill resets full windows to temporal order.
+        if written >= window { mergedRingOrigins = nil }
         idx = self.keys!.dim(2)
         return (self.keys!, self.values!)
     }
@@ -226,7 +230,7 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
             values = newValue[1]
             batchOffset = newValue[2]
             leftPadding = newValue[3]
-            mergedPrefill = false
+            mergedRingOrigins = nil
         }
     }
 
@@ -240,7 +244,7 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
             else {
                 fatalError("Invalid BatchRotatingKVCache metaState \(newValue)")
             }
-            mergedPrefill = false
+            mergedRingOrigins = nil
             self.window = window
             self.written = written
             self.idx = idx
@@ -294,7 +298,7 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
     public override func prepare(lengths: [Int]?) {
         guard let lengths, let longest = lengths.max(), lengths.contains(where: { $0 < longest })
         else { return }
-        mergedPrefill = false
+        mergedRingOrigins = nil
         self.lengths = MLXArray(lengths.map { Int32($0) }) + batchOffset
     }
 
@@ -318,6 +322,9 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
     /// Keeps only the rows at `batchIndices`, in that order.
     public func filter(batchIndices: MLXArray) {
         let rows = batchIndices.asArray(Int32.self)
+        if let origins = mergedRingOrigins {
+            mergedRingOrigins = rows.map { origins[Int($0)] }
+        }
         guard !rows.isEmpty else {
             keys = nil
             values = nil
@@ -396,7 +403,13 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
             other.window == window && other.step == step
                 && other.capacityOrigin == capacityOrigin,
             "BatchRotatingKVCache.extend requires matching maxSize, step and capacityOrigin")
-        mergedPrefill = mergedPrefill && other.mergedPrefill
+        if batchSize == 0 {
+            mergedRingOrigins = other.mergedRingOrigins
+        } else if let added = other.mergedRingOrigins {
+            mergedRingOrigins?.append(contentsOf: added)
+        } else {
+            mergedRingOrigins = nil
+        }
         guard keys != nil, other.keys != nil else {
             if keys == nil, other.keys == nil {
                 leftPadding = concatenated([leftPadding, other.leftPadding])
@@ -496,7 +509,7 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
             idx = keys.dim(2)
             written = keys.dim(2)
             batchOffset = MLXArray([Int32(cache.offset)])
-            mergedPrefill = true
+            mergedRingOrigins = [cache.ringOrigin]
         }
     }
 
@@ -554,7 +567,7 @@ public final class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache, Ba
         copy.idx = idx
         copy.written = written
         copy.rotated = rotated
-        copy.mergedPrefill = mergedPrefill
+        copy.mergedRingOrigins = mergedRingOrigins
         copy.lengths = lengths?[0...]
         copy.step = step
         copy.capacityOrigin = capacityOrigin
