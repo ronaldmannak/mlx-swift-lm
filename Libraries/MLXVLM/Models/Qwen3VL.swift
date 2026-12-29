@@ -1537,190 +1537,77 @@ extension Qwen3VLLanguage {
 
         let (batchSize, seqLength) = (inputIds.dim(0), inputIds.dim(1))
 
-        var positionIds = MLXArray(0 ..< seqLength).asType(.int32)
-        positionIds = broadcast(positionIds[.newAxis, 0...], to: [batchSize, seqLength])
-
-        guard inputIds.ndim > 0, imageGridTHW != nil || videoGridTHW != nil else {
-            var positionIds3D = broadcast(
-                positionIds[.newAxis, 0..., 0...], to: [3, batchSize, seqLength])
+        let shape = [3, batchSize, seqLength]
+        guard imageGridTHW != nil || videoGridTHW != nil else {
+            var indices = MLXArray.arange(seqLength, dtype: .int32)
             if positionOffset != 0 {
-                positionIds3D = positionIds3D + MLXArray(Int32(positionOffset))
+                indices = indices + MLXArray(Int32(positionOffset))
             }
-            // Text-only positions are `arange + positionOffset`, so the delta
-            // (`maxPos + 1 − tokenCount`) collapses to `positionOffset`.
             let deltas = MLXArray(Array(repeating: Int32(positionOffset), count: batchSize))
-            return (positionIds3D, deltas)
+            return (broadcast(indices, to: shape), deltas)
         }
 
-        positionIds = ones(like: inputIds).asType(.int32)
-        positionIds = broadcast(positionIds[.newAxis, 0..., 0...], to: [3, batchSize, seqLength])
+        // Read the masked IDs once for the batch. Each timestamped video group has its own grid.
+        let masked = attentionMask.map { MLX.where($0 .== 1, inputIds, zeros(like: inputIds)) }
+        let tokens = (masked ?? inputIds).asArray(Int32.self)
+        var images = (imageGridTHW ?? []).makeIterator()
+        var videos = QwenVL.temporalGroups(videoGridTHW ?? []).makeIterator()
+        let plane = batchSize * seqLength
+        var positions = [Int32](repeating: 1, count: 3 * plane)
+        var deltas = [Int32](repeating: 0, count: batchSize)
 
-        // Text with the time separates the groups of a video, so each has its own grid.
-        let videoGridTHW = videoGridTHW.map(QwenVL.temporalGroups)
-        var mropePositionDeltas: [Int] = []
-        let mask = attentionMask ?? ones(like: inputIds)
-        var imageIndex = 0
-        var videoIndex = 0
+        for row in 0 ..< batchSize {
+            var index = row * seqLength
+            let end = index + seqLength
+            // A trailing vision start has no grid to consume.
+            guard seqLength > 1, Int(tokens[end - 1]) != visionStartTokenId else { continue }
+            var nextPosition = positionOffset
 
-        // Process each batch item.
-        for batchIdx in 0 ..< batchSize {
-            var batchInputIds = inputIds[batchIdx, 0...]
-
-            // Mask out padding - use where from MLX module
-            batchInputIds = `where`(
-                mask[batchIdx, 0...] .== 1, batchInputIds, zeros(like: batchInputIds))
-
-            // Count images and videos in this sequence
-            let visionStartMask = (batchInputIds .== MLXArray(visionStartTokenId))
-            let visionStartWeighted = `where`(
-                visionStartMask, MLXArray(0 ..< seqLength), zeros(like: batchInputIds))
-            let visionStartIdx = argMax(visionStartWeighted).item(Int.self)
-
-            guard visionStartIdx < seqLength - 1 else {
-                continue  // No vision tokens
+            func appendText(until stop: Int) {
+                while index < stop {
+                    let value = Int32(nextPosition)
+                    positions[index] = value
+                    positions[plane + index] = value
+                    positions[2 * plane + index] = value
+                    index += 1
+                    nextPosition += 1
+                }
             }
 
-            let imageNums = ((batchInputIds .== MLXArray(imageTokenId)).asType(.int32).sum()).item(
-                Int.self)
-            let videoNums = ((batchInputIds .== MLXArray(videoTokenId)).asType(.int32).sum()).item(
-                Int.self)
+            while let start = tokens[index ..< end].firstIndex(where: {
+                Int($0) == imageTokenId || Int($0) == videoTokenId
+            }) {
+                let frame = Int(tokens[start]) == imageTokenId ? images.next() : videos.next()
+                guard let frame else { break }
+                let height = frame.h / spatialMergeSize
+                let width = frame.w / spatialMergeSize
+                guard frame.t > 0, height > 0, width > 0,
+                    frame.t * height * width <= end - start
+                else { break }
 
-            let inputTokens = batchInputIds.asArray(Int32.self).map { Int($0) }
-            var llmPosIdsList: [MLXArray] = []
-
-            var st = 0
-            var remainImages = imageNums
-            var remainVideos = videoNums
-
-            // Process each image/video in sequence
-            for _ in 0 ..< (imageNums + videoNums) {
-                // Find next image/video token position
-                let edImage: Int
-                if remainImages > 0, let idx = inputTokens[st...].firstIndex(of: imageTokenId) {
-                    edImage = idx
-                } else {
-                    edImage = inputTokens.count + 1
+                appendText(until: start)
+                for t in 0 ..< frame.t {
+                    for h in 0 ..< height {
+                        for w in 0 ..< width {
+                            positions[index] = Int32(nextPosition + t)
+                            positions[plane + index] = Int32(nextPosition + h)
+                            positions[2 * plane + index] = Int32(nextPosition + w)
+                            index += 1
+                        }
+                    }
                 }
-
-                let edVideo: Int
-                if remainVideos > 0, let idx = inputTokens[st...].firstIndex(of: videoTokenId) {
-                    edVideo = idx
-                } else {
-                    edVideo = inputTokens.count + 1
-                }
-
-                guard edImage < inputTokens.count || edVideo < inputTokens.count else { break }
-
-                let (t, h, w, ed): (Int, Int, Int, Int)
-                if edImage < edVideo {
-                    // Process image
-                    guard let grid = imageGridTHW, imageIndex < grid.count else { break }
-                    (t, h, w) = grid[imageIndex].values
-                    imageIndex += 1
-                    remainImages -= 1
-                    ed = edImage
-                } else {
-                    // Process video
-                    guard let grid = videoGridTHW, videoIndex < grid.count else { break }
-                    (t, h, w) = grid[videoIndex].values
-                    videoIndex += 1
-                    remainVideos -= 1
-                    ed = edVideo
-                }
-
-                let llmGridT = t
-                let llmGridH = h / spatialMergeSize
-                let llmGridW = w / spatialMergeSize
-
-                // Calculate starting index
-                let stIdx: Int
-                if let lastArray = llmPosIdsList.last {
-                    let maxVal = lastArray.max().item(Int.self)
-                    stIdx = maxVal + 1
-                } else {
-                    stIdx = 0
-                }
-
-                // Add text tokens before this visual block
-                let textLen = ed - st
-                if textLen > 0 {
-                    var index = MLXArray(0 ..< textLen).reshaped([1, textLen])
-                    index = broadcast(index, to: [3, textLen])
-                    index = index + MLXArray(stIdx)
-                    llmPosIdsList.append(index)
-                }
-
-                // Add 3D position IDs for visual tokens
-                // Python: mx.stack([t_index, h_index, w_index]) + text_len + st_idx
-                // Adds offset to ALL three dimensions!
-                var tIndex = MLXArray(0 ..< llmGridT).reshaped([llmGridT, 1])
-                tIndex = broadcast(tIndex, to: [llmGridT, llmGridH * llmGridW])
-                tIndex = tIndex.flattened()
-
-                var hIndex = MLXArray(0 ..< llmGridH).reshaped([1, llmGridH, 1])
-                hIndex = broadcast(hIndex, to: [llmGridT, llmGridH, llmGridW])
-                hIndex = hIndex.flattened()
-
-                var wIndex = MLXArray(0 ..< llmGridW).reshaped([1, 1, llmGridW])
-                wIndex = broadcast(wIndex, to: [llmGridT, llmGridH, llmGridW])
-                wIndex = wIndex.flattened()
-
-                let visualPosIds = stacked([tIndex, hIndex, wIndex]) + MLXArray(textLen + stIdx)
-                llmPosIdsList.append(visualPosIds)
-
-                st = ed + llmGridT * llmGridH * llmGridW
+                // The next token follows the largest coordinate on any of the three axes.
+                nextPosition += max(frame.t, height, width)
             }
-
-            // Add remaining text tokens after last visual block
-            if st < inputTokens.count {
-                let stIdx: Int
-                if let lastArray = llmPosIdsList.last {
-                    let maxVal = lastArray.max().item(Int.self)
-                    stIdx = maxVal + 1
-                } else {
-                    stIdx = 0
-                }
-
-                let textLen = inputTokens.count - st
-                var tIndex = MLXArray(0 ..< textLen).reshaped([1, textLen])
-                tIndex = broadcast(tIndex, to: [3, textLen])
-                llmPosIdsList.append(tIndex + MLXArray(stIdx))
-            }
-
-            // Concatenate all position IDs for this batch item
-            if !llmPosIdsList.isEmpty {
-                var llmPositions = concatenated(llmPosIdsList, axis: 1)  // [3, seq]
-                // Shift the whole batch item into the anchor frame. Applied to
-                // `llmPositions` (not just the final array) so `maxPosId` below
-                // — and therefore the returned delta — is computed in the same
-                // offset frame the positions live in.
-                if positionOffset != 0 {
-                    llmPositions = llmPositions + MLXArray(Int32(positionOffset))
-                }
-
-                // Update position_ids for this batch
-                let expandedMask = broadcast(
-                    mask[batchIdx, 0...][.newAxis, .newAxis, 0...], to: [3, 1, seqLength])
-                let expandedPositions = llmPositions[0..., .newAxis, 0...]
-                let newPositions = `where`(
-                    expandedMask, expandedPositions,
-                    positionIds[0..., batchIdx ..< batchIdx + 1, 0...])
-
-                positionIds[0..., batchIdx ..< batchIdx + 1, 0...] = newPositions
-
-                let maxPosId = llmPositions.max().item(Int.self)
-                mropePositionDeltas.append(maxPosId + 1 - inputTokens.count)
-            }
+            appendText(until: end)
+            deltas[row] = Int32(nextPosition - seqLength)
         }
 
-        // Python always returns deltas array (zeros for text-only, computed values for multimodal)
-        let deltas: MLXArray
-        if mropePositionDeltas.isEmpty {
-            deltas = MLXArray.zeros([batchSize], dtype: .int32)
-        } else {
-            deltas = MLXArray(mropePositionDeltas.map { Int32($0) })
+        var positionIds = MLXArray(positions, shape)
+        if let attentionMask {
+            positionIds = MLX.where(attentionMask, positionIds, MLXArray(Int32(1)))
         }
-        return (positionIds, deltas)
+        return (positionIds, MLXArray(deltas))
     }
 }
 
