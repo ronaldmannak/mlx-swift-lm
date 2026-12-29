@@ -331,6 +331,7 @@ package func resolve(
     configuration: ModelConfiguration,
     from downloader: any Downloader,
     matching modelPatterns: [String],
+    tokenizerPatterns: [String] = tokenizerDownloadPatterns,
     useLatest: Bool,
     progressHandler: @Sendable @escaping (Progress) -> Void
 ) async throws -> ResolvedModelConfiguration {
@@ -356,7 +357,7 @@ package func resolve(
     case .id(let id, let revision):
         tokenizerDirectory = try await downloader.download(
             id: id, revision: revision,
-            matching: tokenizerDownloadPatterns,
+            matching: tokenizerPatterns,
             useLatest: useLatest,
             progressHandler: { _ in })
     case .directory(let directory):

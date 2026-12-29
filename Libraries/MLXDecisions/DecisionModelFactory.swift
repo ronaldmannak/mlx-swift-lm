@@ -57,9 +57,12 @@ public final class DecisionModelFactory: Sendable {
         useLatest: Bool = false,
         progressHandler: @Sendable @escaping (Progress) -> Void = { _ in }
     ) async throws -> DecisionContainer {
+        let extra = [ClefTokenizer.ranksFile]
         let resolved = try await resolve(
             configuration: configuration,
             from: downloader,
+            matching: modelDownloadPatterns + (configuration.tokenizerSource == nil ? extra : []),
+            tokenizerPatterns: tokenizerDownloadPatterns + extra,
             useLatest: useLatest,
             progressHandler: progressHandler)
         return try await loadContainer(
@@ -141,6 +144,13 @@ public final class DecisionModelFactory: Sendable {
             let model = try OneJev(base, processor: processor, tokenizer: context.tokenizer)
             return DecisionModelContainer(model: model, tokenizer: context.tokenizer)
                 .decisionContainer(modelID: modelID)
+        case .clef:
+            guard let config = descriptor.qwen4, let head = descriptor.clef else {
+                throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
+            }
+            return try await loadDecisionModel(
+                resolved: resolved, modelID: modelID, using: ClefTokenizerLoader()
+            ) { _ in try Clef(config, head: head) }
         case .qwenDecision:
             guard let config = descriptor.qwen, let format = descriptor.qwenFormat else {
                 throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
@@ -248,6 +258,13 @@ public final class DecisionModelFactory: Sendable {
             throw ModelFactoryError.configurationFileError(
                 url.lastPathComponent, resolved.name, error)
         }
+        if let qwen4 = descriptor.qwen4, qwen4.text.hiddenSize == 2048,
+            qwen4.text.vocabularySize == 248320, !qwen4.text.tieWordEmbeddings
+        {
+            if (try? qwen4.validateModelConfiguration()) != nil {
+                descriptor.clef = ClefConfiguration.load(from: resolved)
+            }
+        }
         if descriptor.bison != nil {
             let url = resolved.modelDirectory.appending(component: "readout.json")
             if let data = try? Data(contentsOf: url) {
@@ -320,6 +337,7 @@ enum DecisionArchitecture: Sendable, Equatable {
     case nemotron
     case bison
     case qwenDecision
+    case clef
 }
 
 /// The configuration fields that select a decision architecture.
@@ -328,6 +346,8 @@ struct DecisionDescriptor: Decodable, Sendable {
     var autoModel: String?
     var glide: GLiDEConfiguration?
     var formatID: String?
+    var qwen4: Qwen4ExpConfiguration?
+    var clef: ClefConfiguration?
     var qwen: QwenDecisionConfig?
     var qwenFormat: (any QwenDecisionFormat)?
     var baseLabs: BaseLabs?
@@ -346,6 +366,8 @@ struct DecisionDescriptor: Decodable, Sendable {
             glide?.supported == true ? .glide : nil
         case "qwen3_5" where formatID == "onejev-slot-v2":
             .oneJev
+        case "qwen4_moe" where clef?.supported == true:
+            .clef
         case "qwen3_5" where qwenFormat != nil:
             .qwenDecision
         case "gemma4":
@@ -378,6 +400,9 @@ struct DecisionDescriptor: Decodable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         modelType = try container.decode(String.self, forKey: .modelType)
+        if modelType == "qwen4_moe" {
+            qwen4 = try? Qwen4ExpConfiguration(from: decoder)
+        }
         if modelType == "qwen3_5" {
             qwen = try? QwenDecisionConfig(from: decoder)
             baseLabs = try? BaseLabs(from: decoder)
