@@ -60,6 +60,24 @@ public struct Qwen3VLProcessor: UserInputProcessor {
         return Int(Double(min(frame, clip / frames)) * Double(frames) / Double(padded))
     }
 
+    /// Match the decision processor's Pillow resize and keep the Qwen vision budget.
+    package func decisionImage(_ image: OrientedImage) throws -> (MLXArray, THW) {
+        let factor = config.patchSize * config.mergeSize
+        let (height, width) = try QwenVL.targetSize(
+            height: image.height, width: image.width, factor: factor,
+            minPixels: config.minPixels,
+            maxPixels: Self.visionTokenBudgetPixels(
+                factor: factor, ceiling: config.maxPixels))
+        let rgb = image.resized(width: width, height: height, filter: .bicubic)
+        let pixels = MLXArray(rgb.bytes, [1, height, width, 3]).asType(.float32) / 255
+        let normalized =
+            (pixels - MLXArray(config.imageMean.map(Float.init)))
+            / MLXArray(config.imageStd.map(Float.init))
+        return try QwenVL.patchify(
+            images: [normalized.transposed(0, 3, 1, 2)], mergeSize: config.mergeSize,
+            patchSize: config.patchSize, temporalPatchSize: config.temporalPatchSize)
+    }
+
     public func preprocess(images: [CIImage], processing: UserInput.Processing?) throws -> (
         MLXArray, THW
     ) {
@@ -1742,7 +1760,7 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
         languageModel.model.layers
     }
 
-    private func mergeInputIdsWithImageFeatures(
+    static func mergeInputIdsWithImageFeatures(
         imageFeatures: MLXArray,
         inputEmbeds: MLXArray,
         inputIds: MLXArray,
@@ -1773,7 +1791,7 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
         return (result.reshaped(inputEmbeds.shape), visualIndices)
     }
 
-    private func nonZero(_ mask: MLXArray) -> [Int] {
+    private static func nonZero(_ mask: MLXArray) -> [Int] {
         let values = mask.asArray(Bool.self)
         var indices: [Int] = []
         indices.reserveCapacity(values.count)
@@ -1853,7 +1871,7 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
         let featureSlices = visionHidden.split(indices: splitIndices)
         let flattenedFeatures = concatenated(featureSlices).asType(textEmbeds.dtype)
 
-        let (mergedEmbeds, visualIndices) = try mergeInputIdsWithImageFeatures(
+        let (mergedEmbeds, visualIndices) = try Self.mergeInputIdsWithImageFeatures(
             imageFeatures: flattenedFeatures,
             inputEmbeds: textEmbeds,
             inputIds: inputIds,
