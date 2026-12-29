@@ -1043,6 +1043,36 @@ private final class SamplingDrafter: Module, MTPDrafterModel {
 }
 
 @Test(
+    "Short categorical rounds advance the live stream only through the emitted prefix",
+    arguments: 0 ... 3, [UInt64(0), UInt64.max])
+func testCategoricalMTPPrefix(accepted: Int, seed: UInt64) throws {
+    let reference = CategoricalSampler(temperature: 0.6, seed: seed)
+    let sampler = CategoricalSampler(temperature: 0.6, seed: seed)
+    let logits = MLXArray((0 ..< 80).map { Float($0 % 7) * 0.2 }, [4, 20])
+    let suppressor = try #require(SuppressTokensProcessor(tokenIds: [2, 7]))
+    let filtered = suppressor.process(logits: logits)
+    let expected = (0 ... accepted).map {
+        let row = suppressor.process(logits: logits[$0 ..< ($0 + 1)])
+        return withRandomState(reference.randomState) {
+            categorical(row * (1 / reference.temp)).item(Int.self)
+        }
+    }
+    var drafts = Array(expected.prefix(accepted))
+    if accepted < 3 {
+        drafts.append((expected[accepted] + 1) % 20)
+        drafts += Array(repeating: 0, count: 3 - drafts.count)
+    }
+    let result = categoricalMTPVerification(
+        logits: filtered, draftTokens: MLXArray(drafts), sampler: sampler)
+    #expect(result.accepted == accepted)
+    #expect(result.tokens == expected)
+    #expect(result.finalToken.item(Int.self) == expected.last)
+    #expect(
+        sampler.randomState.next().asArray(UInt32.self)
+            == reference.randomState.next().asArray(UInt32.self))
+}
+
+@Test(
     "Seeded verification uses ordinary target draws even after rejecting sampled drafts",
     arguments: [UInt64(0), UInt64.max], [false, true])
 func testMTPSeededTargetStream(seed: UInt64, filtered: Bool) throws {
@@ -1058,18 +1088,19 @@ func testMTPSeededTargetStream(seed: UInt64, filtered: Bool) throws {
             parameters.minP = 0.05
             parameters.presencePenalty = 0.2
             parameters.frequencyPenalty = 0.1
-            parameters.logProbabilities = 2
         }
         let expected = Array(try TokenIterator(input: input, model: model, parameters: parameters))
         #expect(expected.count == 48)
-        for width in [2, 5] {
+        for width in [2, 4, 5] {
+            var parameters = parameters
+            if filtered || width == 4 { parameters.logProbabilities = 2 }
             var iterator = try MTPSpeculativeTokenIterator(
                 input: input, mainModel: model, drafter: SamplingDrafter(logits: logits),
                 parameters: parameters, blockSize: width)
             var tokens = [Int]()
             while let token = iterator.next() {
                 tokens.append(token)
-                if filtered {
+                if parameters.logProbabilities != nil {
                     let scores = try #require(iterator.lastLogProbabilities).materialize()
                     #expect(scores.chosen.token == token)
                 }

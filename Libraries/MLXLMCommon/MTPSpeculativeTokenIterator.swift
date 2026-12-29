@@ -18,8 +18,13 @@ enum MTPInitializationError: Error, LocalizedError {
 func batchedGreedyMTPVerification(
     logits: MLXArray, draftTokens: MLXArray
 ) -> (tokens: [Int], accepted: Int, finalToken: MLXArray) {
-    let targetTokens = argMax(logits, axis: -1)
-    // Keep argmax's native indices for the readback. Only widen the emitted IDs on the host.
+    compareMTPProposals(draftTokens, with: argMax(logits, axis: -1))
+}
+
+private func compareMTPProposals(
+    _ draftTokens: MLXArray, with targetTokens: MLXArray
+) -> (tokens: [Int], accepted: Int, finalToken: MLXArray) {
+    // Both argmax and categorical produce UInt32. Widen only the emitted IDs on the host.
     let tokens = concatenated([draftTokens.asType(targetTokens.dtype), targetTokens])
         .asArray(UInt32.self)
     let numDraft = draftTokens.size
@@ -31,6 +36,23 @@ func batchedGreedyMTPVerification(
         tokens[numDraft ..< (numDraft + accepted + 1)].map(Int.init), accepted,
         targetTokens[accepted ..< (accepted + 1)]
     )
+}
+
+// Preview the remaining one-row draws without advancing the live stream past a rejection.
+func categoricalMTPVerification(
+    logits: MLXArray, draftTokens: MLXArray, sampler: CategoricalSampler
+) -> (tokens: [Int], accepted: Int, finalToken: MLXArray) {
+    var samples = [sampler.sample(logits: logits[0 ..< 1])]
+    var cursor = sampler.randomState.innerState()[0]
+    for i in 1 ..< logits.dim(0) {
+        let (next, key) = MLXRandom.split(key: cursor)
+        cursor = next
+        samples.append(sampler.sample(logits: logits[i ..< (i + 1)], key: key))
+    }
+    let result = compareMTPProposals(draftTokens, with: concatenated(samples))
+    // The first draw already consumed one key. Commit only the rest of the emitted prefix.
+    for _ in 0 ..< result.accepted { _ = sampler.randomState.next() }
+    return result
 }
 
 // Row i matters only if all earlier drafts matched. In that case the draft prefix
@@ -1388,49 +1410,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 logits: mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...],
                 drafts: flatDraftTokens, proposal: proposal, sampler: proposalSampler)
         } else {
-            // Consume exactly one target draw per emitted position. A rejected suffix
-            // must not advance either the target RNG or the live logit processors.
-            eval(flatDraftTokens)
-            let draftTokensList = flatDraftTokens.asArray(Int.self)
-
-            var finalToken: MLXArray?
-            var emittedTokens = [MLXArray]()
-            var emittedLogits = [MLXArray]()
-            for i in 0 ..< numDraft {
-                var logits = mainLogits[0..., verifyStart + i, 0...]
-                logits = processor?.process(logits: logits) ?? logits
-                let targetToken = sampler.sample(logits: logits)
-                eval(targetToken)
-                let targetTokenValue = targetToken.item(Int.self)
-                processor?.didSample(token: targetToken)
-                pendingTokens.append(targetTokenValue)
-                emittedTokens.append(targetToken)
-                emittedLogits.append(logits)
-                guard targetTokenValue == draftTokensList[i] else {
-                    finalToken = targetToken
-                    break
-                }
-                accepted += 1
-            }
-
-            // Only the all-accepted path samples the bonus row. On rejection the
-            // mismatching target sample above is already the emitted correction.
-            if finalToken == nil {
-                var logits = mainLogits[0..., verifyStart + accepted, 0...]
-                logits = processor?.process(logits: logits) ?? logits
-                let bonus = sampler.sample(logits: logits)
-                eval(bonus)
-                processor?.didSample(token: bonus)
-                pendingTokens.append(bonus.item(Int.self))
-                emittedTokens.append(bonus)
-                emittedLogits.append(logits)
-                finalToken = bonus
-            }
-            recordLogProbabilities(
-                of: emittedTokens,
-                model: [mainLogits[0, verifyStart ..< (verifyStart + emittedTokens.count), 0...]],
-                processed: emittedLogits)
-            emittedFinalToken = finalToken!
+            (accepted, emittedFinalToken) = verifyByTargetSampling(
+                logits: mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...],
+                drafts: flatDraftTokens)
         }
         committedPendingTokenCount = accepted
         promptLookup?.append(pendingTokens.map { Int32($0) }, accepted: accepted)
@@ -1586,6 +1568,56 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         guard proposedCount >= 16 else { return false }
         return blockSize == 3
             ? acceptedCount * 4 < proposedCount * 3 : acceptedCount * 2 < proposedCount
+    }
+
+    // A rejected suffix must never advance the target sampler or the live processor.
+    private mutating func verifyByTargetSampling(
+        logits rows: MLXArray, drafts: MLXArray
+    ) -> (accepted: Int, finalToken: MLXArray) {
+        if let categorical = sampler as? CategoricalSampler, drafts.size <= 3,
+            processor == nil || processor is SuppressTokensProcessor
+        {
+            // Bound speculative vocabulary work to a short block (e.g. Inkling edits).
+            let logits = processor?.process(logits: rows) ?? rows
+            let result = categoricalMTPVerification(
+                logits: logits, draftTokens: drafts, sampler: categorical)
+            pendingTokens = result.tokens
+            let count = result.tokens.count
+            recordLogProbabilities(
+                of: [MLXArray(result.tokens)], model: [rows[..<count]],
+                processed: [logits[..<count]])
+            return (result.accepted, result.finalToken)
+        }
+
+        // Read the drafts with the first sample. Later draws may depend on earlier ones.
+        var draftIDs = [UInt32]()
+        var emittedTokens = [MLXArray]()
+        var emittedLogits = [MLXArray]()
+        var accepted = 0
+        while true {
+            let row = rows[accepted ..< (accepted + 1)]
+            let logits = processor?.process(logits: row) ?? row
+            let token = sampler.sample(logits: logits)
+            let value: Int
+            if accepted == 0 {
+                draftIDs = concatenated([drafts.asType(.uint32), token]).asArray(UInt32.self)
+                value = Int(draftIDs.removeLast())
+            } else {
+                value = token.item(Int.self)
+            }
+            processor?.didSample(token: token)
+            pendingTokens.append(value)
+            emittedTokens.append(token)
+            emittedLogits.append(logits)
+            guard accepted < draftIDs.count, value == Int(draftIDs[accepted]) else {
+                // The final sample is either the first mismatch or the all-accepted bonus.
+                recordLogProbabilities(
+                    of: emittedTokens, model: [rows[..<emittedTokens.count]],
+                    processed: emittedLogits)
+                return (accepted, token)
+            }
+            accepted += 1
+        }
     }
 
     /// Keeps each draft with the probability-ratio rule and queues the kept drafts and the token
