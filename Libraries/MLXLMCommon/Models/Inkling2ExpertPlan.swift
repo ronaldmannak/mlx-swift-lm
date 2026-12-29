@@ -20,7 +20,8 @@ public struct Inkling2ExpertPlan: Sendable, Equatable {
 
     /// Include prompt scratch even when an earlier request filled the decode bank.
     public var bufferBytes: Int { cacheBytes + scratchBytes + (1 << 20) }
-    private let scratchBytes: Int
+    /// One layer of prompt workspace per packed layout, excluding the decode bank.
+    public let scratchBytes: Int
 
     public static func prepare(in directory: URL, cacheBytes: Int) throws -> Self {
         let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))

@@ -767,6 +767,7 @@ final class Inkling2ExpertPagesTests: XCTestCase {
         let total = mixed ? 19 * split + 5 * two : 24 * 445_906_944
         let scratch = mixed ? split + two : 445_906_944
         XCTAssertEqual(plan.offloadedBytes, total)
+        XCTAssertEqual(plan.scratchBytes, scratch)
         XCTAssertEqual(plan.bufferBytes, (4 << 30) + scratch + (1 << 20))
         XCTAssertEqual(plan.minimumCacheBytes, mixed ? scratch / 16 : 27 << 20)
         let full = try Inkling2ExpertPlan.prepare(
