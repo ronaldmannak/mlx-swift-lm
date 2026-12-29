@@ -2305,7 +2305,8 @@ private final class Qwen4ExpDecoderLayer: Module {
     ) -> MLXArray {
         // Pass full banks as trace arguments. Captured constants or module state
         // would retain the first bank after the cache evicted it.
-        let access = mlp.pages?.access(for: h, topK: mlp.topK) ?? .resident
+        let access =
+            mlp.pages?.access(for: h, topK: mlp.topK, retainPrompt: !decodeOrder) ?? .resident
         // Decoding one token runs the layer as compiled traces, which merge the elementwise
         // steps. The attention and its caches stay outside: the caches grow every token.
         if !training, h.dim(1) == 1, convMask == nil, ple == nil, mlp.shardingGroup == nil,

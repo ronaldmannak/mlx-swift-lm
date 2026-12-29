@@ -29,7 +29,8 @@ package struct Qwen4ExpertPages {
 
     package init(
         directory: URL, configuration: Qwen4ExpConfiguration,
-        quantization: BaseConfiguration.PerLayerQuantization, decode: DecodeMode = .mapped
+        quantization: BaseConfiguration.PerLayerQuantization, decode: DecodeMode = .mapped,
+        retainPrefill: Bool = true
     ) throws {
         let text = configuration.text
         guard text.hiddenLayers == 40, text.numExperts == 256, text.hiddenSize == 2048,
@@ -61,7 +62,7 @@ package struct Qwen4ExpertPages {
         case .adaptive(let budget):
             guard budget >= 0 else { throw Self.invalid("negative expert cache budget") }
             pool = DecodePool(persistent: true)
-            cache = AdaptiveCache(budget: budget)
+            cache = AdaptiveCache(budget: budget, retainPrefill: retainPrefill)
         }
         for layer in 0 ..< text.hiddenLayers {
             let suffix = "layers.\(layer).mlp.switch_mlp."
@@ -312,7 +313,29 @@ package struct Qwen4ExpertPages {
             deinit { base.deallocate() }
         }
 
-        func stage(_ tensors: [Tensor], ids: [Int]) -> [MLXArray] {
+        // Reserve the empty bank through staging so a concurrent decode cannot
+        // allocate a second bank for the same grant or read half-written rows.
+        func beginPrefill() -> Bool {
+            decodeLock.withLock {
+                guard !busy, bank == nil, capacity > 0, capacity < AdaptiveCache.fullCapacity
+                else { return false }
+                busy = true
+                return true
+            }
+        }
+
+        func finishPrefill(_ seed: ExpertBank?) {
+            decodeLock.withLock {
+                precondition(busy && bank == nil && (seed == nil || seed?.capacity == capacity))
+                bank = seed
+                busy = false
+                decodeLock.broadcast()
+            }
+        }
+
+        func stage(
+            _ tensors: [Tensor], ids: [Int], seed: ExpertBank.PromptSeed? = nil
+        ) -> [MLXArray] {
             precondition(!persistent && tensors.count == 9 && !ids.isEmpty)
             var size = 0
             let starts = tensors.map { tensor in
@@ -327,8 +350,9 @@ package struct Qwen4ExpertPages {
                 let row = i / 3
                 let first = (i % 3) * 3
                 for j in first ..< first + 3 {
-                    tensors[j].read(
-                        ids[row], to: buffer.base + starts[j] + row * tensors[j].stride)
+                    let target = buffer.base + starts[j] + row * tensors[j].stride
+                    tensors[j].read(ids[row], to: target)
+                    seed?.copy(ids[row], plane: j, from: target)
                 }
             }
             let bytes = MLXArray(rawPointer: buffer.base, [buffer.capacity], dtype: .uint8) {
@@ -451,13 +475,14 @@ package struct Qwen4ExpertPages {
         case resident
         case full([MLXArray])
         case pooled(DecodePool)
+        case retaining(DecodePool)
         case tiled
 
         var traceInputs: [MLXArray]? {
             switch self {
             case .resident: return []
             case .full(let weights): return weights
-            case .pooled, .tiled: return nil
+            case .pooled, .retaining, .tiled: return nil
             }
         }
 
@@ -488,12 +513,14 @@ package struct Qwen4ExpertPages {
             x.size == x.dim(-1) || (x.ndim == 3 && x.dim(1) == 1)
         }
 
-        func access(for x: MLXArray, topK: Int) -> Access {
+        func access(for x: MLXArray, topK: Int, retainPrompt: Bool = true) -> Access {
             guard let pool else { return .tiled }
             let decode = isDecode(x)
-            let selected = cache?.pool(for: layer, prefill: !decode) ?? pool
+            let prompt = !decode && retainPrompt && x.ndim == 3 && x.dim(0) == 1
+            let selected = cache?.pool(for: layer, prefill: !decode, retainPrompt: prompt) ?? pool
             guard selected.capacity == AdaptiveCache.fullCapacity else {
-                return decode ? .pooled(selected) : .tiled
+                if decode { return .pooled(selected) }
+                return selected === pool ? .tiled : .retaining(selected)
             }
             let weights = selected.fullWeights(tensors)
             if decode {
@@ -528,10 +555,28 @@ package struct Qwen4ExpertPages {
                     input, slots: routes, weights: weights, sorted: sorted)
                 return sorted ? (output, inverse) : (output.squeezed(axis: -2), nil)
             }
-            let routeIDs = routes.asArray(Int32.self)
             let tensors = self.tensors
-            // Stage a sorted prompt one tile at a time. Return its buffers at
-            // layer exit instead of retaining prompt storage in the decode cache.
+            let routeIDs: ArraySlice<Int32>
+            let seed: ExpertBank.PromptSeed?
+            if sorted, case .retaining(let destination) = access, let cache {
+                // Read both orders in a single synchronization. Sorted IDs drive
+                // tiled I/O, while the original token order determines recency.
+                let both = concatenated([routes.flattened(), indices.flattened()])
+                    .asArray(Int32.self)
+                routeIDs = both.prefix(indices.size)
+                if cache.beginPrefill(destination, layer: layer) {
+                    seed = ExpertBank.PromptSeed(
+                        capacity: destination.capacity, planes: tensors.map(\.plane),
+                        experts: gate.weight.spec.shape[0], routes: both.suffix(indices.size))
+                } else {
+                    seed = nil
+                }
+            } else {
+                routeIDs = routes.asArray(Int32.self)[...]
+                seed = nil
+            }
+            // Return prompt tiles at layer exit. Only selected rows are copied
+            // to the decode bank by their staging workers.
             let staging = sorted && pool != nil ? DecodePool() : nil
             var pieces = [MLXArray]()
             var start = 0
@@ -568,7 +613,7 @@ package struct Qwen4ExpertPages {
                 }
                 let rhs = MLXArray(local).asType(routes.dtype)
                     .reshaped(sorted ? [local.count] : routes.shape)
-                let packed = staging?.stage(tensors, ids: ids)
+                let packed = staging?.stage(tensors, ids: ids, seed: seed)
                 func multiply(_ plane: Int, _ projection: Projection, _ x: MLXArray) -> MLXArray {
                     guard let packed else { return projection.project(x, ids, rhs, sorted: matrix) }
                     return MLX.gatherQuantizedMM(
@@ -584,6 +629,9 @@ package struct Qwen4ExpertPages {
                 start = end
             }
             if sorted {
+                if let seed, case .retaining(let destination) = access {
+                    cache?.finishPrefill(seed, pool: destination, layer: layer)
+                }
                 return (pieces.count == 1 ? pieces[0] : concatenated(pieces, axis: 0), inverse)
             }
             return (pieces[0].squeezed(axis: -2), nil)

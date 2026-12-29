@@ -23,7 +23,7 @@ Use the same token file for all variants. Repeat with a 4096 step ceiling. Keep 
 
 Loading starts at model construction after config and n-gram preflight. Time to first token starts at insertion. Decode counts subsequent outputs through synchronization. The reported peak is MLX allocation across the process. It does not measure physical page residency.
 
-Replay groups observed forwards by physical layer. It reports the number of distinct layer/expert pairs per prompt chunk, including the last prompt position when it runs separately. For decode it starts an empty LRU per layer and counts hits before updating that layer. All prompt forwards bypass retention. The iterator may evaluate one extra forward ahead of emitted output. Use the recorded forward count as the denominator. A view hit can still fault, and a miss can be served by the filesystem cache.
+Replay groups observed forwards by physical layer. It reports the number of distinct layer/expert pairs per prompt chunk, including the last prompt position when it runs separately. For decode it starts an empty LRU per layer and counts hits before updating that layer. The offline replay omits prompt retention. Compare that replay with the retention switch disabled on partial banks. The iterator may evaluate one extra forward ahead of emitted output. Use the recorded forward count as the denominator. A view hit can still fault, and a miss can be served by the filesystem cache.
 
 For 4-bit affine group size 64 with 40 layers of 256 experts at width 2048 and intermediate size 512, each expert uses 1.6875 MiB including scales and biases. Multiply a chunk's unique count by this size to estimate bytes touched once per selected expert. The default slot counts model approximately 0, 1, 2, 4, 5, 6, 7 and 8 GiB. Use `--slots` for other layouts. Check the replay with `python3 -B -m unittest discover -s tools/qwen4_expert_replay`.
 
@@ -71,7 +71,7 @@ The serial single-row path keeps one 13.5 MiB MLX buffer across layers. Each cal
 
 ## Adaptive expert caching
 
-Use `adaptive` for the same serial text workload as `persistent`. Each physical layer can keep its own packed rows. A step protects all selected IDs, replaces only unselected rows in least-recently-used order and projects in the original route order. Multi-row prefill bypasses the cache. A single row can include the last prompt position.
+Use `adaptive` for the same serial text workload as `persistent`. Each physical layer can keep its own packed rows. A step protects all selected IDs, replaces only unselected rows in least-recently-used order and projects in the original route order. For an initially empty partial bank with 96, 128 or 192 slots per layer, a single sequence can retain the most recently selected rows from its first sorted prompt chunk. The reader ranks them in prompt order and copies them from the temporary tiles. It leaves existing banks in place. Smaller banks skip retention. Complete banks use their existing GPU path.
 
 ```sh
 export QWEN4_BENCH_MLX_CACHE_MIB=512
@@ -83,8 +83,21 @@ done
 
 The second setting caps the expert cache across all layers, independently of the MLX allocator cache. The benchmark accepts 0 through 17280 MiB, enough for all 256 experts per layer, and defaults to 2160. Each slot per layer costs 67.5 MiB across 40 layers. The policy rounds down to 0, 8, 16, 32, 48, 64, 96, 128, 192 or 256 slots. It admits none below 24 GiB of physical memory and up to 256 otherwise. Zero uses the single persistent staging buffer.
 
-At the first single-row call and every 64 steps thereafter, the policy takes the minimum of physical memory, the recommended GPU working set and the MLX memory limit. It subtracts other active MLX allocations, the allocator cache and a 2 GiB reserve. Up to one quarter of the remaining space can hold experts. These are experimental ceilings. They cannot predict the footprint of other processes or guarantee a fit.
+At initial bank admission and every 64 steps thereafter, the policy takes the minimum of physical memory, the recommended GPU working set and the MLX memory limit. It subtracts other active MLX allocations, the allocator cache and a 2 GiB reserve. Up to one quarter of the remaining space can hold experts. These are experimental ceilings. They cannot predict the footprint of other processes or guarantee a fit.
 
 On a macOS memory warning, the limit halves. Layers above it shrink one at a time and keep their most recent experts, and no layer grows. A critical event discards the banks and uses shared staging. In-flight work can retain its inputs until released. After a normal event it waits 64 single-row steps before considering larger banks. Capacity changes copy the most recent experts to the new bank.
 
 The JSON `expertCache` reports current slots per layer, allocated layer count, configured capacity in bytes, cumulative requests, hits and trims. Counters include any extra decode forward scheduled by the iterator. A hit means a route avoided a packed copy. Measure actual disk reads separately and compare hashes at the same prefill ceiling. Test the target memory tier under sustained pressure before considering application defaults.
+
+## Measure prompt retention
+
+Use identical prompts in fresh processes and alternate the order of the two settings. The benchmark defaults to enabling retention for eligible banks. The switch is local to this executable.
+
+```sh
+for keep in 0 1; do
+  QWEN4_BENCH_RETAIN_PREFILL=$keep QWEN4_BENCH_EXPERT_CACHE_MIB=8640 \
+    "$bench" "$MODEL" adaptive 512 256 prompt.json
+done
+```
+
+Check `tokenSHA256`, the granted slots and trims before comparing `requestSeconds`. This interval includes prefill, copying retained rows and decode through the final synchronization. Loading is separate. The `expertCache` fields `retainedPrefillLayers` and `retainedPrefillRows` report actual retention. Those copies count as neither decode requests nor hits. A later use of a retained row counts as a hit.

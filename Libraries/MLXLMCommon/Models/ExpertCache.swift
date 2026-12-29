@@ -174,6 +174,39 @@ package final class ExpertBank {
         weights.map { UnsafeMutableRawPointer(mutating: mlx_array_data_uint8($0.ctx)!) }
     }
 
+    /// A fresh bank under construction. Staging workers write disjoint (expert, plane)
+    /// pairs. The caller publishes the bank only after every worker has finished.
+    final class PromptSeed: @unchecked Sendable {
+        let bank: ExpertBank
+        private let destination: [UnsafeMutableRawPointer]
+        private let rows: [Int]
+
+        init(capacity: Int, planes: [Plane], experts: Int, routes: ArraySlice<Int32>) {
+            // Select by last use in token order, then install oldest first for LRU.
+            var seen = Set<Int>()
+            var recent = [Int]()
+            for id in routes.reversed() where seen.insert(Int(id)).inserted {
+                recent.append(Int(id))
+                if recent.count == capacity { break }
+            }
+            let bank = ExpertBank(capacity: capacity, planes: planes)
+            var rows = [Int](repeating: -1, count: experts)
+            for (id, row) in bank.slots.select(Array(recent.reversed())).copies {
+                rows[id] = row
+            }
+            self.bank = bank
+            self.rows = rows
+            destination = bank.addresses
+        }
+
+        func copy(_ id: Int, plane: Int, from source: UnsafeRawPointer) {
+            let row = rows[id]
+            guard row >= 0 else { return }
+            let stride = bank.planes[plane].stride
+            (destination[plane] + row * stride).copyMemory(from: source, byteCount: stride)
+        }
+    }
+
     /// Fill rows in parallel. Each call of `read` gets `group` consecutive planes of one row.
     package func fill(
         _ copies: [(id: Int, row: Int)], group: Int, workers: Int = .max,
