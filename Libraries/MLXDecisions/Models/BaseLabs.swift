@@ -25,7 +25,9 @@ struct BaseLabs: Decodable, QwenDecisionFormat {
             && policy.readout == "slot_lm" && policy.head_dim == 256 && policy.n_slots == 256
             && readout.readout == policy.readout && readout.head_dim == policy.head_dim
             && readout.n_slots == policy.n_slots
-            && !c.tieWordEmbeddings && c.hiddenSize == 4096 && c.hiddenLayers == 32
+            && !c.tieWordEmbeddings
+            && ((c.hiddenSize == 4096 && c.hiddenLayers == 32)
+                || (c.hiddenSize == 5120 && c.hiddenLayers == 64))
     }
 
     func readoutRows(vocabulary: Int) -> Int { vocabulary }
