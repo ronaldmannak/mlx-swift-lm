@@ -22,6 +22,26 @@ import class MLXLLM.LFM2DSparkDraftModel
 
 @Suite("MuseGlimmer configuration")
 struct MuseGlimmerConfigurationTests {
+    @Test func imageFallbackRequiresMatchingGeometry() throws {
+        let resolver = MiniAndGlimmerProcessorResolver()
+        let config = """
+            {"model_type":"inkling2_loop","text_config":{"num_hidden_layers":24,"hidden_size":2304},
+             "quantization":{"bits":4,"group_size":64,"mode":"affine"},
+             "vision_config":{"native_patch_size":20,"adapter_merge_size":2,"temporal_patch_size":2}}
+            """
+        func fallback(_ data: String) throws -> VLMProcessorConfiguration? {
+            try resolver.fallbackProcessorConfiguration(
+                for: .init(
+                    modelId: "test", modelType: "inkling2_loop", configurationData: Data(data.utf8))
+            )
+        }
+        let selected = try #require(try fallback(config))
+        #expect(selected.processorType == "Inkling2Processor")
+        let parsed = try JSONDecoder().decode(
+            Inkling2ProcessorConfiguration.self, from: selected.data)
+        #expect(parsed.imageToken == "<|unused_200054|>")
+        #expect(try fallback(config.replacingOccurrences(of: ":20", with: ":14")) == nil)
+    }
 
     /// The real `config.json` from `meta-models/Muse-Glimmer-30B`, trimmed to the
     /// fields the port reads. `layer_types` and `layer_rope_theta` are omitted so
@@ -785,6 +805,27 @@ struct MuseGlimmerPreprocessingTests {
 
 @Suite("MuseGlimmer forward shapes")
 struct MuseGlimmerForwardTests {
+    @Test func optiQCheckpoint() throws {
+        let model = try Self.model()
+        let input = ModelCheckpoint(
+            weights: [
+                "model.embed_tokens.weight": MLXArray(1), "lm_head.weight": MLXArray(2),
+                "model.layers.0.mlp.down_proj.weight": MLXArray(3),
+                "vision_adapter.fc1.weight": MLXArray(4),
+            ],
+            perLayerQuantization: .init(perLayerQuantization: [
+                "model.embed_tokens": .quantize(.init(groupSize: 64, bits: 8)),
+                "lm_head": .quantize(.init(groupSize: 64, bits: 8)),
+            ]))
+        let checkpoint = try model.prepareCheckpoint(input)
+        #expect(checkpoint.weights["language_model.model.layers.0.mlp.down_proj.weight"] != nil)
+        #expect(checkpoint.weights["vision_adapter.fc1.weight"] != nil)
+        for name in ["language_model.model.embed_tokens", "language_model.lm_head"] {
+            #expect(checkpoint.weights[name + ".weight"] != nil)
+            #expect(checkpoint.perLayerQuantization?.quantization(layer: name)?.bits == 8)
+        }
+    }
+
     @Test("Stable projections preserve single-row math, bias and prompt processing")
     func stableDecodeRows() throws {
         try withRandomState(MLXRandom.RandomState(seed: 42)) {

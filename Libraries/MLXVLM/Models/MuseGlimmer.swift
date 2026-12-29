@@ -1818,8 +1818,7 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
     }
 
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
-        var checkpoint = checkpoint
-        checkpoint.weights = sanitize(weights: checkpoint.weights)
+        var checkpoint = try checkpoint.mapNames(Self.checkpointName)
         checkpoint = checkpoint.convertingPackedQ4()
         // The text model computes in float16. In bfloat16, scoring a token alone or in a block
         // rounds differently, so greedy DFlash output differs from ordinary output.
@@ -1835,25 +1834,25 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         return checkpoint
     }
 
-    /// Key renaming only — a byte-for-byte port of `muse_glimmer.Model.sanitize`.
-    ///
-    /// The `mlx-community` repos are already published in the target layout, so
-    /// this is a no-op there; the prefix rewrites cover the original
-    /// `transformers` checkpoint. Notably there are no transposes: the patch
-    /// embedder is a `Linear`, not a convolution.
+    // OptiQ stores the decoder under model.* and indexes a separate vision file.
+    // Apply the same mapping to per-projection precision overrides.
+    private static func checkpointName(_ key: String) -> String? {
+        if key.contains("rotary_emb.inv_freq") { return nil }
+        if key.hasPrefix("model.language_model.") {
+            return "language_model.model." + key.dropFirst("model.language_model.".count)
+        }
+        if key.hasPrefix("lm_head.") || key == "lm_head" || key.hasPrefix("model.layers.")
+            || key.hasPrefix("model.embed_tokens") || key.hasPrefix("model.norm")
+        {
+            return "language_model." + key
+        }
+        return key.hasPrefix("model.") ? String(key.dropFirst("model.".count)) : key
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var result = [String: MLXArray](minimumCapacity: weights.count)
         for (key, value) in weights {
-            if key.contains("rotary_emb.inv_freq") { continue }
-            var key = key
-            if key.hasPrefix("model.language_model.") {
-                key = "language_model.model." + key.dropFirst("model.language_model.".count)
-            } else if key.hasPrefix("model.") {
-                key = String(key.dropFirst("model.".count))
-            } else if key.hasPrefix("lm_head.") {
-                key = "language_model." + key
-            }
-            result[key] = value
+            if let name = Self.checkpointName(key) { result[name] = value }
         }
         return result
     }
