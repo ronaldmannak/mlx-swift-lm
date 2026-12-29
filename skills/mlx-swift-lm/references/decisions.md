@@ -36,6 +36,7 @@ full reference, with the precision notes.
 | `LiquidAI/d1-omni-600M-MLX-8bit` | text, JSON, images or audio | 0.7 GB |
 | `fastino/GLiDE-0.4B` (bfloat16) | text, JSON | 0.79 GB |
 | `fastino/GLiNER2.5-multi-Decide` (float32) | text, JSON | 1.1 GB |
+| `pratikgx/NVIDIA-Nemotron-3.5-Decision-8B-mlx-4bit` | text, JSON | 4.8 GB |
 
 GLiNER uses the question name as the task and appends the instructions and option
 descriptions. It scores all questions together, so they can influence one another.
@@ -49,6 +50,7 @@ added tokens.
 - For d1 the factory routes by `config.json`, so any `mlx_vlm.convert` conversion loads.
   `VLMModelFactory` loads d1-3B as a plain LFM2-VL chat model.
 - Keep OneJev’s `decision_config.json` beside `config.json` so the factory recognizes it.
+- Keep Nemotron’s `decision.json`. It runs a separate bidirectional pass per question.
 
 ## Loading
 
@@ -100,7 +102,7 @@ if case .choice(let team) = response["team"]?.value {
 
 - Answers keep the order of the `questions:` literal. Names must be unique.
 - Choice needs at least 2 options with unique, non-empty labels. Score takes 2 to 10 levels
-  for d1, 2 to 255 for GLiDE, up to 256 for OneJev, or at least 2 for GLiNER, lowest first.
+  for d1, 2 to 255 for GLiDE, up to 256 for OneJev and Nemotron, or at least 2 for GLiNER, lowest first.
 - To build questions at run time, pass `DecisionRequest(state:questions:images:audio:)` with an
   array of `DecisionRequest.NamedQuestion` to `predict(_:options:)`.
 
