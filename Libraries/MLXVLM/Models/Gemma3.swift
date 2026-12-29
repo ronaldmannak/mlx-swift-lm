@@ -880,42 +880,6 @@ class Gemma3MultiModalProjector: Module, UnaryLayer {
     }
 }
 
-/// Inserts image features into text embeddings at specified token positions
-/// Implements the multimodal fusion approach used in Gemma3 VLM
-private func maskedScatter(
-    finalEmbedding: MLXArray,
-    imageMaskExpanded: MLXArray,
-    scaledImageFeatures: MLXArray
-) -> MLXArray {
-    // Reshape the tensors to 1D
-    let finalEmbeddingShape = finalEmbedding.shape
-    let scaledImageFeaturesFlattened = scaledImageFeatures.flattened()
-    let finalEmbeddingFlattened = finalEmbedding.flattened()
-    let imageMaskExpandedFlattened = imageMaskExpanded.flattened()
-
-    let maskValues = imageMaskExpandedFlattened.asArray(Bool.self)
-    let imagePositionIndices = maskValues.enumerated().compactMap { index, value in
-        value ? UInt32(index) : nil
-    }
-
-    guard !imagePositionIndices.isEmpty else {
-        return finalEmbedding
-    }
-
-    // Scatter the scaled image features into the special image token positions
-    let imagePositions = MLXArray(imagePositionIndices)
-    guard scaledImageFeaturesFlattened.dim(0) == imagePositions.dim(0) else {
-        fatalError(
-            """
-            Critical error in maskedScatter: Size mismatch between image features and positions.
-            Image features: \(scaledImageFeaturesFlattened.dim(0))
-            Image positions: \(imagePositions.dim(0))
-            """)
-    }
-    finalEmbeddingFlattened[imagePositions] = scaledImageFeaturesFlattened
-    return finalEmbeddingFlattened.reshaped(finalEmbeddingShape)
-}
-
 // MARK: - Gemma 3 Model
 
 public class Gemma3: Module, VLMModel, KVCacheDimensionProvider {
@@ -949,7 +913,7 @@ public class Gemma3: Module, VLMModel, KVCacheDimensionProvider {
         inputIds: MLXArray? = nil,
         pixelValues: MLXArray? = nil,
         mask: MLXArray? = nil
-    ) -> (MLXArray, MLXArray?) {
+    ) throws -> (MLXArray, MLXArray?) {
         guard let pixelValues else {
             return (languageModel.model.embedTokens(inputIds!), nil)
         }
@@ -966,7 +930,7 @@ public class Gemma3: Module, VLMModel, KVCacheDimensionProvider {
 
         let imageFeatures = multiModalProjector(hiddenState)
 
-        let (finalEmbedding, finalAttentionMask4d) = prepareInputsForMultimodal(
+        let (finalEmbedding, finalAttentionMask4d) = try prepareInputsForMultimodal(
             imageFeatures: imageFeatures,
             inputsEmbeds: inputsEmbeds,
             inputIds: inputIds!,
@@ -981,38 +945,20 @@ public class Gemma3: Module, VLMModel, KVCacheDimensionProvider {
         inputsEmbeds: MLXArray,
         inputIds: MLXArray,
         attentionMask: MLXArray?
-    ) -> (MLXArray, MLXArray?) {
-        let embedDim = inputsEmbeds.dim(2)
+    ) throws -> (MLXArray, MLXArray?) {
+        let padMask = inputIds .== config.padTokenId
+        var finalEmbedding = MLX.where(
+            padMask.expandedDimensions(axis: -1), MLXArray(0, dtype: inputsEmbeds.dtype),
+            inputsEmbeds)
 
-        // Scale image features to match text embedding magnitude
-        let scaledImageFeatures = imageFeatures / sqrt(Float(config.textConfiguration.hiddenSize))
-
-        // Use input embeddings as starting point
-        var finalEmbedding = inputsEmbeds
-
-        let padTokenId = config.padTokenId
-        let imageTokenId = Self.imageTokenId
-
-        // Create masks for different token types
-        let imageMask = MLX.equal(inputIds, MLXArray(imageTokenId))
-        let padMask = MLX.equal(inputIds, MLXArray(padTokenId))
-
-        // Expand masks to match embedding dimension
-        var imageMaskExpanded = expandedDimensions(imageMask, axis: -1)
-        imageMaskExpanded = repeated(imageMaskExpanded, count: embedDim, axis: -1)
-
-        // Apply pad mask to final embedding
-        var padMaskExpanded = expandedDimensions(padMask, axis: -1)
-        padMaskExpanded = repeated(padMaskExpanded, count: embedDim, axis: -1)
-        finalEmbedding = MLX.where(
-            padMaskExpanded, MLXArray.zeros(like: finalEmbedding), finalEmbedding)
-
-        // Insert image token embeddings using masked_scatter
-        finalEmbedding = maskedScatter(
-            finalEmbedding: finalEmbedding,
-            imageMaskExpanded: imageMaskExpanded,
-            scaledImageFeatures: scaledImageFeatures
-        )
+        let rows = MultimodalTokenRows(mask: inputIds .== Self.imageTokenId)
+        if rows.indices != nil {
+            let scaled = imageFeatures / sqrt(Float(config.textConfiguration.hiddenSize))
+            finalEmbedding = try rows.replacing(finalEmbedding, with: scaled) { prompt, produced in
+                VLMError.processing(
+                    "Gemma3 image token count mismatch. Expected \(prompt), got \(produced).")
+            }
+        }
 
         var finalAttentionMask4d: MLXArray? = nil
         if let attentionMask = attentionMask {
@@ -1048,7 +994,7 @@ public class Gemma3: Module, VLMModel, KVCacheDimensionProvider {
             return .logits(result)
         }
 
-        let (inputEmbeddings, _) = getInputEmbeddings(
+        let (inputEmbeddings, _) = try getInputEmbeddings(
             inputIds: input.text.tokens,
             pixelValues: imagePixels,
             mask: input.text.mask

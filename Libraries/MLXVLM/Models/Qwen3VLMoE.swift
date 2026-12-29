@@ -386,7 +386,7 @@ enum Qwen3VLMoELanguage {
             mask: MLXArray?,
             positionIds: MLXArray?,
             ropeOffset: RoPEOffset? = nil,
-            visualMask: MLXArray?,
+            visualIndices: MLXArray?,
             deepstackEmbeds: [MLXArray]?
         ) -> MLXArray {
             var hidden: MLXArray
@@ -411,10 +411,10 @@ enum Qwen3VLMoELanguage {
                     hidden, mask: attentionMask, cache: layerCache, positionIds: positionIds,
                     ropeOffset: ropeOffset)
 
-                if let embeds = deepstackEmbeds, index < embeds.count, let visualMask {
+                if let embeds = deepstackEmbeds, index < embeds.count, let visualIndices {
                     hidden = applyDeepstack(
                         hiddenStates: hidden,
-                        visualMask: visualMask,
+                        visualIndices: visualIndices,
                         visualEmbeds: embeds[index])
                 }
             }
@@ -424,26 +424,12 @@ enum Qwen3VLMoELanguage {
 
         private func applyDeepstack(
             hiddenStates: MLXArray,
-            visualMask: MLXArray,
+            visualIndices: MLXArray,
             visualEmbeds: MLXArray
         ) -> MLXArray {
-            let indices = maskIndices(visualMask)
-            guard !indices.isEmpty else { return hiddenStates }
-
-            let indexArray = MLXArray(indices.map { UInt32($0) })
-            let result = hiddenStates
-            result[0..., indexArray, 0...] = result[0..., indexArray, 0...] + visualEmbeds
-            return result
-        }
-
-        private func maskIndices(_ mask: MLXArray) -> [Int] {
-            let bools = mask.asType(.bool).asArray(Bool.self)
-            var indices: [Int] = []
-            indices.reserveCapacity(bools.count)
-            for (idx, value) in bools.enumerated() where value {
-                indices.append(idx)
-            }
-            return indices
+            let rows = hiddenStates.reshaped(-1, hiddenStates.dim(-1))
+            rows[visualIndices] = rows[visualIndices] + visualEmbeds
+            return rows.reshaped(hiddenStates.shape)
         }
     }
 
@@ -480,7 +466,7 @@ enum Qwen3VLMoELanguage {
             inputEmbeddings: MLXArray?,
             mask: MLXArray?,
             positionIds providedPositionIds: MLXArray?,
-            visualMask: MLXArray?,
+            visualIndices: MLXArray?,
             deepstackEmbeds: [MLXArray]?,
             pixelValues: MLXArray?,
             imageGridTHW: [THW]?,
@@ -546,7 +532,7 @@ enum Qwen3VLMoELanguage {
                 mask: nil,
                 positionIds: positionIds,
                 ropeOffset: ropeOffset,
-                visualMask: visualMask,
+                visualIndices: visualIndices,
                 deepstackEmbeds: deepstackEmbeds)
 
             if nextTokenOnly {
@@ -583,60 +569,6 @@ public final class Qwen3VLMoE: Module, VLMModel, KVCacheDimensionProvider {
 
     public var loraLayers: [Module] {
         languageModel.model.layers
-    }
-
-    private func mergeInputIdsWithImageFeatures(
-        imageFeatures: MLXArray,
-        inputEmbeds: MLXArray,
-        inputIds: MLXArray,
-        imageTokenIndex: Int,
-        videoTokenIndex: Int
-    ) throws -> (MLXArray, MLXArray) {
-        let imageMask = (inputIds .== MLXArray(imageTokenIndex))
-        let videoMask = (inputIds .== MLXArray(videoTokenIndex))
-        var specialMask = (imageMask .|| videoMask)
-
-        let nImageTokens = specialMask.sum().item(Int.self)
-
-        specialMask = expandedDimensions(specialMask, axis: -1)
-        let maskExpanded = broadcast(specialMask, to: inputEmbeds.shape)
-
-        let nImageFeatures = imageFeatures.dim(0)
-        let nImageMaskElements = maskExpanded.sum().item(Int.self)
-        let imageFeatureSize = imageFeatures.size
-
-        guard nImageMaskElements == imageFeatureSize else {
-            throw Qwen3VLMoEError.featureTokenMismatch(
-                expected: nImageTokens, actual: nImageFeatures)
-        }
-
-        let originalShape = inputEmbeds.shape
-        let flattenedEmbeds = inputEmbeds.flattened()
-        let flattenedFeatures = imageFeatures.flattened()
-        let flattenedMask = maskExpanded.flattened()
-
-        let indices = nonZero(flattenedMask.asType(.bool))
-
-        var result = flattenedEmbeds
-        if !indices.isEmpty && indices.count == flattenedFeatures.size {
-            let indexArray = MLXArray(indices.map { UInt32($0) })
-            result[indexArray] = flattenedFeatures
-        }
-
-        result = result.reshaped(originalShape)
-
-        let visualMask = specialMask.squeezed(axis: -1).asType(.bool)
-        return (result, visualMask)
-    }
-
-    private func nonZero(_ mask: MLXArray) -> [Int] {
-        let values = mask.asArray(Bool.self)
-        var indices: [Int] = []
-        indices.reserveCapacity(values.count)
-        for (idx, value) in values.enumerated() where value {
-            indices.append(idx)
-        }
-        return indices
     }
 
     private func combinedFrames(
@@ -690,7 +622,7 @@ public final class Qwen3VLMoE: Module, VLMModel, KVCacheDimensionProvider {
         }
 
         var inputEmbeddings: MLXArray? = nil
-        var visualMask: MLXArray?
+        var visualIndices: MLXArray?
         var deepstackEmbeds: [MLXArray]? = nil
 
         if let pixelValues,
@@ -703,17 +635,13 @@ public final class Qwen3VLMoE: Module, VLMModel, KVCacheDimensionProvider {
             let splits = framesList.map { $0.product / (mergeSize * mergeSize) }
             let splitIndices = cumulativeSplitIndices(from: splits)
             let featureSlices = visionHidden.split(indices: splitIndices)
-            let flattenedFeatures = concatenated(featureSlices).asType(textEmbeds.dtype)
-
-            let (mergedEmbeds, mask) = try mergeInputIdsWithImageFeatures(
-                imageFeatures: flattenedFeatures,
-                inputEmbeds: textEmbeds,
-                inputIds: inputIds,
-                imageTokenIndex: config.imageTokenIndex,
-                videoTokenIndex: config.videoTokenIndex)
-
-            inputEmbeddings = mergedEmbeds
-            visualMask = mask
+            let imageMask = inputIds .== config.imageTokenIndex
+            let videoMask = inputIds .== config.videoTokenIndex
+            let rows = MultimodalTokenRows(mask: imageMask .|| videoMask)
+            inputEmbeddings = try rows.replacing(
+                textEmbeds, with: concatenated(featureSlices),
+                mismatch: Qwen3VLMoEError.featureTokenMismatch)
+            visualIndices = rows.indices
 
             if !deepstackOutputs.isEmpty {
                 deepstackEmbeds = deepstackOutputs.map { layerFeatures in
@@ -732,7 +660,7 @@ public final class Qwen3VLMoE: Module, VLMModel, KVCacheDimensionProvider {
             inputEmbeddings: inputEmbeddings,
             mask: nil,
             positionIds: nil,
-            visualMask: visualMask,
+            visualIndices: visualIndices,
             deepstackEmbeds: deepstackEmbeds,
             pixelValues: pixelValues,
             imageGridTHW: imageFrames,
@@ -756,7 +684,7 @@ public final class Qwen3VLMoE: Module, VLMModel, KVCacheDimensionProvider {
             inputEmbeddings: nil,
             mask: nil,
             positionIds: nil,
-            visualMask: nil,
+            visualIndices: nil,
             deepstackEmbeds: nil,
             pixelValues: nil,
             imageGridTHW: nil,
