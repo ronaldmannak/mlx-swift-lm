@@ -507,7 +507,7 @@ final class Inkling2SparseMoE: Module {
 
     func callAsFunction(
         _ x: MLXArray, orderedVerify: Bool = false, orderRows: Bool = false,
-        forward: Inkling2ExpertPages.Forward? = nil
+        forward: Inkling2ExpertPages.Forward? = nil, expertWeights: [MLXArray]? = nil
     ) -> MLXArray {
         let (indices, weights) = router(x, decodeOrder: orderRows)
         if let routeObserver {
@@ -515,7 +515,10 @@ final class Inkling2SparseMoE: Module {
             routeObserver(indices)
         }
         if let pages {
-            let outputs = pages(x, indices: indices, orderRows: orderRows, forward: forward)
+            let outputs =
+                expertWeights.map {
+                    pages.project(x, indices: indices, weights: $0, orderRows: orderRows)
+                } ?? pages(x, indices: indices, orderRows: orderRows, forward: forward)
             return combine(outputs, weights: weights, dtype: x.dtype)
         }
         guard let experts else { preconditionFailure("Missing Inkling experts") }
@@ -1547,7 +1550,8 @@ package final class Inkling2DecoderLayer: Module {
         _ x: MLXArray, normedInput: MLXArray, attention h: MLXArray, blocks: MLXArray?,
         messages: Inkling2Messages?, states: (MLXArray?, MLXArray?), mask: MLXArray?,
         lengths: MLXArray?, keepWindows: Bool = false, orderedVerify: Bool = false,
-        decodeOrder: Bool = false, forward: Inkling2ExpertPages.Forward? = nil
+        decodeOrder: Bool = false, forward: Inkling2ExpertPages.Forward? = nil,
+        expertWeights: [MLXArray]? = nil
     ) -> (MLXArray, MLXArray?, MLXArray, MLXArray) {
         let dtype = x.dtype
         var blocks = blocks
@@ -1602,7 +1606,7 @@ package final class Inkling2DecoderLayer: Module {
         let (out, mlpState) = postMLPConvolution(
             mlp(
                 expertInput, orderedVerify: orderedVerify, orderRows: decodeOrder && !keepWindows,
-                forward: forward),
+                forward: forward, expertWeights: expertWeights),
             state: states.1, mask: mask,
             lengths: lengths, keepWindow: keepWindows)
         return ((residual + out.asType(.float32)).asType(dtype), blocks, attentionState, mlpState)
@@ -1645,7 +1649,7 @@ package final class Inkling2DecoderLayer: Module {
     private let compiledDecodeOutput = CompiledTrace<Inkling2DecoderLayer>(
         state: { $0.decodeOutputState() }
     ) { layer, arguments in
-        layer.decodeOutput(arguments, keepWindows: false)
+        layer.tracedOutput(arguments, keepWindows: false)
     }
     private let compiledWindowInput = CompiledTrace<Inkling2DecoderLayer>(
         state: { $0.decodeInputState() }
@@ -1655,7 +1659,7 @@ package final class Inkling2DecoderLayer: Module {
     private let compiledWindowOutput = CompiledTrace<Inkling2DecoderLayer>(
         state: { $0.decodeOutputState() }
     ) { layer, arguments in
-        layer.decodeOutput(arguments, keepWindows: true)
+        layer.tracedOutput(arguments, keepWindows: true)
     }
 
     // Keep the two arithmetic orders out of one compiled trace cache.
@@ -1737,11 +1741,22 @@ package final class Inkling2DecoderLayer: Module {
         ]
     }
 
+    private func tracedOutput(_ arguments: [MLXArray], keepWindows: Bool) -> [MLXArray] {
+        guard let pages = mlp.pages else {
+            return decodeOutput(arguments, keepWindows: keepWindows)
+        }
+        // The planes are trace inputs so eviction never leaves weights captured as constants.
+        let count = pages.tensors.count
+        return decodeOutput(
+            Array(arguments.dropLast(count)), keepWindows: keepWindows,
+            expertWeights: Array(arguments.suffix(count)))
+    }
+
     /// Returns `[output, blocks, post-attention state, post-MLP state]`, the states being
     /// windows with `keepWindows`.
     private func decodeOutput(
         _ arguments: [MLXArray], keepWindows: Bool, decodeOrder: Bool = false,
-        forward: Inkling2ExpertPages.Forward? = nil
+        forward: Inkling2ExpertPages.Forward? = nil, expertWeights: [MLXArray]? = nil
     ) -> [MLXArray] {
         let (blocks, messages) = extras(arguments, after: 6)
         let (out, newBlocks, attentionState, mlpState) = feedForward(
@@ -1750,7 +1765,7 @@ package final class Inkling2DecoderLayer: Module {
             blocks: blocks,
             messages: messages, states: (arguments[4], arguments[5]), mask: nil, lengths: nil,
             keepWindows: keepWindows, orderedVerify: keepWindows, decodeOrder: decodeOrder,
-            forward: forward)
+            forward: forward, expertWeights: expertWeights)
         return [out, newBlocks!, attentionState, mlpState]
     }
 
@@ -1816,12 +1831,20 @@ package final class Inkling2DecoderLayer: Module {
         }
         let arguments = [x, input[0], attended, input[6], states[2], states[3]] + extras
         // Host callbacks must see each visit, not just the first trace construction.
-        let output =
-            mlp.routeObserver == nil && mlp.pages == nil && !orderRows
-            ? outputTrace(self, arguments)
-            : decodeOutput(
+        let output: [MLXArray]
+        let canTrace = mlp.routeObserver == nil && !orderRows
+        if canTrace, mlp.pages == nil {
+            output = outputTrace(self, arguments)
+        } else if canTrace, L == 1, !decodeOrder,
+            let weights = mlp.pages?.decodeWeights(
+                batchSize: B, topK: mlp.router.topK, forward: forward)
+        {
+            output = outputTrace(self, arguments + weights)
+        } else {
+            output = decodeOutput(
                 arguments, keepWindows: cache.rewinds, decodeOrder: decodeOrder || orderRows,
                 forward: forward)
+        }
 
         cache.commit([input[8], input[9], output[2], output[3]], length: L)
         return (output[0], output[1])
