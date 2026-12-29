@@ -682,8 +682,7 @@ private final class NemoAttention: Module {
                 queries: q, keys: k, values: v, scale: scale, leftPadding: padding)
         } else if let padding {
             let keys = indexer.keys(x, cache: indexCache)
-            let valid = MLXArray(0 ..< n).reshaped(1, 1, 1, n) .>= padding.reshaped(-1, 1, 1, 1)
-            var mask = valid & createCausalMask(n: t, offset: offset)
+            var mask = createCausalMask(n: t, offset: offset, leftPadding: padding)
             if n > topK {
                 let indices = indexer(x, keys: keys, mask: mask)
                 let selected = putAlong(

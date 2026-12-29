@@ -659,6 +659,39 @@ struct BatchKVCacheTests {
         #expect(mask[1, 0, 2, 2].item(Bool.self) == true)
     }
 
+    @Test("Long padded decode masks retain the first and last valid keys")
+    func longPaddedDecodeMask() {
+        let width = 131_072
+        let padding = MLXArray([Int32(0), Int32(width - 2), Int32(width)])
+        let mask = createCausalMask(n: 1, offset: width - 1, leftPadding: padding)
+        #expect(mask.shape == [3, 1, 1, width])
+        #expect(mask.dtype == .bool)
+        #expect(mask[0, 0, 0, 0].item(Bool.self))
+        #expect(mask[1, 0, 0, (-3)...].asArray(Bool.self) == [false, true, true])
+        #expect(!mask[2, 0, 0, -1].item(Bool.self))
+    }
+
+    @Test("Padded masks respect right limits, windows and future queries", arguments: [1, 3])
+    func boundedPaddedMask(n: Int) {
+        let padding = [0, 4]
+        let lengths = [5, 5 + n]
+        let mask = createCausalMask(
+            n: n, offset: 5, windowSize: 3,
+            lengths: MLXArray(lengths), leftPadding: MLXArray(padding))
+        var expected = [Bool]()
+        for row in padding.indices {
+            for query in 5 ..< 5 + n {
+                for key in 0 ..< 5 + n {
+                    expected.append(
+                        key >= padding[row] && key < lengths[row] && key <= query && query - key < 3
+                    )
+                }
+            }
+        }
+        #expect(mask.shape == [2, 1, n, 5 + n])
+        #expect(mask.asArray(Bool.self) == expected)
+    }
+
     @Test("The cache status counts every row's bytes as one full-precision attention layer")
     func statusCountsRows() throws {
         let rows = (0 ..< 3).map { _ in KVCacheSimple() }

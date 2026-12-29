@@ -357,14 +357,18 @@ public func createCausalMask(
 
 /// ``createCausalMask(n:offset:windowSize:lengths:)`` for a left-padded batch: row `b` also
 /// masks the keys before `leftPadding[b]`.
-func createCausalMask(
+package func createCausalMask(
     n: Int,
     offset: Int,
     windowSize: Int? = nil,
     lengths: MLXArray? = nil,
     leftPadding: MLXArray?
 ) -> MLXArray {
-    var rinds = MLXArray(Int32(0) ..< Int32(offset + n))
+    var rinds = MLXArray.arange(offset + n, dtype: .int32)
+    // A single query sees every key through its own position.
+    if n == 1, let leftPadding, lengths == nil, windowSize.map({ $0 >= offset + n }) ?? true {
+        return rinds .>= leftPadding[0..., .newAxis, .newAxis, .newAxis]
+    }
     var linds = offset != 0 ? rinds[offset...] : rinds
     linds = linds[0..., .newAxis]
     rinds = rinds[.newAxis]
