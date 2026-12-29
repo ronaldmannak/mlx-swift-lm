@@ -4,6 +4,7 @@ import MLXLMCommon
 /// Clef ships byte ranks in tiktoken.model instead of tokenizer.json.
 /// This tokenizer is private to the decision factory. It never renders a chat.
 struct ClefTokenizer: Tokenizer {
+    static let ranksFile = "tiktoken.model"
     private let ranks: [Data: Int]
     private let pieces: [Data]
     private let special: [String: Int]
@@ -20,7 +21,7 @@ struct ClefTokenizer: Tokenizer {
             Config.self,
             from: Data(contentsOf: directory.appending(component: "tokenizer_config.json")))
         let file = try String(
-            contentsOf: directory.appending(component: "tiktoken.model"), encoding: .utf8)
+            contentsOf: directory.appending(component: Self.ranksFile), encoding: .utf8)
         var pieces = [Data]()
         var ranks = [Data: Int]()
         for line in file.split(whereSeparator: \.isNewline) {

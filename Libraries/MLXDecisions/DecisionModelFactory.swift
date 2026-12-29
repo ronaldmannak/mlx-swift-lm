@@ -57,9 +57,12 @@ public final class DecisionModelFactory: Sendable {
         useLatest: Bool = false,
         progressHandler: @Sendable @escaping (Progress) -> Void = { _ in }
     ) async throws -> DecisionContainer {
+        let extra = [ClefTokenizer.ranksFile]
         let resolved = try await resolve(
             configuration: configuration,
             from: downloader,
+            matching: modelDownloadPatterns + (configuration.tokenizerSource == nil ? extra : []),
+            tokenizerPatterns: tokenizerDownloadPatterns + extra,
             useLatest: useLatest,
             progressHandler: progressHandler)
         return try await loadContainer(
@@ -258,15 +261,8 @@ public final class DecisionModelFactory: Sendable {
         if let qwen4 = descriptor.qwen4, qwen4.text.hiddenSize == 2048,
             qwen4.text.vocabularySize == 248320, !qwen4.text.tieWordEmbeddings
         {
-            let dir = resolved.modelDirectory
-            if let data = try? Data(contentsOf: dir.appending(component: "joint_head_config.json")),
-                let head = try? JSONDecoder().decode(ClefConfiguration.self, from: data),
-                head.supported, (try? qwen4.validateModelConfiguration()) != nil,
-                ["joint_head.safetensors", "tiktoken.model"].allSatisfy({
-                    FileManager.default.fileExists(atPath: dir.appending(component: $0).path)
-                })
-            {
-                descriptor.clef = head
+            if (try? qwen4.validateModelConfiguration()) != nil {
+                descriptor.clef = ClefConfiguration.load(from: resolved)
             }
         }
         if descriptor.bison != nil {

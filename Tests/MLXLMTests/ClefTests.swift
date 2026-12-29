@@ -1,11 +1,69 @@
 import Foundation
 import MLX
+import MLXLMCommon
 import MLXNN
 import Testing
 
 @testable import MLXDecisions
 
 struct ClefTests {
+    private struct Stop: Error {}
+    private struct Probe: Downloader, TokenizerLoader {
+        let split: Bool
+        func download(
+            id: String, revision: String?, matching patterns: [String], useLatest: Bool,
+            progressHandler: @Sendable @escaping (Progress) -> Void
+        ) async throws -> URL {
+            if split && id == "org/model" {
+                #expect(patterns.contains("4bit/*.safetensors"))
+                #expect(!patterns.contains("4bit/tiktoken.model"))
+                return URL(filePath: "/model")
+            }
+            #expect(id == (split ? "org/tokenizer" : "org/model"))
+            #expect(patterns.contains("tiktoken.model"))
+            #expect(patterns.contains("*.json"))
+            #expect(patterns.contains("*.safetensors") == !split)
+            throw Stop()
+        }
+        func load(from directory: URL) async throws -> any Tokenizer {
+            Issue.record("Unexpected tokenizer load")
+            throw Stop()
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func downloadsRanksFromTokenizerSource(split: Bool) async {
+        let probe = Probe(split: split)
+        let config = ModelConfiguration(
+            id: "org/model", modelSubdirectory: split ? "4bit" : nil,
+            tokenizerSource: split ? .id("org/tokenizer") : nil)
+        await #expect(throws: Stop.self) {
+            _ = try await DecisionModelFactory.shared.loadContainer(
+                from: probe, using: probe, configuration: config)
+        }
+    }
+
+    @Test func descriptorUsesResolvedTokenizerDirectory() throws {
+        let fm = FileManager.default
+        let model = fm.temporaryDirectory.appending(component: UUID().uuidString)
+        let tokenizer = model.appending(component: "tokenizer")
+        try fm.createDirectory(at: tokenizer, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: model) }
+        var resolved = ResolvedModelConfiguration(directory: model)
+        resolved.tokenizerDirectory = tokenizer
+        let json =
+            #"{"hidden_size":2048,"width":1024,"heads":16,"layers":4,"routing_layers":2,"feedforward":4096}"#
+        try Data(json.utf8).write(to: model.appending(component: "joint_head_config.json"))
+        try Data().write(to: model.appending(component: "joint_head.safetensors"))
+        try Data().write(to: model.appending(component: "tiktoken.model"))
+        try Data().write(to: tokenizer.appending(component: "tokenizer_config.json"))
+        #expect(ClefConfiguration.load(from: resolved) == nil)
+        try fm.moveItem(
+            at: model.appending(component: "tiktoken.model"),
+            to: tokenizer.appending(component: "tiktoken.model"))
+        #expect(ClefConfiguration.load(from: resolved) != nil)
+    }
+
     @Test func sortedFieldsKeepCallerOrder() throws {
         let request = DecisionRequest(
             state: .json(["z": 1, "a": "hello"]),

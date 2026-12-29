@@ -103,6 +103,21 @@ struct ClefPrompt {
 }
 
 struct ClefConfiguration: Decodable {
+    static func load(from resolved: ResolvedModelConfiguration) -> Self? {
+        let model = resolved.modelDirectory
+        let tokenizer = resolved.tokenizerDirectory
+        guard
+            let data = try? Data(contentsOf: model.appending(component: "joint_head_config.json")),
+            let head = try? JSONDecoder().decode(Self.self, from: data), head.supported,
+            FileManager.default.fileExists(
+                atPath: model.appending(component: "joint_head.safetensors").path),
+            [ClefTokenizer.ranksFile, "tokenizer_config.json"].allSatisfy({
+                FileManager.default.fileExists(atPath: tokenizer.appending(component: $0).path)
+            })
+        else { return nil }
+        return head
+    }
+
     let hidden_size, width, heads, layers, routing_layers, feedforward: Int
     var supported: Bool {
         hidden_size == 2048 && width == 1024 && heads == 16 && layers == 4 && routing_layers == 2
