@@ -200,6 +200,7 @@ Load these with `DecisionModelFactory` from `MLXDecisions`. See [decisions.md](d
 | `gliner2` with the mDeBERTa-v3-base boundary classifier | fastino/GLiNER2.5-multi-Decide, text and JSON classification. |
 | `ministral3` with `NemotronForDecision` and `decision.json` | `pratikgx/NVIDIA-Nemotron-3.5-Decision-8B-mlx-4bit` for text and JSON. |
 | `gemma4` with Baseten block attention and `readout.json` | `pratikgx/bison-1-MLX-4bit` for text and JSON. |
+| Qwen3.5 9B with BaseLabs block attention and readout.json | `0x36/elephant-1-9B-MLX-4bit` for text and JSON. |
 | `d1_omni` | LiquidAI d1-omni-600M: decisions about text, JSON, and images or audio. Decisions only. |
 
 LiquidAI's MLX conversions load the same way, for example `LiquidAI/d1-3B-MLX-4bit`, the

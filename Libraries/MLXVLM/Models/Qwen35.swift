@@ -1164,7 +1164,7 @@ public enum Qwen35Language {
 
     open class Model: Module {
         @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
-        @ModuleInfo(key: "layers") fileprivate var layers: [DecoderLayer]
+        @ModuleInfo(key: "layers") var layers: [DecoderLayer]
         @ModuleInfo(key: "norm") var norm: RMSNorm
 
         let ssmIdx: Int?
