@@ -23,16 +23,21 @@ final class NemoFlashCache: @unchecked Sendable {
     let equalRows: Int
     let stride: Int
     private let nano: Bool
+    private let completeLayers: Int
     private let lock = NSLock()
     private var samples = [Int: Demand]()
     private var split: [Int: Int]?
     private var nanoRows = [Int: Int]()
 
-    init(policy: NemoFlashCachePolicy, count: Int, budget: Int, stride: Int, nano: Bool = false) {
+    init(
+        policy: NemoFlashCachePolicy, count: Int, budget: Int, stride: Int, nano: Bool = false,
+        completeLayers: Int = 0
+    ) {
         self.policy = policy
         self.count = count
         self.stride = stride
         self.nano = nano
+        self.completeLayers = min(count, max(0, completeLayers))
         equalRows = min(512, budget / count / stride)
     }
 
@@ -82,6 +87,14 @@ final class NemoFlashCache: @unchecked Sendable {
         let remaining = count * equalRows - nanoRows.values.reduce(0, +)
         let floor = min(equalRows, 16 * 10)
         let average = (remaining + left / 2) / left
+        if completeLayers > 0 {
+            // Fill the first layers in execution order, keeping capacity for
+            // every remaining layer even if the requested count cannot fit.
+            let canFill = remaining >= 512 + (left - 1) * floor
+            let take = nanoRows.count < completeLayers && canFill ? 512 : average
+            nanoRows[layer] = take
+            return take
+        }
         let bonus = distinct > floor ? (average - floor) * distinct / 320 : 0
         let minimum = max(floor, remaining - (left - 1) * 512)
         // Limit what early hot layers can take from the last layers.
