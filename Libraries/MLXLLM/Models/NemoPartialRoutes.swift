@@ -28,7 +28,7 @@ final class NemoPartialRoutes {
         self.capacity = capacity
     }
 
-    func select(_ ids: [Int], prompt: Bool) -> (rows: [Int32], copies: Copies, distinct: Int) {
+    func select(_ ids: [Int], prompt: Bool) -> (rows: [UInt32], copies: Copies, distinct: Int) {
         let start = stamp
         if policy == .cpuHeat && !prompt {
             step += 1
@@ -48,7 +48,7 @@ final class NemoPartialRoutes {
         }
         precondition(distinct <= capacity)
         var copies = Copies()
-        let rows = ids.map { id -> Int32 in
+        let rows = ids.map { id -> UInt32 in
             if entries[id].row < 0 {
                 if filled < capacity {
                     entries[id].row = filled
@@ -68,7 +68,7 @@ final class NemoPartialRoutes {
                 }
                 copies.append((id, entries[id].row))
             }
-            return Int32(entries[id].row)
+            return UInt32(entries[id].row)
         }
         return (rows, copies, distinct)
     }

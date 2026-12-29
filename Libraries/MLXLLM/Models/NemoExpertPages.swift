@@ -460,7 +460,12 @@ final class NemoExpertPages {
                 return output
             }
             beforeReadback()
-            let ids = indices.asArray(Int32.self).map(Int.init)
+            // Nano's router already submitted UInt32 indices. A cast here would
+            // dispatch another GPU operation before each partial layer can proceed.
+            let ids =
+                indices.dtype == .uint32
+                ? indices.asArray(UInt32.self).map(Int.init)
+                : indices.asArray(Int32.self).map(Int.init)
             if let partialPolicy, !prompt, indices.size <= 32,
                 let output = lock.withLock({ () -> MLXArray? in
                     clearStale()
