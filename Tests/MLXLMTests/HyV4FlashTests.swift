@@ -401,6 +401,36 @@ struct HyV4FlashTests {
             video: video ? .init(pixels: pixels, frames: [grid]) : nil)
     }
 
+    @Test(arguments: [false, true])
+    func projectedMediaShardMatchesLocalPrefill(video: Bool) throws {
+        try Device.withDefaultDevice(.cpu) {
+            let host = try tinyVisionModel()
+            let member = HyV4FlashVisionModel(decoder: host.decoder, vision: nil)
+            let prompt = try mediaInput(video: video)
+            let rows = try host.encodeImages(prompt)
+            #expect(throws: VLMError.self) { try member.encodeImages(prompt) }
+            #expect(rows.features.dim(1) == member.imageFeatureWidth)
+            #expect(rows.positions?.shape == [prompt.text.tokens.size, 3])
+            let local = try host.newCache(parameters: nil)
+            let remote = try member.newCache(parameters: nil)
+            _ = try host.prepare(prompt, cache: local, state: nil, prefill: .init(stepSize: 3))
+            let ids = prompt.text.tokens.reshaped(1, -1)
+            for start in stride(from: 0, to: ids.size, by: 3) {
+                let range = start ..< min(start + 3, ids.size)
+                let output = member.imageLogits(
+                    tokens: ids[0..., range], input: rows.slice(range), cache: remote)
+                eval(output)
+            }
+            let next = MLXArray([3]).reshaped(1, 1)
+            let actual = member(next, cache: remote)
+            let expected = host(next, cache: local)
+            #expect(largestDifference(actual, expected) < 1e-4)
+            #expect(
+                remote.last?.state.first?.asArray(Int.self)
+                    == local.last?.state.first?.asArray(Int.self))
+        }
+    }
+
     @Test func mediaCacheContinuesAfterChunkedPrefill() throws {
         try Device.withDefaultDevice(.cpu) {
             let model = try tinyVisionModel()

@@ -13,10 +13,11 @@ public final class HyV4FlashVisionModel: Module, BatchDecodableModel, KVCacheDim
     ResumableMediaPrefillModel, CheckedGenerationModel
 {
     private typealias Processor = HyV4FlashProcessor
-    private let decoder: HyV4FlashModel
-    private let vision: HyV4FlashVision
+    /// Both ranks check the same decoder for Engram read failures after every pass.
+    public let decoder: HyV4FlashModel
+    private let vision: HyV4FlashVision?
 
-    init(decoder: HyV4FlashModel, vision: HyV4FlashVision) {
+    init(decoder: HyV4FlashModel, vision: HyV4FlashVision?) {
         self.decoder = decoder
         self.vision = vision
         super.init()
@@ -127,6 +128,9 @@ public final class HyV4FlashVisionModel: Module, BatchDecodableModel, KVCacheDim
                 throw VLMError.processing("Missing Hy4 Flash media")
             }
             return nil
+        }
+        guard let vision else {
+            throw VLMError.processing("Hy4 Flash media requires the host encoder")
         }
         let invalid = VLMError.processing("Invalid Hy4 Flash patch rows")
         let layout = try Self.layout(
@@ -253,10 +257,48 @@ public final class HyV4FlashVisionModel: Module, BatchDecodableModel, KVCacheDim
     }
 }
 
+extension HyV4FlashVisionModel: TensorParallelImageEncoder {
+    public func shard(group: MLXDistributed.Group) throws {
+        try decoder.shard(group: group)
+    }
+
+    public var imageFeatureWidth: Int { decoder.embeddingWidth }
+    public var imagePositionWidth: Int { 3 }
+    public var imagePlaceholderID: Int { Processor.imageToken }
+    public var videoPlaceholderID: Int? { Processor.videoToken }
+
+    public func encodingBytes(images: [THW], video: [THW]) -> Int {
+        // One frame at a time. The caller already counts FP32-sized rows, enough
+        // for both BF16 copies while concatenating, and the input pixels.
+        1536 << 20
+    }
+
+    public func encodeImages(_ input: LMInput) throws -> TensorParallelImageInput {
+        let tokens = input.text.tokens
+        guard input.audio == nil, input.text.masksNothing, tokens.size > 0,
+            tokens.ndim == 1 || (tokens.ndim == 2 && tokens.dim(0) == 1),
+            let media = try encode(input)
+        else { throw VLMError.processing("Expected one unpadded Hy4 Flash media prompt") }
+        return media
+    }
+
+    public func imageLogits(
+        tokens: MLXArray, input: TensorParallelImageInput, cache: [KVCache]
+    ) -> MLXArray {
+        // The host sends absolute positions for a fresh prompt. The sliced grid
+        // already accounts for every earlier chunk, including text-only slices.
+        guard let positions = input.positions else {
+            preconditionFailure("Hy4 Flash requires three-axis positions")
+        }
+        return forward(tokens, media: input, positions: positions, cache: cache, lastOnly: true)
+    }
+}
+
 extension ModelContext {
     /// Opt in after loading Tencent's original Hy4.1 Flash checkpoint with LLMModelFactory.
-    /// Media requests can decode together on a single device. DFly requires the text context.
-    public mutating func enableHyV4FlashVision(directory: URL) throws {
+    /// A language-only member receives projected rows and keeps the same position history
+    /// as the host without loading the encoder or replacing its text processor.
+    public mutating func enableHyV4FlashVision(directory: URL, languageOnly: Bool = false) throws {
         struct Tokens: Decodable {
             let image_start_token_id, image_end_token_id, image_token_id: Int
             let video_start_token_id, video_end_token_id, video_token_id: Int
@@ -271,6 +313,10 @@ extension ModelContext {
             tokens.video_end_token_id == HyV4FlashProcessor.videoEnd,
             tokens.video_token_id == HyV4FlashProcessor.videoToken
         else { throw VLMError.processing("Expected a Hy4.1 Flash vision checkpoint") }
+        if languageOnly {
+            model = HyV4FlashVisionModel(decoder: decoder, vision: nil)
+            return
+        }
         try HyV4FlashProcessor.validate(directory: directory, tokenizer: tokenizer)
         let vision = try HyV4FlashVision(directory: directory, width: width)
         model = HyV4FlashVisionModel(decoder: decoder, vision: vision)
