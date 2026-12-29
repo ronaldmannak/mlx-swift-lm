@@ -355,6 +355,7 @@ decision model.
 | [sergolsub/mammoth-v1-27B-MLX-4bit](https://huggingface.co/sergolsub/mammoth-v1-27B-MLX-4bit) | Qwen3.5 27B with BaseLabs block attention and readout.json | text, JSON | 4-bit |
 | [mlx-community/pplx-decider-v1.3-4bit](https://huggingface.co/mlx-community/pplx-decider-v1.3-4bit) | Perplexity Decider v1.3 with joint_config.json and a compact decision head | text, JSON | 4-bit |
 | [kamikaze-san/pplx-decider-flash-v1.3-mlx](https://huggingface.co/kamikaze-san/pplx-decider-flash-v1.3-mlx) | Perplexity Decider Flash v1.3 with joint_config.json and readout.safetensors | text, JSON | 4-bit |
+| [mlx-community/GLiDE-27B-4bit](https://huggingface.co/mlx-community/GLiDE-27B-4bit) | GLiDE 27B with glide-v1 and the two-pass Euler schedule | text, JSON | 4-bit |
 
 All supported models answer choice, score, and bool questions.
 

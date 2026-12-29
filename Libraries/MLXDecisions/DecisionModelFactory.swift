@@ -268,6 +268,9 @@ public final class DecisionModelFactory: Sendable {
                 if let style = Decider.load(directory: directory, config: config.text_config) {
                     descriptor.qwenFormat = style
                 }
+                if let style = GLiDE27.load(directory: directory, config: config.text_config) {
+                    descriptor.qwenFormat = style
+                }
                 let readout = directory.appending(component: "readout.json")
                 if let layout = descriptor.baseLabs, let data = try? Data(contentsOf: readout),
                     let head = try? JSONDecoder().decode(
