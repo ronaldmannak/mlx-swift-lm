@@ -33,6 +33,43 @@ struct MuseTarget {
     let ids: MLXArray?
     let law: MLXArray
 
+    #if canImport(Metal)
+    // The Metal sort is stable. Walk scores backwards but keep token IDs
+    // increasing within a tie, including ties spanning the kth position.
+    private static let gatherNucleus = MLXFast.metalKernel(
+        name: "muse_nucleus_gather",
+        inputNames: ["order", "values"],
+        outputNames: ["tokens", "scores"],
+        source: """
+            int slot = thread_position_in_grid.x;
+            int width = values_shape[1];
+            int row = slot / K;
+            int i = width - 1 - slot % K;
+            int start = row * width;
+            float x = values[start + i];
+            int left = i, right = i;
+            if (i > 0 && values[start + i - 1] == x) {
+                int lo = 0;
+                while (lo < left) {
+                    int mid = lo + (left - lo) / 2;
+                    if (values[start + mid] < x) lo = mid + 1;
+                    else left = mid;
+                }
+            }
+            if (i + 1 < width && values[start + i + 1] == x) {
+                int hi = width - 1;
+                while (right < hi) {
+                    int mid = right + (hi - right + 1) / 2;
+                    if (values[start + mid] > x) hi = mid - 1;
+                    else right = mid;
+                }
+            }
+            // Reflect within the tie to restore ascending ID order.
+            tokens[slot] = int(order[start + left + (right - i)]);
+            scores[slot] = x;
+            """)
+    #endif
+
     init(_ logits: MLXArray, sampler: DraftProposalSampler, compact: Bool) {
         guard compact, let s = sampler.distribution as? TopPSampler,
             let k = s.filters.topK, k > 1, k < logits.dim(-1), s.filters.minP == nil
@@ -42,7 +79,26 @@ struct MuseTarget {
             return
         }
         // Partitioning first can discard the token that survives a tied nucleus cutoff.
-        let filtered = s.filters.applyTopP(logSoftmax(logits.asType(.float32)))
+        let full = logSoftmax(logits.asType(.float32))
+        #if canImport(Metal)
+        // Use the sorted nucleus directly. This skips a vocabulary scatter and a second partition.
+        if let topP = s.filters.topP, full.ndim == 2, full.dim(0) > 0,
+            full.dim(-1) <= 262144, k <= 256, full.size <= Int(Int32.max),
+            Device.defaultDevice().deviceType == .gpu
+        {
+            let (order, values) = s.filters.sortedNucleus(full, topP: topP)
+            let shape = [full.dim(0), k]
+            let count = full.dim(0) * k
+            let result = Self.gatherNucleus(
+                [order, values], template: [("K", k)],
+                grid: (count, 1, 1), threadGroup: (min(256, count), 1, 1),
+                outputShapes: [shape, shape], outputDTypes: [.int32, .float32])
+            ids = result[0]
+            law = logSoftmax(result[1] * (1 / s.temp))
+            return
+        }
+        #endif
+        let filtered = s.filters.applyTopP(full)
         let selection = argPartition(-filtered, kth: k - 1, axis: -1)[.ellipsis, ..<k]
         let top = takeAlong(filtered, selection, axis: -1)
         let rank = argSort(-top, axis: -1)
