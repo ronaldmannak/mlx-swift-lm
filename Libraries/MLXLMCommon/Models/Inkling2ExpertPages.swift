@@ -26,7 +26,7 @@ package struct Inkling2ExpertPages {
     package let decodeBudget: Int
     package let namespaces: [String]
     private let pools: [Pool]
-    var scratchBytes: Int { pools.reduce(0) { $0 + $1.experts * $1.stride } }
+    package var scratchBytes: Int { pools.reduce(0) { $0 + $1.experts * $1.stride } }
     var minimumCacheBytes: Int { pools.reduce(0) { $0 + 8 * $1.stride } }
     package var statistics: [String: Int] {
         pools.reduce(into: [:]) { $0.merge($1.statistics, uniquingKeysWith: +) }
@@ -141,12 +141,20 @@ package struct Inkling2ExpertPages {
 
     // A partial grant can release prompt scratch before allocating the decode bank.
     // A full grant keeps the immutable layers throughout prefill.
-    package static func prefillStep(ceiling: Int, available: Int, decodeBytes: Int) throws -> Int {
+    package var prefillResidentBytes: Int { pools.reduce(0) { $0 + $1.prefillResidentBytes } }
+
+    package static func prefillStep(
+        ceiling: Int, available: Int, decodeBytes: Int, prefillBytes: Int = 0,
+        scratchBytes: Int = 0
+    ) throws -> Int {
         let space = available - (1280 << 20)
-        let resident = decodeBytes == Inkling2ExpertPlan.maximumCacheBytes ? decodeBytes : 0
+        let resident =
+            decodeBytes == Inkling2ExpertPlan.maximumCacheBytes ? decodeBytes : prefillBytes
         guard space >= decodeBytes,
             let step = [4096, 2048, 1024, 512].map({ min($0, ceiling) })
-                .first(where: { resident + (512 << 20) + $0 * (1536 << 10) <= space })
+                .first(where: {
+                    resident + max(scratchBytes, 512 << 20) + $0 * (1536 << 10) <= space
+                })
         else { throw invalid("insufficient headroom for this cache or prefill") }
         return step
     }
@@ -266,6 +274,11 @@ package struct Inkling2ExpertPages {
             let limit = (maximum - 8) / experts
             self.pinned = fits ? [] : Set(layerIndices.filter(pinned.contains).prefix(limit))
             rows = maximum
+        }
+
+        var prefillResidentBytes: Int {
+            // Partial grants only promote their pinned layers at decode.
+            fits ? maximum * stride : 0
         }
 
         private func releaseBank() {

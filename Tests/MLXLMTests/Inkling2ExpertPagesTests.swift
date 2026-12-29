@@ -52,6 +52,8 @@ final class Inkling2ExpertPagesTests: XCTestCase {
             let used = pools.prefix(2).reduce(0) { $0 + ($1.statistics["capacityBytes"] ?? 0) }
             XCTAssertLessThanOrEqual(used, budget)
             if budget == full { XCTAssertEqual(used, full) }
+            let resident = pools[0].prefillResidentBytes + pools[1].prefillResidentBytes
+            XCTAssertEqual(resident, budget == full ? full : 0)
             for i in [0, 1, 2, 0] {
                 let layer = Pages.Layer(
                     index: i, tensors: weights[i], pool: pools[i], gateCap: 4, upCap: 25)
@@ -694,6 +696,30 @@ final class Inkling2ExpertPagesTests: XCTestCase {
         let next = [run(), run()]
         XCTAssertLessThan(Memory.cacheMemory, 512 * row)
         for output in next { XCTAssertEqual(output.asData().data, pending.asData().data) }
+    }
+
+    func testPrefillBudgetIncludesEarlyExpertStorage() throws {
+        let gib = 1 << 30
+        // The oQ2.5e bank is complete below the uniform oQ3e ceiling.
+        let mixed = 8_450_998_272
+        XCTAssertThrowsError(
+            try Pages.prefillStep(
+                ceiling: 4096, available: mixed + 2 * gib, decodeBytes: mixed,
+                prefillBytes: mixed, scratchBytes: 648 << 20))
+        // The two packed layouts together need more scratch than the uniform minimum.
+        let available = (8 << 30) + (1280 << 20) + (512 << 20) + (768 << 20)
+        XCTAssertThrowsError(
+            try Pages.prefillStep(
+                ceiling: 512, available: available, decodeBytes: 8 * gib, prefillBytes: 8 * gib,
+                scratchBytes: 648 << 20))
+        XCTAssertEqual(
+            try Pages.prefillStep(
+                ceiling: 4096, available: 11 * gib, decodeBytes: 9 * gib, prefillBytes: 4 * gib),
+            2048)
+        XCTAssertEqual(
+            try Pages.prefillStep(
+                ceiling: 4096, available: 13 * gib, decodeBytes: 9 * gib, prefillBytes: 9 * gib),
+            1024)
     }
 
     func testPrefillBudgetRespectsCeilingAndDecodeStorage() throws {
