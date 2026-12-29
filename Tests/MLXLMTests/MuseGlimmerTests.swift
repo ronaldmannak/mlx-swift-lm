@@ -1055,6 +1055,45 @@ struct MuseGlimmerForwardTests {
         }
     }
 
+    @Test func compactNucleusMatchesPartitionOrder() throws {
+        let random = MLXRandom.RandomState(seed: 284)
+        func check(_ logits: MLXArray, _ p: Float, _ k: Int, _ t: Float) throws {
+            let distribution = TopPSampler(temperature: t, topP: p, topK: k)
+            let sampler = DraftProposalSampler(
+                distribution: distribution, suppressor: nil, randomState: random)
+            let small = MuseTarget(logits, sampler: sampler, compact: true)
+            let ids = try #require(small.ids)
+
+            // Seeded draws also depend on the order of the retained IDs.
+            let filtered = distribution.filters.applyTopP(logSoftmax(logits.asType(.float32)))
+            let selection = argPartition(-filtered, kth: k - 1, axis: -1)[.ellipsis, ..<k]
+            let top = takeAlong(filtered, selection, axis: -1)
+            let rank = argSort(-top, axis: -1)
+            let expectedIDs = takeAlong(selection, rank, axis: -1).asType(.int32)
+            let law = logSoftmax(takeAlong(top, rank, axis: -1) * (1 / distribution.temp))
+            #expect((small.law .== law).all().item(Bool.self))
+            #expect(((ids .== expectedIDs) .|| (law .== -Float.infinity)).all().item(Bool.self))
+
+            let ordinary = MuseTarget(logits, sampler: sampler, compact: false).law
+            let dense = putAlong(
+                MLXArray.zeros(like: ordinary), ids, values: exp(small.law), axis: -1)
+            #expect(abs(dense - exp(ordinary)).max().item(Float.self) < 0.00001)
+        }
+
+        // Include tiles of equal scores across both cutoffs and masked tokens.
+        for width in [16383, 16384, 202048] {
+            let x = MLXRandom.normal([3, width], key: random)
+            let tied = (x * 2).round() * 2
+            let masked = which(x .> 0, MLXArray.zeros(like: x), -Float.infinity)
+            let logits = concatenated([x, tied, masked, MLXArray.zeros([1, width])], axis: 0)
+            for k in [2, 64, 65, 256] {
+                try check(logits, 0.95, k, 0.8)
+                try check(logits.asType(.float16), 0.4, k, 1)
+            }
+            try check(logits, 1e-9, 64, 1)
+        }
+    }
+
     @Test func museCompactTargetMatchesFullSupport() {
         let random = MLXRandom.RandomState(seed: 99)
         let logits = MLXRandom.normal([64, 1031], key: random)

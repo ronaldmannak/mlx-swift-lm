@@ -703,20 +703,24 @@ struct SamplingFilters {
     /// Matches `apply_top_p` from `mlx_lm/sample_utils.py`.
     func applyTopP(_ logprobs: MLXArray) -> MLXArray {
         guard let topP else { return logprobs }
+        let (sortedIndices, filtered) = sortedNucleus(logprobs, topP: topP)
+        return putAlong(logprobs, sortedIndices, values: filtered, axis: -1)
+    }
+
+    func sortedNucleus(_ logprobs: MLXArray, topP: MLXArray) -> (MLXArray, MLXArray) {
         let sortedIndices = argSort(logprobs, axis: -1)
         let sortedLogprobs = takeAlong(logprobs, sortedIndices, axis: -1)
         let sortedProbs = exp(sortedLogprobs)
         let cumulativeProbs = cumsum(sortedProbs, axis: -1)
 
-        // Mask low-probability tail in sorted order, scatter back to original vocab order.
+        // Mask the low-probability tail in sorted order.
         // The top token always stays: a threshold that rounds to one would drop every token.
         // It is the last in sorted order, where the cumulative sum reaches its total; no
         // earlier entry does, since the probabilities ahead of it are at least as large.
         // (A host-built index array here cost more than the rest of the draw.)
         let total = cumulativeProbs[.ellipsis, (cumulativeProbs.dim(-1) - 1)...]
         let kept = (cumulativeProbs .> (1 - topP)) .|| (cumulativeProbs .>= total)
-        let filtered = MLX.where(kept, sortedLogprobs, negInf)
-        return putAlong(logprobs, sortedIndices, values: filtered, axis: -1)
+        return (sortedIndices, MLX.where(kept, sortedLogprobs, negInf))
     }
 
     /// Keep tokens with probability >= maxProb * minP.
