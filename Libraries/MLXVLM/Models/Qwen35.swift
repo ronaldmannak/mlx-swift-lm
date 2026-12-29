@@ -1763,16 +1763,11 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
             let inputIds = tokens.ndim == 1 ? tokens[.newAxis, 0...] : tokens
             let textEmbeds = languageModel.model.embedTokens(inputIds)
             let (visionHidden, _) = vision(typedPixels, gridTHW: frames)
-            let visionFeatures = visionHidden.asType(textEmbeds.dtype)
-
-            let (mergedEmbeds, _) = try Qwen3VL.mergeInputIdsWithImageFeatures(
-                imageFeatures: visionFeatures,
-                inputEmbeds: textEmbeds,
-                inputIds: inputIds,
-                imageTokenIndex: config.imageTokenIndex,
-                videoTokenIndex: config.videoTokenIndex
-            )
-            inputEmbeddings = mergedEmbeds
+            let rows = try Qwen3VL.VisualRows(
+                inputIds: inputIds, imageToken: config.imageTokenIndex,
+                videoToken: config.videoTokenIndex, imageFrames: imageFrames,
+                videoFrames: videoFrames, mergeSize: config.visionConfiguration.spatialMergeSize)
+            inputEmbeddings = try rows.replacing(textEmbeds, with: visionHidden)
         }
 
         return (pixelValues, imageFrames, videoFrames, inputEmbeddings)

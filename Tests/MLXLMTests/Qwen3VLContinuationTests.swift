@@ -736,6 +736,10 @@ final class Qwen3VLContinuationTests: XCTestCase {
         try continuation.assertWindowedImagePrefill(try makeTinyModel())
     }
 
+    func testVideoBeforeImagePreservesDeepStackOrder() throws {
+        try continuation.assertVideoBeforeImage(try makeTinyModel(), videoTokenId: 501)
+    }
+
     /// Windowing must not change M-RoPE semantics just because an input carries
     /// a padding mask: Qwen3-VL's baseline forwards no attention mask.
     func testPaddedWindowedImagePrefillMatchesSingleShot() throws {
