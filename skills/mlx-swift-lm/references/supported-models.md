@@ -205,6 +205,7 @@ Load these with `DecisionModelFactory` from `MLXDecisions`. See [decisions.md](d
 | Perplexity Decider v1.3 with joint_config.json and a compact decision head | `mlx-community/pplx-decider-v1.3-4bit` for text and JSON. |
 | Perplexity Decider Flash v1.3 with joint_config.json and readout.safetensors | `kamikaze-san/pplx-decider-flash-v1.3-mlx` for text and JSON. |
 | GLiDE 27B with glide-v1 and the two-pass Euler schedule | `mlx-community/GLiDE-27B-4bit` for text and JSON. |
+| Valen 1.5 shared-state mixer with heads.safetensors | `sergolsub/valen-decision-1.5-27B-MLX-4bit` for text and JSON. |
 | `d1_omni` | LiquidAI d1-omni-600M: decisions about text, JSON, and images or audio. Decisions only. |
 
 LiquidAI's MLX conversions load the same way, for example `LiquidAI/d1-3B-MLX-4bit`, the
