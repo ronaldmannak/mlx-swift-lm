@@ -89,7 +89,7 @@ public final class DecisionModelFactory: Sendable {
     /// - Parameter directory: Directory containing the model configuration.
     /// - Returns: `false` when the configuration names no supported decision model.
     /// - Throws: `ModelFactoryError` when `config.json` is missing or malformed, or when a
-    ///   ModernBERT `decision_config.json` is present but malformed. Invalid Nemotron
+    ///   ModernBERT `decision_config.json` is present but malformed. Invalid Bison or Nemotron
     ///   metadata throws a decoding error.
     public func supports(_ directory: URL) throws -> Bool {
         try loadDescriptor(ResolvedModelConfiguration(directory: directory)).architecture != nil
@@ -141,6 +141,13 @@ public final class DecisionModelFactory: Sendable {
             let model = try OneJev(base, processor: processor, tokenizer: context.tokenizer)
             return DecisionModelContainer(model: model, tokenizer: context.tokenizer)
                 .decisionContainer(modelID: modelID)
+        case .bison:
+            guard let config = descriptor.bison else {
+                throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
+            }
+            return try await loadDecisionModel(
+                resolved: resolved, modelID: modelID, using: tokenizerLoader
+            ) { _ in Bison(config.text_config) }
         case .nemotron:
             guard let config = descriptor.nemotron, let format = descriptor.nemotronFormat else {
                 throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
@@ -234,6 +241,13 @@ public final class DecisionModelFactory: Sendable {
             throw ModelFactoryError.configurationFileError(
                 url.lastPathComponent, resolved.name, error)
         }
+        if descriptor.bison != nil {
+            let url = resolved.modelDirectory.appending(component: "readout.json")
+            if let data = try? Data(contentsOf: url) {
+                descriptor.bisonReadout = try JSONDecoder().decode(
+                    BisonConfiguration.Readout.self, from: data)
+            }
+        }
         if descriptor.nemotron?.supported == true {
             let url = resolved.modelDirectory.appending(component: "decision.json")
             if let data = try? Data(contentsOf: url) {
@@ -277,6 +291,7 @@ enum DecisionArchitecture: Sendable, Equatable {
     case oneJev
     case gliner
     case nemotron
+    case bison
 }
 
 /// The configuration fields that select a decision architecture.
@@ -285,6 +300,8 @@ struct DecisionDescriptor: Decodable, Sendable {
     var autoModel: String?
     var glide: GLiDEConfiguration?
     var formatID: String?
+    var bison: BisonConfiguration?
+    var bisonReadout: BisonConfiguration.Readout?
     var nemotron: NemotronDecisionConfiguration?
     var nemotronFormat: NemotronDecisionFormat?
     private var supportsGLiNER = false
@@ -298,6 +315,8 @@ struct DecisionDescriptor: Decodable, Sendable {
             glide?.supported == true ? .glide : nil
         case "qwen3_5" where formatID == "onejev-slot-v2":
             .oneJev
+        case "gemma4":
+            if let bison, let bisonReadout, bison.supports(bisonReadout) { .bison } else { nil }
         case "ministral3" where nemotron?.supported == true && nemotronFormat?.supported == true:
             .nemotron
         case "gliner2":
@@ -326,6 +345,9 @@ struct DecisionDescriptor: Decodable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         modelType = try container.decode(String.self, forKey: .modelType)
+        if modelType == "gemma4" {
+            bison = try? BisonConfiguration(from: decoder)
+        }
         if modelType == "ministral3" {
             nemotron = try? NemotronDecisionConfiguration(from: decoder)
         }

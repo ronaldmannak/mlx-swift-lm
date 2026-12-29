@@ -56,9 +56,19 @@ separate bidirectional pass for each question. It reads candidate probabilities
 at the final mask token. A question longer than the configured limit throws.
 Reserved control tokens in user input also cause an error.
 
+## Bison 1 31B
+
+Use the [4-bit text conversion](https://huggingface.co/pratikgx/bison-1-MLX-4bit)
+with `readout.json`. It requires about 16 GiB for weights plus space for the
+cache and activations. The state and each question form separate blocks.
+Full-attention layers read the whole current block. Sliding layers remain
+causal. Each question starts with an independent copy of the state cache.
+The readout scores letter tokens against the tied embeddings with Gemma's
+logit soft cap. This path does not load a vision encoder.
+
 ## Checking A Checkpoint
 
-`supports(_:)` checks `config.json` and, for ModernBERT or Qwen3.5, `decision_config.json`. Nemotron requires `decision.json`.
+`supports(_:)` checks `config.json` and, for ModernBERT or Qwen3.5, `decision_config.json`. Nemotron requires `decision.json` and Bison requires `readout.json`.
 
 ```swift
 if try DecisionModelFactory.shared.supports(directory) {
@@ -101,7 +111,7 @@ Each question has a name, unique within the request. There are three kinds of qu
 - **Choice** picks one of at least two options. The option label is the answer. Labels must
   be unique and not empty. An option can also have a description.
 - **Score** rates on 2 to 10 levels for d1, 2 to 255 for GLiDE, up to 256 for OneJev and Nemotron,
-  or at least 2 for GLiNER,
+  26 or 256 at most for Bison depending on the tokenizer, or at least 2 for GLiNER,
   lowest first. The model reads the level descriptions.
 - **Bool** answers yes or no. `whenTrue` and `whenFalse` optionally say what each answer
   means.
@@ -222,7 +232,7 @@ Answers come back in request order. `response["name"]` finds one by its question
 | Bool | `.bool(value)`: `true` when the probability of `true` is at least 0.5 | `[P(false), P(true)]` |
 
 `confidence` is the probability of the most probable option. Probabilities are not rounded.
-`response.inputTokens` counts input positions as the model's reference counts them. OneJev and d1-3B
+`response.inputTokens` counts input positions as the model's reference counts them. Bison, OneJev and d1-3B
 count the shared state and images once. d1-omni counts the image or audio prefix again for
 each question, although it reads a shared prefix once. Nemotron reads and counts the state for each question.
 
@@ -340,6 +350,7 @@ decision model.
 | [OmniJev/OneJev1.6-0.8B](https://huggingface.co/OmniJev/OneJev1.6-0.8B) | `qwen3_5` with `format_id` set to `onejev-slot-v2` in `decision_config.json` | text, JSON, images | bfloat16 |
 | [fastino/GLiNER2.5-multi-Decide](https://huggingface.co/fastino/GLiNER2.5-multi-Decide) | `gliner2` boundary classifier with mDeBERTa-v3-base | text, JSON | float32 |
 | [pratikgx/NVIDIA-Nemotron-3.5-Decision-8B-mlx-4bit](https://huggingface.co/pratikgx/NVIDIA-Nemotron-3.5-Decision-8B-mlx-4bit) | `ministral3` with `NemotronForDecision` and `decision.json` | text, JSON | 4-bit |
+| [pratikgx/bison-1-MLX-4bit](https://huggingface.co/pratikgx/bison-1-MLX-4bit) | `gemma4` with Baseten block attention and `readout.json` | text, JSON | 4-bit |
 
 All supported models answer choice, score, and bool questions.
 

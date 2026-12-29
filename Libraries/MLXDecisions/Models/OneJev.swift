@@ -17,9 +17,12 @@ enum OneJevPrompt {
         return Array((letters + pairs.filter { !excluded.contains($0) }).prefix(256))
     }()
 
+    static let system =
+        "Apply the question to the state. Choose exactly one of the listed options. Respond with only its uppercase letter, with no explanation or reasoning."
+
     static let header = """
         <|im_start|>system
-        Apply the question to the state. Choose exactly one of the listed options. Respond with only its uppercase letter, with no explanation or reasoning.<|im_end|>
+        \(system)<|im_end|>
         <|im_start|>user
         <state>
 
@@ -29,7 +32,10 @@ enum OneJevPrompt {
         header + state + "\n</state>\n\n"
     }
 
-    static func suffix(_ question: DecisionQuestion) throws -> (text: String, count: Int) {
+    static func suffix(
+        _ question: DecisionQuestion,
+        end: String = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    ) throws -> (text: String, count: Int) {
         var header = "Question"
         let fallback: String
         let entries: [(String, String?)]
@@ -62,7 +68,7 @@ enum OneJevPrompt {
             "\(header): \(instructions.isEmpty ? fallback : instructions)\n\nOptions:\n"
             + lines.joined(separator: "\n") + "\n\nAnswer with one \(unit): "
             + codes.joined(separator: ", ")
-            + ".<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            + "." + end
         return (text, entries.count)
     }
 
@@ -132,7 +138,7 @@ final class OneJev: Module, DecisionModel, DecisionBackboneProviding {
         options: DecisionExecutionOptions
     ) async throws -> DecisionProbabilities {
         let questions = request.questions.map(\.question)
-        let suffixes = try questions.map(OneJevPrompt.suffix)
+        let suffixes = try questions.map { try OneJevPrompt.suffix($0) }
         let counts = suffixes.map(\.count)
         let width = counts.max()!
         let config = base.config
