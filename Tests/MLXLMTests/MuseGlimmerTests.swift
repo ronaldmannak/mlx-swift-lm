@@ -1930,6 +1930,19 @@ struct MuseGlimmerForwardTests {
         #expect(MuseSharedRows.project(layer, wide) == nil)
     }
 
+    @Test("Full tiles in one dispatch preserve every row", arguments: [8, 12, 16])
+    func projectionTiles(count: Int) throws {
+        let layer = QuantizedLinear(1024, 512, bias: false, groupSize: 128, bits: 4)
+        layer.apply { $0.dtype.isFloatingPoint ? $0.asType(.float16) : $0 }
+        let x = MLXRandom.normal([1, 20, 1024], dtype: .float16, key: MLXRandom.key(17))
+        #expect(MuseSharedRows.project(layer, x) == nil)
+        #expect(MuseSharedRows.project(layer, x[0..., ..<(count - 1), 0...]) == nil)
+        guard MuseSharedRows.project(layer, x[0..., ..<4, 0...]) != nil else { return }
+        let block = try #require(MuseSharedRows.project(layer, x[0..., 1 ..< (count + 1), 0...]))
+        let alone = concatenated((1 ... count).map { layer(x[0..., $0 ..< $0 + 1, 0...]) }, axis: 1)
+        #expect(arrayEqual(block, alone).item(Bool.self))
+    }
+
     @Test(
         "Every verification width matches unpadded projections, including the fallback",
         arguments: [(1024, 512), (1024, 256), (256, 512)])
@@ -2061,6 +2074,18 @@ struct MuseGlimmerForwardTests {
         }
         try applyCheckpoint(
             draft.prepareCheckpoint(.init(weights: Self.released(draft))), to: draft)
+        // A custom greedy sampler uses the original per-position codebook lookups.
+        struct ReferenceGreedy: LogitSampler {
+            func sample(logits: MLXArray) -> MLXArray { argMax(logits, axis: -1) }
+        }
+        func proposals(_ sampler: any LogitSampler) -> MLXArray {
+            draft.draftBlock(
+                target: model, lastToken: MLXArray([Int32(5)]),
+                lastHidden: MLXArray.ones([1, 3, 1024], dtype: .float16), sharedKV: [:],
+                positionDeltas: nil, queryOffset: 3, blockSize: 4, sampler: sampler)
+        }
+        #expect(
+            arrayEqual(proposals(ArgMaxSampler()), proposals(ReferenceGreedy())).item(Bool.self))
         var iterator = try MTPSpeculativeTokenIterator(
             input: LMInput(tokens: prompt.reshaped(-1)), mainModel: model, drafter: draft,
             parameters: .init(maxTokens: tokens.count, temperature: 0), blockSize: 4,

@@ -251,7 +251,8 @@ struct MuseVerificationBench {
         let input = LMInput(tokens: MLXArray(prompt))
         Memory.cacheLimit = 512 << 20
         let trees = ProcessInfo.processInfo.environment["MUSE_BENCH_TREE"] == "1"
-        let target = MuseGlimmer(config, languageOnly: trees)
+        let exact = ProcessInfo.processInfo.environment["MUSE_EXACT"] == "1"
+        let target = MuseGlimmer(config, languageOnly: trees || exact)
         try await loadWeights(
             modelDirectory: directory, model: target,
             perLayerQuantization: base.perLayerQuantization)
@@ -276,7 +277,20 @@ struct MuseVerificationBench {
             return
         }
         let modes: [String]
-        if trees {
+        if exact {
+            guard !edits, !trees, target.enableExactDrafting() else {
+                throw ModelFactoryError.invalidConfiguration("Exact drafting unavailable")
+            }
+            modes =
+                env["MUSE_MODES"]?.split(separator: ",").map(String.init)
+                ?? ["ordinary", "4", "8", "16"]
+            guard modes.first == "ordinary",
+                modes.dropFirst().allSatisfy({ mode in
+                    guard let width = Int(mode) else { return false }
+                    return (2 ... min(16, maximum)).contains(width)
+                })
+            else { throw ModelFactoryError.invalidConfiguration("Invalid exact modes") }
+        } else if trees {
             guard maximum >= 8, !edits else {
                 throw ModelFactoryError.invalidConfiguration(
                     "Trees require width 8 and no prompt lookup")
@@ -385,7 +399,7 @@ struct MuseVerificationBench {
                         edits
                         ? min(maximum, 8)
                         : (mode.split(separator: "-").last.flatMap { Int($0) } ?? maximum)
-                    if !trees {
+                    if !trees && !exact {
                         parameters.kvCache = KVCacheConfiguration(
                             rewind: try .init(maxTokens: width))
                     }
@@ -434,6 +448,10 @@ struct MuseVerificationBench {
                 }
                 if reference.isEmpty { reference = ids }
                 let mismatch = edits || trees ? nil : ids.indices.first { reference[$0] != ids[$0] }
+                if exact, let mismatch {
+                    throw ModelFactoryError.invalidConfiguration(
+                        "Exact mode \(mode) diverged from native at token \(mismatch)")
+                }
                 let row = Result(
                     repetition: repetition, mode: mode, promptTokens: prompt.count,
                     ids: ids, firstMismatch: mismatch, rounds: rounds, accepted: accepted,
