@@ -462,13 +462,24 @@ final class Inkling2ExpertPagesTests: XCTestCase {
 
     func testLocalPlanSurvivesResolutionAndRejectsChangedLoad() throws {
         guard let path = ProcessInfo.processInfo.environment["PICO_INKLING_STREAM"] else {
-            throw XCTSkip("Set PICO_INKLING_STREAM to the local oQ3e directory")
+            throw XCTSkip("Set PICO_INKLING_STREAM to a local oQ3e or oQ2.5e directory")
         }
         let directory = URL(fileURLWithPath: path, isDirectory: true)
         let data = try Data(contentsOf: directory.appending(component: "config.json"))
         let plan = try Inkling2ExpertPlan.prepare(in: directory, cacheBytes: 4 << 30)
-        XCTAssertEqual(plan.offloadedBytes, 24 * 445_906_944)
-        XCTAssertGreaterThanOrEqual(plan.bufferBytes, (4 << 30) + 445_906_944)
+        let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
+        let layout = try XCTUnwrap(base.perLayerQuantization)
+        let mixed = layout.quantization(layer: "model.layers.0.mlp.experts.w13")?.bits == 2
+        let two = 128 * 2304 * 1152 * 3 * 5 / 16
+        let split = two + 128 * 2304 * 1152 / 8
+        let total = mixed ? 19 * split + 5 * two : 24 * 445_906_944
+        let scratch = mixed ? split + two : 445_906_944
+        XCTAssertEqual(plan.offloadedBytes, total)
+        XCTAssertEqual(plan.bufferBytes, (4 << 30) + scratch + (1 << 20))
+        XCTAssertEqual(plan.minimumCacheBytes, mixed ? scratch / 16 : 27 << 20)
+        let full = try Inkling2ExpertPlan.prepare(
+            in: directory, cacheBytes: Inkling2ExpertPlan.maximumCacheBytes)
+        XCTAssertEqual(full.bufferBytes, total + scratch + (1 << 20))
         var config = ModelConfiguration(directory: directory)
         let resident = config
         config.inkling2ExpertPlan = plan
