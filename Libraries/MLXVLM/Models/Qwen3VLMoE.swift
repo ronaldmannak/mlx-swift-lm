@@ -386,7 +386,7 @@ enum Qwen3VLMoELanguage {
             mask: MLXArray?,
             positionIds: MLXArray?,
             ropeOffset: RoPEOffset? = nil,
-            visualIndices: MLXArray?,
+            visualRows: MultimodalTokenRows?,
             deepstackEmbeds: [MLXArray]?
         ) -> MLXArray {
             var hidden: MLXArray
@@ -411,25 +411,12 @@ enum Qwen3VLMoELanguage {
                     hidden, mask: attentionMask, cache: layerCache, positionIds: positionIds,
                     ropeOffset: ropeOffset)
 
-                if let embeds = deepstackEmbeds, index < embeds.count, let visualIndices {
-                    hidden = applyDeepstack(
-                        hiddenStates: hidden,
-                        visualIndices: visualIndices,
-                        visualEmbeds: embeds[index])
+                if let embeds = deepstackEmbeds, index < embeds.count, let visualRows {
+                    hidden = visualRows.adding(embeds[index], to: hidden)
                 }
             }
 
             return norm(hidden)
-        }
-
-        private func applyDeepstack(
-            hiddenStates: MLXArray,
-            visualIndices: MLXArray,
-            visualEmbeds: MLXArray
-        ) -> MLXArray {
-            let rows = hiddenStates.reshaped(-1, hiddenStates.dim(-1))
-            rows[visualIndices] = rows[visualIndices] + visualEmbeds
-            return rows.reshaped(hiddenStates.shape)
         }
     }
 
@@ -466,7 +453,7 @@ enum Qwen3VLMoELanguage {
             inputEmbeddings: MLXArray?,
             mask: MLXArray?,
             positionIds providedPositionIds: MLXArray?,
-            visualIndices: MLXArray?,
+            visualRows: MultimodalTokenRows?,
             deepstackEmbeds: [MLXArray]?,
             pixelValues: MLXArray?,
             imageGridTHW: [THW]?,
@@ -532,7 +519,7 @@ enum Qwen3VLMoELanguage {
                 mask: nil,
                 positionIds: positionIds,
                 ropeOffset: ropeOffset,
-                visualIndices: visualIndices,
+                visualRows: visualRows,
                 deepstackEmbeds: deepstackEmbeds)
 
             if nextTokenOnly {
@@ -581,12 +568,28 @@ public final class Qwen3VLMoE: Module, VLMModel, KVCacheDimensionProvider {
         return frames
     }
 
-    private func cumulativeSplitIndices(from sizes: [Int]) -> [Int] {
-        var sum = 0
-        return sizes.dropLast().map { size in
-            sum += size
-            return sum
+    /// The vision tower processes all images first, then all videos, even across chat turns.
+    static func visualRows(
+        inputIds: MLXArray, imageToken: Int, videoToken: Int,
+        imageFrames: [THW]?, videoFrames: [THW]?, mergeSize: Int
+    ) throws -> MultimodalTokenRows {
+        let tags = MLX.where(
+            inputIds .== videoToken, MLXArray(UInt8(2)), (inputIds .== imageToken).asType(.uint8))
+        var images = [Int32]()
+        var videos = [Int32]()
+        for (index, tag) in tags.asArray(UInt8.self).enumerated() {
+            if tag == 1 { images.append(Int32(index)) }
+            if tag == 2 { videos.append(Int32(index)) }
         }
+        func validate(_ count: Int, frames: [THW]?) throws {
+            let features = (frames ?? []).reduce(0) { $0 + $1.product / (mergeSize * mergeSize) }
+            guard count == features else {
+                throw Qwen3VLMoEError.featureTokenMismatch(expected: count, actual: features)
+            }
+        }
+        try validate(images.count, frames: imageFrames)
+        try validate(videos.count, frames: videoFrames)
+        return MultimodalTokenRows(positions: images + videos)
     }
 
     public func prepare(
@@ -622,7 +625,7 @@ public final class Qwen3VLMoE: Module, VLMModel, KVCacheDimensionProvider {
         }
 
         var inputEmbeddings: MLXArray? = nil
-        var visualIndices: MLXArray?
+        var visualRows: MultimodalTokenRows?
         var deepstackEmbeds: [MLXArray]? = nil
 
         if let pixelValues,
@@ -631,23 +634,17 @@ public final class Qwen3VLMoE: Module, VLMModel, KVCacheDimensionProvider {
         {
             let textEmbeds = languageModel.model.embedTokens(inputIds)
             let (visionHidden, deepstackOutputs) = visionModel(pixelValues, gridTHW: framesList)
-            let mergeSize = config.visionConfiguration.spatialMergeSize
-            let splits = framesList.map { $0.product / (mergeSize * mergeSize) }
-            let splitIndices = cumulativeSplitIndices(from: splits)
-            let featureSlices = visionHidden.split(indices: splitIndices)
-            let imageMask = inputIds .== config.imageTokenIndex
-            let videoMask = inputIds .== config.videoTokenIndex
-            let rows = MultimodalTokenRows(mask: imageMask .|| videoMask)
+            let rows = try Self.visualRows(
+                inputIds: inputIds, imageToken: config.imageTokenIndex,
+                videoToken: config.videoTokenIndex, imageFrames: imageFrames,
+                videoFrames: videoFrames, mergeSize: config.visionConfiguration.spatialMergeSize)
             inputEmbeddings = try rows.replacing(
-                textEmbeds, with: concatenated(featureSlices),
+                textEmbeds, with: visionHidden,
                 mismatch: Qwen3VLMoEError.featureTokenMismatch)
-            visualIndices = rows.indices
+            visualRows = rows
 
             if !deepstackOutputs.isEmpty {
-                deepstackEmbeds = deepstackOutputs.map { layerFeatures in
-                    let slices = layerFeatures.split(indices: splitIndices)
-                    return concatenated(slices).asType(textEmbeds.dtype)
-                }
+                deepstackEmbeds = deepstackOutputs.map { $0.asType(textEmbeds.dtype) }
             }
         }
 
@@ -660,7 +657,7 @@ public final class Qwen3VLMoE: Module, VLMModel, KVCacheDimensionProvider {
             inputEmbeddings: inputEmbeddings,
             mask: nil,
             positionIds: nil,
-            visualIndices: visualIndices,
+            visualRows: visualRows,
             deepstackEmbeds: deepstackEmbeds,
             pixelValues: pixelValues,
             imageGridTHW: imageFrames,
@@ -684,7 +681,7 @@ public final class Qwen3VLMoE: Module, VLMModel, KVCacheDimensionProvider {
             inputEmbeddings: nil,
             mask: nil,
             positionIds: nil,
-            visualIndices: nil,
+            visualRows: nil,
             deepstackEmbeds: nil,
             pixelValues: nil,
             imageGridTHW: nil,

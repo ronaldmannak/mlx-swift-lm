@@ -8,6 +8,10 @@ struct MultimodalTokenRows {
         let positions = mask.asArray(Bool.self).enumerated().compactMap { offset, selected in
             selected ? Int32(offset) : nil
         }
+        self.init(positions: positions)
+    }
+
+    init(positions: [Int32]) {
         indices = positions.isEmpty ? nil : MLXArray(positions)
     }
 
@@ -26,6 +30,13 @@ struct MultimodalTokenRows {
         // Flatten batch and sequence in the same order as the token mask.
         let rows = embeddings.reshaped(-1, width)
         rows[indices] = features.reshaped(count, width).asType(embeddings.dtype)
+        return rows.reshaped(embeddings.shape)
+    }
+
+    func adding(_ features: MLXArray, to embeddings: MLXArray) -> MLXArray {
+        guard let indices else { return embeddings }
+        let rows = embeddings.reshaped(-1, embeddings.dim(-1))
+        rows[indices] = rows[indices] + features
         return rows.reshaped(embeddings.shape)
     }
 }

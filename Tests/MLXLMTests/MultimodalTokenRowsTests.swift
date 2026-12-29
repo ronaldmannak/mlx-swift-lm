@@ -1,4 +1,5 @@
 import MLX
+import MLXLMCommon
 import Testing
 
 @testable import MLXVLM
@@ -25,6 +26,38 @@ struct MultimodalTokenRowsTests {
                 0, 1, 16, 17, 4, 5, 18, 19, 20, 21, 10, 11, 22, 23, 14, 15,
             ])
         #expect(original.asArray(Int32.self) == Array(Int32(0) ..< 16))
+    }
+
+    @Test func videoTurnBeforeImageTurn() throws {
+        let rows = try Qwen3VLMoE.visualRows(
+            inputIds: MLXArray([0, 9, 0, 8], [1, 4]), imageToken: 8, videoToken: 9,
+            imageFrames: [THW(1, 2, 2)], videoFrames: [THW(1, 2, 2)], mergeSize: 2)
+        let features = MLXArray([81, 82, 91, 92], [2, 2])
+        let text = MLXArray.zeros([1, 4, 2])
+        let result = try rows.replacing(text, with: features, mismatch: Mismatch.count)
+        #expect(result.asArray(Int32.self) == [0, 0, 91, 92, 0, 0, 81, 82])
+
+        let hidden = MLXArray(0 ..< 8).reshaped(1, 4, 2)
+        let deepstack = rows.adding(features, to: hidden)
+        #expect(deepstack.asArray(Int32.self) == [0, 1, 93, 95, 4, 5, 87, 89])
+    }
+
+    @Test func groupedFeaturesKeepOrderWithinEachModality() throws {
+        let rows = try Qwen3VLMoE.visualRows(
+            inputIds: MLXArray([8, 9, 0, 9, 8, 8, 0, 9], [2, 4]), imageToken: 8, videoToken: 9,
+            imageFrames: [THW(1, 2, 2), THW(1, 4, 2)],
+            videoFrames: [THW(2, 2, 2), THW(1, 2, 2)], mergeSize: 2)
+        let indices = try #require(rows.indices)
+        #expect(indices.asArray(Int32.self) == [0, 4, 5, 1, 3, 7])
+    }
+
+    @Test(arguments: [[8, 8], [9, 9]])
+    func matchingTotalsCannotHideAnIncorrectModality(_ ids: [Int]) {
+        #expect(throws: (any Error).self) {
+            try Qwen3VLMoE.visualRows(
+                inputIds: MLXArray(ids), imageToken: 8, videoToken: 9,
+                imageFrames: [THW(1, 2, 2)], videoFrames: [THW(1, 2, 2)], mergeSize: 2)
+        }
     }
 
     @Test func videoUsesOnlyTheLeadingRowsOfEachFrame() throws {
