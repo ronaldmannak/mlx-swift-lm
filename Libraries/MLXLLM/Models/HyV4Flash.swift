@@ -396,8 +396,9 @@ public final class HyV4FlashModel: Module, LLMModel, KVCacheDimensionProvider,
         logits(model(inputs, cache: cache))
     }
 
+    package var embeddingWidth: Int { configuration.hiddenSize }
+
     package var mediaFeatureWidth: Int? {
-        guard !isSharded else { return nil }
         guard configuration.hasVisionRoPE, configuration.sparseHeads.rope == 64,
             configuration.slidingHeads.rope == 64, configuration.imageTokenId == 120120,
             configuration.videoTokenId == 120124, configuration.vocabSize > 120124
