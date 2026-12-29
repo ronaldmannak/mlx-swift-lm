@@ -1904,13 +1904,13 @@ public final class Inkling2TextModel: Module {
         }
     }
 
-    /// Opt-in for streamed weights. Set only before serving the first request.
-    var repeatableBatch: Bool
+    /// Greedy and seeded batches need the same reduction order and live attention
+    /// columns as solo decode, whether experts are resident or streamed. Allow an
+    /// explicit opt-out for comparisons with the original batch kernels.
+    let repeatableBatch =
+        ProcessInfo.processInfo.environment["MLX_INKLING2_REPEATABLE_BATCH"] != "0"
 
     package init(_ args: Inkling2TextConfiguration, pages: Inkling2ExpertPages? = nil) {
-        repeatableBatch =
-            pages != nil
-            && ProcessInfo.processInfo.environment["MLX_INKLING2_REPEATABLE_BATCH"] == "1"
         configuration = args
         layerVisits = args.layerVisits
         if args.recurrentKVCacheMode == .lastLoop {
@@ -2238,6 +2238,7 @@ extension Inkling2LanguageModel {
         let rows =
             inkling2TextModel.repeatableBatch && !emits && outputRows == nil
                 && !inkling2TextModel.training
+                && inkling2TextModel.layers.first?.mlp.shardingGroup == nil
             ? Inkling2DecodeRows(embeddings: embeddings, cache: cache) : nil
         let fullReadout = emits && (!Inkling2Verification.ordered || visits.isEmpty)
         let (hidden, taps) = inkling2TextModel.hiddenStates(

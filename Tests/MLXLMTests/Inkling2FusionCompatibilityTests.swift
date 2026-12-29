@@ -250,7 +250,7 @@ struct Inkling2FusionCompatibilityTests {
                 path.hasSuffix("self_attn.gate_proj")
             }
             target.train(false)
-            target.model.languageModel.repeatableBatch = true
+            #expect(target.model.languageModel.repeatableBatch)
             try #require(
                 target.model.languageModel.layers[0].attention.gateProjection is QuantizedLinear)
 
@@ -282,8 +282,7 @@ struct Inkling2FusionCompatibilityTests {
     @Test("Repeatable greedy rows survive a late join and departure", arguments: [5, 10])
     func repeatableBatch(peerLength: Int) throws {
         let target = try fusionTarget(quantized: false)
-        #expect(!target.model.languageModel.repeatableBatch)
-        target.model.languageModel.repeatableBatch = true
+        #expect(target.model.languageModel.repeatableBatch)
         let text = [1, 4, 3, 2]
         let peer = (0 ..< peerLength).map { ($0 * 3 + 7) % 16 }
         func solo(_ ids: [Int], _ limit: Int) throws -> [Int] {
