@@ -167,7 +167,8 @@ struct Valen: QwenDecisionFormat {
         p.prefix = p.ids.count
         append("<|im_start|>user\n", 0)
         for (i, named) in request.questions.enumerated() {
-            var instruction = named.question.instructions
+            var instruction =
+                named.question.instructions.isEmpty ? named.name : named.question.instructions
             let kind: String
             let pairs: [(String, String)]
             switch named.question.criteria {
@@ -181,7 +182,12 @@ struct Valen: QwenDecisionFormat {
                 pairs = [("true", "True / 是：满足问题中的条件。"), ("false", "False / 否：不满足问题中的条件。")]
             case .choice(let choices):
                 kind = "choice"
-                pairs = choices.map { ($0.label, $0.description ?? $0.label) }
+                pairs = choices.map { option in
+                    (
+                        option.label,
+                        option.description.flatMap { $0.isEmpty ? nil : $0 } ?? option.label
+                    )
+                }
             case .score(let levels):
                 kind = "score"
                 pairs = levels.map { ("", $0) }

@@ -8,6 +8,42 @@ import Testing
 @testable import MLXVLM
 
 struct ValenTests {
+    @Test func emptyOptionDescriptionReadsLabel() throws {
+        let model = Valen(limit: 2048)
+        let tokenizer = OneJevTests.SlotTokenizer()
+        func ids(_ description: String?) throws -> [Int] {
+            let request = DecisionRequest(
+                state: "invoice",
+                questions: [
+                    "team": .choice(
+                        "Where?",
+                        options: [
+                            DecisionOption("billing", description: description), "sales",
+                        ])
+                ])
+            return try model.prompt(request, tokenizer: tokenizer).ids
+        }
+        let expected = try ids(nil)
+        #expect(try ids("") == expected)
+        #expect(try ids("accounts") != expected)
+    }
+
+    @Test func emptyInstructionsUseQuestionName() throws {
+        let model = Valen(limit: 2048)
+        let tokenizer = OneJevTests.SlotTokenizer()
+        func prompt(_ text: String) throws -> Valen.Prompt {
+            let request = DecisionRequest(
+                state: "invoice",
+                questions: [
+                    "team": .choice(text, options: ["billing", "sales"])
+                ])
+            return try model.prompt(request, tokenizer: tokenizer)
+        }
+        let bare = try prompt("")
+        #expect(!bare.roles[0].instruction.isEmpty)
+        #expect(try prompt("team").ids == bare.ids)
+    }
+
     @Test func prefixAndSharedSuffixVisibility() {
         let p = Valen.Prompt(ids: [1, 2, 3, 4], segments: [-1, 0, 1, 1])
         #expect(
