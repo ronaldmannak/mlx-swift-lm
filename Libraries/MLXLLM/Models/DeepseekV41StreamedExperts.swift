@@ -157,6 +157,7 @@ final class DeepseekV41StreamedExperts {
     }
 
     private struct Projection {
+        let bits: Int
         let weight: Tensor
         let scales: Tensor
         let biases: Tensor
@@ -575,16 +576,19 @@ final class DeepseekV41StreamedExperts {
             shards[file] = shard
             return try Tensor(shard, key: key, shape: shape, dtype: dtype)
         }
-        var allocation: DeepseekV41Allocation?
-        let layers = try (0 ..< args.numHiddenLayers).map { layer in
+        let layouts = try (0 ..< args.numHiddenLayers).map { layer in
             func projection(_ name: String, _ input: Int, _ output: Int) throws -> Projection {
                 let path = "language_model.layers.\(layer).ffn.experts." + name
                 guard let q = layout.quantizedModules[path], q.mode == .affine,
-                    q.bits == 2, q.groupSize == 64, input.isMultiple(of: 64)
-                else { throw DeepseekV41Error("Expected oQ2e group-64 affine experts at \(path)") }
+                    q.bits == 2 || q.bits == 3, q.groupSize == 64, input.isMultiple(of: 64)
+                else {
+                    throw DeepseekV41Error(
+                        "Expected 2- or 3-bit group-64 affine experts at \(path)")
+                }
                 let shape = [args.nRoutedExperts, output]
                 return try Projection(
-                    weight: tensor(path + ".weight", shape + [input / 16], .uint32),
+                    bits: q.bits,
+                    weight: tensor(path + ".weight", shape + [input * q.bits / 32], .uint32),
                     scales: tensor(path + ".scales", shape + [input / 64], .bfloat16),
                     biases: tensor(path + ".biases", shape + [input / 64], .bfloat16))
             }
@@ -593,13 +597,21 @@ final class DeepseekV41StreamedExperts {
             let gate = try projection("w1", h, width)
             let up = try projection("w3", h, width)
             let down = try projection("w2", width, h)
-            let rowBytes = gate.bytes + up.bytes + down.bytes
+            return (gate, up, down, gate.bytes + up.bytes + down.bytes)
+        }
+        // Adaptive grants move slots between layers. Charge every movable slot
+        // at the largest validated row size so redistributing cannot overcommit.
+        let peak = layouts.map { $0.3 }.max() ?? 1
+        let allocation =
+            options.adaptive
+            ? DeepseekV41Allocation(
+                layerCount: args.numHiddenLayers, expertCount: args.nRoutedExperts,
+                equal: min(args.nRoutedExperts, cacheBytes / args.numHiddenLayers / peak),
+                topK: args.numExpertsPerTok)
+            : nil
+        let layers = try layouts.enumerated().map { layer, layout in
+            let (gate, up, down, rowBytes) = layout
             let maximum = min(args.nRoutedExperts, cacheBytes / args.numHiddenLayers / rowBytes)
-            if options.adaptive && allocation == nil {
-                allocation = DeepseekV41Allocation(
-                    layerCount: args.numHiddenLayers, expertCount: args.nRoutedExperts,
-                    equal: maximum, topK: args.numExpertsPerTok)
-            }
             let largest = options.adaptive ? args.nRoutedExperts : maximum
             guard !options.persistent || largest <= Int(Int32.max) / (rowBytes / 4) else {
                 throw DeepseekV41Error("Expert bank exceeds MLX dimension limit")
@@ -762,7 +774,7 @@ final class DeepseekV41StreamedExperts {
             return MLX.gatherQuantizedMM(
                 input, tensors.weight, scales: tensors.scales, biases: tensors.biases,
                 rhsIndices: ids,
-                transpose: true, groupSize: 64, bits: 2, sortedIndices: sorted)
+                transpose: true, groupSize: 64, bits: projection.bits, sortedIndices: sorted)
         }
         let input = MLX.expandedDimensions(x, axes: [-2, -3])
         let gate = project(input, \.gate, self.gate)
