@@ -124,3 +124,17 @@ To opt in for a model load, set `allowsGPUExpertLookup = true` on its `Qwen4Expe
 - `QWEN4_BENCH_NGRAM` accepts `file` (default) or `resident`. Keep this memory cost separate from the expert cache. `QWEN4_BENCH_REPEATS` defaults to one. Larger values produce a JSON array with fresh KV and iterator state per request. Weights and expert banks stay warm. Subtract `startStats` from `expertCache` for per-request counts. Peak MLX memory is a process high-water mark.
 
 Compare `tokenSHA256` with ordinary resident output. Each entry of `rounds` gives the output offset before a round, draft count and accepted count. The last round can propose beyond the output limit. Only emitted IDs count for speed. Use `requestSeconds` to compare user-visible latency through the final device drain. `ttft` ends with the first output. `decodeTPS` counts the remaining tokens over `decodeSeconds`, including that drain. `firstInterval` can include deferred prompt work. Compare the same number of outputs when a draft round emits several IDs at once. Weight loading and any complete-bank priming happen before the first request.
+
+### Check two-draft verification with a complete bank
+
+Use the same Release command on both revisions. Request 17,280 MiB for 256 experts per layer and confirm that all 40 banks stayed full, with zero decode host readbacks and no trims. A smaller grant exercises a different path.
+
+```sh
+QWEN4_BENCH_EXPERT_CACHE_MIB=17280 QWEN4_BENCH_MTP_HEAD="$HEAD_DIR" \
+  QWEN4_BENCH_CHAT=fixed QWEN4_BENCH_DRAFT=2 QWEN4_BENCH_REPEATS=2 \
+  "$bench" "$MODEL" adaptive 512 256 prompt.json
+```
+
+Compare token hashes and the accepted prefix of each round before comparing speed. Include prompts that reject the first draft and prompts that accept only the first draft. Those cases recompute the recurrent state for one and two positions respectively. A round accepting both drafts keeps the full state.
+
+Report the first request and reuse separately. The first verification can pay for compilation. Compare `firstInterval` as well as `decodeTPS`. Layer observers force eager execution, so disable them for timing.

@@ -1555,7 +1555,15 @@ private final class Qwen4ExpGatedDeltaNet: Module {
 
         let out: MLXArray
         let state: MLXArray
-        if let verification {
+        if let verification, Qwen4Verification.chatQ4, !training, mask == nil, lengths == nil,
+            let result = Qwen4DeltaReplay.run(
+                q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias, initial: recurrentState)
+        {
+            (out, state) = (result.output, result.state)
+            verification.width = S
+            verification.convolution = convInput
+            verification.recurrent = result.replay
+        } else if let verification {
             // MLX switches to a different reduction above eight positions.
             // Keep one wide target pass, splitting only the recurrent update.
             func update(_ range: Range<Int>, _ initial: MLXArray?) -> (MLXArray, MLXArray) {
@@ -2335,6 +2343,16 @@ private final class Qwen4ExpDecoderLayer: Module {
                     h, mask: mask, cache: cache, rotary: rotary, weights: weights)
             }
         }
+        if decodeOrder, Qwen4Verification.chatQ4, !training, case .full(let weights) = access,
+            h.ndim == 3, h.dim(0) == 1, h.dim(1) == 3, convMask == nil,
+            case .cacheOffset = rotary, capture == nil, mlp.shardingGroup == nil,
+            mlp.routeObserver == nil, Qwen4Verification.observeLayer == nil,
+            Qwen4Verification.observeRoutes == nil, Qwen4Verification.observeOutput == nil,
+            Device.defaultDevice().deviceType == .gpu, let cache,
+            isLinear ? cache is Qwen4VerificationCache : cache is CacheList
+        {
+            return verifyThree(h, mask: mask, cache: cache, ids: ids, weights: weights)
+        }
         let profile = decodeOrder ? Qwen4LayerProfile(h, layer: index) : nil
         var h = h
         if isLinear {
@@ -2385,6 +2403,60 @@ private final class Qwen4ExpDecoderLayer: Module {
             forward: forward, profile: profile)
         profile?.finish("combine", output)
         return output
+    }
+
+    // MARK: Three-position verification
+
+    private var verificationFusionState: [Bool]?
+
+    private let verificationInput = CompiledTrace<Qwen4ExpDecoderLayer>(
+        state: { [$0.attnHyperConnection] },
+        body: { layer, args in
+            let (x, inject) = layer.attnHyperConnection(args[0], decodeOrder: true)
+            return [x, inject!]
+        })
+
+    // The nine planes belong to this forward. A pressure event can replace them.
+    fileprivate let verificationOutput = CompiledTrace<Qwen4ExpDecoderLayer>(
+        state: { [$0.attnHyperConnection, $0.mlpHyperConnection, $0.mlp] + $0.mlp.fusedModules },
+        body: { layer, args in
+            let h = layer.attnHyperConnection.injectResidual(args[0], args[1], args[2])
+            let (x, inject) = layer.mlpHyperConnection(h, decodeOrder: true)
+            let out = layer.mlp.forward(
+                x, residual: (h, inject!, layer.mlpHyperConnection),
+                access: .traced(args.dropFirst(3)), decodeOrder: true)
+            return [out]
+        })
+
+    private func verifyThree(
+        _ input: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache,
+        ids: MLXArray, weights: [MLXArray]
+    ) -> MLXArray {
+        let state =
+            fusionState + [
+                Qwen4Verification.expandedQ4, Qwen4Verification.shareWeights,
+                Qwen4Verification.pairQ4, Qwen4Verification.routedQ4,
+            ]
+        if verificationFusionState != state {
+            verificationInput.invalidate()
+            verificationOutput.invalidate()
+            verificationFusionState = state
+        }
+        // PLE, growing KV arrays and the rollback closure must run on every call.
+        var h = input
+        if let ple {
+            h = h + ple(h, ids: ids, cache: cache as? ArraysCache, mask: nil)
+        }
+        let parts = verificationInput(self, [h])
+        let out: MLXArray
+        if isLinear {
+            out = linearAttn!(parts[0], mask: nil, cache: cache as? Qwen4VerificationCache)
+        } else {
+            out = selfAttn!(
+                parts[0], mask: mask, cache: cache as? CacheList, rotary: .cacheOffset,
+                decodeOrder: true)
+        }
+        return verificationOutput(self, [h, out, parts[1]] + weights)[0]
     }
 
     // MARK: Compiled decoding
@@ -2545,7 +2617,11 @@ package final class Qwen4ExpModelInner: Module {
     @ModuleInfo(key: "hyper_connection_mixer") fileprivate var hyperConnectionMixer:
         Qwen4ExpGatedResidual
 
-    package init(_ args: Qwen4ExpTextConfiguration, pages: Qwen4ExpertPages? = nil) {
+    package convenience init(_ args: Qwen4ExpTextConfiguration, pages: Qwen4ExpertPages? = nil) {
+        self.init(args, expertLayers: pages?.layers)
+    }
+
+    init(_ args: Qwen4ExpTextConfiguration, expertLayers: [Qwen4ExpertPages.Layer]?) {
         configuration = args
         hc = args.hcCount
         firstAttention = args.layerTypes.firstIndex(of: "full_attention")!
@@ -2553,12 +2629,17 @@ package final class Qwen4ExpModelInner: Module {
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabularySize, dimensions: args.hiddenSize)
         layers = (0 ..< args.hiddenLayers).map {
-            Qwen4ExpDecoderLayer(args, layerIndex: $0, pages: pages?.layers[$0])
+            Qwen4ExpDecoderLayer(args, layerIndex: $0, pages: expertLayers?[$0])
         }
         _hyperConnectionMixer.wrappedValue = Qwen4ExpGatedResidual(args, useCombine: false)
         // Prompt cache files name the indexer key cache.
         Qwen4ExpIndexerKeyCache.register()
         super.init()
+    }
+
+    /// Count traces without adding instrumentation to each verification forward.
+    var compiledVerificationLayerCount: Int {
+        layers.filter { $0.verificationOutput.isCompiled }.count
     }
 
     /// The LoRA targets.
