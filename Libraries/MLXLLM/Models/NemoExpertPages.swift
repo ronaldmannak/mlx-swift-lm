@@ -218,6 +218,16 @@ final class NemoExpertPages {
         let file: NemoExpertFile?
         let lock = NSLock()
         private var bank: ExpertBank?
+        private let flashMode: NemoFlashSlots.Mode?
+        private var flashSlots: NemoFlashSlots?
+        private var seedRows = 0
+        private var reusedRows = 0
+        private var flashBlocks = 0
+        private var hitBlocks = 0
+        var flashStats: [Int] {
+            lock.withLock { [seedRows, reusedRows, flashBlocks, hitBlocks] }
+        }
+
         private let partialPolicy: NemoPartialRoutes.Policy?
         private var directory: NemoPartialRoutes?
         private var complete = false
@@ -230,7 +240,10 @@ final class NemoExpertPages {
         private var directReads = 0
         private var savedBytes = 0
         var activeRecords: Int {
-            lock.withLock { direct?.slots.count ?? directory?.filled ?? bank?.slots.count ?? 0 }
+            lock.withLock {
+                direct?.slots.count ?? directory?.filled ?? flashSlots?.count ?? bank?.slots.count
+                    ?? 0
+            }
         }
         var directStats: (Int, Int, Int, Int) {
             lock.withLock { (directCalls, directReads, direct?.slots.count ?? 0, savedBytes) }
@@ -259,9 +272,13 @@ final class NemoExpertPages {
             pressure: Pressure, pack: Bool = false, store: URL? = nil, build: Bool = false,
             prepared: NemoExpertFile? = nil, calibrate: Bool = false, layerID: Int = 0,
             flashCache: NemoFlashCache? = nil, allowFullBank: Bool = false,
-            partialPolicy: NemoPartialRoutes.Policy? = nil
+            partialPolicy: NemoPartialRoutes.Policy? = nil, flashMode: NemoFlashSlots.Mode? = nil
         ) {
             self.layerID = layerID
+            self.flashMode =
+                !allowFullBank && !pack && prepared == nil && !calibrate
+                    && format == .mxfp4 && flashCache?.policy == .frequencyMLX
+                ? flashMode : nil
             self.partialPolicy =
                 allowFullBank && !pack && prepared == nil && !calibrate
                 ? partialPolicy : nil
@@ -323,6 +340,7 @@ final class NemoExpertPages {
             stale = stale || bank != nil || direct != nil
             bank = nil
             directory = nil
+            flashSlots = nil
             direct = nil
         }
 
@@ -414,7 +432,7 @@ final class NemoExpertPages {
             }
             // Stage the current union outside the decode bank.
             // Feeding an entire file mapping to Metal can fault unused pages in.
-            func transient(_ ids: [Int]) -> MLXArray {
+            func transient(_ ids: [Int], retaining: Bool = false) -> MLXArray {
                 let unique = Set(ids).sorted()
                 var offsets = Array(repeating: Int32(0), count: 512)
                 for (slot, id) in unique.enumerated() { offsets[id] = Int32(slot) }
@@ -424,9 +442,54 @@ final class NemoExpertPages {
                     unique.count, bytes: bytes, temporary: flashCache?.policy.owned == true)
                 let parts = tensors
                 let file = self.file
+                // The caller holds the layer lock during prompt reuse. Both the
+                // projection and the prompt copy are read-only on the existing bank.
+                let resident = retaining ? unique.map { flashSlots?[$0] ?? -1 } : []
+                nonisolated(unsafe) let source =
+                    retaining
+                    ? bank?.weights.map {
+                        UnsafeRawPointer(mlx_array_data_uint8($0.ctx)!)
+                    } : nil
                 Self.copyRows(unique.count, packed: file != nil) { row in
-                    Self.copy(
-                        unique[row], to: storage.row(row, of: parts), parts: parts, file: file)
+                    let dst = storage.row(row, of: parts)
+                    if let source, resident[row] >= 0 {
+                        for (i, buffer) in dst.enumerated() {
+                            buffer.baseAddress!.copyMemory(
+                                from: source[i] + resident[row] * buffer.count,
+                                byteCount: buffer.count)
+                        }
+                    } else {
+                        Self.copy(unique[row], to: dst, parts: parts, file: file)
+                    }
+                }
+                if retaining {
+                    reusedRows += resident.count { $0 >= 0 }
+                    // Through 32 GiB the Flash allocator guarantees equal shares.
+                    // Leave larger adaptive splits open until all layers report.
+                    let capacity = min(512, pressure.adjust(budget) / bytes)
+                    let free = Memory.memoryLimit - Memory.activeMemory - Memory.cacheMemory
+                    if bank == nil, capacity > 0, budget <= (32 << 30) / layerCount,
+                        free >= (2 << 30) + 2 * capacity * bytes
+                    {
+                        let fresh = makeBank(capacity)
+                        let slots = NemoFlashSlots(capacity: capacity)
+                        let recent = NemoFlashSlots.tail(ids, capacity: capacity)
+                        let copies = slots.select(recent, heat: nil).copies
+                        let locations = offsets
+                        fresh.fill(copies, group: parts.count, workers: 8) { id, _, dst in
+                            let src = storage.row(Int(locations[id]), of: parts)
+                            for (a, b) in zip(src, dst) {
+                                b.baseAddress!.copyMemory(from: a.baseAddress!, byteCount: b.count)
+                            }
+                        }
+                        seedRows += copies.count
+                        if pressure.adjust(budget) / bytes >= capacity {
+                            bank = fresh
+                            flashSlots = slots
+                        } else {
+                            stale = true
+                        }
+                    }
                 }
                 let output = run(latent, storage.views(parts), routes)
                 eval(output)
@@ -500,6 +563,70 @@ final class NemoExpertPages {
                     return run(latent, weights, indices)
                 }
             }
+            if let mode = flashMode {
+                if prompt && mode.seed {
+                    return lock.withLock {
+                        clearStale()
+                        if let bank, bank.byteCount > pressure.adjust(budget) {
+                            finishReaders()
+                            retire()
+                        }
+                        prefillBytes += distinct * bytes
+                        return transient(ids, retaining: true)
+                    }
+                }
+                if !prompt,
+                    let result = lock.withLock({ () -> MLXArray? in
+                        clearStale()
+                        let capacity = min(512, pressure.adjust(grant()) / bytes)
+                        guard capacity >= distinct else { return nil }
+                        if bank?.capacity != capacity || flashSlots == nil {
+                            let free = Memory.memoryLimit - Memory.activeMemory - Memory.cacheMemory
+                            guard free >= (2 << 30) + 2 * capacity * bytes else { return nil }
+                            finishReaders()
+                            retire()
+                            bank = makeBank(capacity)
+                            flashSlots = NemoFlashSlots(capacity: capacity)
+                        }
+                        guard let bank, let flashSlots else { return nil }
+                        if (!verifying && latent.dim(1) == 1) || (verifying && mode == .verifyHeat)
+                        {
+                            heat?.record(ids)
+                        }
+                        let plan = flashSlots.select(ids, heat: heat)
+                        if !plan.copies.isEmpty {
+                            finishReaders()
+                            let parts = tensors
+                            // Stage up and down independently, without unbounded I/O.
+                            let group = mode.splitReads ? parts.count / 2 : parts.count
+                            bank.fill(
+                                plan.copies, group: group, workers: mode.splitReads ? 8 : .max
+                            ) {
+                                id, start, rows in
+                                for (j, dst) in rows.enumerated() {
+                                    let t = parts[start + j]
+                                    t.mapping.copy(
+                                        to: dst.baseAddress!,
+                                        offset: t.offset + id * t.stride, bytes: t.stride)
+                                }
+                            }
+                        } else {
+                            hitBlocks += 1
+                            if readers.count >= 8 { finishReaders() }
+                        }
+                        flashBlocks += 1
+                        misses += plan.copies.count
+                        requests += plan.distinct
+                        let mapped = MLXArray(plan.rows).asType(indices.dtype).reshaped(
+                            indices.shape)
+                        let out = run(latent, bank.weights, mapped)
+                        readers.append(out)
+                        return out
+                    })
+                {
+                    return result
+                }
+            }
             // MLX can switch to a matrix kernel at four routes per expert. A larger
             // bank changes that ratio, so retain compact staging at this cutoff.
             if prompt && (!reusePrefill || distinct <= ids.count / 4) {
@@ -518,6 +645,9 @@ final class NemoExpertPages {
             return lock.withLock {
                 clearStale()
                 finishReaders()
+                // The fallback may split a large verification window. Its slot
+                // metadata is independent, so never let it overwrite a live fast bank.
+                if flashSlots != nil { retire() }
                 // A verification block may include rejected drafts.
                 if !verifying && latent.dim(1) == 1 { heat?.record(ids) }
                 if let count = trace?.count, count < 512, latent.dim(1) == 1 { trace?.append(ids) }
@@ -817,7 +947,9 @@ final class NemoExpertPages {
                 build: env["MLX_NEMO_PACK_BUILD"] == "1", prepared: ready[i],
                 calibrate: adaptive?.calibrate == true, layerID: i, flashCache: flashCache,
                 allowFullBank: layout.width == 4096,
-                partialPolicy: partialPolicy
+                partialPolicy: partialPolicy,
+                flashMode: layout.width == 7168 && adaptive == nil && packLayers.isEmpty
+                    ? env["PICO_FLASH_POLICY"].flatMap(NemoFlashSlots.Mode.init(rawValue:)) : nil
             )
         }
         self.layers = layers

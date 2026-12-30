@@ -61,6 +61,17 @@ extension NemoChonkModel {
         try config.save(pages, cacheBytes: cacheBytes)
     }
 
+    package var flashCacheCounters: [Int] {
+        var total = [Int](repeating: 0, count: 4)
+        if let pages {
+            for layer in pages.layers.values {
+                let stats = layer.flashStats
+                for i in total.indices { total[i] += stats[i] }
+            }
+        }
+        return total
+    }
+
     package func benchmarkExpertLayers() -> [[Int]] {
         guard let pages else { return [] }
         return pages.layers.keys.sorted().compactMap { id in
