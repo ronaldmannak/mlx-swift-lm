@@ -20,6 +20,11 @@ private enum Reader: String {
         options.adaptive = ProcessInfo.processInfo.environment["DEEPSEEK_ADAPTIVE"] == "1"
         options.persistent = self == .bank || self == .mappedBank || self == .bankUncached
         options.uncached = self == .bankUncached
+        let env = ProcessInfo.processInfo.environment
+        options.leanDecode = env["DEEPSEEK_LEAN"] == "1"
+        options.overlapShared = env["DEEPSEEK_OVERLAP"] == "1"
+        options.seedPrompt = env["DEEPSEEK_SEED"] == "1"
+        options.shareEngramInputs = env["DEEPSEEK_ENGRAM"] == "1"
         return try DeepseekV41Model(
             config, streamingExpertsAt: directory, expertCacheBytes: budget,
             prefill: .fast, mapExpertPages: self == .mapped || self == .mappedBank, options: options
@@ -126,10 +131,15 @@ private struct Trial {
         ]
         load["wiredMiB"] = wiredMiB
         load["wiredLimitBytes"] = wiredLimit
-        try report("load", load)
+        if ProcessInfo.processInfo.environment["DEEPSEEK_PARITY"] != "1" {
+            try report("load", load)
+        }
         try measure(model, workload: "single", inputs: [prompts[0]])
         // New KV state, same expert cache.
         try measure(model, workload: "pair", inputs: Array(prompts.dropFirst()))
+        if ProcessInfo.processInfo.environment["DEEPSEEK_REPEAT"] == "1" {
+            try measure(model, workload: "repeat", inputs: [prompts[0]])
+        }
     }
 
     private func measure(_ model: DeepseekV41Model, workload: String, inputs: [[Int]]) throws {
@@ -142,6 +152,7 @@ private struct Trial {
         var steadySeconds = 0.0
         var firstUsage: Usage?
         var firstStats: (hits: Int, misses: Int)?
+        let counters = model.streamedExpertCounters
         let before = model.streamedExpertLookups
         Memory.peakMemory = 0
         let initial = Usage.sample()
@@ -189,7 +200,13 @@ private struct Trial {
         else {
             throw ModelFactoryError.invalidConfiguration("Incomplete streamed decode")
         }
+        let counts = zip(model.streamedExpertCounters, counters).map { $0 - $1 }
+        if ProcessInfo.processInfo.environment["DEEPSEEK_PARITY"] == "1" {
+            try report(workload, ["tokenIDs": tokens, "slotsByLayer": model.streamedExpertSlots])
+            return
+        }
         var fields: [String: Any] = [
+            "hitBlocks": counts[0], "bankDrains": counts[1], "seededRows": counts[2],
             "promptTokens": inputs.map(\.count), "outputTokens": tokens.map(\.count),
             "slotsByLayer": model.streamedExpertSlots,
             "tokenIDs": tokens, "ttftSeconds": ttft, "wallSeconds": wall,

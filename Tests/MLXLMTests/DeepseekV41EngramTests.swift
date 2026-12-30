@@ -32,6 +32,9 @@ final class DeepseekV41EngramTests: XCTestCase {
         let second = try DeepseekV41Ngrams(config, layer: 14, tokenMap: map)
         let a = first.indices(tokens: tokens, history: history)
         let b = second.indices(tokens: tokens, history: history)
+        let input = DeepseekV41EngramInput(tokens: tokens, history: history)
+        XCTAssertEqual(first.indices(tokens: tokens, history: history, input: input), a)
+        XCTAssertEqual(second.indices(tokens: tokens, history: history, input: input), b)
 
         // NumPy reference for the first and last head of each order in both rows.
         let columns = [0, 7, 8, 15, 16, 23, 24, 31, 32, 39, 40, 47]

@@ -132,9 +132,15 @@ private final class DeepseekV41Backbone: Module {
             to: [batch, length, args.hcMult, args.hiddenSize])
         var pre = MLXArray.zeros([batch, length, args.hcMult])
         pre[.ellipsis, 0] = MLXArray(Float(1))
+        var engramInput: DeepseekV41EngramInput?
         for (i, layer) in layers.enumerated() {
             if let engram = layer.engram {
-                streams = engram(streams, tokens: ids, history: history, imageMask: imageMask)
+                if engramInput == nil && layer.mlp.streamed?.shareEngramInputs == true {
+                    engramInput = DeepseekV41EngramInput(tokens: ids, history: history)
+                }
+                streams = engram(
+                    streams, tokens: ids, history: history, imageMask: imageMask,
+                    input: engramInput)
             }
             capture?(i, streams)
             (streams, pre) = layer(
@@ -172,6 +178,15 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
             misses += stats.misses
         }
         return (hits, misses)
+    }
+
+    package var streamedExpertCounters: [Int] {
+        var result = [0, 0, 0]
+        for layer in model.layers {
+            guard let counts = layer.mlp.streamed?.counters else { continue }
+            for i in counts.indices { result[i] += counts[i] }
+        }
+        return result
     }
 
     package var streamedExpertSlots: [Int] {
@@ -219,6 +234,10 @@ public final class DeepseekV41Model: Module, LLMModel, KVCacheDimensionProvider,
     }
 
     package struct ExpertOptions: Sendable {
+        package var leanDecode = false
+        package var overlapShared = false
+        package var seedPrompt = false
+        package var shareEngramInputs = false
         package var persistent = false
         package var adaptive = false
         package var frequency = false

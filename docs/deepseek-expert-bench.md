@@ -29,3 +29,38 @@ Compare `slotsByLayer` and its sum across trials. These are planned ceilings, in
 ## Eviction preferences
 
 `DEEPSEEK_FREQUENCY=1` counts each route once per single-position decode across batch rows. The shared Flash and DeepSeek policy prefers up to half the slots for long-term reuse and another quarter for recent reuse. Within each group, evict the oldest entries first. A preference cannot block a current route, and the policy never proactively reads a preferred expert. Prefill does not increase the counts. This option works independently of adaptive allocation. When memory pressure shrinks a cache or bank, the same preferences choose what stays.
+
+## Comparing streamed decode changes
+
+These switches affect only the benchmark. Start with a clean environment and
+use the same three prompt ID arrays for each process. For a first prompt of
+24 tokens and a 16 GiB expert bank, compare the existing frequency policy
+with the four changes enabled together.
+
+```sh
+DEEPSEEK_FREQUENCY=1 DEEPSEEK_REPEAT=1 \
+  DeepSeekExpertBench "$MODEL" bank 16384 24 24 prompts.json
+DEEPSEEK_FREQUENCY=1 DEEPSEEK_REPEAT=1 DEEPSEEK_LEAN=1 DEEPSEEK_OVERLAP=1 \
+  DEEPSEEK_ENGRAM=1 DEEPSEEK_SEED=1 \
+  DeepSeekExpertBench "$MODEL" bank 16384 24 24 prompts.json
+```
+
+Use 32768 MiB for the 32 GiB comparison. Run each switch separately to
+isolate its effect. Set `DEEPSEEK_FREQUENCY=0` to compare LRU eviction.
+
+| Switch set to 1 | Behavior |
+|---|---|
+| `DEEPSEEK_LEAN` | Read unsigned route IDs without a device cast. On full bank hits defer evaluation of prior outputs until the next write or the limit of eight pending outputs. The CPU still reads the route IDs. |
+| `DEEPSEEK_OVERLAP` | Submit route selection and shared-expert work early during single-position inference, including batched decode. |
+| `DEEPSEEK_ENGRAM` | Share one host copy of the token IDs and history between Engram layers within each forward pass. |
+| `DEEPSEEK_SEED` | Populate a cold fixed bank from frequent prompt routes, favoring the most recent occurrence on ties. Later prefills preserve the bank. Adaptive allocation disables this option. |
+| `DEEPSEEK_REPEAT` | After the pair, repeat the first prompt with new KV state and the same expert bank. This adds a fourth JSON record to a timed run. |
+| `DEEPSEEK_PARITY` | Omit the load record and timing fields. Compare each workload's `tokenIDs` and `slotsByLayer` against the reference before timing. |
+
+`hitBlocks` counts full hits on direct bank projections. `bankDrains`
+counts explicit evaluations of pending outputs before direct admission.
+An evaluation may already be complete. Neither counter measures stall time.
+Seeded rows are reused as hits during prefill. Add `seededRows` to
+`misses` to count all staged rows for the workload. The separate
+`missesAfterFirstTokens` counter starts after every row has produced its
+first token, so it excludes initial seeding.

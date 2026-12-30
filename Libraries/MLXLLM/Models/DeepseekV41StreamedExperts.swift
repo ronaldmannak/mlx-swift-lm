@@ -295,6 +295,11 @@ final class DeepseekV41StreamedExperts {
     private let allocation: DeepseekV41Allocation?
     private let layer: Int
     private let persistent: Bool
+    private let leanDecode: Bool
+    private let seedPrompt: Bool
+    let overlapShared: Bool
+    let shareEngramInputs: Bool
+    var counters: [Int] { cache.counters }
     let prefill: DeepseekV41Model.StreamingPrefill
 
     private let reader: Reader
@@ -317,6 +322,10 @@ final class DeepseekV41StreamedExperts {
         private var capacity: Int
         private var entries = [Int: Expert]()
         private var order = [Int]()
+        private var hitBlocks = 0
+        private var drains = 0
+        private var seeded = 0
+        var counters: [Int] { lock.withLock { [hitBlocks, drains, seeded] } }
         private var hits = 0
         private var misses = 0
 
@@ -375,8 +384,36 @@ final class DeepseekV41StreamedExperts {
             return resident + Array(cold.prefix(room))
         }
 
+        // Seed only a cold fixed bank. Compact prefill still visits every row in
+        // its original order and borrows these rows instead of rereading them.
+        func seed(_ routes: [Int32], projections: [Projection]) {
+            lock.withLock {
+                guard bank == nil, capacity > 0 else { return }
+                var demand = [Int: (count: Int, last: Int)]()
+                for (position, route) in routes.enumerated() {
+                    let id = Int(route)
+                    demand[id] = ((demand[id]?.count ?? 0) + 1, position)
+                }
+                let ranked = demand.sorted {
+                    $0.value.count == $1.value.count
+                        ? $0.value.last > $1.value.last : $0.value.count > $1.value.count
+                }
+                let ids = ranked.prefix(capacity).reversed().map(\.key)
+                guard !ids.isEmpty else { return }
+                let tensors = projections.flatMap { [$0.weight, $0.scales, $0.biases] }
+                let loaded = ExpertBank(
+                    capacity: capacity,
+                    planes: tensors.map { .init(shape: $0.shape, dtype: $0.dtype) })
+                let selected = loaded.select(ids, group: 3, workers: 12) { id, first, rows in
+                    for (i, row) in rows.enumerated() { tensors[first + i].fill(id, into: row) }
+                }
+                seeded += selected.loaded
+                bank = loaded
+            }
+        }
+
         func projectBank(
-            _ ids: [Int], fill: Bool, projections: [Projection],
+            _ ids: [Int], fill: Bool, lean: Bool, projections: [Projection],
             direct: (Expert, [Int32]) -> MLXArray, compact: ([Expert]) -> MLXArray,
             reader: Reader
         ) -> MLXArray {
@@ -384,9 +421,17 @@ final class DeepseekV41StreamedExperts {
                 let admitted = fill ? admission(ids) : []
                 var inserted = 0
                 if !admitted.isEmpty {
-                    // Only new experts overwrite rows.
-                    eval(pending)
-                    pending = []
+                    // A hit changes only recency. Keep every lazy reader alive
+                    // until the next write or a bounded drain of the graph.
+                    let hit =
+                        admitted.count == ids.count && bank?.capacity == capacity
+                        && admitted.allSatisfy { bank?.slots[$0] != nil }
+                    if hit { hitBlocks += 1 }
+                    if !lean || !hit || pending.count >= 8 {
+                        if !pending.isEmpty { drains += 1 }
+                        eval(pending)
+                        pending.removeAll(keepingCapacity: true)
+                    }
                     let tensors = projections.flatMap { [$0.weight, $0.scales, $0.biases] }
                     if bank == nil {
                         bank = ExpertBank(
@@ -397,7 +442,7 @@ final class DeepseekV41StreamedExperts {
                         bank = bank!.resized(to: capacity, heat: heat)
                     }
                     let bank = bank!
-                    if tensors[0].mapping != nil {
+                    if tensors[0].mapping != nil && !(lean && hit) {
                         let cold = admitted.filter { bank.slots[$0] == nil }
                         DispatchQueue.concurrentPerform(iterations: tensors.count) { i in
                             tensors[i].advise(cold)
@@ -532,6 +577,10 @@ final class DeepseekV41StreamedExperts {
         self.allocation = allocation
         self.layer = layer
         persistent = options.persistent
+        leanDecode = options.leanDecode
+        overlapShared = options.overlapShared
+        shareEngramInputs = options.shareEngramInputs
+        seedPrompt = options.seedPrompt && options.persistent && !options.adaptive
         self.prefill = prefill
         self.reader = reader
         self.gate = gate
@@ -639,7 +688,11 @@ final class DeepseekV41StreamedExperts {
     func callAsFunction(
         _ x: MLXArray, _ indices: MLXArray, _ weights: MLXArray, batchRows: Int = 1
     ) -> MLXArray {
-        let routes = indices.asArray(Int32.self)
+        // argPartition produces unsigned IDs. Avoid a GPU cast before readback.
+        let routes =
+            leanDecode && indices.dtype == .uint32
+            ? indices.asArray(UInt32.self).map { Int32(bitPattern: $0) }
+            : indices.asArray(Int32.self)
         let k = indices.dim(1)
         let decode = x.dim(0) == batchRows
         if decode { cache.recordDecode(routes) }
@@ -660,6 +713,9 @@ final class DeepseekV41StreamedExperts {
         // Keep the experts of decode steps and of short blocks that check drafts. A
         // prompt would replace them.
         let fill = mode == .serial && x.dim(0) <= 8 * batchRows
+        if seedPrompt && !fill {
+            cache.seed(routes, projections: [gate, up, down])
+        }
         if routes.count <= window {
             return projectRoutes(x, routes, weights, fill: fill).sum(axis: -2)
         }
@@ -733,7 +789,7 @@ final class DeepseekV41StreamedExperts {
         }
         if persistent {
             return cache.projectBank(
-                unique, fill: fill, projections: projections,
+                unique, fill: fill, lean: leanDecode, projections: projections,
                 direct: { bank, rows in
                     let ids = MLXArray(local.map { rows[Int($0)] }, weights.shape)
                     return run(x, weights, ids: ids, sorted: false, metal: false) { key, _ in
