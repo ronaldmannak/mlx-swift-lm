@@ -73,3 +73,38 @@ To use the library directly, pass `usePromptLookup: true` to
 `policy: .fixed(4)`. Depths two and three are also supported. Adaptive
 sizing and multi-row batches reject this explicit option. The default
 remains off. The per-request index grows linearly with sequence length.
+
+## Dense NemoChonk Flash expert cache
+
+Use the ordinary benchmark with an unpacked Flash 422B MXFP4 checkpoint
+and `MLX_NEMO_FLASH_CACHE=frequencyMLX`. Leave `PICO_FLASH_POLICY`
+unset for the existing policy. For a matched comparison, start a new
+process for each policy and use the same tokenized requests in the same
+order. Supply one batch per request in a JSON array, for example
+`[[[1, 2, 3]], [[4, 5, 6]]]`. The expert bank persists across batches.
+Each request starts with a fresh KV cache.
+
+```sh
+MLX_NEMO_FLASH_CACHE=frequencyMLX PICO_FLASH_POLICY=combined \
+  "$BENCH" "$MODEL" flash-requests.json 64 1 early 16384 0
+```
+
+Here `16384` is the expert bank budget in MiB. The process also needs
+memory for the rest of the model and temporary buffers. Use `32768`
+for a 32 GiB bank. Change the final argument from `0` to `1` for
+depth-one MTP with a compatible checkpoint.
+
+| PICO_FLASH_POLICY | Behavior |
+|---|---|
+| `cpu` | Track slots and recency in per-layer tables. Defer up to eight pending readers and finish them before overwriting rows. |
+| `parallel` | Add separate up and down projection reads to `cpu` with at most eight workers per layer. |
+| `retain` | Add prefill seeding and reuse to `cpu`. When memory permits, seed banks up to 32 GiB from the most recent distinct prefill routes. |
+| `combined` | Enable both parallel reads and prefill retention. |
+| `verifyHeat` | Also update frequency protection from verification windows, including rejected drafts. |
+
+Compare first-token time as well as decode throughput. Seeding can slow
+the first request and help later requests. The `flash_counts` values
+per request are rows seeded, rows reused during prefill, decode or
+verification layer calls using the new policy, and calls among those
+served entirely from the bank. Use `PICO_FLASH_PARITY=1` in a separate
+run to print `parity_tokens` for exact output comparisons.

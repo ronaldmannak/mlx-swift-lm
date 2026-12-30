@@ -699,6 +699,73 @@ extension NemoExpertPagesTests {
 }
 
 extension NemoExpertPagesTests {
+    @Test func flashDenseDirectoryMatchesExistingEviction() {
+        let heat = ExpertHeat(expertCount: 512)
+        var reference = ExpertSlots(40)
+        let fast = NemoFlashSlots(capacity: 40)
+        for step in 0 ..< 256 {
+            var ids = (0 ..< 20).map { ($0 * 23 + step * 41) % 512 }
+            ids[0] = 511
+            ids[9] = 17
+            ids[19] = 511
+            heat.record(ids)
+            let old = reference.select(ids, heat: heat)
+            let new = fast.select(ids, heat: heat)
+            #expect(old.rows == new.rows.map(Int.init))
+            #expect(old.copies.map(\.id) == new.copies.map(\.id))
+            #expect(old.copies.map(\.row) == new.copies.map(\.row))
+            #expect(new.distinct == Set(ids).count)
+            #expect(fast.count == reference.count)
+        }
+        #expect(NemoFlashSlots.tail([2, 1, 2, 3, 1, 4], capacity: 3) == [3, 1, 4])
+    }
+
+    @Test(arguments: [NemoFlashSlots.Mode.cpu, .parallel, .retain, .combined, .verifyHeat])
+    func flashPromptReuseDoesNotOverwriteLazyReaders(mode: NemoFlashSlots.Mode) throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (tensors, _, x, routes) = try expertFixture(url: url, rows: 1, packing: false)
+        let bytes = tensors.reduce(0) { $0 + $1.stride }
+        let pressure = NemoExpertPages.Pressure()
+        let flash = NemoFlashCache(
+            policy: .frequencyMLX, count: 1, budget: 8 * bytes, stride: bytes)
+        let layer = NemoExpertPages.Layer(
+            tensors: tensors, budget: 8 * bytes, layerCount: 1, prefetch: true, limit: 16,
+            pressure: pressure, flashCache: flash, flashMode: mode)
+        let stock = NemoExpertPages.Layer(
+            tensors: tensors, budget: 0, layerCount: 1, prefetch: true, limit: 16,
+            pressure: NemoExpertPages.Pressure())
+        let expected = stock.project(x, indices: routes)
+        let first = layer.project(x, indices: routes)
+        #expect(arrayEqual(first, expected).item(Bool.self))
+        #expect(layer.activeRecords == (mode.seed ? 8 : 0))
+        let tail = x[0..., 4..., 0...]
+        let ids = routes[0..., 4..., 0...]
+        let held = (0 ..< 10).map { _ in layer.project(tail, indices: ids) }
+        #expect(layer.stats.1 == (mode.seed ? 0 : 4))
+        let prompt = layer.project(x, indices: routes)
+        #expect(arrayEqual(prompt, expected).item(Bool.self))
+        #expect(layer.flashStats[1] == (mode.seed ? 8 : 0))
+        let verified = layer.project(
+            x[0..., ..<2, 0...], indices: routes[0..., ..<2, 0...], verifying: true)
+        #expect(arrayEqual(verified, expected[0..., ..<2, 0...]).item(Bool.self))
+        for output in held {
+            #expect(arrayEqual(output, expected[0..., 4..., 0...]).item(Bool.self))
+        }
+        pressure.update(.warning)
+        let split = layer.project(x, indices: routes, verifying: true)
+        #expect(arrayEqual(split, expected).item(Bool.self))
+        #expect(layer.stats.2 <= 4 * bytes)
+        pressure.update(.critical)
+        eval(layer.project(tail, indices: ids))
+        #expect(layer.stats.2 == 0)
+        pressure.update(.normal)
+        let restored = layer.project(tail, indices: ids)
+        #expect(arrayEqual(restored, expected[0..., 4..., 0...]).item(Bool.self))
+        #expect(layer.stats.2 == 8 * bytes)
+    }
+
     @Test func flashProtectionIsSoftAndNeverEvictsARoutedExpert() {
         let preference = ExpertHeat(expertCount: 512)
         for _ in 0 ..< 32 { preference.record([0, 1]) }

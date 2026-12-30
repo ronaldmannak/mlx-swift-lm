@@ -89,7 +89,7 @@ import MLXLMCommon
         }
         // Direct checkpoint loading bypasses ModelContext and its inference mode.
         model.train(false)
-        let checkOnly = env["PICO_NANO_PARITY"] == "1"
+        let checkOnly = env["PICO_NANO_PARITY"] == "1" || env["PICO_FLASH_PARITY"] == "1"
         if !checkOnly { print("loaded", Date().timeIntervalSince(start), Memory.activeMemory) }
         if ProcessInfo.processInfo.environment["MLX_NEMO_PACK_BUILD"] == "1" { return }
         let dataSet = try Data(contentsOf: URL(fileURLWithPath: args[2]))
@@ -158,7 +158,8 @@ import MLXLMCommon
                 "Expected one or two equal-length token rows")
         }
 
-        let checkOnly = ProcessInfo.processInfo.environment["PICO_NANO_PARITY"] == "1"
+        let env = ProcessInfo.processInfo.environment
+        let checkOnly = env["PICO_NANO_PARITY"] == "1" || env["PICO_FLASH_PARITY"] == "1"
         for _ in 0 ..< repeats {
             let cache = try model.newCache(parameters: nil)
             let rows = prompts.count
@@ -166,6 +167,7 @@ import MLXLMCommon
             var output = [[Int]]()
             let nemo = model as? NemoChonkModel
 
+            let initialFlash = nemo?.flashCacheCounters
             let initialBytes = nemo?.stagedExpertBytes
             let initialStats = nemo?.expertStatistics
             let begin = Date()
@@ -225,6 +227,10 @@ import MLXLMCommon
             }
             if let visible { print("visible", visible) }
             if let nemo, let initialBytes, let initialStats {
+                if let initialFlash {
+                    print(
+                        "flash_counts", zip(nemo.flashCacheCounters, initialFlash).map { $0 - $1 })
+                }
                 print("by_layer", nemo.benchmarkExpertLayers())
                 print("direct_total", nemo.directExpertStatistics)
                 let packed = nemo.packedExpertStatistics
