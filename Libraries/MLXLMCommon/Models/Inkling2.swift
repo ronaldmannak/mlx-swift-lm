@@ -571,6 +571,17 @@ struct Inkling2VisitCache {
 
     func makeMask(N: Int) -> MLXArray? { convolutions[0].makeMask(N: N) }
 
+    // Custom caches may not support copying. A probe must never advance live
+    // history, even when the rotating window wraps during the tentative step.
+    var canProbe: Bool {
+        func supported(_ cache: KVCache) -> Bool {
+            cache is BatchKVCache || cache is BatchRotatingKVCache
+        }
+        return !promptChunk && !rewinds && type(of: convolutions[0]) == ArraysCache.self
+            && lengths == nil && supported(keyValues) && supported(positions)
+            && (0 ..< 4).allSatisfy { state($0) != nil }
+    }
+
     /// The state of convolution `i`.
     func state(_ i: Int) -> MLXArray? { rewinds ? convolutions[i][0] : convolutions[0][i] }
 
@@ -1543,16 +1554,11 @@ package final class Inkling2DecoderLayer: Module {
         return (out, newBlocks)
     }
 
-    /// The rest of the layer after the attention's output projection `h`. Returns the
-    /// output, the blocks, and the next post-attention and post-MLP convolution states, or
-    /// with `keepWindows` their windows.
-    private func feedForward(
+    private func prepareExperts(
         _ x: MLXArray, normedInput: MLXArray, attention h: MLXArray, blocks: MLXArray?,
         messages: Inkling2Messages?, states: (MLXArray?, MLXArray?), mask: MLXArray?,
-        lengths: MLXArray?, keepWindows: Bool = false, orderedVerify: Bool = false,
-        decodeOrder: Bool = false, forward: Inkling2ExpertPages.Forward? = nil,
-        expertWeights: [MLXArray]? = nil
-    ) -> (MLXArray, MLXArray?, MLXArray, MLXArray) {
+        lengths: MLXArray?, keepWindows: Bool, decodeOrder: Bool
+    ) -> (MLXArray, MLXArray, MLXArray?, MLXArray) {
         let dtype = x.dtype
         var blocks = blocks
         if isBlockBoundary {
@@ -1595,6 +1601,24 @@ package final class Inkling2DecoderLayer: Module {
             m = mlpMessageGate!(m, messages: messages, gate: 3, decodeOrder: decodeOrder)
         }
         let expertInput = normalized ?? inkling2Normed(postAttentionNorm, m, dtype: dtype)
+        return (expertInput, residual, blocks, attentionState)
+    }
+
+    /// The rest of the layer after the attention's output projection `h`. Returns the
+    /// output, the blocks, and the next post-attention and post-MLP convolution states, or
+    /// with `keepWindows` their windows.
+    private func feedForward(
+        _ x: MLXArray, normedInput: MLXArray, attention h: MLXArray, blocks: MLXArray?,
+        messages: Inkling2Messages?, states: (MLXArray?, MLXArray?), mask: MLXArray?,
+        lengths: MLXArray?, keepWindows: Bool = false, orderedVerify: Bool = false,
+        decodeOrder: Bool = false, forward: Inkling2ExpertPages.Forward? = nil,
+        expertWeights: [MLXArray]? = nil
+    ) -> (MLXArray, MLXArray?, MLXArray, MLXArray) {
+        let dtype = x.dtype
+        let (expertInput, residual, blocks, attentionState) = prepareExperts(
+            x, normedInput: normedInput, attention: h, blocks: blocks, messages: messages,
+            states: states, mask: mask, lengths: lengths, keepWindows: keepWindows,
+            decodeOrder: decodeOrder)
         if !training, mask == nil, lengths == nil,
             let fused = mlp.fusedExpertDecode(
                 expertInput, residual: residual, state: states.1,
@@ -1651,6 +1675,36 @@ package final class Inkling2DecoderLayer: Module {
     ) { layer, arguments in
         layer.tracedOutput(arguments, keepWindows: false)
     }
+    // Keep the mutable bank and per-step slot lookup outside both traces.
+    private let compiledRoute = CompiledTrace<Inkling2DecoderLayer>(
+        state: {
+            [
+                $0.attention.oProjection, $0.postAttentionConvolution, $0.mlpInput,
+                $0.postAttentionNorm, $0.mlp.router,
+            ]
+        },
+        body: { layer, args in
+            let (input, residual, blocks, state) = layer.prepareExperts(
+                args[0], normedInput: args[1],
+                attention: layer.attention.output(args[2], gate: args[3]),
+                blocks: args[6], messages: nil, states: (args[4], args[5]), mask: nil,
+                lengths: nil, keepWindows: false, decodeOrder: false)
+            let route = layer.mlp.router(input)
+            return [input, route.indices, route.weights, residual, blocks!, state]
+        }
+    )
+
+    private let compiledCombine = CompiledTrace<Inkling2DecoderLayer>(
+        state: { [$0.postMLPConvolution] },
+        body: { layer, args in
+            let dtype = args[4].dtype
+            let combined = layer.mlp.combine(args[0], weights: args[1], dtype: dtype)
+            let (out, state) = layer.postMLPConvolution(
+                combined, state: args[3], mask: nil, lengths: nil, keepWindow: false)
+            return [(args[2] + out.asType(.float32)).asType(dtype), state]
+        }
+    )
+
     private let compiledWindowInput = CompiledTrace<Inkling2DecoderLayer>(
         state: { $0.decodeInputState() }
     ) { layer, arguments in
@@ -1842,13 +1896,31 @@ package final class Inkling2DecoderLayer: Module {
                 batchSize: B, topK: mlp.router.topK, forward: forward)
         {
             output = outputTrace(self, arguments + weights)
+        } else if canTrace, B == 1, !decodeOrder, !cache.rewinds, blocks != nil,
+            !cache.promptChunk, L == 1, messages == nil, cache.canProbe,
+            let pages = mlp.pages, pages.pool.pipelinesDecode, (19 ..< 24).contains(pages.index)
+        {
+            let route = compiledRoute(self, arguments)
+            let projected = pages(route[0], indices: route[1], forward: forward)
+            let combined = compiledCombine(self, [projected, route[2], route[3], states[3], x])
+            output = [combined[0], route[4], route[5], combined[1]]
         } else {
             output = decodeOutput(
                 arguments, keepWindows: cache.rewinds, decodeOrder: decodeOrder || orderRows,
                 forward: forward)
         }
 
-        cache.commit([input[8], input[9], output[2], output[3]], length: L)
+        let next = [input[8], input[9], output[2], output[3]]
+        if let probe = forward?.probe {
+            let (key, value, position) = (input[2], input[3], input[7])
+            probe.writes.append { target in
+                _ = target.keyValues.update(keys: key, values: value)
+                _ = Inkling2Attention.storePositions(position, in: target.positions)
+                target.commit(next, length: 1)
+            }
+        } else {
+            cache.commit(next, length: L)
+        }
         return (output[0], output[1])
     }
 }
@@ -1983,6 +2055,45 @@ public final class Inkling2TextModel: Module {
         }
     }
 
+    // Run the mutable suffix against private cache views. A miss re-enters
+    // the ordinary layer loop at the first unverified position.
+    private func probeTail(
+        _ h: MLXArray, blocks: MLXArray, visit: Int, caches: [Inkling2VisitCache],
+        rows: Inkling2DecodeRows?, pool: Inkling2ExpertPages.Pool,
+        forward: Inkling2ExpertPages.Forward
+    ) -> (count: Int, hidden: MLXArray, blocks: MLXArray?)? {
+        let tail = 19 ..< 24
+        for (i, index) in tail.enumerated() {
+            let layer = layers[index]
+            guard attentionOwners[visit + i] == visit + i, caches[visit + i].canProbe,
+                !layer.training, layer.mlp.shardingGroup == nil, layer.mlp.routeObserver == nil,
+                layer.mlp.pages?.index == index, layer.mlp.pages?.pool === pool,
+                layer.mlp.router.topK == 8
+            else { return nil }
+        }
+        var outputs = [(MLXArray, MLXArray?)]()
+        var writes = [(Inkling2VisitCache) -> Void]()
+        let count = pool.speculate(start: tail.lowerBound, forward: forward) { probe in
+            var state: (MLXArray, MLXArray?) = (h, blocks)
+            for (i, index) in tail.enumerated() {
+                let real = caches[visit + i]
+                var shadow = Inkling2VisitCache(
+                    keyValues: real.keyValues.copy(), positions: real.positions.copy(),
+                    convolutions: [real.convolutions[0].copy() as! ArraysCache])
+                shadow.decodeRows = rows
+                state = layers[index](
+                    state.0, blocks: state.1, cache: shadow, mask: nil,
+                    messages: nil, forward: forward)
+                outputs.append(state)
+            }
+            writes = probe.writes
+        }
+        guard count > 0, writes.count == tail.count else { return nil }
+        for i in 0 ..< count { writes[i](caches[visit + i]) }
+        let output = outputs[count - 1]
+        return (count, output.0, output.1)
+    }
+
     /// Final normed hidden states `[B, L, hidden]`, and a tap for each of `visits`: the
     /// hidden state entering that layer visit, the partial block, or for `layerVisits.count`
     /// the final normed state. A DSpark drafter reads these taps.
@@ -2024,7 +2135,21 @@ public final class Inkling2TextModel: Module {
             // Decode reuses the same bank throughout a pass. Group its readouts once.
             let passMessages =
                 h.dim(1) == 1 || decodeOrder ? bank.map { messageInput!.allMessages($0) } : nil
+            var resumeAt = range.lowerBound
             for (i, index) in range.enumerated() {
+                if index < resumeAt { continue }
+                if index == 19, overlap, range == 18 ..< 24, bank == nil, h.dim(0) == 1,
+                    !promptChunk, !decodeOrder, visits.isEmpty, mask == nil, inkling2UsesKernels(),
+                    let pages, let caches, let forward, let completed = blocks,
+                    let prefix = probeTail(
+                        h, blocks: completed, visit: visit, caches: caches, rows: decodeRows,
+                        pool: pages.pool, forward: forward)
+                {
+                    (h, blocks) = (prefix.hidden, prefix.blocks)
+                    visit += prefix.count
+                    resumeAt = index + prefix.count
+                    continue
+                }
                 if visits.contains(visit) {
                     taps[visit] = h
                 }
