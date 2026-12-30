@@ -2,8 +2,8 @@
 
 import Foundation
 
-/// A validated local oQ3e Mini checkpoint. Keep its shards immutable through generation.
-/// Each load creates a private bank of expert rows shared by all loop passes.
+/// A validated local affine Mini checkpoint. Keep its shards immutable through generation.
+/// Each load creates private banks of expert rows shared by all loop passes.
 public struct Inkling2ExpertPlan: Sendable, Equatable {
     /// Decode storage for all 128 experts in 24 physical layers.
     public static let maximumCacheBytes = 10206 << 20
@@ -15,20 +15,24 @@ public struct Inkling2ExpertPlan: Sendable, Equatable {
 
     /// Packed expert tensors excluded from normal weight loading.
     public let offloadedBytes: Int
+    /// Eight slots per distinct layout, so every request can read a complete route.
+    public let minimumCacheBytes: Int
 
     /// Include prompt scratch even when an earlier request filled the decode bank.
     public var bufferBytes: Int { cacheBytes + scratchBytes + (1 << 20) }
-    private let scratchBytes: Int
+    /// One layer of prompt workspace per packed layout, excluding the decode bank.
+    public let scratchBytes: Int
 
     public static func prepare(in directory: URL, cacheBytes: Int) throws -> Self {
         let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
         let files = try safetensorWeightURLs(in: directory)
         let shards = try files.map(ExpertShardIdentity.init)
         let pages = try makePages(directory: directory, data: data, cacheBytes: cacheBytes)
-        let bytes = pages.layers.map { $0.tensors.reduce(0) { $0 + $1.spec.count } }
+        let total = pages.layers.reduce(0) { $0 + $1.tensors.reduce(0) { $0 + $1.spec.count } }
         return Self(
-            config: data, files: files, shards: shards, cacheBytes: cacheBytes,
-            offloadedBytes: bytes.reduce(0, +), scratchBytes: bytes.max() ?? 0)
+            config: data, files: files, shards: shards, cacheBytes: pages.decodeBudget,
+            offloadedBytes: total, minimumCacheBytes: max(27 << 20, pages.minimumCacheBytes),
+            scratchBytes: pages.scratchBytes)
     }
 
     private static func makePages(directory: URL, data: Data, cacheBytes: Int) throws

@@ -112,7 +112,8 @@ private func run() throws {
         step = try Inkling2ExpertPages.prefillStep(
             ceiling: ceiling,
             available: budget - loadedBytes - Memory.cacheMemory - kv,
-            decodeBytes: pages.decodeBudget)
+            decodeBytes: pages.decodeBudget, prefillBytes: pages.prefillResidentBytes,
+            scratchBytes: pages.scratchBytes)
     }
     var batch = BatchTokenIterator(
         model: model, maxTokens: limit, prefill: .init(stepSize: step))

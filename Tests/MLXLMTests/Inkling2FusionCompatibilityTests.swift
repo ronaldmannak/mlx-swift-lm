@@ -242,39 +242,66 @@ struct Inkling2FusionCompatibilityTests {
         }
     }
 
-    @Test("Repeatable batch logits match single-row decoding with quantized attention gates")
-    func repeatableBatchLogits() throws {
+    @Test(
+        "Repeatable decode matches solo logits across sliding window wraps",
+        arguments: [false, true])
+    func repeatableBatchLogits(lateJoin: Bool) throws {
         try Device.withDefaultDevice(.gpu) {
             let target = try fusionTarget(quantized: false)
             quantize(model: target, groupSize: 64, bits: 8) { path, _ in
                 path.hasSuffix("self_attn.gate_proj")
             }
             target.train(false)
-            target.model.languageModel.repeatableBatch = true
+            #expect(target.model.languageModel.repeatableBatch)
             try #require(
                 target.model.languageModel.layers[0].attention.gateProjection is QuantizedLinear)
 
-            func prefill(_ length: Int) throws -> [KVCache] {
+            func prefill(_ chunks: [Int]) throws -> [KVCache] {
                 let cache = try target.newCache(parameters: nil)
-                eval(target(fusionPrompt(length).text.tokens.reshaped(1, -1), cache: cache), cache)
+                for length in chunks {
+                    let tokens = fusionPrompt(length).text.tokens.reshaped(1, -1)
+                    eval(target(tokens, cache: cache), cache)
+                }
                 return cache
             }
-            let solo = try prefill(4)
-            let peer = try prefill(7)
-            let batch = try zip(solo, peer).map { try mergeCaches([$0, $1]) }
-            // Feed the same history even if a small score change would alter the next token.
-            for step in 0 ..< 8 {
-                let tokens = MLXArray([Int32(step), Int32(15 - step)]).reshaped(2, 1)
-                let expected = target.nextTokenLogits(
-                    .init(tokens: tokens[0 ..< 1]), cache: solo, state: nil
-                ).logits
-                // The raw tensor overload bypasses the batch iterator's ordered decode path.
-                let actual = RepeatableDecode.$isOn.withValue(true) {
-                    target.nextTokenLogits(.init(tokens: tokens), cache: batch, state: nil)
-                        .logits[0 ..< 1]
+
+            // A final single-token write preserves the preceding chunk's ring origin.
+            let prompts = lateJoin ? [[13, 14, 1]] : [[3], [4], [7], [10], [13], [15]]
+            var solo = try prompts.map(prefill)
+            let peers = try prompts.map(prefill)
+            let batch = try peers[0].indices.map { layer in
+                try mergeCaches(peers.map { $0[layer] })
+            }
+            for step in 0 ..< 18 {
+                if lateJoin && step == 3 {
+                    let joining = try prefill([21, 1])
+                    solo.append(try prefill([21, 1]))
+                    for (layer, row) in zip(batch, joining) {
+                        layer.extend(other: try mergeCaches([row]))
+                    }
                 }
-                let error = abs(actual - expected).max().item(Float.self)
-                #expect(error == 0, "Step \(step)")
+                if lateJoin && step == 9 {
+                    solo.removeFirst()
+                    for layer in batch { layer.filter(batchIndices: MLXArray([Int32(1)])) }
+                }
+
+                // Feed the same history even if a score change would alter the next token.
+                let tokens = MLXArray(solo.indices.map { Int32((step + 3 * $0) % 16) })
+                    .reshaped(solo.count, 1)
+                let expected = concatenated(
+                    solo.indices.map { row in
+                        target.nextTokenLogits(
+                            .init(tokens: tokens[row ..< row + 1]), cache: solo[row], state: nil
+                        ).logits
+                    })
+                let actual = RepeatableDecode.$isOn.withValue(true) {
+                    target.nextTokenLogits(.init(tokens: tokens), cache: batch, state: nil).logits
+                }
+                let errors = abs(actual - expected).reshaped(solo.count, -1).max(axis: 1)
+                    .asArray(Float.self)
+                for (row, error) in errors.enumerated() {
+                    #expect(error == 0, "Step \(step), row \(row)")
+                }
             }
         }
     }
@@ -282,8 +309,7 @@ struct Inkling2FusionCompatibilityTests {
     @Test("Repeatable greedy rows survive a late join and departure", arguments: [5, 10])
     func repeatableBatch(peerLength: Int) throws {
         let target = try fusionTarget(quantized: false)
-        #expect(!target.model.languageModel.repeatableBatch)
-        target.model.languageModel.repeatableBatch = true
+        #expect(target.model.languageModel.repeatableBatch)
         let text = [1, 4, 3, 2]
         let peer = (0 ..< peerLength).map { ($0 * 3 + 7) % 16 }
         func solo(_ ids: [Int], _ limit: Int) throws -> [Int] {
