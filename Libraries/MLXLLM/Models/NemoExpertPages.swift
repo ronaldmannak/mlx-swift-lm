@@ -230,6 +230,49 @@ final class NemoExpertPages {
 
         private let partialPolicy: NemoPartialRoutes.Policy?
         private var directory: NemoPartialRoutes?
+        private(set) var stageMode: NemoExpertStaging.Mode?
+        private var staging: NemoExpertStaging?
+        private var issued = 0
+        private var useful = 0
+        private var ready = 0
+        private var covered = 0
+        private var missBlocks = 0
+        private var actual = [[Int]]()
+        private var forecasts = [[Int]]()
+        func configureStaging(_ mode: NemoExpertStaging.Mode, trace: [[Int]]) throws {
+            try lock.withLock {
+                guard partialPolicy == .cpuLRU, bank == nil, stageMode == nil else {
+                    throw NemoExpertPages.invalid("staging requires a fresh Nano CPU LRU cache")
+                }
+                stageMode = mode
+                forecasts = trace
+            }
+        }
+        private var cursor = 0
+        var routeLog: [[Int]] { lock.withLock { actual } }
+        var stageCounts: [Int] { lock.withLock { [issued, useful, ready, covered, missBlocks] } }
+
+        private func capacity(_ physical: Int) -> Int {
+            guard stageMode != nil, physical >= 64 else { return physical }
+            return physical - NemoExpertStaging.width
+        }
+
+        private func install(_ policy: NemoPartialRoutes.Policy, bank: ExpertBank) {
+            let rows = capacity(bank.capacity)
+            directory = NemoPartialRoutes(policy, capacity: rows)
+            staging = rows < bank.capacity ? NemoExpertStaging(bank: bank) : nil
+        }
+
+        func replay() {
+            lock.withLock {
+                guard stageMode == .oracle || stageMode == .legacy else { return }
+                defer { cursor += 1 }
+                guard let staging, let directory, forecasts.indices.contains(cursor) else { return }
+                let ids = forecasts[cursor]
+                guard ids.allSatisfy({ (0 ..< 512).contains($0) }) else { return }
+                issued += staging.start(ids, directory: directory, parts: tensors)
+            }
+        }
         private var complete = false
         private var fullDecodeBytes = 0
         private var gpuRoutes = 0
@@ -309,7 +352,9 @@ final class NemoExpertPages {
         }
 
         var staged: (prefill: Int, decode: Int) {
-            lock.withLock { (prefillBytes, misses * bytes - savedBytes + fullDecodeBytes) }
+            lock.withLock {
+                (prefillBytes, (misses + issued - useful) * bytes - savedBytes + fullDecodeBytes)
+            }
         }
 
         // Bound temporary packed records even if prefill touches every expert.
@@ -339,6 +384,7 @@ final class NemoExpertPages {
             complete = false
             stale = stale || bank != nil || direct != nil
             bank = nil
+            staging = nil
             directory = nil
             flashSlots = nil
             direct = nil
@@ -501,11 +547,25 @@ final class NemoExpertPages {
             }
             func planned(_ bank: ExpertBank, _ directory: NemoPartialRoutes, ids: [Int]) -> MLXArray
             {
+                if !prompt && stageMode == .trace { actual.append(ids) }
                 let plan = directory.select(ids, prompt: prompt)
+                var copies = plan.copies
+                var physical = plan.rows
                 if !plan.copies.isEmpty {
                     finishReaders()
+                    if !prompt { missBlocks += 1 }
+                }
+                if let staging {
+                    let result = staging.resolve(plan)
+                    copies = result.copies
+                    physical = result.rows
+                    useful += result.useful
+                    ready += result.ready
+                    if !prompt && !plan.copies.isEmpty && copies.isEmpty { covered += 1 }
+                }
+                if !copies.isEmpty {
                     let parts = tensors
-                    bank.fill(plan.copies, group: parts.count) { id, _, rows in
+                    bank.fill(copies, group: parts.count) { id, _, rows in
                         Self.copy(id, to: rows, parts: parts, file: nil)
                     }
                 } else if readers.count >= 8 {
@@ -517,7 +577,7 @@ final class NemoExpertPages {
                     requests += plan.distinct
                     misses += plan.copies.count
                 }
-                let rows = MLXArray(plan.rows).asType(indices.dtype).reshaped(indices.shape)
+                let rows = MLXArray(physical).asType(indices.dtype).reshaped(indices.shape)
                 let output = run(latent, bank.weights, rows)
                 readers.append(output)
                 return output
@@ -533,14 +593,14 @@ final class NemoExpertPages {
                 let output = lock.withLock({ () -> MLXArray? in
                     clearStale()
                     let capacity = min(512, pressure.adjust(grant()) / bytes)
-                    guard capacity >= indices.size, !complete else { return nil }
+                    guard self.capacity(capacity) >= indices.size, !complete else { return nil }
                     if bank?.capacity != capacity || directory == nil {
                         let free = Memory.memoryLimit - Memory.activeMemory - Memory.cacheMemory
                         guard free >= (2 << 30) + 2 * capacity * bytes else { return nil }
                         finishReaders()
                         retire()
                         bank = makeBank(capacity)
-                        directory = NemoPartialRoutes(partialPolicy, capacity: capacity)
+                        install(partialPolicy, bank: bank!)
                     }
                     return planned(bank!, directory!, ids: ids)
                 })
@@ -722,15 +782,15 @@ final class NemoExpertPages {
                 let target = min(
                     512, min(pressure.adjust(budget), (bank?.byteCount ?? 0) + headroom) / bytes)
                 // An oversized prompt must leave the active decode rows intact.
-                if prompt && target < distinct {
+                if prompt && capacity(target) < distinct {
                     if let bank, bank.capacity > target { retire() }
                     prefillBytes += distinct * bytes
                     return transient(ids)
                 }
                 let steps = latent.dim(1)
                 let perStep = indices.size / steps
-                let splitBlock = verifying && target < distinct && target >= perStep
-                guard target >= distinct || splitBlock else {
+                let splitBlock = verifying && capacity(target) < distinct && target >= perStep
+                guard capacity(target) >= distinct || splitBlock else {
                     // A verification block can exceed the bank even when one step fits.
                     if verifying, let bank, target >= bank.capacity {
                         requests += distinct
@@ -746,9 +806,9 @@ final class NemoExpertPages {
                     retire()
                     bank = makeBank(target)
                 }
-                if let partialPolicy, !splitBlock {
+                if let partialPolicy, !splitBlock, capacity(target) >= distinct {
                     if directory == nil {
-                        directory = NemoPartialRoutes(partialPolicy, capacity: target)
+                        install(partialPolicy, bank: bank!)
                     }
                     return planned(bank!, directory!, ids: ids)
                 }

@@ -89,6 +89,15 @@ import MLXLMCommon
         }
         // Direct checkpoint loading bypasses ModelContext and its inference mode.
         model.train(false)
+        let stageFile = URL(fileURLWithPath: "forecast.json")
+        if let mode = env["PICO_NANO_STAGE"], let nano = model as? NemoChonkModel {
+            var routes = [Int: [[Int]]]()
+            if mode == "oracle" || mode == "legacy" {
+                routes = try JSONDecoder().decode(
+                    [Int: [[Int]]].self, from: Data(contentsOf: stageFile))
+            }
+            try nano.configureStaging(mode, trace: routes)
+        }
         let checkOnly = env["PICO_NANO_PARITY"] == "1" || env["PICO_FLASH_PARITY"] == "1"
         if !checkOnly { print("loaded", Date().timeIntervalSince(start), Memory.activeMemory) }
         if ProcessInfo.processInfo.environment["MLX_NEMO_PACK_BUILD"] == "1" { return }
@@ -139,6 +148,9 @@ import MLXLMCommon
                     repeats: repeats, stopAtEOS: stopAtEOS, usePromptLookup: depth == "lookup")
             }
         }
+        if env["PICO_NANO_STAGE"] == "trace", let nano = model as? NemoChonkModel {
+            try JSONEncoder().encode(nano.routeLog).write(to: stageFile)
+        }
         if let adaptive, adaptive.calibrate, let target = model as? NemoChonkModel {
             try target.savePackingProfile(adaptive, cacheBytes: mib << 20)
         }
@@ -168,6 +180,8 @@ import MLXLMCommon
             let nemo = model as? NemoChonkModel
 
             let initialFlash = nemo?.flashCacheCounters
+            let initialCounts = nemo?.stageCounts
+            let initialLayers = nemo?.stagingByLayer
             let initialBytes = nemo?.stagedExpertBytes
             let initialStats = nemo?.expertStatistics
             let begin = Date()
@@ -208,11 +222,18 @@ import MLXLMCommon
                 }
             }
             Stream.gpu.synchronize()
+            let end = Date()
+            if let nano = nemo, let initialCounts, let initialLayers {
+                let deltas = zip(nano.stagingByLayer, initialLayers).map { now, start in
+                    [now[0]] + zip(now.dropFirst(), start.dropFirst()).map { $0 - $1 }
+                }
+                print("stage_layers", deltas)
+                print("stage_counts", zip(nano.stageCounts, initialCounts).map { $0 - $1 })
+            }
             if checkOnly {
                 print("parity_tokens", output)
                 continue
             }
-            let end = Date()
             let seconds = end.timeIntervalSince(first)
             if let iterator {
                 print(
