@@ -218,6 +218,8 @@ final class NemoExpertPages {
         let file: NemoExpertFile?
         let lock = NSLock()
         private var bank: ExpertBank?
+        private let partialPolicy: NemoPartialRoutes.Policy?
+        private var directory: NemoPartialRoutes?
         private var complete = false
         private var fullDecodeBytes = 0
         private var gpuRoutes = 0
@@ -228,12 +230,22 @@ final class NemoExpertPages {
         private var directReads = 0
         private var savedBytes = 0
         var activeRecords: Int {
-            lock.withLock { direct?.slots.count ?? bank?.slots.count ?? 0 }
+            lock.withLock { direct?.slots.count ?? directory?.filled ?? bank?.slots.count ?? 0 }
         }
         var directStats: (Int, Int, Int, Int) {
             lock.withLock { (directCalls, directReads, direct?.slots.count ?? 0, savedBytes) }
         }
+        private var readers = [MLXArray]()
         private var previous: MLXArray?
+
+        private func finishReaders() {
+            if !readers.isEmpty {
+                eval(readers)
+                readers.removeAll(keepingCapacity: true)
+            }
+            if let previous { eval(previous) }
+            previous = nil
+        }
         private var stale = false
         private var trace: [[Int]]?
         var calibrationRoutes: [[Int]] { lock.withLock { trace ?? [] } }
@@ -246,9 +258,13 @@ final class NemoExpertPages {
             prefetch: Bool, limit: Float,
             pressure: Pressure, pack: Bool = false, store: URL? = nil, build: Bool = false,
             prepared: NemoExpertFile? = nil, calibrate: Bool = false, layerID: Int = 0,
-            flashCache: NemoFlashCache? = nil, allowFullBank: Bool = false
+            flashCache: NemoFlashCache? = nil, allowFullBank: Bool = false,
+            partialPolicy: NemoPartialRoutes.Policy? = nil
         ) {
             self.layerID = layerID
+            self.partialPolicy =
+                allowFullBank && !pack && prepared == nil && !calibrate
+                ? partialPolicy : nil
             self.flashCache = flashCache
             heat = flashCache?.policy == .frequencyMLX ? ExpertHeat(expertCount: 512) : nil
             trace = calibrate ? [] : nil
@@ -306,6 +322,7 @@ final class NemoExpertPages {
             complete = false
             stale = stale || bank != nil || direct != nil
             bank = nil
+            directory = nil
             direct = nil
         }
 
@@ -341,7 +358,7 @@ final class NemoExpertPages {
                 if !complete {
                     let available = Memory.memoryLimit - Memory.activeMemory - Memory.cacheMemory
                     guard available >= (2 << 30) + 2 * fullBytes else { return nil }
-                    if let previous { eval(previous) }
+                    finishReaders()
                     retire()
                     let parts = tensors
                     let count = parts[0].shape[0]
@@ -377,12 +394,19 @@ final class NemoExpertPages {
                 let sorted = routes.size >= 16
                 var inverse: MLXArray?
                 if sorted { (x, idx, inverse) = gatherSort(x: x, indices: routes) }
+                // A compact prefill bank can cross MLX's four-routes-per-expert
+                // matrix threshold. Match the resident bank's reduction order.
+                let sortedHint =
+                    sorted
+                    && (eligibleBytes == nil || format != .affine3
+                        || routes.size / 4 >= tensors[0].shape[0]
+                        || routes.size / 4 < weights[0].dim(0))
                 func matmul(_ y: MLXArray, _ start: Int) -> MLXArray {
                     MLX.gatherQuantizedMM(
                         y, weights[start], scales: weights[start + 1],
                         biases: format == .affine3 ? weights[start + 2] : nil,
                         rhsIndices: idx, transpose: true, groupSize: format.groupSize,
-                        bits: format.bits, mode: format.mode, sortedIndices: sorted)
+                        bits: format.bits, mode: format.mode, sortedIndices: sortedHint)
                 }
                 x = matmul(squaredReLU(matmul(x, 0), limit: limit), weights.count / 2)
                 if let inverse { x = scatterUnsort(x: x, invOrder: inverse, shape: routes.shape) }
@@ -412,8 +436,54 @@ final class NemoExpertPages {
             if let weights = fullWeights(prompt: prompt, routes: indices.size) {
                 return run(latent, weights, indices)
             }
+            func planned(_ bank: ExpertBank, _ directory: NemoPartialRoutes, ids: [Int]) -> MLXArray
+            {
+                let plan = directory.select(ids, prompt: prompt)
+                if !plan.copies.isEmpty {
+                    finishReaders()
+                    let parts = tensors
+                    bank.fill(plan.copies, group: parts.count) { id, _, rows in
+                        Self.copy(id, to: rows, parts: parts, file: nil)
+                    }
+                } else if readers.count >= 8 {
+                    finishReaders()
+                }
+                if prompt {
+                    prefillBytes += plan.copies.count * bytes
+                } else {
+                    requests += plan.distinct
+                    misses += plan.copies.count
+                }
+                let rows = MLXArray(plan.rows).asType(indices.dtype).reshaped(indices.shape)
+                let output = run(latent, bank.weights, rows)
+                readers.append(output)
+                return output
+            }
             beforeReadback()
-            let ids = indices.asArray(Int32.self).map(Int.init)
+            // Nano's router already submitted UInt32 indices. A cast here would
+            // dispatch another GPU operation before each partial layer can proceed.
+            let ids =
+                indices.dtype == .uint32
+                ? indices.asArray(UInt32.self).map(Int.init)
+                : indices.asArray(Int32.self).map(Int.init)
+            if let partialPolicy, !prompt, indices.size <= 32,
+                let output = lock.withLock({ () -> MLXArray? in
+                    clearStale()
+                    let capacity = min(512, pressure.adjust(grant()) / bytes)
+                    guard capacity >= indices.size, !complete else { return nil }
+                    if bank?.capacity != capacity || directory == nil {
+                        let free = Memory.memoryLimit - Memory.activeMemory - Memory.cacheMemory
+                        guard free >= (2 << 30) + 2 * capacity * bytes else { return nil }
+                        finishReaders()
+                        retire()
+                        bank = makeBank(capacity)
+                        directory = NemoPartialRoutes(partialPolicy, capacity: capacity)
+                    }
+                    return planned(bank!, directory!, ids: ids)
+                })
+            {
+                return output
+            }
             let distinct = Set(ids).count
             func grant() -> Int {
                 fullBytes ?? flashCache?.grant(layerID) ?? self.budget
@@ -439,7 +509,7 @@ final class NemoExpertPages {
                     // Release over-budget decode storage before staging the prompt.
                     let held = direct?.storage.count ?? bank?.byteCount ?? 0
                     if held > 0 && held > pressure.adjust(grant()) {
-                        if let previous { eval(previous) }
+                        finishReaders()
                         retire()
                     }
                 }
@@ -447,7 +517,7 @@ final class NemoExpertPages {
             }
             return lock.withLock {
                 clearStale()
-                if let previous { eval(previous) }
+                finishReaders()
                 // A verification block may include rejected drafts.
                 if !verifying && latent.dim(1) == 1 { heat?.record(ids) }
                 if let count = trace?.count, count < 512, latent.dim(1) == 1 { trace?.append(ids) }
@@ -543,6 +613,18 @@ final class NemoExpertPages {
                     return transient(ids)
                 }
                 if bank?.capacity != target {
+                    retire()
+                    bank = makeBank(target)
+                }
+                if let partialPolicy, !splitBlock {
+                    if directory == nil {
+                        directory = NemoPartialRoutes(partialPolicy, capacity: target)
+                    }
+                    return planned(bank!, directory!, ids: ids)
+                }
+                // Oversize blocks use the ordinary split path. Its slot metadata
+                // is independent, so discard the directory before any writes.
+                if directory != nil {
                     retire()
                     bank = makeBank(target)
                 }
@@ -708,10 +790,18 @@ final class NemoExpertPages {
         }
         let ready = try adaptive?.open(parts, cacheBytes: budget) ?? [:]
         guard let first = parts.values.first else { throw Self.invalid("missing expert layers") }
+        // The four fully resident layers and the partial bank policy were
+        // evaluated together on Nano oQ3e with a 16 GiB expert grant.
+        let partialPolicy: NemoPartialRoutes.Policy? =
+            layout.width == 4096 && format == .affine3 && adaptive == nil
+                && packLayers.isEmpty && flashCachePolicy == .frequencyMLX && budget == 16 << 30
+            ? (ProcessInfo.processInfo.environment["PICO_NANO_POLICY"] == "cpuHeat"
+                ? .cpuHeat : .cpuLRU) : nil
         let flashCache = flashCachePolicy.map {
             NemoFlashCache(
                 policy: $0, count: layout.layerCount, budget: budget,
-                stride: first.reduce(0) { $0 + $1.stride }, nano: layout.width == 4096)
+                stride: first.reduce(0) { $0 + $1.stride }, nano: layout.width == 4096,
+                completeLayers: partialPolicy == nil ? 0 : 4)
         }
         for (i, tensors) in parts {
             let env = ProcessInfo.processInfo.environment
@@ -726,7 +816,9 @@ final class NemoExpertPages {
                 pack: layout.width == 7168 && packLayers.contains(i), store: store,
                 build: env["MLX_NEMO_PACK_BUILD"] == "1", prepared: ready[i],
                 calibrate: adaptive?.calibrate == true, layerID: i, flashCache: flashCache,
-                allowFullBank: layout.width == 4096)
+                allowFullBank: layout.width == 4096,
+                partialPolicy: partialPolicy
+            )
         }
         self.layers = layers
     }

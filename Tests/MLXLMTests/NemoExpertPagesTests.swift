@@ -157,6 +157,85 @@ struct NemoExpertPagesTests {
         #expect(small.stats.1 == 4)
     }
 
+    @Test(arguments: [NemoPartialRoutes.Policy.cpuLRU, .cpuHeat])
+    func nanoPartialBank(policy: NemoPartialRoutes.Policy) throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (tensors, _, x, routes) = try expertFixture(
+            url: url, rows: 1, packing: false, format: .affine3)
+        let bytes = tensors.reduce(0) { $0 + $1.stride }
+        let pressure = NemoExpertPages.Pressure()
+        func make(_ capacity: Int) -> NemoExpertPages.Layer {
+            NemoExpertPages.Layer(
+                tensors: tensors, format: .affine3, budget: capacity * bytes,
+                layerCount: 1, prefetch: true, limit: 16, pressure: pressure,
+                allowFullBank: true, partialPolicy: policy)
+        }
+        let layer = make(8)
+        let expected = make(0).project(x, indices: routes)
+        let prompt = layer.project(
+            x[0..., ..<2, 0...], indices: routes[0..., ..<2, 0...], reusePrefill: true)
+        let hit = layer.project(x[0..., 1 ..< 2, 0...], indices: routes[0..., 1 ..< 2, 0...])
+        #expect(layer.stats.1 == 0)
+        let verify = layer.project(
+            x[0..., 2 ..< 4, 0...], indices: routes[0..., 2 ..< 4, 0...], verifying: true)
+        #expect(layer.stats.1 == 4)
+        #expect(layer.gpuDecodeRoutes == 0)
+        pressure.update(.warning)
+        let last = layer.project(x[0..., 4..., 0...], indices: routes[0..., 4..., 0...])
+        #expect(layer.stats.2 == 4 * bytes)
+        let result = concatenated([prompt, verify, last], axis: 1)
+        #expect(MLX.arrayEqual(hit, expected[0..., 1 ..< 2, 0...]).item(Bool.self))
+        #expect(MLX.arrayEqual(result, expected).item(Bool.self))
+    }
+
+    @Test func partialNanoPrefillMatchesResidentReduction() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (tensors, _, x, routes) = try expertFixture(
+            url: url, rows: 1, packing: false, format: .affine3)
+        let bytes = tensors.reduce(0) { $0 + $1.stride }
+        func layer(_ count: Int) -> NemoExpertPages.Layer {
+            NemoExpertPages.Layer(
+                tensors: tensors, format: .affine3, budget: bytes * count, layerCount: 1,
+                prefetch: true, limit: 16, pressure: NemoExpertPages.Pressure(),
+                allowFullBank: true, partialPolicy: .cpuLRU)
+        }
+        let repeated = concatenated(Array(repeating: routes[0..., ..<1, 0...], count: 5), axis: 1)
+        let resident = layer(12).project(x, indices: repeated, reusePrefill: true)
+        let compact = layer(8).project(x, indices: repeated, reusePrefill: true)
+        #expect(arrayEqual(resident, compact).item(Bool.self))
+    }
+
+    @Test(arguments: [0, 159, 160, 222, 445, 511, 512])
+    func nanoCompleteLayersRespectPartialBudget(equal: Int) {
+        for requested in 0 ... 29 {
+            let cache = NemoFlashCache(
+                policy: .frequencyMLX, count: 28, budget: equal * 28, stride: 1, nano: true,
+                completeLayers: requested)
+            let grants = (0 ..< 28).map { cache.grant($0) }
+            #expect(grants.reduce(0, +) == 28 * equal)
+            #expect(grants.allSatisfy { (min(equal, 160) ... 512).contains($0) })
+            if equal == 222 && requested == 4 {
+                #expect(grants.filter { $0 == 512 }.count == 4)
+            }
+        }
+    }
+
+    @Test func nanoEvictionReservesHitsAndCountsDuplicateRoutesOnce() {
+        for policy in [NemoPartialRoutes.Policy.cpuLRU, .cpuHeat] {
+            let directory = NemoPartialRoutes(policy, capacity: 3)
+            for _ in 0 ..< 3 { _ = directory.select([0, 0], prompt: false) }
+            _ = directory.select([1, 2], prompt: false)
+            let result = directory.select([3, 3, 2], prompt: false)
+            #expect(result.distinct == 2)
+            #expect(result.copies.map(\.id) == [3])
+            #expect(result.rows == (policy == .cpuLRU ? [0, 0, 2] : [1, 1, 2]))
+        }
+    }
+
     @Test func nanoFirstPromptKeepsItsBank() throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString + ".safetensors")

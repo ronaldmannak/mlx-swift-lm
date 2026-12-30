@@ -89,7 +89,8 @@ import MLXLMCommon
         }
         // Direct checkpoint loading bypasses ModelContext and its inference mode.
         model.train(false)
-        print("loaded", Date().timeIntervalSince(start), Memory.activeMemory)
+        let checkOnly = env["PICO_NANO_PARITY"] == "1"
+        if !checkOnly { print("loaded", Date().timeIntervalSince(start), Memory.activeMemory) }
         if ProcessInfo.processInfo.environment["MLX_NEMO_PACK_BUILD"] == "1" { return }
         let dataSet = try Data(contentsOf: URL(fileURLWithPath: args[2]))
         let batches: [[[Int]]]
@@ -127,7 +128,9 @@ import MLXLMCommon
                 head = try NemoChonkPredictor(
                     target: target, directory: dir,
                     useQ4Draft: ProcessInfo.processInfo.environment["MLX_NEMO_Q4_DRAFT"] == "1")
-                print("head_loaded", Date().timeIntervalSince(loadStart), Memory.activeMemory)
+                if !checkOnly {
+                    print("head_loaded", Date().timeIntervalSince(loadStart), Memory.activeMemory)
+                }
             }
             for (index, prompts) in batches.enumerated() {
                 print("batch", index, "depth", depth)
@@ -154,16 +157,20 @@ import MLXLMCommon
             throw ModelFactoryError.invalidConfiguration(
                 "Expected one or two equal-length token rows")
         }
+
+        let checkOnly = ProcessInfo.processInfo.environment["PICO_NANO_PARITY"] == "1"
         for _ in 0 ..< repeats {
             let cache = try model.newCache(parameters: nil)
             let rows = prompts.count
             var x = MLXArray(prompts.flatMap { $0 }).reshaped(rows, -1)
             var output = [[Int]]()
             let nemo = model as? NemoChonkModel
+
             let initialBytes = nemo?.stagedExpertBytes
             let initialStats = nemo?.expertStatistics
             let begin = Date()
             var first = begin
+
             var visible: Double?
             var inReasoning = false
             let iterator: NemoChonkMTPGreedyIterator?
@@ -175,10 +182,12 @@ import MLXLMCommon
                 iterator = nil
             }
             for i in 0 ..< limit {
-                if let iterator, let step = iterator.next() {
+                if let iterator {
+                    guard let step = iterator.next() else {
+                        throw ModelFactoryError.invalidConfiguration("Nano iterator ended early")
+                    }
                     output.append(step)
                 } else {
-
                     let y = model.nextTokenLogits(.init(tokens: x), cache: cache, state: nil).logits
                     x = argMax(y[0..., -1, 0...], axis: -1).reshaped(rows, 1)
                     eval(x)
@@ -196,7 +205,13 @@ import MLXLMCommon
                     }
                 }
             }
-            let seconds = Date().timeIntervalSince(first)
+            Stream.gpu.synchronize()
+            if checkOnly {
+                print("parity_tokens", output)
+                continue
+            }
+            let end = Date()
+            let seconds = end.timeIntervalSince(first)
             if let iterator {
                 print(
                     "rounds", iterator.rounds, "proposed", iterator.proposed, "accepted",
