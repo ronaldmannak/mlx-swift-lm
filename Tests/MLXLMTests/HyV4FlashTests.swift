@@ -20,7 +20,8 @@ private struct TinyHyV4Flash {
     var engramSizes = [2: [[101, 103], [107, 109]], 12: [[113, 127], [131, 137]]]
 
     private let hidden = 64
-    private let experts = 8
+    var experts = 8
+    var topK = 3
 
     private func isSparse(_ layer: Int) -> Bool { [0, 1, 5, 9].contains(layer) }
 
@@ -32,7 +33,7 @@ private struct TinyHyV4Flash {
             let text: [String: Any] = [
                 "vocab_size": 320, "hidden_size": hidden, "intermediate_size": 96,
                 "moe_intermediate_size": moeWidth, "routed_expert_hidden_size": latent,
-                "n_routed_experts": experts, "num_experts_per_tok": 3,
+                "n_routed_experts": experts, "num_experts_per_tok": topK,
                 "routed_scaling_factor": 2.5, "swiglu_limit": 0.5,
                 "num_hidden_layers": layers, "first_k_dense_replace": 1, "layer_types": kinds,
                 "num_attention_heads": 4, "qk_nope_head_dim": 24, "qk_rope_head_dim": 8,
@@ -716,6 +717,95 @@ struct HyV4FlashTests {
     }
 
     #if os(macOS)
+    #if canImport(Cmlx.RouteRows)
+    @Test func stageTop16WithoutHostWait() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HyV4Flash-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tiny = TinyHyV4Flash(
+            layers: 2, latent: 128, moeWidth: 128, engramSizes: [:], experts: 48, topK: 16)
+        _ = try tiny.write(to: directory) { weights in
+            for projection in ["gate_up_proj", "down_proj"] {
+                let name = "model.layers.1.mlp.experts." + projection
+                let p = pack(weights.removeValue(forKey: name)!, groupSize: 128)
+                weights[name + "_packed"] = p.words
+                weights[name + "_scale"] = p.scale
+            }
+        }
+        let row = tiny.latent * tiny.moeWidth * 3 / 128 * 68
+        let files = try safetensorWeightURLs(in: directory)
+        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+        let reference = try HyV4FlashExpertPages(
+            data: data, files: files, cacheBytes: row * 32, schedule: false)
+        let staged = try HyV4FlashExpertPages(
+            data: data, files: files, cacheBytes: row * 32, schedule: true)
+        let input = MLXArray.ones([1, 128], dtype: .bfloat16)
+        for start in [0, 16, 32, 31, 0, 0] {
+            let picks = (0 ..< 16).map { UInt32(start + $0) }
+            let ids = MLXArray(picks).reshaped(1, 16)
+            let routes =
+                start == 31
+                ? MLXArray(picks.flatMap { [$0, 0] }).reshaped(1, -1)[0..., .stride(by: 2)]
+                : ids
+            let expected = reference.project(input, indices: ids, layer: 1, decoding: true) {
+                $0 * $1
+            }
+            let forward = ExpertForward()
+            let actual = staged.project(
+                input, indices: routes, layer: 1, decoding: true, forward: forward
+            ) { $0 * $1 }
+            forward.finish()
+            #expect(arrayEqual(actual, expected).item(Bool.self))
+        }
+        #expect(staged.scheduled)
+        #expect(!staged.readFailed)
+        #expect(staged.retainedBytes == row * 32)
+        let bad = MLXArray([UInt32](repeating: 100, count: 16)).reshaped(1, 16)
+        let forward = ExpertForward()
+        _ = staged.project(input, indices: bad, layer: 1, decoding: true, forward: forward) {
+            $0 * $1
+        }
+        forward.finish()
+        #expect(staged.readFailed)
+    }
+    #endif
+
+    @Test func streamedTop16MatchesResident() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HyV4Flash-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tiny = TinyHyV4Flash(
+            layers: 2, latent: 128, moeWidth: 128, engramSizes: [:], experts: 48, topK: 16)
+        let args = try tiny.write(to: directory) { weights in
+            for projection in ["gate_up_proj", "down_proj"] {
+                let name = "model.layers.1.mlp.experts." + projection
+                let p = pack(weights.removeValue(forKey: name)!, groupSize: 128)
+                weights[name + "_packed"] = p.words
+                weights[name + "_scale"] = p.scale
+            }
+        }
+        let whole = HyV4FlashModel(args)
+        try await loadWeights(modelDirectory: directory, model: whole)
+        let expected = try shardingLogits(whole)
+
+        let row = tiny.latent * tiny.moeWidth * 3 / 128
+        for budget in [0, 16 * row * 66, 32 * row * 68] {
+            var config = ResolvedModelConfiguration(directory: directory)
+            config.hyV4FlashExpertPlan = try HyV4FlashExpertPlan.prepare(
+                in: directory, cacheBytes: budget)
+            let context = try await LLMModelFactory.shared._load(
+                configuration: config, tokenizerLoader: TestTokenizerLoader())
+            let streamed = try #require(context.model as? HyV4FlashModel)
+            let actual = try shardingLogits(streamed)
+            for (a, b) in zip(actual, expected) {
+                #expect(largestDifference(a, b) < 1e-4)
+            }
+            #expect(streamed.generationFailure == nil)
+        }
+    }
+
     @Test func streamedExpertsMatchResidentThroughEviction() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("HyV4Flash-\(UUID().uuidString)")

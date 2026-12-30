@@ -158,6 +158,14 @@ private final class HyV4FlashMoE: Module, UnaryLayer {
         let flat = x.reshaped(-1, x.dim(-1))
         let (indices, weights) = gate(flat)
         let latent = HyV4FlashExact.project(latentDown, flat)
+        // Queue routes first so staging can start while the GPU runs both projections.
+        var shared: MLXArray?
+        if let pages, flat.dim(0) == 1, !pages.scheduled {
+            asyncEval(indices)
+            let early = sharedExperts(flat)
+            asyncEval(early, latent)
+            shared = early
+        }
         let outputs =
             if let pages {
                 pages.project(
@@ -169,8 +177,10 @@ private final class HyV4FlashMoE: Module, UnaryLayer {
         var routed = weightedExpertSum(outputs, weights.asType(outputs.dtype))
         // The latent up projection, shared experts and normalization run once per rank.
         if let rankGroup { routed = MLXDistributed.allSum(routed, group: rankGroup) }
-        return outputNorm(HyV4FlashExact.project(latentUp, routed) + sharedExperts(flat))
-            .reshaped(x.shape)
+        return outputNorm(
+            HyV4FlashExact.project(latentUp, routed) + (shared ?? sharedExperts(flat))
+        )
+        .reshaped(x.shape)
     }
 }
 

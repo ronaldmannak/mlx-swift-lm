@@ -4,6 +4,10 @@ import Cmlx
 import Foundation
 import MLX
 
+#if os(macOS) && canImport(Cmlx.RouteRows)
+import Cmlx.RouteRows
+#endif
+
 #if canImport(Darwin)
 import Darwin
 #else
@@ -212,7 +216,16 @@ package final class ExpertBank {
         _ copies: [(id: Int, row: Int)], group: Int, workers: Int = .max,
         read: @Sendable (_ id: Int, _ plane: Int, _ rows: [UnsafeMutableRawBufferPointer]) -> Void
     ) {
-        nonisolated(unsafe) let addresses = addresses
+        guard !copies.isEmpty else { return }
+        fill(copies, group: group, workers: workers, storage: addresses, read: read)
+    }
+
+    private func fill(
+        _ copies: [(id: Int, row: Int)], group: Int, workers: Int,
+        storage: [UnsafeMutableRawPointer],
+        read: @Sendable (_ id: Int, _ plane: Int, _ rows: [UnsafeMutableRawBufferPointer]) -> Void
+    ) {
+        nonisolated(unsafe) let addresses = storage
         let strides = planes.map(\.stride)
         let parts = strides.count / group
         let jobs = copies.count * parts
@@ -230,6 +243,31 @@ package final class ExpertBank {
             }
         }
     }
+
+    #if os(macOS) && canImport(Cmlx.RouteRows)
+    /// The MLX worker must never call MLX. Capture addresses on the submitting thread.
+    final class Stage: @unchecked Sendable {
+        private let bank: ExpertBank
+        private let destinations: [UnsafeMutableRawPointer]
+
+        init(_ bank: ExpertBank) {
+            self.bank = bank
+            destinations = bank.addresses
+        }
+
+        // ExpertForward reserves this bank until its consumer has finished.
+        func select(
+            _ ids: [Int], group: Int,
+            read: @Sendable (Int, Int, [UnsafeMutableRawBufferPointer]) -> Void
+        ) -> [Int] {
+            let (rows, copies) = bank.slots.select(ids)
+            if !copies.isEmpty {
+                bank.fill(copies, group: group, workers: .max, storage: destinations, read: read)
+            }
+            return rows
+        }
+    }
+    #endif
 
     /// Make every routed expert resident. Returns its rows and the number of reads.
     package func select(
@@ -286,7 +324,40 @@ package final class ExpertForward {
         pending = (output, release)
     }
 
+    #if os(macOS) && canImport(Cmlx.RouteRows)
+    private var staged = [MLXArray]()
+    private var reservation: (owner: ObjectIdentifier, layer: Int, release: () -> Void)?
+
+    // Within a single forward, each increasing layer owns a separate bank.
+    func reserve(_ owner: AnyObject, layer: Int, acquire: () -> Void, release: @escaping () -> Void)
+    {
+        let key = ObjectIdentifier(owner)
+        if let reservation, reservation.owner == key, layer > reservation.layer {
+            self.reservation?.layer = layer
+            return
+        }
+        finish()
+        acquire()
+        reservation = (key, layer, release)
+    }
+
+    func stage(_ output: MLXArray) {
+        precondition(reservation != nil)
+        staged.append(output)
+    }
+    #endif
+
     package func finish() {
+        #if os(macOS) && canImport(Cmlx.RouteRows)
+        if let reservation {
+            if !staged.isEmpty {
+                mlx_with_fast_route_fences { eval(staged) }
+                staged.removeAll()
+            }
+            self.reservation = nil
+            reservation.release()
+        }
+        #endif
         guard let pending else { return }
         eval(pending.output)
         self.pending = nil

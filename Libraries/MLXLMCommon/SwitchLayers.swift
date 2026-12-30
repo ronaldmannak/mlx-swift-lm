@@ -427,15 +427,16 @@ open class FusedGateUpSwitchGLU: Module {
             down: { downProj($0, $1, sortedIndices: $2) })
     }
 
-    /// Resident and file-backed experts use the same sorting, activation and output layout.
+    /// A caller with distinct routes can skip sorting and the inverse permutation.
     static func project(
-        _ x: MLXArray, indices: MLXArray, quantized: Bool,
+        _ x: MLXArray, indices: MLXArray, quantized: Bool, skipSort: Bool = false,
         gateUp: (MLXArray, MLXArray, Bool) -> MLXArray,
         activate: (MLXArray, MLXArray) -> MLXArray,
         down: (MLXArray, MLXArray, Bool) -> MLXArray
     ) -> MLXArray {
         var x = MLX.expandedDimensions(x, axes: [-2, -3])
-        let doSort = shouldSortExpertRoutes(routeCount: indices.size, quantized: quantized)
+        let doSort =
+            !skipSort && shouldSortExpertRoutes(routeCount: indices.size, quantized: quantized)
         var idx = indices
         var inverseOrder = MLXArray()
 

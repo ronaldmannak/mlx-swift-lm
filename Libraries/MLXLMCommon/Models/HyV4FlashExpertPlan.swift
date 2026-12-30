@@ -4,6 +4,11 @@ import Foundation
 import MLX
 import Synchronization
 
+#if os(macOS) && canImport(Cmlx.RouteRows)
+import Cmlx.RouteRows
+import Metal
+#endif
+
 /// A local Tencent Hy4 Flash INT4 checkpoint. Keep the directory unchanged through generation.
 /// Each model gets its own expert staging buffers and bounded decode cache.
 public struct HyV4FlashExpertPlan: Equatable, Sendable {
@@ -26,7 +31,9 @@ public struct HyV4FlashExpertPlan: Equatable, Sendable {
         let config = try Data(contentsOf: directory.appendingPathComponent("config.json"))
         let files = try safetensorWeightURLs(in: directory)
         let identities = try files.map(ExpertShardIdentity.init)
-        let pages = try HyV4FlashExpertPages(data: config, files: files, cacheBytes: cacheBytes)
+        // Metadata validation must not initialize a GPU. Select the execution path at open.
+        let pages = try HyV4FlashExpertPages(
+            data: config, files: files, cacheBytes: cacheBytes, schedule: false)
         return Self(
             offloadedBytes: pages.layerBytes * pages.namespaces.count,
             bufferBytes: pages.layerBytes + cacheBytes + (1 << 20),
@@ -66,13 +73,23 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
     private var scratch: ExpertBank?
     private var decode = [Int: ExpertBank]()
 
+    package let scheduled: Bool
+    private let prefixLimit: Int
+    private var immutable = [Int: ExpertBank]()
+    #if os(macOS) && canImport(Cmlx.RouteRows)
+    private var writers = [Int: ExpertBank.Stage]()
+    #endif
+
     package var readFailed: Bool { failed.withLock { $0 } }
 
     var retainedBytes: Int {
-        lock.withLock { decode.values.reduce(0) { $0 + $1.byteCount } }
+        lock.withLock {
+            decode.values.reduce(0) { $0 + $1.byteCount }
+                + immutable.values.reduce(0) { $0 + $1.byteCount }
+        }
     }
 
-    init(data: Data, files: [URL], cacheBytes: Int) throws {
+    init(data: Data, files: [URL], cacheBytes: Int, schedule: Bool? = nil) throws {
         func invalid(_ message: String) -> ModelFactoryError {
             .invalidConfiguration("Invalid Hy4 Flash INT4 experts: " + message)
         }
@@ -138,8 +155,26 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
         let budget = cacheBytes / layers.count
         let withBias = min(experts, budget / (stride + biases))
         // Keep raw rows if two disjoint route sets would churn the bias cache.
-        if let routes = text["num_experts_per_tok"] as? Int, routes > 0, withBias / 2 >= routes {
-            self.decodeRows = withBias
+        let routes = text["num_experts_per_tok"] as? Int ?? 0
+        #if os(macOS) && canImport(Cmlx.RouteRows)
+        let measured =
+            layers.count == 41 && experts == 512 && width == 1536 && latent == 1536
+            && (cacheBytes == 16 << 30 || cacheBytes == 32 << 30)
+        scheduled =
+            (schedule ?? measured) && routes == 16 && withBias >= 32
+            && Device.defaultDevice().deviceType == .gpu
+            && MTLCreateSystemDefaultDevice()?.supportsFamily(.metal3) == true
+        #else
+        scheduled = false
+        #endif
+        // At 32 GiB, pin the first eight routed layers and divide the remaining
+        // rows equally. At 16 GiB, uniform LRU preserves more of the working set.
+        let full =
+            scheduled && cacheBytes == 32 << 30 && layers.count == 41 && experts == 512
+                && withBias == 222 ? 8 : 0
+        prefixLimit = first + full
+        if routes > 0, withBias / 2 >= routes {
+            self.decodeRows = (withBias * layers.count - full * experts) / (layers.count - full)
             self.decodePlanes = [planes[0], planes[1], planes[1], planes[2], planes[3], planes[3]]
         } else {
             self.decodeRows = min(experts, budget / stride)
@@ -170,18 +205,9 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
         }
     }
 
-    package func project(
-        _ input: MLXArray, indices: MLXArray, layer: Int, decoding: Bool,
-        forward: ExpertForward? = nil,
-        activate: (MLXArray, MLXArray) -> MLXArray
-    ) -> MLXArray {
-        let ids = indices.asArray(Int.self)
-        // Reading the next routes usually completes the previous projection.
-        forward?.finish()
-        guard let tensors = layers[layer], ids.allSatisfy({ (0 ..< experts).contains($0) }) else {
-            failed.withLock { $0 = true }
-            return MLXArray.zeros(indices.shape + [input.dim(-1)], dtype: input.dtype)
-        }
+    private func reader(_ tensors: [Tensor])
+        -> @Sendable (Int, Int, [UnsafeMutableRawBufferPointer]) -> Void
+    {
         let read: @Sendable (Int, Int, [UnsafeMutableRawBufferPointer]) -> Void = {
             [self] id, first, rows in
             // Each projection has two file planes and an optional in-memory bias.
@@ -202,6 +228,99 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
                 Self.writeBiases(scales: rows[1], biases: rows[2])
             }
         }
+        return read
+    }
+
+    package func project(
+        _ input: MLXArray, indices: MLXArray, layer: Int, decoding: Bool,
+        forward: ExpertForward? = nil,
+        activate: (MLXArray, MLXArray) -> MLXArray
+    ) -> MLXArray {
+        func run(_ bank: ExpertBank, _ routes: MLXArray) -> MLXArray {
+            let group = bank.weights.count / 2
+            func multiply(_ plane: Int, _ x: MLXArray, _ ids: MLXArray, _ sorted: Bool) -> MLXArray
+            {
+                let scale = bank.weights[plane + 1]
+                // The checkpoint stores signed values as unsigned codes offset by eight.
+                let bias = group == 3 ? bank.weights[plane + 2] : scale * -8
+                return MLX.gatherQuantizedMM(
+                    x, bank.weights[plane], scales: scale, biases: bias, rhsIndices: ids,
+                    transpose: true, groupSize: 128, bits: 4, sortedIndices: sorted)
+            }
+            // One top-k selection has no repeated experts for sorting to group.
+            let singleToken =
+                decoding && input.dim(0) == 1 && routes.size == 16
+            return FusedGateUpSwitchGLU.project(
+                input, indices: routes, quantized: true, skipSort: singleToken,
+                gateUp: { multiply(0, $0, $1, $2) }, activate: activate,
+                down: { multiply(group, $0, $1, $2) })
+        }
+        if layer < prefixLimit, let tensors = layers[layer] {
+            let full: ExpertBank = lock.withLock {
+                if let existing = immutable[layer] { return existing }
+                let bank = ExpertBank(capacity: experts, planes: decodePlanes)
+                bank.fill(
+                    (0 ..< experts).map { ($0, $0) }, group: 3, workers: 8, read: reader(tensors))
+                immutable[layer] = bank
+                return bank
+            }
+            return run(full, indices)
+        }
+        #if os(macOS) && canImport(Cmlx.RouteRows)
+        if scheduled, decoding, indices.shape == [1, 16], indices.dtype == .uint32,
+            let forward, let tensors = layers[layer]
+        {
+            let read = reader(tensors)
+            forward.reserve(
+                self, layer: layer,
+                acquire: {
+                    lock.withLock {
+                        while busy { lock.wait() }
+                        busy = true
+                    }
+                }, release: releaseBank)
+            // Only the owner may mutate the rows. Other requests wait without
+            // evaluating arrays that belong to this forward.
+            let (bank, writer) = lock.withLock {
+                let bank = decode[layer] ?? ExpertBank(capacity: decodeRows, planes: decodePlanes)
+                decode[layer] = bank
+                let writer = writers[layer] ?? ExpertBank.Stage(bank)
+                writers[layer] = writer
+                return (bank, writer)
+            }
+            var buffer = mlx_array_new()
+            let status = mlx_route_rows(&buffer, indices.ctx) { [self] src, dst, n in
+                let ids = UnsafeBufferPointer(start: src, count: n).map(Int.init)
+                guard ids.allSatisfy({ $0 < experts }) else {
+                    dst!.initialize(repeating: 0, count: n)
+                    failed.withLock { $0 = true }
+                    return
+                }
+                let selected = writer.select(ids, group: 3, read: read)
+                for i in 0 ..< n { dst![i] = UInt32(selected[i]) }
+            }
+            guard status == 0 else {
+                mlx_array_free(buffer)
+                failed.withLock { $0 = true }
+                forward.finish()
+                return MLXArray.zeros(indices.shape + [input.dim(-1)], dtype: input.dtype)
+            }
+            let result = run(bank, MLXArray(buffer))
+            forward.stage(result)
+            return result
+        }
+        #endif
+        // argPartition returns UInt32. Avoid a GPU cast to Int64 before the host read.
+        let ids =
+            indices.dtype == .uint32
+            ? indices.asArray(UInt32.self).map(Int.init) : indices.asArray(Int.self)
+        // Reading the next routes usually completes the previous projection.
+        forward?.finish()
+        guard let tensors = layers[layer], ids.allSatisfy({ (0 ..< experts).contains($0) }) else {
+            failed.withLock { $0 = true }
+            return MLXArray.zeros(indices.shape + [input.dim(-1)], dtype: input.dtype)
+        }
+        let read = reader(tensors)
         return lock.withLock {
             while busy { lock.wait() }
             let bank: ExpertBank
@@ -215,7 +334,7 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
                 bank = decode[layer] ?? ExpertBank(capacity: decodeRows, planes: decodePlanes)
                 decode[layer] = bank
                 let selected = bank.select(ids, group: decodePlanes.count / 2, read: read)
-                routes = MLXArray(selected.rows.map(Int32.init)).asType(indices.dtype).reshaped(
+                routes = MLXArray(selected.rows.map(UInt32.init)).asType(indices.dtype).reshaped(
                     indices.shape)
             } else {
                 // Preserve the expert numbers for sorted prompts, including batched requests.
@@ -224,20 +343,7 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
                 bank.fill(Set(ids).map { ($0, $0) }, group: 2, read: read)
                 routes = indices
             }
-            let group = bank.weights.count / 2
-            func multiply(_ plane: Int, _ x: MLXArray, _ ids: MLXArray, _ sorted: Bool) -> MLXArray
-            {
-                let scale = bank.weights[plane + 1]
-                // The checkpoint stores signed values as unsigned codes offset by eight.
-                let bias = group == 3 ? bank.weights[plane + 2] : scale * -8
-                return MLX.gatherQuantizedMM(
-                    x, bank.weights[plane], scales: scale, biases: bias, rhsIndices: ids,
-                    transpose: true, groupSize: 128, bits: 4, sortedIndices: sorted)
-            }
-            let result = FusedGateUpSwitchGLU.project(
-                input, indices: routes, quantized: true,
-                gateUp: { multiply(0, $0, $1, $2) }, activate: activate,
-                down: { multiply(group, $0, $1, $2) })
+            let result = run(bank, routes)
             if let forward {
                 busy = true
                 forward.hold(result, release: releaseBank)
