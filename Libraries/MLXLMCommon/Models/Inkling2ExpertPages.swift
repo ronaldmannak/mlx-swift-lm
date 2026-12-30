@@ -139,7 +139,7 @@ package struct Inkling2ExpertPages {
     }
 
     // On oQ3e, extend the three-pass core toward the input first. Leaving the
-    // last five layers mutable at 9 GiB cuts route readbacks to five per token.
+    // last five layers mutable at 9 GiB lets solo decode check them together.
     static func pinnedLayers(
         loop: Inkling2LoopConfiguration, cacheBytes: Int, readMode: ReadMode,
         uniform: Bool = true
@@ -226,6 +226,7 @@ package struct Inkling2ExpertPages {
         }
 
         func decodeWeights(batchSize: Int, topK: Int, forward: Forward?) -> [MLXArray]? {
+            if forward?.probe != nil { return nil }
             guard let weights = pool.decodeWeights(layer: index, requests: batchSize * topK)
             else { return nil }
             // The pipelined prefix uses only immutable weights. Any pending mutable
@@ -258,8 +259,12 @@ package struct Inkling2ExpertPages {
         func callAsFunction(
             _ x: MLXArray, indices: MLXArray, orderRows: Bool = false, forward: Forward? = nil
         ) -> MLXArray {
-            pool.withWeights(layer: index, tensors: tensors, x, indices: indices, forward: forward)
-            {
+            if let probe = forward?.probe {
+                return pool.projectCandidate(probe, layer: self, x: x, indices: indices)
+            }
+            return pool.withWeights(
+                layer: index, tensors: tensors, x, indices: indices, forward: forward
+            ) {
                 weights, x, routes, prompt in
                 if !prompt && !orderRows && pool.compilesMutable(layer: index) {
                     return pool.compiled(
@@ -271,7 +276,27 @@ package struct Inkling2ExpertPages {
         }
     }
 
-    typealias Forward = ExpertForward
+    final class Forward {
+        private let normal = ExpertForward()
+        fileprivate(set) var probe: Probe?
+
+        func finish() { normal.finish() }
+
+        func hold(_ output: MLXArray, release: @escaping () -> Void) {
+            normal.hold(output, release: release)
+        }
+    }
+
+    // A missing expert can change every subsequent route. Publish only the
+    // leading layers whose expert rows were all present in this bank.
+    final class Probe {
+        fileprivate let bank: ExpertBank
+        fileprivate var routes = [MLXArray]()
+        fileprivate var projections = [MLXArray]()
+        var writes = [(Inkling2VisitCache) -> Void]()
+
+        fileprivate init(_ bank: ExpertBank) { self.bank = bank }
+    }
 
     final class Pool: @unchecked Sendable {
         private var projection: (@Sendable ([MLXArray]) -> [MLXArray])?
@@ -305,6 +330,8 @@ package struct Inkling2ExpertPages {
 
         private let lock = NSCondition()
         private var busy = false
+        private var probeGroups = 0
+        private var verifiedLayers = 0
         private let maximum: Int
         private var pressure = ExpertPressure.normal
         private var trims = 0
@@ -423,6 +450,64 @@ package struct Inkling2ExpertPages {
             }
         }
 
+        // The lease keeps slot assignments stable. Row zero stands in for a
+        // miss only until the CPU validates the original IDs.
+        fileprivate func projectCandidate(
+            _ probe: Probe, layer: Layer, x: MLXArray, indices: MLXArray
+        ) -> MLXArray {
+            let offset = layer.index * experts
+            let table = MLXArray((0 ..< experts).map { UInt32(probe.bank.slots[offset + $0] ?? 0) })
+            let slots = table.take(indices, axis: 0).asType(indices.dtype)
+            let result = lock.withLock {
+                compiled(
+                    x, slots: slots, weights: probe.bank.weights,
+                    gateCap: layer.gateCap, upCap: layer.upCap)
+            }
+            probe.routes.append(indices.asType(.uint32).reshaped(-1))
+            probe.projections.append(result)
+            return result
+        }
+
+        /// Check the five mutable layers with one host read. A trim can drop
+        /// the bank during evaluation, but cannot change the leased arrays.
+        func speculate(start: Int, forward: Forward, body: (Probe) -> Void) -> Int {
+            forward.finish()
+            let probe = lock.withLock { () -> Probe? in
+                guard pipelinesDecode, !busy, pressure == .normal, rows == maximum,
+                    let decode, experts == 128, start == 19, layerIndices.count == 24
+                else { return nil }
+                busy = true
+                beganDecode = true
+                prompt = nil
+                return Probe(decode)
+            }
+            guard let probe else { return 0 }
+            defer { releaseBank() }
+            forward.probe = probe
+            body(probe)
+            forward.probe = nil
+            guard !probe.routes.isEmpty else { return 0 }
+            let routes = concatenated(probe.routes, axis: 0)
+            // Even the rejected suffix must finish reading before any refill.
+            eval(probe.projections + [routes])
+            let ids = routes.asArray(UInt32.self)
+            return lock.withLock {
+                probeGroups += 1
+                readbacks += 1
+                guard decode === probe.bank, probe.routes.count == 5, ids.count == 40
+                else { return 0 }
+                for i in 0 ..< 5 {
+                    let keys = ids[(i * 8) ..< (i * 8 + 8)].map { (start + i) * experts + Int($0) }
+                    guard keys.allSatisfy({ probe.bank.slots[$0] != nil }) else { return i }
+                    // Preserve ordinary LRU order without touching the rejected suffix.
+                    _ = probe.bank.select(keys, group: 3) { _, _, _ in preconditionFailure() }
+                    requests += 8
+                    verifiedLayers += 1
+                }
+                return 5
+            }
+        }
+
         private func releaseBank() {
             lock.withLock {
                 busy = false
@@ -463,6 +548,7 @@ package struct Inkling2ExpertPages {
             lock.withLock {
                 [
                     "compiledProjections": compiledVisits,
+                    "probeGroups": probeGroups, "verifiedLayers": verifiedLayers,
                     "completeBytes": complete.count * experts * stride,
                     "capacityBytes": rows * stride, "decodeRequests": requests,
                     "mutableBytes": decode?.byteCount ?? 0,

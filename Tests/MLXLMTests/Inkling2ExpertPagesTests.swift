@@ -723,6 +723,69 @@ final class Inkling2ExpertPagesTests: XCTestCase {
         XCTAssertEqual(pool.statistics["decodeMisses"], 32)
     }
 
+    func testGroupedDecodeAcceptsOnlyTheResidentPrefix() throws {
+        let fixtures = try (19 ..< 24).map { try fixture($0, experts: 128) }
+        let layout = fixtures[0].0
+        let stride = layout.reduce(0) { $0 + $1.stride }
+        // Exactly one top-eight route fits for each of the five mutable layers.
+        let pool = Pages.Pool(
+            layout: layout, cacheBytes: (19 * 128 + 40) * stride, readMode: .positional,
+            layerIndices: Array(0 ..< 24), pinned: 0 ..< 19, compileProjection: true)
+        let layers = fixtures.indices.map { i in
+            Pages.Layer(
+                index: 19 + i, tensors: fixtures[i].0, pool: pool, gateCap: 4, upCap: 25)
+        }
+        let forward = Pages.Forward()
+        let x = MLXArray.ones([1, 1, 128], dtype: .bfloat16)
+        let hits = MLXArray((0 ..< 8).map(UInt32.init)).reshaped(1, 1, 8)
+        let miss = MLXArray([UInt32(0), 1, 2, 3, 4, 5, 6, 127]).reshaped(1, 1, 8)
+        let expected = layers.indices.map { i in
+            layers[i].project(x, indices: hits, weights: fixtures[i].1).asData().data
+        }
+
+        func expectFallback() {
+            let count = pool.speculate(start: 19, forward: forward) { _ in
+                XCTFail("A cold or trimmed bank must use ordinary decode")
+            }
+            XCTAssertEqual(count, 0)
+        }
+        expectFallback()
+        for layer in layers { _ = layer(x, indices: hits, forward: forward) }
+        // Leave the final lease pending. The probe must fence it before reading the bank.
+        for firstMiss in 0 ... layers.count {
+            var outputs = [MLXArray]()
+            let count = pool.speculate(start: 19, forward: forward) { _ in
+                for i in layers.indices {
+                    let ids = i == firstMiss ? miss : hits
+                    outputs.append(layers[i](x, indices: ids, forward: forward))
+                }
+            }
+            XCTAssertEqual(count, firstMiss)
+            for i in outputs.indices.prefix(count) {
+                XCTAssertEqual(outputs[i].asData().data, expected[i])
+            }
+            XCTAssertEqual(pool.statistics["decodeMisses"], 40)
+            // No speculative miss may evict a warm row, even in a rejected suffix.
+            for i in layers.indices {
+                let actual = layers[i](x, indices: hits, forward: forward)
+                XCTAssertEqual(actual.asData().data, expected[i])
+            }
+            forward.finish()
+            XCTAssertEqual(pool.statistics["decodeMisses"], 40)
+        }
+        XCTAssertEqual(pool.statistics["probeGroups"], 6)
+        XCTAssertEqual(pool.statistics["verifiedLayers"], 15)
+        XCTAssertEqual(pool.statistics["decodeReadbacks"], 5 + 6 * (1 + 5))
+        XCTAssertEqual(pool.statistics["decodeRequests"], (5 + 15 + 6 * 5) * 8)
+
+        pool.adjust(to: .critical)
+        _ = layers[0](x, indices: hits)
+        expectFallback()
+        pool.adjust(to: .normal)
+        expectFallback()
+        XCTAssertEqual(pool.statistics["probeGroups"], 6)
+    }
+
     func testSixRowDecodeWithUniformAndInterleavedPools() throws {
         let loop = try JSONDecoder().decode(
             Inkling2LoopConfiguration.self,
