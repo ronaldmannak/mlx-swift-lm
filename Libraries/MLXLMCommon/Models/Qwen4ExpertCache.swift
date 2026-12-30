@@ -24,6 +24,7 @@ extension Qwen4ExpertPages {
 
         private let budget: Int
         private let retainPrefill: Bool
+        private let lookup: LookupMode
         private let limits: @Sendable (Int) -> (physical: Int, available: Int)
         private let lock = NSLock()
         private var pressure = ExpertPressure.normal
@@ -33,6 +34,13 @@ extension Qwen4ExpertPages {
         private var requests = 0
         private var hits = 0
         private var decodeHostReadbacks = 0
+        private var lookupWindows = 0
+        private var lookupPairedWindows = 0
+        private var lookupLayers = 0
+        private var lookupRepairs = 0
+        private var lookupRolledBackLayers = 0
+        private var lookupTableBuilds = 0
+        private var lookupFallbacks = 0
         private var fullPrefillLayers = 0
         private var retainedPrefillLayers = 0
         private var retainedPrefillRows = 0
@@ -42,10 +50,12 @@ extension Qwen4ExpertPages {
 
         init(
             budget: Int, monitor: Bool = true, retainPrefill: Bool = true,
+            lookup: LookupMode = .cpu,
             limits: @escaping @Sendable (Int) -> (physical: Int, available: Int) = AdaptiveCache
                 .systemLimits
         ) {
             self.budget = budget
+            self.lookup = lookup
             self.retainPrefill =
                 retainPrefill && budget >= Self.minimumPrefillCapacity * Self.bytesPerSlot
             self.limits = limits
@@ -187,6 +197,56 @@ extension Qwen4ExpertPages {
             lock.withLock { decodeHostReadbacks += 1 }
         }
 
+        func lookupEnabled(positions: Int) -> Bool {
+            guard lookup != .cpu, lookup != .automatic || positions == 1,
+                budget >= lookup.minimumSlots * Self.bytesPerSlot
+            else {
+                return false
+            }
+            return lock.withLock {
+                pressure == .normal
+                    && (slots == 0 ? countdown == 0 : lookup.width(slots: slots) > 0)
+            }
+        }
+
+        /// Fetch distinct partial pools before reserving either one. Pressure
+        /// can replace a pool, but cannot invalidate a forward's reference.
+        func window(startingAt layer: Int, positions: Int, limit: Int) -> LookupWindow? {
+            guard limit > 0, (0 ..< 40).contains(layer), (1 ... 8).contains(positions),
+                !Task.isCancelled, lookupEnabled(positions: positions)
+            else { return nil }
+            guard let first = pool(for: layer), first.capacity >= positions * 8,
+                lookup.width(slots: first.capacity) > 0
+            else {
+                lock.withLock { lookupFallbacks += 1 }
+                return nil
+            }
+            let paired = limit > 1 && layer < 39 && lookup.width(slots: first.capacity) == 2
+            let second = paired ? pool(for: layer + 1) : nil
+            let window = LookupWindow(
+                cache: self, positions: positions, first: first, second: second)
+            if window == nil || (paired && window?.count != 2) {
+                lock.withLock { lookupFallbacks += 1 }
+            }
+            return window
+        }
+
+        func recordLookup(
+            width: Int, committed: Int, requests: Int, loads: Int, tableBuilds: Int
+        ) {
+            lock.withLock {
+                self.requests += requests
+                hits += requests - loads
+                decodeHostReadbacks += 1
+                lookupWindows += 1
+                if width == 2 { lookupPairedWindows += 1 }
+                lookupLayers += committed
+                if loads > 0 { lookupRepairs += 1 }
+                lookupRolledBackLayers += width - committed
+                lookupTableBuilds += tableBuilds
+            }
+        }
+
         func recordFullPrefill() {
             lock.withLock { fullPrefillLayers += 1 }
         }
@@ -202,6 +262,14 @@ extension Qwen4ExpertPages {
                     "retainedPrefillLayers": retainedPrefillLayers,
                     "retainedPrefillRows": retainedPrefillRows,
                     "decodeHostReadbacks": decodeHostReadbacks,
+                    "lookupWindows": lookupWindows,
+                    "lookupSingleWindows": lookupWindows - lookupPairedWindows,
+                    "lookupPairedWindows": lookupPairedWindows,
+                    "lookupLayers": lookupLayers,
+                    "lookupRepairs": lookupRepairs,
+                    "lookupRolledBackLayers": lookupRolledBackLayers,
+                    "lookupTableBuilds": lookupTableBuilds,
+                    "lookupFallbacks": lookupFallbacks,
                 ]
             }
         }

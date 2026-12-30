@@ -1784,39 +1784,46 @@ private final class Qwen4ExpSparseMoeBlock: Module {
         let order = sorted?.inverseOrder ?? MLXArray.arange(0, indices.size, dtype: .uint32)
         profile?.finish("experts", routed, order)
 
-        let y: MLXArray
-        if !training,
-            qwen4ExpSupportsMoECombine(
-                sorted: routed, inverseOrder: order, logits: topLogits, sharedGate: sharedGate,
-                shared: shared)
-        {
-            if let residual, shardingGroup == nil,
-                qwen4ExpSupportsMoECombineInject(
-                    shared: shared, hyper: residual.hyper, inject: residual.inject,
-                    streams: residual.connection.hc)
+        // A repair replaces just the routed mixture. Reuse the verified logits,
+        // shared expert and residual, including the original arithmetic order.
+        func combine(_ routed: MLXArray) -> MLXArray {
+            let y: MLXArray
+            if !training,
+                qwen4ExpSupportsMoECombine(
+                    sorted: routed, inverseOrder: order, logits: topLogits, sharedGate: sharedGate,
+                    shared: shared)
             {
-                return qwen4ExpMoECombine(
-                    sorted: routed, inverseOrder: order, logits: topLogits,
-                    sharedGate: sharedGate, shared: shared,
-                    residual: (residual.hyper, residual.inject, residual.connection.hc))
+                if let residual, shardingGroup == nil,
+                    qwen4ExpSupportsMoECombineInject(
+                        shared: shared, hyper: residual.hyper, inject: residual.inject,
+                        streams: residual.connection.hc)
+                {
+                    return qwen4ExpMoECombine(
+                        sorted: routed, inverseOrder: order, logits: topLogits,
+                        sharedGate: sharedGate, shared: shared,
+                        residual: (residual.hyper, residual.inject, residual.connection.hc))
+                }
+                y = qwen4ExpMoECombine(
+                    sorted: routed, inverseOrder: order, logits: topLogits, sharedGate: sharedGate,
+                    shared: shared)
+            } else {
+                // The softmax of the top-k logits: the reference's renormalized top-k.
+                let weights = softmax(topLogits, axis: -1)
+                let unsorted =
+                    sorted.map {
+                        scatterUnsort(x: $0.output, invOrder: $0.inverseOrder, shape: indices.shape)
+                            .squeezed(axis: -2)
+                    } ?? routed
+                y = combineExperts(
+                    unsorted, expandedDimensions(weights, axis: -1), sharedGate, shared)
             }
-            y = qwen4ExpMoECombine(
-                sorted: routed, inverseOrder: order, logits: topLogits, sharedGate: sharedGate,
-                shared: shared)
-        } else {
-            // The softmax of the top-k logits: the reference's renormalized top-k.
-            let weights = softmax(topLogits, axis: -1)
-            let unsorted =
-                sorted.map {
-                    scatterUnsort(x: $0.output, invOrder: $0.inverseOrder, shape: indices.shape)
-                        .squeezed(axis: -2)
-                } ?? routed
-            y = combineExperts(unsorted, expandedDimensions(weights, axis: -1), sharedGate, shared)
+            // Join the combined output rows before injecting the replicated residual.
+            let output = shardingGroup.map { qwen4GatherFeatures(y, group: $0) } ?? y
+            guard let residual else { return output }
+            return residual.connection.injectResidual(residual.hyper, output, residual.inject)
         }
-        // Join the combined output rows before injecting the replicated residual.
-        let output = shardingGroup.map { qwen4GatherFeatures(y, group: $0) } ?? y
-        guard let residual else { return output }
-        return residual.connection.injectResidual(residual.hyper, output, residual.inject)
+        if case .lookup(let step) = access { step.combine = combine }
+        return combine(routed)
     }
 
     private var sharedProjections: [Linear] {
@@ -2301,12 +2308,15 @@ private final class Qwen4ExpDecoderLayer: Module {
         ids: MLXArray,
         rotary: Qwen4ExpRotary,
         decodeOrder: Bool = false, forward: ExpertForward? = nil,
-        capture: ((MLXArray) -> Void)? = nil
+        lookup: Qwen4ExpertPages.Access? = nil, capture: ((MLXArray) -> Void)? = nil
     ) -> MLXArray {
         // Pass full banks as trace arguments. Captured constants or module state
         // would retain the first bank after the cache evicted it.
         let access =
-            mlp.pages?.access(for: h, topK: mlp.topK, retainPrompt: !decodeOrder) ?? .resident
+            lookup
+            ?? mlp.pages?.access(
+                for: h, topK: mlp.topK, retainPrompt: !decodeOrder, verification: decodeOrder)
+            ?? .resident
         // Decoding one token runs the layer as compiled traces, which merge the elementwise
         // steps. The attention and its caches stay outside: the caches grow every token.
         if !training, h.dim(1) == 1, convMask == nil, ple == nil, mlp.shardingGroup == nil,
@@ -2363,6 +2373,11 @@ private final class Qwen4ExpDecoderLayer: Module {
         if x.size == x.dim(-1) {
             // Keep the original separate residual injection for single-row decode.
             let update = mlp(x, access: access, pending: forward)
+            if case .lookup(let step) = access {
+                step.inject = { [h, connection = mlpHyperConnection] repaired in
+                    connection.injectResidual(h, repaired, inject!)
+                }
+            }
             return mlpHyperConnection.injectResidual(h, update, inject!)
         }
         let output = mlp.forward(
@@ -2449,6 +2464,67 @@ private final class Qwen4ExpDecoderLayer: Module {
     }
 }
 
+/// Only a tentative second layer needs undo. The first layer's attention
+/// always received a verified input, even when its own MoE needs repair.
+struct Qwen4LookupCheckpoint {
+    static func supports(_ cache: KVCache, positions: Int) -> Bool {
+        guard (1 ... 8).contains(positions) else { return false }
+        if let arrays = cache as? ArraysCache {
+            guard arrays.batchSize == 1, arrays.currentLengths == nil, arrays.leftPadding == nil
+            else { return false }
+            if let block = arrays as? Qwen4VerificationCache {
+                return positions > 1 && block.width == 0 && block.convolution == nil
+                    && block.recurrent == nil && block.ple == nil && block.history == nil
+            }
+            return positions == 1
+                && (type(of: arrays) == ArraysCache.self || arrays is Qwen4RecurrentCache)
+        }
+        guard let pair = cache as? CacheList, type(of: pair) == CacheList.self,
+            pair.children.count == 2, pair.isTrimmable(after: positions),
+            pair[0].offset == pair[1].offset
+        else { return false }
+        if let batch = pair[0] as? BatchKVCache, let keys = pair[1] as? Qwen4ExpBatchIndexerKeyCache
+        {
+            guard positions == 1, batch.batchSize == 1, keys.rows.count == 1,
+                case .none = batch.makeMask(n: 1, windowSize: nil, returnArray: false)
+            else { return false }
+            return !keys.rows[0].hasPositions
+        }
+        return type(of: pair[0]) == KVCacheSimple.self
+            && (pair[1] as? Qwen4ExpIndexerKeyCache)?.hasPositions == false
+    }
+
+    private let undo: () -> Void
+
+    init?(_ cache: KVCache, positions: Int) {
+        guard Self.supports(cache, positions: positions) else { return nil }
+        if let arrays = cache as? ArraysCache, let prior = arrays.copy() as? ArraysCache {
+            undo = {
+                prior.copyContents(to: arrays)
+                // These captures belong to the outer MTP round and are not array slots.
+                if let block = arrays as? Qwen4VerificationCache {
+                    block.width = 0
+                    block.convolution = nil
+                    block.recurrent = nil
+                    block.ple = nil
+                    block.history = nil
+                }
+            }
+        } else if let pair = cache as? CacheList {
+            let offset = pair[0].offset
+            undo = {
+                let removed = pair.trim(positions)
+                precondition(
+                    removed == positions && pair[0].offset == offset && pair[1].offset == offset)
+            }
+        } else {
+            return nil
+        }
+    }
+
+    func restore() { undo() }
+}
+
 package final class Qwen4ExpModelInner: Module {
     /// Benchmark only. Install before inference. Both compiled paths would capture the
     /// callback at trace time instead of reporting each token's routing decision.
@@ -2497,6 +2573,15 @@ package final class Qwen4ExpModelInner: Module {
             && layers.allSatisfy {
                 $0.mlp.pages == nil && $0.mlp.shardingGroup == nil
             }
+    }
+
+    // Only the standard MTP verifier can use the rolling expert reader.
+    package var supportsMTPVerification: Bool {
+        supportsBlockVerification
+            || (!training && !configuration.tieWordEmbeddings
+                && layers.allSatisfy {
+                    $0.mlp.pages?.cache != nil && $0.mlp.shardingGroup == nil
+                })
     }
 
     package func shardExperts(group: MLXDistributed.Group) throws {
@@ -2586,14 +2671,60 @@ package final class Qwen4ExpModelInner: Module {
         let convMask = (cache?[firstLinear] as? ArraysCache)?.makeMask(N: h.dim(1))
         let rotary = rotary(positions: positions, batch: h.dim(0), length: h.dim(1), cache: cache)
 
-        let forward = h.dim(1) == 1 && layers.first?.mlp.pages != nil ? ExpertForward() : nil
+        let count = h.dim(1)
+        let pages = layers.first?.mlp.pages
+        let forward = (count == 1 || decodeOrder) && pages != nil ? ExpertForward() : nil
         defer { forward?.finish() }
         h = tiled(h, repetitions: [1, 1, hc])
-        for (i, layer) in layers.enumerated() {
-            h = layer(
-                h, mask: mask, convMask: convMask, cache: cache?[i], ids: ids, rotary: rotary,
-                decodeOrder: decodeOrder, forward: forward,
-                capture: captureAfter.contains(i - 1) ? { observe?(i - 1, $0) } : nil)
+        guard let reader = pages?.cache, reader.lookupEnabled(positions: count), !training,
+            !Task.isCancelled,
+            Device.defaultDevice().deviceType == .gpu, embeddings == nil,
+            case .cacheOffset = rotary,
+            ids.ndim == 2, ids.dim(0) == 1, ids.size == count, convMask == nil,
+            decodeOrder ? (2 ... 8).contains(count) : count == 1,
+            captureAfter.isEmpty, Qwen4Verification.observeLayer == nil,
+            Qwen4Verification.observeOutput == nil, Qwen4Verification.observeRoutes == nil,
+            let cache, cache.count == layers.count,
+            zip(layers, cache).allSatisfy({ layer, entry in
+                layer.mlp.routeObserver == nil && layer.mlp.shardingGroup == nil
+                    && layer.isLinear == (entry is ArraysCache)
+                    && Qwen4LookupCheckpoint.supports(entry, positions: count)
+            })
+        else {
+            for (i, layer) in layers.enumerated() {
+                h = layer(
+                    h, mask: mask, convMask: convMask, cache: cache?[i], ids: ids, rotary: rotary,
+                    decodeOrder: decodeOrder, forward: forward,
+                    capture: captureAfter.contains(i - 1) ? { observe?(i - 1, $0) } : nil)
+            }
+            return h
+        }
+
+        var i = 0
+        while i < layers.count {
+            // Keep the same pair boundary on replay. A discarded second layer
+            // runs alone with the repaired hidden state.
+            let limit = min(2 - i % 2, layers.count - i)
+            guard let window = reader.window(startingAt: i, positions: count, limit: limit) else {
+                h = layers[i](
+                    h, mask: mask, convMask: convMask, cache: cache[i], ids: ids, rotary: rotary,
+                    decodeOrder: decodeOrder, forward: forward)
+                i += 1
+                continue
+            }
+            let checkpoint =
+                window.count == 2 ? Qwen4LookupCheckpoint(cache[i + 1], positions: count) : nil
+            precondition(window.count == 1 || checkpoint != nil)
+            for offset in 0 ..< window.count {
+                h = layers[i + offset](
+                    h, mask: mask, convMask: convMask, cache: cache[i + offset], ids: ids,
+                    rotary: rotary, decodeOrder: decodeOrder, forward: forward,
+                    lookup: window[offset])
+            }
+            let result = window.finish(h, forward: forward)
+            if result.count < window.count { checkpoint?.restore() }
+            h = result.output
+            i += result.count
         }
         return h
     }
