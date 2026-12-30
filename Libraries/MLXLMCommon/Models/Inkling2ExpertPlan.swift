@@ -13,7 +13,8 @@ public struct Inkling2ExpertPlan: Sendable, Equatable {
     private let shards: [ExpertShardIdentity]
     private let cacheBytes: Int
 
-    /// Packed expert tensors excluded from normal weight loading.
+    /// Subtract the packed experts before charging bufferBytes. A full positional
+    /// cache keeps the original tensors from the loader.
     public let offloadedBytes: Int
     /// Eight slots per distinct layout, so every request can read a complete route.
     public let minimumCacheBytes: Int

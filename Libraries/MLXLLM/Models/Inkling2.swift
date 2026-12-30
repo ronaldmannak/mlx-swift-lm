@@ -30,14 +30,14 @@ public final class Inkling2Model: Module, LLMModel {
     @ModuleInfo(key: "model") public var model: Inkling2Backbone
     @ModuleInfo(key: "lm_head") var lmHead: Linear
 
-    private let expertNamespaces: [String]
+    package let inkling2Pages: Inkling2ExpertPages?
 
     public convenience init(_ args: Inkling2Configuration) {
         self.init(args, pages: nil)
     }
 
     package init(_ args: Inkling2Configuration, pages: Inkling2ExpertPages?) {
-        expertNamespaces = pages?.namespaces ?? []
+        inkling2Pages = pages
         configuration = args
         vocabularySize = args.text.unpaddedVocabularySize
         _model.wrappedValue = Inkling2Backbone(args.text, pages: pages)
@@ -72,7 +72,7 @@ public final class Inkling2Model: Module, LLMModel {
 
     /// The vision tower is never read.
     public var excludedCheckpointNamespaces: [String] {
-        ["model.visual", "vision_tower", "model.vision_tower"] + expertNamespaces
+        ["model.visual", "vision_tower", "model.vision_tower"] + (inkling2Pages?.namespaces ?? [])
     }
 
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
@@ -147,3 +147,5 @@ extension Inkling2Model: DecodeCommandBufferProviding {
         !training && inkling2TextModel.supportsMiniDecodeBuffers ? 400 : nil
     }
 }
+
+extension Inkling2Model: Inkling2ExpertLoading {}

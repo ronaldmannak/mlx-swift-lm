@@ -509,6 +509,8 @@ public func loadWeights(
             urls: weightURLs, excludedNamespaces: excludedNamespaces,
             deferred: plan?.names ?? [],
             leavesUnread: checkpointStorage?.isCandidate ?? { @Sendable _ in false })
+        try (model as? any Inkling2ExpertLoading)?.inkling2Pages?.loadExperts(
+            from: &checkpoint.weights)
         checkpointStorage?.record(checkpoint.weights)
         checkpoint.perLayerQuantization = perLayerQuantization
         checkpoint = try model.prepareCheckpoint(checkpoint)

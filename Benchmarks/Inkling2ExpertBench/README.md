@@ -1,6 +1,6 @@
 # Inkling 2 Mini expert streaming feasibility
 
-Compare resident inference with an experimental file-backed oQ3e reader.
+Compare resident inference with an experimental file-backed affine Mini reader.
 The ordinary loader, KV cache policy and compiled resident decode path
 remain unchanged. Capture routes on a Mac that can hold the resident model.
 Replay only needs a trace and the matching local checkpoint.
@@ -51,6 +51,39 @@ the OS page cache and Python overhead. It does not measure physical SSD
 throughput, GPU packing, contention or inference with streamed weights.
 A fresh process can reuse warm file pages.
 
+## Multi-user throughput
+
+The prompt generator also writes `burst.json` (eight users requesting 96 tokens
+each) and `queue.json` (twelve users requesting 40–96 tokens each). All requests
+arrive together. One model and one expert cache serve a FIFO queue, admitting
+one request at a time up to a fixed width. This measures the iterator, including
+joins and the final drain. HTTP, tokenization and the server's adaptive admission
+controller are outside this benchmark.
+
+```sh
+export INKLING_BENCH_MLX_CACHE_MIB=512
+for cache in 0 10206 6144; do
+  INKLING_MULTI_PARITY=1 "$bench" "$MODEL" multi 4096 96 "$B/burst.json" "$cache" 4
+done
+for width in 2 4 8; do
+  "$bench" "$MODEL" multi 4096 96 "$B/queue.json" 6144 "$width"
+done
+```
+
+The final arguments are the shared expert budget in MiB (0 for resident, 27–10206
+for positional streaming) and the width cap (1–16). The cap may exceed the
+number of requests. Supply a JSON array of distinct
+nonempty token arrays to use the same output count for everyone. For different
+lengths, supply an object with `prompts` and `limits`. Each limit must be between
+two and the command-line output count, inclusive.
+
+Check per-user `tokenSHA256` at matching widths with `INKLING_MULTI_PARITY=1`
+before timing. Check `peakWidth` and `stepsByWidth` to confirm actual overlap.
+`aggregateTPS` divides total output by elapsed time after load, including queue
+wait and prefill. `decodeTPS` covers uninterrupted full-width decode steps only
+and is omitted when none qualify. Per-user admission, first token (`ttftSeconds`)
+and completion are offsets from the same start time, in input order.
+
 ## File-backed inference
 
 The package-only `stream` mode reads the six packed expert arrays from
@@ -76,16 +109,43 @@ headroom. The remaining space must fit both phases separately. Prefill
 allows 512 MiB of scratch and 1.5 MiB per token based on the sweep below.
 This heuristic does not model other apps or guarantee a fit on 16 GB.
 
-Multi-token visits copy each selected expert once into a reusable 128-row
-bank. The unchanged expert axis preserves sorted kernel selection. The
-first one-token visit releases that bank. A shared LRU maps physical layer
-and expert IDs into persistent decode rows. The previous down projection
-finishes before any row is reused. The output stage runs outside the compiled
-trace so each visit sees fresh routes. A memory warning frees that storage
-and continues with half as many rows. Critical pressure leaves eight. The next
-prompt after pressure ends restores the full size.
+With `INKLING_BENCH_IO=positional` and the full 10,206 MiB grant, the
+parallel checkpoint loader fills the expert cache during model load. The
+reader keeps the original MLX arrays. Immutable layers can run prefill
+without waiting for each projection and use compiled decode. Include load
+time when comparing fresh requests. The expert cache already counts toward
+loaded memory, so the step calculation charges those bytes only once.
 
-`reader.groupedBytes` counts logical copies for multi-token visits.
+With positional reads on oQ3e Mini, a 7 GiB grant pins the 12 core layers.
+At 8 GiB the reader also pins layers 4 and 5. At 9 GiB it pins layers 0–18
+and submits groups of eight core visits during single-token decode. This
+leaves five layers that need route IDs on the CPU. Partial grants from
+5 GiB use compiled projections for unsorted mutable decode and can fill
+pins during prefill if the working set has room. Account for those layers
+and the shared bank alongside prompt scratch when choosing a prefill step.
+
+Mixed 2-bit and 3-bit projections keep the original per-layout pin policy.
+Each distinct packed shape gets its own bank and at least eight mutable
+slots when partially cached. A full positional cache can take ownership of
+all layouts from the loader. On the published oQ2.5e layout that happens
+at about 7.87 GiB. The reader sums scratch and resident bytes across banks.
+Use `reader.completeBytes` for the combined size of the complete layers.
+
+A prompt copies selected experts into a reusable 128-row scratch bank.
+From 7 GiB, a single prompt can also seed the shared bank before decode.
+The reader divides those slots between unpinned layers during prefill.
+Decode uses a shared LRU keyed by physical layer and expert ID. The previous
+projection finishes before any row is overwritten. A memory warning drops
+the banks and halves the row limit. Critical pressure leaves eight rows.
+The next prompt after pressure ends restores the full grant.
+
+`reader.retainedRows` counts rows copied from prompt scratch into decode
+slots. `reader.compiledProjections` counts compiled mutable projections.
+Compare first token, decode and total request time including model load
+to see how much work moved into prefill.
+
+`reader.groupedBytes` counts logical copies into scratch and complete banks.
+It excludes expert tensors already present at load time.
 `reader.decodeRequests` and `reader.decodeMisses` include all one-token
 forwards including a prompt tail or an extra pipelined sample. These can
 differ slightly from the trimmed replay. Neither counter measures SSD I/O.

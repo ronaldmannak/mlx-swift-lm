@@ -241,6 +241,21 @@ package final class ExpertBank {
         return (rows, copies.count)
     }
 
+    /// Seed a disjoint set of decode slots from the current prompt projection.
+    /// Each worker owns one target row. The prompt bank is immutable until they return.
+    func retainPromptRows(_ ids: [Int], offset: Int, from prompt: ExpertBank) -> Int {
+        precondition(prompt !== self && slots.count + ids.count <= capacity)
+        nonisolated(unsafe) let source = prompt.addresses
+        let strides = planes.map(\.stride)
+        let selected = select(ids.map { offset + $0 }, group: planes.count) { key, _, target in
+            for (i, row) in target.enumerated() {
+                row.baseAddress!.copyMemory(
+                    from: source[i] + (key - offset) * strides[i], byteCount: strides[i])
+            }
+        }
+        return selected.loaded
+    }
+
     /// Copy the experts worth keeping into a bank of another size. GPU work can
     /// keep reading this one.
     package func resized(to capacity: Int, heat: ExpertHeat? = nil) -> ExpertBank {
