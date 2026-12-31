@@ -16,6 +16,11 @@ public struct Qwen4ExpertPlan: Sendable, Equatable {
     public var bufferBytes: Int { cacheBytes + ((108 + 14) << 20) }
     private let cacheBytes: Int
 
+    /// Allow paired GPU lookup for unpadded single-token decode at 192 slots per layer.
+    /// Smaller grants, multi-token verification and memory pressure use CPU selection.
+    /// Complete banks always use the resident path.
+    public var allowsGPUExpertLookup: Bool = false
+
     /// Enough for every routed expert.
     public static let maximumCacheBytes = 256 * Qwen4ExpertPages.AdaptiveCache.bytesPerSlot
 
@@ -34,7 +39,8 @@ public struct Qwen4ExpertPlan: Sendable, Equatable {
     }
 
     private static func makePages(
-        _ directory: URL, _ config: Data, _ decode: Qwen4ExpertPages.DecodeMode
+        _ directory: URL, _ config: Data, _ decode: Qwen4ExpertPages.DecodeMode,
+        lookup: Qwen4ExpertPages.LookupMode = .cpu
     ) throws -> Qwen4ExpertPages {
         let decoder = JSONDecoder.json5()
         let args = try decoder.decode(Qwen4ExpConfiguration.self, from: config)
@@ -44,7 +50,8 @@ public struct Qwen4ExpertPlan: Sendable, Equatable {
                 .perLayerQuantization
         else { throw Qwen4ExpertPages.invalid("missing quantization") }
         return try Qwen4ExpertPages(
-            directory: directory, configuration: args, quantization: quantization, decode: decode)
+            directory: directory, configuration: args, quantization: quantization, decode: decode,
+            lookup: lookup)
     }
 
     package func open(_ configuration: ResolvedModelConfiguration, data: Data) throws
@@ -56,7 +63,9 @@ public struct Qwen4ExpertPlan: Sendable, Equatable {
             data == config, try safetensorWeightURLs(in: directory) == ngrams.files,
             try ngrams.files.map(ExpertShardIdentity.init) == shards
         else { throw Qwen4ExpertPages.invalid("checkpoint or loading mode changed") }
-        return try Self.makePages(directory, data, .adaptive(budget: cacheBytes))
+        return try Self.makePages(
+            directory, data, .adaptive(budget: cacheBytes),
+            lookup: allowsGPUExpertLookup ? .automatic : .cpu)
     }
 }
 

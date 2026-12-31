@@ -30,7 +30,7 @@ package struct Qwen4ExpertPages {
     package init(
         directory: URL, configuration: Qwen4ExpConfiguration,
         quantization: BaseConfiguration.PerLayerQuantization, decode: DecodeMode = .mapped,
-        retainPrefill: Bool = true
+        retainPrefill: Bool = true, lookup: LookupMode = .cpu
     ) throws {
         let text = configuration.text
         guard text.hiddenLayers == 40, text.numExperts == 256, text.hiddenSize == 2048,
@@ -62,7 +62,7 @@ package struct Qwen4ExpertPages {
         case .adaptive(let budget):
             guard budget >= 0 else { throw Self.invalid("negative expert cache budget") }
             pool = DecodePool(persistent: true)
-            cache = AdaptiveCache(budget: budget, retainPrefill: retainPrefill)
+            cache = AdaptiveCache(budget: budget, retainPrefill: retainPrefill, lookup: lookup)
         }
         for layer in 0 ..< text.hiddenLayers {
             let suffix = "layers.\(layer).mlp.switch_mlp."
@@ -264,6 +264,7 @@ package struct Qwen4ExpertPages {
         private let decodeLock = NSCondition()
         private var busy = false
         private var bank: ExpertBank?
+        private var lookupTable: MLXArray?
         private var complete: [MLXArray]?
         /// Zero keeps no experts between calls.
         let capacity: Int
@@ -275,6 +276,18 @@ package struct Qwen4ExpertPages {
 
         var isFull: Bool { decodeLock.withLock { complete != nil } }
 
+        private static func reader(_ tensors: [Tensor])
+            -> @Sendable (
+                Int, Int, [UnsafeMutableRawBufferPointer]
+            ) -> Void
+        {
+            { id, first, rows in
+                for (i, row) in rows.enumerated() {
+                    tensors[first + i].read(id, to: row.baseAddress!)
+                }
+            }
+        }
+
         /// Publish immutable planes once. Every expert's row equals its router ID.
         func fullWeights(_ tensors: @autoclosure () -> [Tensor]) -> [MLXArray] {
             decodeLock.withLock {
@@ -283,11 +296,8 @@ package struct Qwen4ExpertPages {
                 precondition(bank == nil && capacity == AdaptiveCache.fullCapacity)
                 precondition(tensors.allSatisfy { $0.spec.shape[0] == capacity })
                 let storage = ExpertBank(capacity: capacity, planes: tensors.map(\.plane))
-                storage.fill((0 ..< capacity).map { ($0, $0) }, group: 3) { id, first, rows in
-                    for (i, row) in rows.enumerated() {
-                        tensors[first + i].read(id, to: row.baseAddress!)
-                    }
-                }
+                storage.fill(
+                    (0 ..< capacity).map { ($0, $0) }, group: 3, read: Self.reader(tensors))
                 complete = storage.weights
                 return storage.weights
             }
@@ -396,11 +406,58 @@ package struct Qwen4ExpertPages {
                 }, axis: 0)
         }
 
-        private func releaseBank() {
+        func releaseBank() {
             decodeLock.withLock {
+                precondition(busy)
                 busy = false
                 decodeLock.broadcast()
             }
+        }
+
+        func reserveLookup() -> Bool {
+            decodeLock.withLock {
+                guard !busy, persistent, capacity > 0, capacity < AdaptiveCache.fullCapacity
+                else { return false }
+                busy = true
+                return true
+            }
+        }
+
+        func lookupWeights(_ tensors: [Tensor]) -> (
+            weights: [MLXArray], table: MLXArray, built: Bool
+        ) {
+            decodeLock.withLock {
+                precondition(busy)
+                if bank == nil {
+                    bank = ExpertBank(capacity: capacity, planes: tensors.map(\.plane))
+                }
+                let bank = bank!
+                if let lookupTable { return (bank.weights, lookupTable, false) }
+                // A missing ID sets bit 8 and gathers row zero, a valid
+                // placeholder even when the zero-initialized bank is empty.
+                let table = MLXArray(
+                    (0 ..< 256).map { id in
+                        Int32((id << 9) | (bank.slots[id] ?? 256))
+                    })
+                lookupTable = table
+                return (bank.weights, table, true)
+            }
+        }
+
+        func commitLookup(_ ids: [Int], tensors: [Tensor]) -> (rows: [Int], loaded: Int) {
+            decodeLock.withLock {
+                precondition(busy)
+                return select(ids, in: bank!, tensors: tensors)
+            }
+        }
+
+        // Both readers update the same LRU. Recency alone preserves the map.
+        private func select(_ ids: [Int], in bank: ExpertBank, tensors: [Tensor]) -> (
+            rows: [Int], loaded: Int
+        ) {
+            let selection = bank.select(ids, group: 3, read: Self.reader(tensors))
+            if selection.loaded > 0 { lookupTable = nil }
+            return selection
         }
 
         /// One group of rows. Without a cache it is a single row.
@@ -415,17 +472,12 @@ package struct Qwen4ExpertPages {
                     bank = ExpertBank(capacity: rows, planes: tensors.map(\.plane))
                 }
                 let bank = bank!
-                let read: @Sendable (Int, Int, [UnsafeMutableRawBufferPointer]) -> Void = {
-                    id, first, rows in
-                    for (i, row) in rows.enumerated() {
-                        tensors[first + i].read(id, to: row.baseAddress!)
-                    }
-                }
                 var selection: (rows: [Int], loaded: Int)?
                 if capacity > 0 {
-                    selection = bank.select(ids, group: 3, read: read)
+                    selection = select(ids, in: bank, tensors: tensors)
                 } else {
-                    bank.fill(ids.enumerated().map { ($1, $0) }, group: 3, read: read)
+                    bank.fill(
+                        ids.enumerated().map { ($1, $0) }, group: 3, read: Self.reader(tensors))
                 }
                 let result = project(
                     expanded, indices: indices, weights: bank.weights, rows: selection?.rows)
@@ -475,6 +527,7 @@ package struct Qwen4ExpertPages {
         case resident
         case full([MLXArray])
         case pooled(DecodePool)
+        case lookup(LookupStep)
         case retaining(DecodePool)
         case tiled
 
@@ -482,7 +535,7 @@ package struct Qwen4ExpertPages {
             switch self {
             case .resident: return []
             case .full(let weights): return weights
-            case .pooled, .retaining, .tiled: return nil
+            case .pooled, .lookup, .retaining, .tiled: return nil
             }
         }
 
@@ -513,17 +566,22 @@ package struct Qwen4ExpertPages {
             x.size == x.dim(-1) || (x.ndim == 3 && x.dim(1) == 1)
         }
 
-        func access(for x: MLXArray, topK: Int, retainPrompt: Bool = true) -> Access {
+        func access(
+            for x: MLXArray, topK: Int, retainPrompt: Bool = true, verification: Bool = false
+        ) -> Access {
             guard let pool else { return .tiled }
             let decode = isDecode(x)
-            let prompt = !decode && retainPrompt && x.ndim == 3 && x.dim(0) == 1
-            let selected = cache?.pool(for: layer, prefill: !decode, retainPrompt: prompt) ?? pool
+            let singleRequest = x.ndim == 3 && x.dim(0) == 1
+            let verify = verification && singleRequest && (2 ... 16).contains(x.dim(1))
+            let prompt = !verification && !decode && retainPrompt && singleRequest
+            let selected =
+                cache?.pool(for: layer, prefill: !decode && !verify, retainPrompt: prompt) ?? pool
             guard selected.capacity == AdaptiveCache.fullCapacity else {
-                if decode { return .pooled(selected) }
+                if decode || (verify && selected !== pool) { return .pooled(selected) }
                 return selected === pool ? .tiled : .retaining(selected)
             }
             let weights = selected.fullWeights(tensors)
-            if decode {
+            if decode || verify {
                 let count = x.size / x.dim(-1) * topK
                 cache?.record(requests: count, hits: count)
             } else {
@@ -537,7 +595,20 @@ package struct Qwen4ExpertPages {
         ) -> (output: MLXArray, inverseOrder: MLXArray?) {
             let expanded = MLX.expandedDimensions(x, axes: [-2, -3])
             let access = access ?? self.access(for: x, topK: indices.dim(-1))
+            if case .lookup(let step) = access {
+                return (step.project(expanded, indices: indices, tensors: tensors), nil)
+            }
             if case .pooled(let selected) = access {
+                if !isDecode(x) {
+                    // Treat verifier positions as consecutive decode rows.
+                    // Small banks can split the block along this first axis.
+                    let count = x.dim(1)
+                    let output = selected.decode(
+                        expanded.reshaped(count, 1, 1, 1, x.dim(-1)),
+                        indices: indices.reshaped(count, 1, indices.dim(-1)),
+                        tensors: tensors, cache: cache, forward: forward)
+                    return (output.reshaped(1, count, indices.dim(-1), x.dim(-1)), nil)
+                }
                 return (
                     selected.decode(
                         expanded, indices: indices, tensors: tensors, cache: cache, forward: forward

@@ -7,11 +7,10 @@ import Testing
 
 @testable import MLXLMCommon
 
-@Suite(.serialized) struct Qwen4PrefillRetentionTests {
+enum Qwen4ExpertFixture {
     private typealias Pages = Qwen4ExpertPages
-    private let mapped: Pages.Layer
 
-    init() throws {
+    static func layer() throws -> Qwen4ExpertPages.Layer {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString).appendingPathExtension("safetensors")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -35,8 +34,17 @@ import Testing
             return try Pages.Projection(
                 weight: tensor("weight"), scales: tensor("scales"), biases: tensor("biases"))
         }
-        mapped = try Pages.Layer(
+        return try Pages.Layer(
             gate: projection("gate"), up: projection("up"), down: projection("down"))
+    }
+}
+
+@Suite(.serialized) struct Qwen4PrefillRetentionTests {
+    private typealias Pages = Qwen4ExpertPages
+    private let mapped: Pages.Layer
+
+    init() throws {
+        mapped = try Qwen4ExpertFixture.layer()
     }
 
     private func cached(slots: Int = 96, retainPrefill: Bool = true) -> (

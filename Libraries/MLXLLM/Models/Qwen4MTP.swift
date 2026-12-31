@@ -166,7 +166,11 @@ extension Qwen4MTPHead: VariableMTPDrafter, GreedyPrefixMTPDrafter {
     public var requiresGreedySampling: Bool { proposals?.copyEnabled != true }
 
     public func validateCompatibility(with target: any LanguageModel) throws {
-        guard let qwen = target as? Qwen4ExpModel, qwen.qwen4Backbone.supportsBlockVerification,
+        // Only the standard greedy head has a transactional partial-cache verifier.
+        guard let qwen = target as? Qwen4ExpModel,
+            proposals == nil
+                ? qwen.qwen4Backbone.supportsMTPVerification
+                : qwen.qwen4Backbone.supportsBlockVerification,
             !training, proposals?.matches(qwen.mtpVocabulary) ?? true,
             width == qwen.configuration.hiddenSize, streams == qwen.configuration.hcCount,
             vocabulary == qwen.vocabularySize

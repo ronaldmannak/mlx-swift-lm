@@ -1,6 +1,6 @@
 # Qwen 4 single-stream expert benchmark
 
-Use a local Qwen 4 MLX checkpoint with supported file-backed n-grams and a JSON array of synthetic input token IDs. Run on a Mac that fits all routed experts for the controls. This executable selects the text backbone and uses one greedy row with no MTP, vision, shared prefix or stop-token list. The batch iterator runs until the requested output count. Run each case in a new process.
+Use a local Qwen 4 MLX checkpoint with supported file-backed n-grams and a JSON array of synthetic input token IDs. Run on a Mac that fits all routed experts for the controls. The default run uses the text backbone, one greedy row and the batch iterator. Each process generates a fixed number of tokens without a stop list, shared prefix or media. Optional MTP and repeat controls appear below.
 
 ```sh
 xcodebuild build -scheme Qwen4ExpertBench -configuration Release \
@@ -41,7 +41,7 @@ Only run the resident control where it fits. The optional environment variable c
 
 The prototype excludes the routed projections from ordinary loading. It sorts prefill routes, gathers each selected expert once per layer per forward into tiles of up to 64 experts and restores route order for the existing reduction. Each full tile holds 108 MiB of packed tensors before temporary buffers. The final tile may need padding to preserve the matrix kernel selected by MLX 0.32.5. Recheck parity when changing MLX versions. During decode the reader copies the selected IDs to the CPU and advises the kernel of the byte ranges. Read-only, file-backed views retain the mapping through GPU completion. The selected bytes are still copied into aligned batches.
 
-There is no application-level expert LRU in this first measurement. The OS can retain pages between steps. The benchmark does not enable speculative decoding, multi-user serving, model replacement or training. A fast run on a large-memory machine with warm pages says little about a cold SSD on a 16 GB Mac. Keep production admission and defaults unchanged until that hardware test passes.
+There is no application-level expert LRU in this first measurement. The OS can retain pages between steps. The mapped prototype excludes speculative decoding, multi-user serving, model replacement and training. A fast run on a large-memory machine with warm pages says little about a cold SSD on a 16 GB Mac. Keep production admission and defaults unchanged until that hardware test passes.
 
 ## Reusable decode buffer
 
@@ -101,3 +101,26 @@ done
 ```
 
 Check `tokenSHA256`, the granted slots and trims before comparing `requestSeconds`. This interval includes prefill, copying retained rows and decode through the final synchronization. Loading is separate. The `expertCache` fields `retainedPrefillLayers` and `retainedPrefillRows` report actual retention. Those copies count as neither decode requests nor hits. A later use of a retained row counts as a hit.
+
+## Compare partial expert lookup and greedy MTP
+
+Use a matching Qwen 4 MTP checkpoint for the head. Keep the same input IDs, output count, prefill step, n-gram storage and allocator limit for each pair. The example compares an ordinary CPU-selected bank, the automatic policy on ordinary decode, and the same bank with two drafts per step. Repeat the two-draft case with CPU selection to isolate the reader's contribution.
+
+```sh
+export QWEN4_BENCH_MLX_CACHE_MIB=512
+export QWEN4_BENCH_EXPERT_CACHE_MIB=8640
+for reader in cpu automatic; do
+  QWEN4_BENCH_LOOKUP=$reader "$bench" "$MODEL" adaptive 512 256 prompt.json
+  QWEN4_BENCH_LOOKUP=$reader QWEN4_BENCH_MTP_HEAD="$HEAD_DIR" \
+    QWEN4_BENCH_DRAFT=2 QWEN4_BENCH_CHAT=fixed \
+    "$bench" "$MODEL" adaptive 512 256 prompt.json
+done
+```
+
+To opt in for a model load, set `allowsGPUExpertLookup = true` on its `Qwen4ExpertPlan` before assigning the plan to the model configuration. The automatic policy pairs two layers only for supported ordinary single-token requests at a grant of 192 slots per layer. It retains CPU selection during multi-token verification and for smaller grants. The complete bank keeps its existing resident path. A pair checks both layers together. On a miss, the reader repairs the first affected mixture and repeats only a dependent second layer. Discarded routes never update the LRU.
+
+- `QWEN4_BENCH_LOOKUP` defaults to `cpu`. Use `single` or `paired` for forced window comparisons in adaptive mode. Unsupported forwards can still fall back. Check the actual capacity and `lookupLayers`, `lookupPairedWindows`, `lookupRepairs`, `lookupRolledBackLayers` and `lookupFallbacks`. Each validated window still needs one host readback. A full bank needs none.
+- `QWEN4_BENCH_MTP_HEAD` enables the ordinary greedy MTP head on resident or adaptive weights. `QWEN4_BENCH_DRAFT` selects one to three proposals, default two. Use `QWEN4_BENCH_FIXED_DRAFT=0` for adaptive sizing. `QWEN4_BENCH_CHAT` selects `off`, `fixed` or `early`. Both chat modes require fixed sizing and at most two drafts. For early retirement, an optional positive `QWEN4_BENCH_ORDINARY_TPS` supplies the reference speed and enables testing `QWEN4_BENCH_FAST_RETIREMENT=1`.
+- `QWEN4_BENCH_NGRAM` accepts `file` (default) or `resident`. Keep this memory cost separate from the expert cache. `QWEN4_BENCH_REPEATS` defaults to one. Larger values produce a JSON array with fresh KV and iterator state per request. Weights and expert banks stay warm. Subtract `startStats` from `expertCache` for per-request counts. Peak MLX memory is a process high-water mark.
+
+Compare `tokenSHA256` with ordinary resident output. Each entry of `rounds` gives the output offset before a round, draft count and accepted count. The last round can propose beyond the output limit. Only emitted IDs count for speed. Use `requestSeconds` to compare user-visible latency through the final device drain. `ttft` ends with the first output. `decodeTPS` counts the remaining tokens over `decodeSeconds`, including that drain. `firstInterval` can include deferred prompt work. Compare the same number of outputs when a draft round emits several IDs at once. Weight loading and any complete-bank priming happen before the first request.
