@@ -77,15 +77,16 @@ remains off. The per-request index grows linearly with sequence length.
 ## Dense NemoChonk Flash expert cache
 
 Use the ordinary benchmark with an unpacked Flash 422B MXFP4 checkpoint
-and `MLX_NEMO_FLASH_CACHE=frequencyMLX`. Leave `PICO_FLASH_POLICY`
-unset for the existing policy. For a matched comparison, start a new
+and `MLX_NEMO_FLASH_CACHE=frequencyMLX`. Like `streamingFlash`, this selects
+`combined` when `PICO_FLASH_POLICY` is unset. Set it to `legacy` to restore
+the previous behavior. For a matched comparison, start a new
 process for each policy and use the same tokenized requests in the same
 order. Supply one batch per request in a JSON array, for example
 `[[[1, 2, 3]], [[4, 5, 6]]]`. The expert bank persists across batches.
 Each request starts with a fresh KV cache.
 
 ```sh
-MLX_NEMO_FLASH_CACHE=frequencyMLX PICO_FLASH_POLICY=combined \
+MLX_NEMO_FLASH_CACHE=frequencyMLX \
   "$BENCH" "$MODEL" flash-requests.json 64 1 early 16384 0
 ```
 
@@ -96,10 +97,11 @@ depth-one MTP with a compatible checkpoint.
 
 | PICO_FLASH_POLICY | Behavior |
 |---|---|
+| `legacy` | Use the previous dense frequency cache without parallel projection reads or prefill retention. |
 | `cpu` | Track slots and recency in per-layer tables. Defer up to eight pending readers and finish them before overwriting rows. |
 | `parallel` | Add separate up and down projection reads to `cpu` with at most eight workers per layer. |
 | `retain` | Add prefill seeding and reuse to `cpu`. When memory permits, seed banks up to 32 GiB from the most recent distinct prefill routes. |
-| `combined` | Enable both parallel reads and prefill retention. |
+| `combined` (default) | Enable both parallel reads and prefill retention. |
 | `verifyHeat` | Also update frequency protection from verification windows, including rejected drafts. |
 
 Compare first-token time as well as decode throughput. Seeding can slow

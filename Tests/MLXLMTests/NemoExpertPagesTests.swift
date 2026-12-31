@@ -699,6 +699,24 @@ extension NemoExpertPagesTests {
 }
 
 extension NemoExpertPagesTests {
+    @Test func denseFlashDefaultsToCombinedAndRespectsOverrides() {
+        typealias Mode = NemoFlashSlots.Mode
+        let mode = Mode.resolve(nil, width: 7168, packing: false)
+        #expect(mode == .combined)
+        #expect(mode?.splitReads == true)
+        #expect(mode?.seed == true)
+        for policy in [Mode.cpu, .parallel, .retain, .combined, .verifyHeat] {
+            #expect(Mode.resolve(policy.rawValue, width: 7168, packing: false) == policy)
+        }
+        for value in ["legacy", "", "unknown"] {
+            #expect(Mode.resolve(value, width: 7168, packing: false) == nil)
+        }
+        for value in [nil, "combined"] {
+            #expect(Mode.resolve(value, width: 4096, packing: false) == nil)
+            #expect(Mode.resolve(value, width: 7168, packing: true) == nil)
+        }
+    }
+
     @Test func flashDenseDirectoryMatchesExistingEviction() {
         let heat = ExpertHeat(expertCount: 512)
         var reference = ExpertSlots(40)
