@@ -25,8 +25,13 @@ final class NemoExpertStaging {
     enum Mode: String {
         case reserve, trace, legacy, oracle
         case live, ranked, updated, selective, balanced
+        case cover, expand, fit
 
-        var predicts: Bool { self == .live || self == .ranked || self == .balanced || afterMixer }
+        var targetsSet: Bool { self == .cover || self == .expand || self == .fit }
+
+        var predicts: Bool {
+            self == .live || self == .ranked || self == .balanced || afterMixer || targetsSet
+        }
         var afterMixer: Bool { self == .updated || self == .selective }
 
         // The fused router returns each token's strongest route first. Visit
@@ -34,7 +39,8 @@ final class NemoExpertStaging {
         func candidates(_ ids: [UInt32], k: Int, width: Int = 4) -> [Int] {
             guard predicts, k > 0, ids.count.isMultiple(of: k) else { return [] }
             if self == .live { return ids.map(Int.init) }
-            let limit = self == .updated ? k : min(k, self == .balanced && width > 4 ? 8 : 4)
+            let limit =
+                self == .updated || targetsSet ? k : min(k, self == .balanced && width > 4 ? 8 : 4)
             var result = [Int]()
             for rank in 0 ..< limit {
                 for i in stride(from: rank, to: ids.count, by: k) {
@@ -42,6 +48,21 @@ final class NemoExpertStaging {
                 }
             }
             return result
+        }
+
+        // Filter the union before dispatch. In fit mode an oversized forecast
+        // cannot cover the predicted set, so leave all spare slots untouched.
+        func missing(_ candidates: [Int], directory: NemoPartialRoutes, width: Int) -> [Int] {
+            guard targetsSet, width > 0 else { return [] }
+            var distinct = [Int]()
+            for id in candidates
+            where (0 ..< 512).contains(id) && !directory.contains(id)
+                && !distinct.contains(id)
+            {
+                if distinct.count == width { return self == .fit ? [] : distinct }
+                distinct.append(id)
+            }
+            return distinct
         }
 
         func shouldReplay(sourcePartial: Bool, destinationPartial: Bool, decoding: Bool) -> Bool {

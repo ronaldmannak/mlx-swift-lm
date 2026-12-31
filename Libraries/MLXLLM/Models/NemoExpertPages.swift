@@ -273,7 +273,10 @@ final class NemoExpertPages {
                 guess.asArray(UInt32.self), k: guess.dim(-1), width: spareRows)
             lock.withLock {
                 guard let staging, let directory else { return }
-                issued += staging.start(ids, directory: directory, parts: tensors)
+                let candidates =
+                    mode.targetsSet
+                    ? mode.missing(ids, directory: directory, width: staging.width) : ids
+                issued += staging.start(candidates, directory: directory, parts: tensors)
             }
         }
 
