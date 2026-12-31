@@ -39,11 +39,10 @@ package struct SafetensorSpan: Sendable {
     package let byteOffset: Int64
 }
 
-/// The tensors of the safetensors file at `url`, ordered by their position in the file.
-///
-/// Reads the 8-byte header length and the JSON header only. Throws when the file is not a
-/// well-formed safetensors file; callers fall back to loading the file whole.
-package func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
+/// Read the metadata without mapping tensor data. Row readers also need shapes and dtypes.
+package func safetensorHeader(url: URL, limit: UInt64 = 512 * 1024 * 1024) throws
+    -> (entries: [String: Any], dataStart: Int)
+{
     struct Malformed: Error {}
 
     let handle = try FileHandle(forReadingFrom: url)
@@ -55,7 +54,7 @@ package func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
     let headerLength = lengthData.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
         .littleEndian
     // a header bigger than this is not a header
-    guard headerLength > 0, headerLength <= 512 * 1024 * 1024 else { throw Malformed() }
+    guard headerLength > 0, headerLength <= limit else { throw Malformed() }
     guard let headerData = try handle.read(upToCount: Int(headerLength)),
         headerData.count == headerLength,
         let header = try JSONSerialization.jsonObject(with: headerData) as? [String: Any]
@@ -63,6 +62,17 @@ package func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
         throw Malformed()
     }
 
+    return (header, 8 + Int(headerLength))
+}
+
+/// The tensors of the safetensors file at `url`, ordered by their position in the file.
+///
+/// Reads the 8-byte header length and the JSON header only. Throws when the file is not a
+/// well-formed safetensors file; callers fall back to loading the file whole.
+package func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
+    struct Malformed: Error {}
+
+    let (header, dataStart) = try safetensorHeader(url: url)
     var spans = [(name: String, begin: Int64, byteCount: Int64)]()
     for (name, value) in header {
         guard name != "__metadata__" else { continue }
@@ -71,7 +81,7 @@ package func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
             let begin = (offsets[0] as? NSNumber)?.int64Value,
             let end = (offsets[1] as? NSNumber)?.int64Value,
             begin >= 0, end >= begin,
-            end <= Int64.max - Int64(headerLength) - 8
+            end <= Int64.max - Int64(dataStart)
         else {
             throw Malformed()
         }
@@ -81,7 +91,7 @@ package func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
     return spans.map {
         SafetensorSpan(
             name: $0.name, byteCount: $0.byteCount,
-            byteOffset: Int64(headerLength) + 8 + $0.begin)
+            byteOffset: Int64(dataStart) + $0.begin)
     }
 }
 

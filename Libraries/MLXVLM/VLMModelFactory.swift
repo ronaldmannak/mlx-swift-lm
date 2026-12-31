@@ -442,6 +442,29 @@ public final class VLMModelFactory: GenericModelFactory {
         configuration: ResolvedModelConfiguration,
         tokenizerLoader: any TokenizerLoader
     ) async throws -> sending ModelContext {
+        try await loadContext(
+            configuration: configuration, tokenizerLoader: tokenizerLoader, miniMax: nil)
+    }
+
+    /// Reuse the header scan that established the memory budget. A nil grant loads
+    /// all local experts. Zero streams every routed row without retaining it.
+    public func loadContainer(
+        using tokenizerLoader: any TokenizerLoader, configuration: ModelConfiguration,
+        checkpoint: MiniMaxM3Checkpoint, cacheBytes: Int?
+    ) async throws -> ModelContainer {
+        let resolved = try configuration.resolved(
+            modelDirectory: configuration.modelDirectory,
+            tokenizerDirectory: configuration.tokenizerDirectory)
+        let context = try await loadContext(
+            configuration: resolved, tokenizerLoader: tokenizerLoader,
+            miniMax: (checkpoint, cacheBytes))
+        return _wrap(context)
+    }
+
+    private func loadContext(
+        configuration: ResolvedModelConfiguration, tokenizerLoader: any TokenizerLoader,
+        miniMax: (checkpoint: MiniMaxM3Checkpoint, cacheBytes: Int?)?
+    ) async throws -> sending ModelContext {
         guard configuration.hyV4FlashExpertPlan == nil else {
             throw ModelFactoryError.invalidConfiguration(
                 "Hy4 expert streaming requires the text factory")
@@ -466,10 +489,21 @@ public final class VLMModelFactory: GenericModelFactory {
         }
 
         let model: LanguageModel
+        var miniMaxTokenizer: (any Tokenizer)?
         do {
             let modelConfigData = try configuration.applyingInkling2CacheMode(
                 to: configData, modelType: baseConfig.modelType)
-            if let plan = configuration.qwen4ExpertPlan {
+            if baseConfig.modelType == MiniMaxM3Configuration.type || miniMax != nil {
+                let plan = try MiniMaxM3Checkpoint.resolve(
+                    configuration, data: configData, admitted: miniMax?.checkpoint)
+                // Reject an incompatible tokenizer before allocating the expert banks.
+                let tokenizer = try await tokenizerLoader.load(
+                    from: configuration.tokenizerDirectory)
+                try plan.validate(tokenizer: tokenizer)
+                miniMaxTokenizer = tokenizer
+                model = try MiniMaxM3(
+                    plan, cacheBytes: miniMax?.cacheBytes, group: configuration.tensorParallelGroup)
+            } else if let plan = configuration.qwen4ExpertPlan {
                 let pages = try plan.open(configuration, data: modelConfigData)
                 let args = try JSONDecoder.json5().decode(
                     Qwen4MoEConfiguration.self, from: modelConfigData)
@@ -536,6 +570,38 @@ public final class VLMModelFactory: GenericModelFactory {
                 conventionsRegistry.reasoningConfig(
                     modelId: modelId, modelType: baseConfig.modelType)
                 ?? model.reasoningConfig
+        }
+
+        // Build a ModelConfiguration for the ModelContext
+        let tokenizerSource: TokenizerSource? =
+            configuration.tokenizerDirectory == modelDirectory
+            ? nil
+            : .directory(configuration.tokenizerDirectory)
+        var modelConfig = ModelConfiguration(
+            directory: modelDirectory,
+            tokenizerSource: tokenizerSource,
+            defaultPrompt: configuration.defaultPrompt,
+            extraEOSTokens: mutableConfiguration.extraEOSTokens,
+            stopStrings: mutableConfiguration.stopStrings,
+            eosTokenIds: mutableConfiguration.eosTokenIds,
+            toolCallFormat: mutableConfiguration.toolCallFormat,
+            reasoningConfig: mutableConfiguration.reasoningConfig,
+            messageGenerator: mutableConfiguration.messageGenerator,
+            generationConfig: mutableConfiguration.generationConfig,
+            inkling2RecurrentKVCacheMode: mutableConfiguration.inkling2RecurrentKVCacheMode,
+            embeddingStorage: configuration.embeddingStorage)
+        modelConfig.tensorParallelGroup = configuration.tensorParallelGroup
+        modelConfig.inkling2ExpertPlan = configuration.inkling2ExpertPlan
+
+        // The checkpoint reader already loaded this rank's weights. The standard
+        // loader would materialize every expert and try to shard the model again.
+        if let miniMax = model as? MiniMaxM3, let tokenizer = miniMaxTokenizer {
+            modelConfig.eosTokenIds.formUnion(configuration.eosTokenIds)
+            modelConfig.eosTokenIds.insert(miniMax.plan.config.eosTokenID)
+            let processor = MiniMaxProcessor(tokenizer: tokenizer, vision: miniMax.supportsVision)
+            return .init(
+                configuration: modelConfig, model: miniMax, processor: processor,
+                tokenizer: tokenizer)
         }
 
         // Load tokenizer from model directory (or alternate tokenizer repo),
@@ -607,27 +673,6 @@ public final class VLMModelFactory: GenericModelFactory {
         } else {
             processor = mediaProcessor
         }
-
-        // Build a ModelConfiguration for the ModelContext
-        let tokenizerSource: TokenizerSource? =
-            configuration.tokenizerDirectory == modelDirectory
-            ? nil
-            : .directory(configuration.tokenizerDirectory)
-        var modelConfig = ModelConfiguration(
-            directory: modelDirectory,
-            tokenizerSource: tokenizerSource,
-            defaultPrompt: configuration.defaultPrompt,
-            extraEOSTokens: mutableConfiguration.extraEOSTokens,
-            stopStrings: mutableConfiguration.stopStrings,
-            eosTokenIds: mutableConfiguration.eosTokenIds,
-            toolCallFormat: mutableConfiguration.toolCallFormat,
-            reasoningConfig: mutableConfiguration.reasoningConfig,
-            messageGenerator: mutableConfiguration.messageGenerator,
-            generationConfig: mutableConfiguration.generationConfig,
-            inkling2RecurrentKVCacheMode: mutableConfiguration.inkling2RecurrentKVCacheMode,
-            embeddingStorage: configuration.embeddingStorage)
-        modelConfig.tensorParallelGroup = configuration.tensorParallelGroup
-        modelConfig.inkling2ExpertPlan = configuration.inkling2ExpertPlan
 
         return .init(
             configuration: modelConfig, model: model, processor: processor,
