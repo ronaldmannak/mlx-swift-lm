@@ -1670,6 +1670,14 @@ package final class Inkling2DecoderLayer: Module {
     ) { layer, arguments in
         layer.decodeInput(arguments, keepWindows: false, decodeOrder: true)
     }
+    // Keep the ordered arithmetic separate from ordinary decode and rewind.
+    // Pass the current expert planes at every call, including after a trim.
+    private let orderedBatchOutput = CompiledTrace<Inkling2DecoderLayer>(
+        state: { $0.decodeOutputState() },
+        body: { layer, arguments in
+            layer.tracedOutput(arguments, keepWindows: false, decodeOrder: true)
+        }
+    )
     private let compiledDecodeOutput = CompiledTrace<Inkling2DecoderLayer>(
         state: { $0.decodeOutputState() }
     ) { layer, arguments in
@@ -1795,14 +1803,16 @@ package final class Inkling2DecoderLayer: Module {
         ]
     }
 
-    private func tracedOutput(_ arguments: [MLXArray], keepWindows: Bool) -> [MLXArray] {
+    private func tracedOutput(
+        _ arguments: [MLXArray], keepWindows: Bool, decodeOrder: Bool = false
+    ) -> [MLXArray] {
         guard let pages = mlp.pages else {
-            return decodeOutput(arguments, keepWindows: keepWindows)
+            return decodeOutput(arguments, keepWindows: keepWindows, decodeOrder: decodeOrder)
         }
         // The planes are trace inputs so eviction never leaves weights captured as constants.
         let count = pages.tensors.count
         return decodeOutput(
-            Array(arguments.dropLast(count)), keepWindows: keepWindows,
+            Array(arguments.dropLast(count)), keepWindows: keepWindows, decodeOrder: decodeOrder,
             expertWeights: Array(arguments.suffix(count)))
     }
 
@@ -1889,7 +1899,14 @@ package final class Inkling2DecoderLayer: Module {
         // Host callbacks must see each visit, not just the first trace construction.
         let output: [MLXArray]
         let canTrace = mlp.routeObserver == nil && !orderRows
-        if canTrace, mlp.pages == nil {
+        if orderRows, !decodeOrder, L == 1, !cache.rewinds,
+            !cache.promptChunk, mlp.routeObserver == nil,
+            let pages = mlp.pages, pages.pool.pipelinesDecode,
+            let weights = pages.decodeWeights(
+                batchSize: B, topK: mlp.router.topK, forward: forward)
+        {
+            output = orderedBatchOutput(self, arguments + weights)
+        } else if canTrace, mlp.pages == nil {
             output = outputTrace(self, arguments)
         } else if canTrace, L == 1, !decodeOrder,
             let weights = mlp.pages?.decodeWeights(

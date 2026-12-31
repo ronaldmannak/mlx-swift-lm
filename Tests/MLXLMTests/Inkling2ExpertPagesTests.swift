@@ -786,6 +786,191 @@ final class Inkling2ExpertPagesTests: XCTestCase {
         XCTAssertEqual(pool.statistics["probeGroups"], 6)
     }
 
+    private func pinnedLoadFixture(
+        mode: Pages.ReadMode = .positional, spareRows: Int = 8
+    ) throws -> (pool: Pages.Pool, layers: [[Pages.Tensor]], planes: [[MLXArray]], stride: Int) {
+        let (layout, arrays) = try fixture(0)
+        let stride = layout.reduce(0) { $0 + $1.stride }
+        let pool = Pages.Pool(
+            layout: layout, cacheBytes: (19 * 16 + spareRows) * stride, readMode: mode,
+            layerIndices: Array(0 ..< 24), pinned: 0 ..< 19, retainPrefill: true,
+            prefillPins: true, compileProjection: true)
+        // Different objects for each layer catch incorrect physical layer indices.
+        let planes = (0 ..< 19).map { _ in
+            arrays.map { MLXArray.zeros($0.shape, dtype: $0.dtype) }
+        }
+        return (pool, Array(repeating: layout, count: 24), planes, stride)
+    }
+
+    private func pinnedCheckpoint(_ planes: [[MLXArray]]) -> [String: MLXArray] {
+        var weights = [String: MLXArray]()
+        for (i, arrays) in planes.enumerated() {
+            weights.merge(checkpointPlanes(arrays, layer: i)) { old, _ in old }
+        }
+        return weights
+    }
+
+    func testPinnedLoadTakesOnlyTheOriginalPrefixPlanes() throws {
+        let (pool, layers, planes, stride) = try pinnedLoadFixture()
+        var weights = pinnedCheckpoint(planes)
+        // Layer 19 is a sentinel. The other mutable layers are absent, as at load time.
+        let untouched = checkpointPlanes(planes[0], layer: 19)
+        weights.merge(untouched) { old, _ in old }
+        try pool.install(layers, from: &weights, pinnedOnly: true)
+        XCTAssertEqual(weights.count, untouched.count)
+        for (name, original) in untouched { XCTAssertTrue(weights[name] === original) }
+        for (i, expected) in planes.enumerated() {
+            let installed = try XCTUnwrap(pool.decodeWeights(layer: i, requests: 8))
+            XCTAssertEqual(installed.count, expected.count)
+            for (actual, original) in zip(installed, expected) {
+                XCTAssertTrue(actual === original)
+            }
+        }
+        for i in 19 ..< 24 { XCTAssertNil(pool.decodeWeights(layer: i, requests: 8)) }
+        XCTAssertEqual(pool.loadedExpertBytes, 19 * 16 * stride)
+        XCTAssertEqual(pool.statistics["groupedBytes"], 0)
+        XCTAssertEqual(pool.statistics["mutableBytes"], 0)
+        XCTAssertEqual(pool.prefillResidentBytes, pool.loadedExpertBytes + 8 * stride)
+        pool.adjust(to: .critical)
+        XCTAssertEqual(pool.loadedExpertBytes, 0)
+        XCTAssertNil(pool.decodeWeights(layer: 18, requests: 8))
+    }
+
+    func testPinnedLoadHonorsATrimDuringCheckpointRead() throws {
+        let (pool, layers, planes, stride) = try pinnedLoadFixture()
+        var weights = pinnedCheckpoint(planes)
+        pool.adjust(to: .critical)
+        pool.adjust(to: .normal)
+        try pool.install(layers, from: &weights, pinnedOnly: true)
+        XCTAssertTrue(weights.isEmpty)
+        XCTAssertEqual(pool.loadedExpertBytes, 0)
+        XCTAssertEqual(pool.statistics["capacityBytes"], 8 * stride)
+        XCTAssertNil(pool.decodeWeights(layer: 0, requests: 8))
+    }
+
+    func testMalformedLastPinPublishesNoEarlierLayers() throws {
+        let (pool, layers, planes, _) = try pinnedLoadFixture()
+        let last = planes[18][5]
+        let invalid: [MLXArray?] = [nil, last.reshaped(-1), last.asType(.float16)]
+        for replacement in invalid {
+            var weights = pinnedCheckpoint(planes)
+            weights["model.layers.18.mlp.experts.w2.biases"] = replacement
+            XCTAssertThrowsError(try pool.install(layers, from: &weights, pinnedOnly: true))
+            XCTAssertEqual(pool.loadedExpertBytes, 0)
+            XCTAssertEqual(pool.statistics["completeLayers"], 0)
+            XCTAssertNil(pool.decodeWeights(layer: 0, requests: 8))
+        }
+        var retry = pinnedCheckpoint(planes)
+        try pool.install(layers, from: &retry, pinnedOnly: true)
+        XCTAssertTrue(retry.isEmpty)
+        XCTAssertEqual(pool.statistics["completeLayers"], 19)
+    }
+
+    func testPinnedLoadRequiresPositionalReadsAndOneSpareRoute() throws {
+        for (mode, spare) in [(Pages.ReadMode.mapped, 8), (.uncached, 8), (.positional, 7)] {
+            let (pool, layers, planes, _) = try pinnedLoadFixture(mode: mode, spareRows: spare)
+            var weights = pinnedCheckpoint(planes)
+            XCTAssertThrowsError(try pool.install(layers, from: &weights, pinnedOnly: true))
+            XCTAssertEqual(weights.count, 19 * 6)
+            XCTAssertEqual(pool.loadedExpertBytes, 0)
+        }
+    }
+
+    func testOrderedBatchTracesOnlyPublishedPinsWithoutAnObserver() throws {
+        let json = inkling2ConfigJSON(loop: false)
+            .replacingOccurrences(of: #""hidden_size": 64"#, with: #""hidden_size": 128"#)
+            .replacingOccurrences(
+                of: #""intermediate_size": 64"#, with: #""intermediate_size": 128"#
+            )
+            .replacingOccurrences(of: #""n_routed_experts": 4"#, with: #""n_routed_experts": 16"#)
+            .replacingOccurrences(
+                of: #""num_experts_per_tok": 2"#, with: #""num_experts_per_tok": 8"#)
+        let config = try JSONDecoder().decode(Inkling2Configuration.self, from: Data(json.utf8))
+        let tensors = try fixture(0).0
+        let stride = tensors.reduce(0) { $0 + $1.stride }
+
+        for width in [2, 8] {
+            let pool = Pages.Pool(
+                layout: tensors, cacheBytes: (19 * 16 + 8) * stride, readMode: .positional,
+                layerIndices: Array(0 ..< 24), pinned: 0 ..< 19, compileProjection: true)
+            let pages = Pages.Layer(index: 0, tensors: tensors, pool: pool, gateCap: 4, upCap: 25)
+            let layer = Inkling2DecoderLayer(config.text, index: 0, pages: pages)
+            layer.train(false)
+            let x = MLXRandom.normal([width, 1, 128])
+            let forward = Pages.Forward()
+            func cache() -> Inkling2VisitCache {
+                let padding = Array(repeating: 0, count: width)
+                return Inkling2VisitCache(
+                    keyValues: BatchKVCache(leftPadding: padding),
+                    positions: BatchKVCache(leftPadding: padding),
+                    convolutions: [ArraysCache(size: 4)])
+            }
+            func step(_ stored: Inkling2VisitCache) throws -> MLXArray {
+                defer { forward.finish() }
+                var visit = stored
+                visit.decodeRows = try XCTUnwrap(
+                    RepeatableDecode.$isOn.withValue(true) {
+                        Inkling2DecodeRows(embeddings: x, cache: [stored.keyValues])
+                    })
+                return layer(
+                    x, blocks: nil, cache: visit, mask: nil, messages: nil, forward: forward
+                ).0
+            }
+
+            // An observer forces eager execution even with the immutable layer installed.
+            var visits = 0
+            layer.mlp.routeObserver = { _ in visits += 1 }
+            let observed = cache()
+            eval(try step(observed))
+            let expected = try step(observed)
+            let next = try step(observed)
+            eval(expected, next)
+            XCTAssertEqual(visits, 3)
+            XCTAssertEqual(pool.statistics["completeLayers"], 1)
+            XCTAssertEqual(pool.statistics["decodeTraceVisits"], 0)
+
+            layer.mlp.routeObserver = nil
+            let traced = cache()
+            eval(try step(traced))
+            let actual = try step(traced)
+            XCTAssertEqual(pool.statistics["decodeTraceVisits"], 1)
+            XCTAssertEqual(pool.statistics["decodeReadbacks"], 0)
+            // A pending trace owns its planes, but the next step must fetch the routes.
+            pool.adjust(to: .critical)
+            let fallback = try step(traced)
+            XCTAssertEqual(pool.statistics["decodeTraceVisits"], 1)
+            XCTAssertEqual(pool.statistics["decodeReadbacks"], 1)
+            XCTAssertTrue(allClose(actual, expected, rtol: 1e-4, atol: 1e-4).item(Bool.self))
+            XCTAssertTrue(allClose(fallback, next, rtol: 1e-4, atol: 1e-4).item(Bool.self))
+        }
+    }
+
+    func testLaterPromptUsesOnlyMatchingDecodeRowsWithoutEviction() throws {
+        let (layout, planes) = try fixture(19)
+        let (other, _) = try fixture(20)
+        let stride = layout.reduce(0) { $0 + $1.stride }
+        let pool = Pages.Pool(
+            layout: layout, cacheBytes: (19 * 16 + 8) * stride, readMode: .positional,
+            layerIndices: Array(0 ..< 24), pinned: 0 ..< 19, compileProjection: true)
+        let layer = Pages.Layer(index: 19, tensors: layout, pool: pool, gateCap: 4, upCap: 25)
+        let next = Pages.Layer(index: 20, tensors: other, pool: pool, gateCap: 4, upCap: 25)
+        let x = MLXArray.ones([1, 1, 128], dtype: .bfloat16)
+        let ids = MLXArray((0 ..< 8).reversed().map(UInt32.init)).reshaped(1, 1, 8)
+        let forward = Pages.Forward()
+        let before = layer(x, indices: ids, forward: forward)
+        let prompt = MLXRandom.normal([1, 2, 128]).asType(.bfloat16)
+        let routes = MLXArray((0 ..< 16).map(UInt32.init)).reshaped(1, 2, 8)
+        let expected = layer.project(prompt, indices: routes, weights: planes, prompt: true)
+        let actual = layer(prompt, indices: routes, forward: forward)
+        _ = next(prompt, indices: routes, forward: forward)
+        forward.finish()
+        XCTAssertEqual(actual.asData().data, expected.asData().data)
+        XCTAssertEqual(pool.statistics["reusedRows"], 8)
+        XCTAssertEqual(pool.statistics["groupedBytes"], 24 * stride)
+        XCTAssertEqual(layer(x, indices: ids).asData().data, before.asData().data)
+        XCTAssertEqual(pool.statistics["decodeMisses"], 8)
+    }
+
     func testSixRowDecodeWithUniformAndInterleavedPools() throws {
         let loop = try JSONDecoder().decode(
             Inkling2LoopConfiguration.self,

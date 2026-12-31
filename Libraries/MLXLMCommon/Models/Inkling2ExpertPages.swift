@@ -9,7 +9,7 @@ import Darwin
 import Glibc
 #endif
 
-/// A full cache can take ownership of the parallel loader's expert tensors.
+/// Immutable layers can take ownership of the parallel loader's expert tensors.
 package protocol Inkling2ExpertLoading {
     var inkling2Pages: Inkling2ExpertPages? { get }
 }
@@ -56,7 +56,8 @@ package struct Inkling2ExpertPages {
         else { throw Self.invalid("expected Mini with 27 to 10206 MiB of decode storage") }
 
         var tensors = [String: Tensor]()
-        for url in try safetensorWeightURLs(in: directory) {
+        let files = try safetensorWeightURLs(in: directory)
+        for url in files {
             guard
                 let shard = try Qwen4ExpertPages.Shard.open(
                     url,
@@ -91,7 +92,17 @@ package struct Inkling2ExpertPages {
         pools = byLayer.filter { seen.insert(ObjectIdentifier($0)).inserted }
         for pool in pools { pool.monitorPressure() }
         decodeBudget = min(cacheBytes, bytes)
-        namespaces = pools.allSatisfy { $0.loadsCompleteLayers } ? [] : names
+        if pools.allSatisfy({ $0.loadsCompleteLayers }) {
+            namespaces = []
+        } else if readMode == .positional, pools.count == 1, let pool = pools.first,
+            pool.pipelinesDecode,
+            Self.hasLoadHeadroom(
+                files: files, expertBytes: bytes, grant: decodeBudget)
+        {
+            namespaces = names.indices.filter { !pool.pinned.contains($0) }.map { names[$0] }
+        } else {
+            namespaces = names
+        }
         layers = weights.enumerated().map { index, tensors in
             Layer(
                 index: index, tensors: tensors, pool: byLayer[index], gateCap: text.gateSoftcap,
@@ -99,10 +110,31 @@ package struct Inkling2ExpertPages {
         }
     }
 
+    // At checkpoint time the first prompt is unknown. Reserve non-expert
+    // weights, the entire grant and a 4096-token prefill before taking pins.
+    private static func hasLoadHeadroom(files: [URL], expertBytes: Int, grant: Int) -> Bool {
+        let physical = Int(clamping: ProcessInfo.processInfo.physicalMemory)
+        let limit = min(
+            physical, GPU.maxRecommendedWorkingSetBytes() ?? physical, Memory.memoryLimit)
+        let available = limit - Memory.activeMemory - Memory.cacheMemory
+        let workspace = (1792 << 20) + 4096 * (1536 << 10)
+        var checkpoint = 0
+        for file in files {
+            guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                size >= 0, size <= Int.max - checkpoint
+            else { return false }
+            checkpoint += size
+        }
+        return checkpoint >= expertBytes
+            && available - grant - workspace >= checkpoint - expertBytes
+    }
+
     func loadExperts(from weights: inout [String: MLXArray]) throws {
-        guard namespaces.isEmpty else { return }
+        guard namespaces.count < layers.count else { return }
         let tensors = layers.map(\.tensors)
-        for pool in pools { try pool.install(tensors, from: &weights) }
+        for pool in pools {
+            try pool.install(tensors, from: &weights, pinnedOnly: !namespaces.isEmpty)
+        }
     }
 
     // A bank's planes have fixed strides. Share it only across layers with identical
@@ -341,7 +373,7 @@ package struct Inkling2ExpertPages {
         fileprivate let stride: Int
         private var rows: Int
         private let fits: Bool
-        private let pinned: Set<Int>
+        fileprivate let pinned: Set<Int>
         private let layerIndices: [Int]
         // Whole layers are immutable. MLX can keep using them after a pressure trim.
         private var complete = [Int: [MLXArray]]()
@@ -354,6 +386,7 @@ package struct Inkling2ExpertPages {
         private var readbacks = 0
         private var misses = 0
         private var grouped = 0
+        private var reusedRows = 0
         private let prefillPins: Bool
         private let compileProjection: Bool
         let pipelinesDecode: Bool
@@ -402,8 +435,10 @@ package struct Inkling2ExpertPages {
             let limit = min(
                 physical, GPU.maxRecommendedWorkingSetBytes() ?? physical, Memory.memoryLimit)
             let available = limit - Memory.activeMemory - Memory.cacheMemory
+            // Active memory already includes any installed checkpoint planes.
+            let remaining = max(0, prefillResidentBytes - complete.count * experts * stride)
             let allowed =
-                available >= prefillResidentBytes + (1792 << 20) + positions * (1536 << 10)
+                available >= remaining + (1792 << 20) + positions * (1536 << 10)
             prefillAllowed = allowed
             return allowed
         }
@@ -414,17 +449,28 @@ package struct Inkling2ExpertPages {
             lock.withLock { complete.count * experts * stride }
         }
 
-        func install(_ layers: [[Tensor]], from weights: inout [String: MLXArray]) throws {
-            guard loadsCompleteLayers, layerIndices.count * experts == maximum,
-                layerIndices.allSatisfy(layers.indices.contains)
-            else {
-                throw invalid("expert cache does not fit checkpoint")
+        func install(
+            _ layers: [[Tensor]], from weights: inout [String: MLXArray],
+            pinnedOnly: Bool = false
+        ) throws {
+            let indices: [Int]
+            if pinnedOnly {
+                guard pipelinesDecode, readMode == .positional, prefillPins,
+                    pinned.count * experts + 8 <= maximum
+                else { throw invalid("expert pins do not fit checkpoint") }
+                indices = layerIndices.filter(pinned.contains)
+            } else {
+                guard loadsCompleteLayers, layerIndices.count * experts == maximum
+                else { throw invalid("expert cache does not fit checkpoint") }
+                indices = layerIndices
             }
+            guard indices.allSatisfy(layers.indices.contains)
+            else { throw invalid("missing checkpoint layer") }
             let suffixes = ["w13", "w2"].flatMap { projection in
                 ["weight", "scales", "biases"].map { projection + "." + $0 }
             }
             var loaded = [Int: [MLXArray]]()
-            for index in layerIndices {
+            for index in indices {
                 let tensors = layers[index]
                 guard tensors.count == suffixes.count else { throw invalid("missing planes") }
                 loaded[index] = try zip(suffixes, tensors).map { suffix, tensor in
@@ -554,6 +600,7 @@ package struct Inkling2ExpertPages {
                     "mutableBytes": decode?.byteCount ?? 0,
                     "decodeMisses": misses, "decodeBytes": misses * stride,
                     "completeLayers": complete.count, "decodeReadbacks": readbacks,
+                    "reusedRows": reusedRows,
                     "groupedBytes": grouped * stride, "scratchBytes": experts * stride,
                     "decodeTraceVisits": traceVisits, "trims": trims,
                     "retainedRows": retainedRows,
@@ -614,8 +661,11 @@ package struct Inkling2ExpertPages {
             func projectComplete(_ weights: [MLXArray]) -> MLXArray {
                 if !prefill { requests += indices.size }
                 let output = project(weights, x, indices, prefill)
-                // A full cache has no scratch rows to overwrite during prefill.
-                if forward == nil || (prefill && !loadsCompleteLayers) { eval(output) }
+                // This profile's immutable prefix precedes every mutable visit.
+                // Each later scratch-bank access still fences its predecessor.
+                if forward == nil || (prefill && !loadsCompleteLayers && !pipelinesDecode) {
+                    eval(output)
+                }
                 return output
             }
             let mayPromote = fits || (pinned.contains(layer) && (!prefill || prefillPins))
@@ -717,8 +767,15 @@ package struct Inkling2ExpertPages {
                     let bank = prompt ?? ExpertBank(capacity: experts, planes: planes)
                     prompt = bank
                     let unique = Set(ids).sorted()
-                    bank.fill(unique.map { ($0, $0) }, group: 3, read: read)
-                    grouped += unique.count
+                    if pipelinesDecode, let decode, beganDecode {
+                        let reused = bank.fillPrompt(
+                            unique, offset: layer * experts, from: decode, read: read)
+                        grouped += unique.count - reused
+                        reusedRows += reused
+                    } else {
+                        bank.fill(unique.map { ($0, $0) }, group: 3, read: read)
+                        grouped += unique.count
+                    }
                     if indices.dim(0) == 1 {
                         retain(ids, layer: layer, prompt: bank, planes: planes)
                     }
