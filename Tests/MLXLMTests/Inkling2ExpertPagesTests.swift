@@ -787,25 +787,25 @@ final class Inkling2ExpertPagesTests: XCTestCase {
     }
 
     private func pinnedLoadFixture(
-        mode: Pages.ReadMode = .positional, spareRows: Int = 8
+        mode: Pages.ReadMode = .positional, spareRows: Int = 8, pins: Range<Int> = 0 ..< 19
     ) throws -> (pool: Pages.Pool, layers: [[Pages.Tensor]], planes: [[MLXArray]], stride: Int) {
         let (layout, arrays) = try fixture(0)
         let stride = layout.reduce(0) { $0 + $1.stride }
         let pool = Pages.Pool(
-            layout: layout, cacheBytes: (19 * 16 + spareRows) * stride, readMode: mode,
-            layerIndices: Array(0 ..< 24), pinned: 0 ..< 19, retainPrefill: true,
+            layout: layout, cacheBytes: (pins.count * 16 + spareRows) * stride, readMode: mode,
+            layerIndices: Array(0 ..< 24), pinned: pins, retainPrefill: true,
             prefillPins: true, compileProjection: true)
         // Different objects for each layer catch incorrect physical layer indices.
-        let planes = (0 ..< 19).map { _ in
+        let planes = pins.map { _ in
             arrays.map { MLXArray.zeros($0.shape, dtype: $0.dtype) }
         }
         return (pool, Array(repeating: layout, count: 24), planes, stride)
     }
 
-    private func pinnedCheckpoint(_ planes: [[MLXArray]]) -> [String: MLXArray] {
+    private func pinnedCheckpoint(_ planes: [[MLXArray]], start: Int = 0) -> [String: MLXArray] {
         var weights = [String: MLXArray]()
         for (i, arrays) in planes.enumerated() {
-            weights.merge(checkpointPlanes(arrays, layer: i)) { old, _ in old }
+            weights.merge(checkpointPlanes(arrays, layer: start + i)) { old, _ in old }
         }
         return weights
     }
@@ -834,6 +834,48 @@ final class Inkling2ExpertPagesTests: XCTestCase {
         pool.adjust(to: .critical)
         XCTAssertEqual(pool.loadedExpertBytes, 0)
         XCTAssertNil(pool.decodeWeights(layer: 18, requests: 8))
+    }
+
+    func testPinnedLoadPreservesPhysicalIndicesBetweenMutableLayers() throws {
+        for pins in [6 ..< 18, 4 ..< 18] {
+            let (pool, layers, planes, stride) = try pinnedLoadFixture(spareRows: 24, pins: pins)
+            XCTAssertTrue(pool.supportsPinnedPrefill)
+            XCTAssertFalse(pool.pipelinesDecode)
+            var weights = pinnedCheckpoint(planes, start: pins.lowerBound)
+            // Sentinels on both sides must stay in the checkpoint.
+            let before = pins.lowerBound - 1
+            let after = pins.upperBound
+            let sentinels = checkpointPlanes(planes[0], layer: before)
+                .merging(checkpointPlanes(planes[1], layer: after)) { old, _ in old }
+            weights.merge(sentinels) { old, _ in old }
+            try pool.install(layers, from: &weights, pinnedOnly: true)
+            XCTAssertEqual(weights.count, sentinels.count)
+            for (name, original) in sentinels { XCTAssertTrue(weights[name] === original) }
+            XCTAssertNil(pool.decodeWeights(layer: before, requests: 8))
+            XCTAssertNil(pool.decodeWeights(layer: after, requests: 8))
+            for (layer, expected) in zip(pins, planes) {
+                let actual = try XCTUnwrap(pool.decodeWeights(layer: layer, requests: 8))
+                XCTAssertEqual(actual.count, expected.count)
+                for (a, b) in zip(actual, expected) { XCTAssertTrue(a === b) }
+            }
+            XCTAssertEqual(pool.loadedExpertBytes, pins.count * 16 * stride)
+            XCTAssertEqual(pool.prefillResidentBytes, pool.loadedExpertBytes + 24 * stride)
+            pool.adjust(to: .critical)
+            XCTAssertEqual(pool.loadedExpertBytes, 0)
+            XCTAssertNil(pool.decodeWeights(layer: pins.lowerBound, requests: 8))
+            XCTAssertEqual(pool.statistics["capacityBytes"], 8 * stride)
+        }
+    }
+
+    func testTruncatedCoreCannotTakeCheckpointPins() throws {
+        for pins in [6 ..< 18, 4 ..< 18] {
+            let (pool, layers, planes, _) = try pinnedLoadFixture(spareRows: 7, pins: pins)
+            XCTAssertFalse(pool.supportsPinnedPrefill)
+            var weights = pinnedCheckpoint(planes, start: pins.lowerBound)
+            XCTAssertThrowsError(try pool.install(layers, from: &weights, pinnedOnly: true))
+            XCTAssertEqual(weights.count, pins.count * 6)
+            XCTAssertEqual(pool.loadedExpertBytes, 0)
+        }
     }
 
     func testPinnedLoadHonorsATrimDuringCheckpointRead() throws {
@@ -994,6 +1036,7 @@ final class Inkling2ExpertPagesTests: XCTestCase {
                 let pools = try Pages.allocatePools(
                     tensors, cacheBytes: grant / scale, readMode: .positional, pinned: pins,
                     optimize: !mixed)
+                XCTAssertEqual(pools[0].supportsPinnedPrefill, !mixed && gib >= 7)
                 XCTAssertEqual(pools[0].pipelinesDecode, !mixed && gib == 9)
                 let banks = mixed ? [0, 6] : [0]
                 let expected: Set<Int>

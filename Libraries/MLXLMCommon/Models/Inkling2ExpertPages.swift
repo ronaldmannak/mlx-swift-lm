@@ -95,7 +95,7 @@ package struct Inkling2ExpertPages {
         if pools.allSatisfy({ $0.loadsCompleteLayers }) {
             namespaces = []
         } else if readMode == .positional, pools.count == 1, let pool = pools.first,
-            pool.pipelinesDecode,
+            pool.supportsPinnedPrefill,
             Self.hasLoadHeadroom(
                 files: files, expertBytes: bytes, grant: decodeBudget)
         {
@@ -389,6 +389,7 @@ package struct Inkling2ExpertPages {
         private var reusedRows = 0
         private let prefillPins: Bool
         private let compileProjection: Bool
+        let supportsPinnedPrefill: Bool
         let pipelinesDecode: Bool
         private var prefillAllowed: Bool?
         private let retentionLimit: Int
@@ -413,7 +414,12 @@ package struct Inkling2ExpertPages {
             // Layer IDs are global. Reserve only this layout's share, leaving one mutable route.
             let limit = (maximum - 8) / experts
             self.pinned = fits ? [] : Set(layerIndices.filter(pinned.contains).prefix(limit))
-            pipelinesDecode = compileProjection && pinned == 0 ..< 19 && self.pinned.count == 19
+            // At 7 and 8 GiB the immutable core has mutable layers on both sides.
+            // Only the 9 GiB prefix can pipeline the last five layers.
+            supportsPinnedPrefill =
+                compileProjection && self.pinned.count == pinned.count
+                && (pinned == 6 ..< 18 || pinned == 4 ..< 18 || pinned == 0 ..< 19)
+            pipelinesDecode = supportsPinnedPrefill && pinned == 0 ..< 19
             let mutableLayers = layerIndices.count - self.pinned.count
             retentionLimit =
                 retainPrefill && !fits && mutableLayers > 0
@@ -455,7 +461,7 @@ package struct Inkling2ExpertPages {
         ) throws {
             let indices: [Int]
             if pinnedOnly {
-                guard pipelinesDecode, readMode == .positional, prefillPins,
+                guard supportsPinnedPrefill, readMode == .positional, prefillPins,
                     pinned.count * experts + 8 <= maximum
                 else { throw invalid("expert pins do not fit checkpoint") }
                 indices = layerIndices.filter(pinned.contains)
@@ -661,9 +667,9 @@ package struct Inkling2ExpertPages {
             func projectComplete(_ weights: [MLXArray]) -> MLXArray {
                 if !prefill { requests += indices.size }
                 let output = project(weights, x, indices, prefill)
-                // This profile's immutable prefix precedes every mutable visit.
-                // Each later scratch-bank access still fences its predecessor.
-                if forward == nil || (prefill && !loadsCompleteLayers && !pipelinesDecode) {
+                // Immutable weights need no fence. The forward still finishes
+                // the previous mutable projection before reusing its bank.
+                if forward == nil || (prefill && !loadsCompleteLayers && !supportsPinnedPrefill) {
                     eval(output)
                 }
                 return output
@@ -767,7 +773,7 @@ package struct Inkling2ExpertPages {
                     let bank = prompt ?? ExpertBank(capacity: experts, planes: planes)
                     prompt = bank
                     let unique = Set(ids).sorted()
-                    if pipelinesDecode, let decode, beganDecode {
+                    if supportsPinnedPrefill, let decode, beganDecode {
                         let reused = bank.fillPrompt(
                             unique, offset: layer * experts, from: decode, read: read)
                         grouped += unique.count - reused
