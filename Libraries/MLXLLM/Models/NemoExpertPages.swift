@@ -239,12 +239,16 @@ final class NemoExpertPages {
         private var missBlocks = 0
         private var actual = [[Int]]()
         private var forecasts = [[Int]]()
-        func configureStaging(_ mode: NemoExpertStaging.Mode, trace: [[Int]]) throws {
+        private var spareRows = 0
+        func configureStaging(
+            _ mode: NemoExpertStaging.Mode, layout: NemoExpertStaging.Layout, trace: [[Int]]
+        ) throws {
             try lock.withLock {
                 guard partialPolicy == .cpuLRU, bank == nil, stageMode == nil else {
                     throw NemoExpertPages.invalid("staging requires a fresh Nano CPU LRU cache")
                 }
-                stageMode = mode
+                spareRows = layout.width(layer: layerID)
+                if spareRows > 0 { stageMode = mode }
                 forecasts = trace
             }
         }
@@ -254,18 +258,19 @@ final class NemoExpertPages {
 
         private func capacity(_ physical: Int) -> Int {
             guard stageMode != nil, physical >= 64 else { return physical }
-            return physical - NemoExpertStaging.width
+            return physical - spareRows
         }
 
         private func install(_ policy: NemoPartialRoutes.Policy, bank: ExpertBank) {
             let rows = capacity(bank.capacity)
             directory = NemoPartialRoutes(policy, capacity: rows)
-            staging = rows < bank.capacity ? NemoExpertStaging(bank: bank) : nil
+            staging = rows < bank.capacity ? NemoExpertStaging(bank: bank, width: spareRows) : nil
         }
 
         func forecast(_ guess: MLXArray) {
             guard let mode = stageMode, mode.predicts else { return }
-            let ids = mode.candidates(guess.asArray(UInt32.self), k: guess.dim(-1))
+            let ids = mode.candidates(
+                guess.asArray(UInt32.self), k: guess.dim(-1), width: spareRows)
             lock.withLock {
                 guard let staging, let directory else { return }
                 issued += staging.start(ids, directory: directory, parts: tensors)

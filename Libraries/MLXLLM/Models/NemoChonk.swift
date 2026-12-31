@@ -1245,12 +1245,14 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
     }
 
     /// Benchmark only. Configure once before the first prefill.
-    package func configureStaging(_ name: String, trace: [Int: [[Int]]]) throws {
-        guard let pages, let mode = NemoExpertStaging.Mode(rawValue: name) else {
+    package func configureStaging(_ name: String, layout: String, trace: [Int: [[Int]]]) throws {
+        guard let pages, let mode = NemoExpertStaging.Mode(rawValue: name),
+            let layout = NemoExpertStaging.Layout(rawValue: layout)
+        else {
             throw NemoExpertPages.invalid("invalid staging configuration")
         }
         for (i, layer) in pages.layers {
-            try layer.configureStaging(mode, trace: trace[i] ?? [])
+            try layer.configureStaging(mode, layout: layout, trace: trace[i] ?? [])
         }
         if mode == .legacy || mode == .oracle || mode.predicts {
             let ids = pages.layers.keys.sorted()

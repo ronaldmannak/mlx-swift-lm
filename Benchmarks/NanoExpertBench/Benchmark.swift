@@ -96,7 +96,8 @@ import MLXLMCommon
                 routes = try JSONDecoder().decode(
                     [Int: [[Int]]].self, from: Data(contentsOf: stageFile))
             }
-            try nano.configureStaging(mode, trace: routes)
+            try nano.configureStaging(
+                mode, layout: env["PICO_NANO_SPARES"] ?? "uniform", trace: routes)
         }
         let checkOnly = env["PICO_NANO_PARITY"] == "1" || env["PICO_FLASH_PARITY"] == "1"
         if !checkOnly { print("loaded", Date().timeIntervalSince(start), Memory.activeMemory) }
