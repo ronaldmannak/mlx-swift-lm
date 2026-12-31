@@ -100,7 +100,7 @@ public struct MiniMaxM3Configuration: Decodable, Sendable {
     let modelType: String
     let textConfig: Text
     let visionConfig: Vision?
-    let imageTokenIndex, videoTokenIndex, eosTokenID: Int
+    let imageTokenIndex, videoTokenIndex: Int
     let visionFeatureSelectStrategy, projectorHiddenAct: String
     let visionFeatureLayer: Int
 
@@ -110,7 +110,6 @@ public struct MiniMaxM3Configuration: Decodable, Sendable {
         case visionConfig = "vision_config"
         case imageTokenIndex = "image_token_index"
         case videoTokenIndex = "video_token_index"
-        case eosTokenID = "eos_token_id"
         case visionFeatureSelectStrategy = "vision_feature_select_strategy"
         case projectorHiddenAct = "projector_hidden_act"
         case visionFeatureLayer = "vision_feature_layer"

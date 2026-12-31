@@ -266,6 +266,58 @@ struct MiniMaxCacheTests {
         }
     }
 
+    private struct ChatTokenizer: Tokenizer {
+        var bosToken: String? { nil }
+        var eosToken: String? { nil }
+        var unknownToken: String? { nil }
+
+        func encode(text: String, addSpecialTokens: Bool) -> [Int] { [] }
+        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
+        func convertTokenToId(_ token: String) -> Int? { nil }
+        func convertIdToToken(_ id: Int) -> String? { nil }
+
+        func applyChatTemplate(
+            messages: [Message], tools: [ToolSpec]?, additionalContext: [String: any Sendable]?
+        ) throws -> [Int] {
+            messages.map { ($0["role"] as? String) == "system" ? 1 : 2 }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func respectsMessageGenerator(override: Bool) async throws {
+        try await Device.withDefaultDevice(.cpu) {
+            var config = ResolvedModelConfiguration(directory: URL(fileURLWithPath: "/"))
+            if override { config.messageGenerator = NoSystemMessageGenerator() }
+            let tokenizer = ChatTokenizer()
+            let context = VLMModelFactory.makeContext(
+                configuration: config, model: MediaProbe(),
+                baseProcessor: MiniMaxProcessor(tokenizer: tokenizer, vision: false),
+                tokenizer: tokenizer)
+            let input = try await context.processor.prepare(
+                input: UserInput(chat: [.system("Instructions"), .user("Hello")]))
+            #expect(input.text.tokens.asArray(Int32.self) == (override ? [2] : [1, 2]))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func preservesResolvedEOS(override: Bool) throws {
+        let data = MiniMaxRoutingTests.configuration()
+        let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
+        let generation = try JSONDecoder().decode(
+            GenerationConfigFile.self, from: Data(#"{"eos_token_id":[200021,200022]}"#.utf8))
+        var original = ResolvedModelConfiguration(directory: URL(fileURLWithPath: "/"))
+        original.eosTokenIds = [200020]
+        let config = VLMModelFactory.applyingGenerationConfig(
+            override ? generation : nil, to: original, baseConfig: base)
+        let tokenizer = ChatTokenizer()
+        let context = VLMModelFactory.makeContext(
+            configuration: config, model: MediaProbe(),
+            baseProcessor: MiniMaxProcessor(tokenizer: tokenizer, vision: false),
+            tokenizer: tokenizer)
+        let expected: Set<Int> = override ? [200021, 200022] : [200020]
+        #expect(context.configuration.eosTokenIds == expected)
+    }
+
     private final class MediaProbe: Module, BatchDecodableModel, MiniMaxMediaModel {
         var encodes = 0
         var chunks = [[Int]]()

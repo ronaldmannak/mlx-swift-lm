@@ -529,7 +529,6 @@ public final class VLMModelFactory: GenericModelFactory {
         }
 
         // Load EOS token IDs from config.json, with optional override from generation_config.json
-        var eosTokenIds = baseConfig.effectiveEOSTokenIds
         let generationConfigURL = modelDirectory.appending(component: "generation_config.json")
         let generationConfig: GenerationConfigFile? =
             if let generationData = try? Data(contentsOf: generationConfigURL) {
@@ -537,21 +536,13 @@ public final class VLMModelFactory: GenericModelFactory {
             } else {
                 nil
             }
-        if let genEosIds = generationConfig?.eosTokenIds?.values {
-            eosTokenIds = Set(genEosIds)  // Override per Python mlx-lm behavior
-        }
-
         // Honor `suppress_tokens` from generation_config.json (transformers'
         // SuppressTokensLogitsProcessor): merge into the model's suppressed
         // token IDs so the token iterators mask them during sampling.
         mergeGenerationConfigSuppressedTokens(generationConfig, into: model)
 
-        var mutableConfiguration = configuration
-        mutableConfiguration.eosTokenIds = eosTokenIds
-        mutableConfiguration.stopStrings.formUnion(generationConfig?.stopStrings ?? [])
-        if mutableConfiguration.generationConfig == nil {
-            mutableConfiguration.generationConfig = generationConfig
-        }
+        var mutableConfiguration = Self.applyingGenerationConfig(
+            generationConfig, to: configuration, baseConfig: baseConfig)
 
         // Chat conventions. An explicit value on the configuration wins, followed
         // by a registered resolver that sees the repo id. Checkpoint metadata then
@@ -572,35 +563,13 @@ public final class VLMModelFactory: GenericModelFactory {
                 ?? model.reasoningConfig
         }
 
-        // Build a ModelConfiguration for the ModelContext
-        let tokenizerSource: TokenizerSource? =
-            configuration.tokenizerDirectory == modelDirectory
-            ? nil
-            : .directory(configuration.tokenizerDirectory)
-        var modelConfig = ModelConfiguration(
-            directory: modelDirectory,
-            tokenizerSource: tokenizerSource,
-            defaultPrompt: configuration.defaultPrompt,
-            extraEOSTokens: mutableConfiguration.extraEOSTokens,
-            stopStrings: mutableConfiguration.stopStrings,
-            eosTokenIds: mutableConfiguration.eosTokenIds,
-            toolCallFormat: mutableConfiguration.toolCallFormat,
-            reasoningConfig: mutableConfiguration.reasoningConfig,
-            messageGenerator: mutableConfiguration.messageGenerator,
-            generationConfig: mutableConfiguration.generationConfig,
-            inkling2RecurrentKVCacheMode: mutableConfiguration.inkling2RecurrentKVCacheMode,
-            embeddingStorage: configuration.embeddingStorage)
-        modelConfig.tensorParallelGroup = configuration.tensorParallelGroup
-        modelConfig.inkling2ExpertPlan = configuration.inkling2ExpertPlan
-
         // The checkpoint reader already loaded this rank's weights. The standard
         // loader would materialize every expert and try to shard the model again.
         if let miniMax = model as? MiniMaxM3, let tokenizer = miniMaxTokenizer {
-            modelConfig.eosTokenIds.formUnion(configuration.eosTokenIds)
-            modelConfig.eosTokenIds.insert(miniMax.plan.config.eosTokenID)
-            let processor = MiniMaxProcessor(tokenizer: tokenizer, vision: miniMax.supportsVision)
-            return .init(
-                configuration: modelConfig, model: miniMax, processor: processor,
+            return Self.makeContext(
+                configuration: mutableConfiguration, model: miniMax,
+                baseProcessor: MiniMaxProcessor(
+                    tokenizer: tokenizer, vision: miniMax.supportsVision),
                 tokenizer: tokenizer)
         }
 
@@ -654,8 +623,55 @@ public final class VLMModelFactory: GenericModelFactory {
         let baseProcessor = try await processorRegistry.createModel(
             configuration: processorConfiguration.data,
             processorType: processorConfiguration.processorType, tokenizer: tokenizer)
+        return Self.makeContext(
+            configuration: mutableConfiguration, model: model, baseProcessor: baseProcessor,
+            tokenizer: tokenizer)
+    }
+
+    static func applyingGenerationConfig(
+        _ generationConfig: GenerationConfigFile?, to configuration: ResolvedModelConfiguration,
+        baseConfig: BaseConfiguration
+    ) -> ResolvedModelConfiguration {
+        var resolved = configuration
+        // A generation file replaces the checkpoint EOS set, even when it specifies an empty list.
+        resolved.eosTokenIds =
+            generationConfig?.eosTokenIds.map { Set($0.values) }
+            ?? baseConfig.effectiveEOSTokenIds
+        resolved.stopStrings.formUnion(generationConfig?.stopStrings ?? [])
+        if resolved.generationConfig == nil {
+            resolved.generationConfig = generationConfig
+        }
+        return resolved
+    }
+
+    /// Native checkpoint readers and registry models share the resolved stop tokens and chat overrides.
+    static func makeContext(
+        configuration: ResolvedModelConfiguration, model: any LanguageModel,
+        baseProcessor: any UserInputProcessor, tokenizer: any Tokenizer
+    ) -> ModelContext {
+        let modelDirectory = configuration.modelDirectory
+        let tokenizerSource: TokenizerSource? =
+            configuration.tokenizerDirectory == modelDirectory
+            ? nil
+            : .directory(configuration.tokenizerDirectory)
+        var modelConfig = ModelConfiguration(
+            directory: modelDirectory,
+            tokenizerSource: tokenizerSource,
+            defaultPrompt: configuration.defaultPrompt,
+            extraEOSTokens: configuration.extraEOSTokens,
+            stopStrings: configuration.stopStrings,
+            eosTokenIds: configuration.eosTokenIds,
+            toolCallFormat: configuration.toolCallFormat,
+            reasoningConfig: configuration.reasoningConfig,
+            messageGenerator: configuration.messageGenerator,
+            generationConfig: configuration.generationConfig,
+            inkling2RecurrentKVCacheMode: configuration.inkling2RecurrentKVCacheMode,
+            embeddingStorage: configuration.embeddingStorage)
+        modelConfig.tensorParallelGroup = configuration.tensorParallelGroup
+        modelConfig.inkling2ExpertPlan = configuration.inkling2ExpertPlan
+
         let mediaProcessor: any UserInputProcessor
-        if let messageGenerator = mutableConfiguration.messageGenerator {
+        if let messageGenerator = configuration.messageGenerator {
             mediaProcessor = MessageGeneratorUserInputProcessor(
                 processor: baseProcessor, messageGenerator: messageGenerator, tokenizer: tokenizer)
         } else {
@@ -663,11 +679,13 @@ public final class VLMModelFactory: GenericModelFactory {
         }
 
         let processor: any UserInputProcessor
-        // DeepSeek uses its native chat renderer even for text-only distributed turns.
-        if configuration.tensorParallelGroup != nil, !(model is DeepseekV41VLM) {
+        // MiniMax and DeepSeek use their native renderers for distributed text turns.
+        if configuration.tensorParallelGroup != nil, !(model is DeepseekV41VLM),
+            !(model is MiniMaxM3)
+        {
             processor = LLMUserInputProcessor(
                 tokenizer: tokenizer,
-                messageGenerator: mutableConfiguration.messageGenerator
+                messageGenerator: configuration.messageGenerator
                     ?? DefaultMessageGenerator(),
                 mediaProcessor: mediaProcessor)
         } else {
