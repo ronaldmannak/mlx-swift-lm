@@ -165,3 +165,34 @@ final class NemoExpertStaging {
         )
     }
 }
+
+/// Host elapsed time at existing evaluation boundaries. The benchmark creates
+/// these counters after the first token and reads them after the final sync.
+final class NemoDecodeProfile {
+    enum Event: Int, CaseIterable {
+        case routeHit, routeStaged, routeDemand
+        case forecastRead, dispatch, select, drain, resolve, fill, verify
+    }
+
+    private var calls = [UInt64](repeating: 0, count: Event.allCases.count)
+    private var nanos = [UInt64](repeating: 0, count: Event.allCases.count)
+
+    func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+
+    func record(_ event: Event, elapsed: UInt64) {
+        calls[event.rawValue] += 1
+        nanos[event.rawValue] += elapsed
+    }
+
+    func finish(_ event: Event, since start: UInt64) {
+        record(event, elapsed: now() - start)
+    }
+
+    var snapshot: [String: [UInt64]] {
+        var result = [String: [UInt64]]()
+        for event in Event.allCases where calls[event.rawValue] > 0 {
+            result[String(describing: event)] = [calls[event.rawValue], nanos[event.rawValue]]
+        }
+        return result
+    }
+}

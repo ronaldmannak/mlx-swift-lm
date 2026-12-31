@@ -173,6 +173,7 @@ import MLXLMCommon
 
         let env = ProcessInfo.processInfo.environment
         let checkOnly = env["PICO_NANO_PARITY"] == "1" || env["PICO_FLASH_PARITY"] == "1"
+        let profile = env["PICO_NANO_PROFILE"] == "1"
         for _ in 0 ..< repeats {
             let cache = try model.newCache(parameters: nil)
             let rows = prompts.count
@@ -210,7 +211,13 @@ import MLXLMCommon
                     eval(x)
                     output.append(x.asArray(Int.self))
                 }
-                if i == 0 { first = Date() }
+                if i == 0 {
+                    if profile {
+                        nemo?.startExpertProfile()
+                        iterator?.startVerificationProfile()
+                    }
+                    first = Date()
+                }
                 if stopAtEOS, let token = output.last?.first {
                     if token == 2 { break }
                     if token == 34 {
@@ -222,8 +229,18 @@ import MLXLMCommon
                     }
                 }
             }
+            let syncStart = profile ? DispatchTime.now().uptimeNanoseconds : 0
             Stream.gpu.synchronize()
             let end = Date()
+            if profile {
+                let sync = DispatchTime.now().uptimeNanoseconds - syncStart
+                var samples = nemo?.finishExpertProfile() ?? [:]
+                samples[-1] = iterator?.finishVerificationProfile() ?? [:]
+                samples[-1]?["sync"] = [1, sync]
+                print(
+                    "profile_ns", String(decoding: try JSONEncoder().encode(samples), as: UTF8.self)
+                )
+            }
             if let nano = nemo, let initialCounts, let initialLayers {
                 let deltas = zip(nano.stagingByLayer, initialLayers).map { now, start in
                     [now[0]] + zip(now.dropFirst(), start.dropFirst()).map { $0 - $1 }

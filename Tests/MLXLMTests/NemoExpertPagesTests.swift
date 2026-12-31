@@ -236,6 +236,20 @@ struct NemoExpertPagesTests {
         }
     }
 
+    @Test func decodeProfileSeparatesHostIntervals() {
+        let profile = NemoDecodeProfile()
+        #expect(profile.snapshot.isEmpty)
+        profile.record(.routeHit, elapsed: 32)
+        profile.record(.routeHit, elapsed: 21)
+        profile.record(.routeStaged, elapsed: 14)
+        profile.record(.routeDemand, elapsed: 2)
+        #expect(profile.snapshot["routeHit"] == [2, 53])
+        #expect(profile.snapshot["routeStaged"] == [1, 14])
+        #expect(profile.snapshot["routeDemand"] == [1, 2])
+        #expect(profile.snapshot["verify"] == nil)
+        #expect(NemoDecodeProfile().snapshot.isEmpty)
+    }
+
     @Test func forecastCoversDistinctMissesAcrossAllVerificationRows() {
         let cache = NemoPartialRoutes(.cpuLRU, capacity: 12)
         _ = cache.select([2, 3, 4], prompt: true)

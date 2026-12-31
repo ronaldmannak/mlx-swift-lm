@@ -1255,6 +1255,21 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
         return ["mtp", "language_model.mtp", "vision_tower", "multi_modal_projector"] + experts
     }
 
+    package func startExpertProfile() {
+        for layer in pages?.layers.values ?? [:].values {
+            layer.decodeProfile = NemoDecodeProfile()
+        }
+    }
+
+    package func finishExpertProfile() -> [Int: [String: [UInt64]]] {
+        var result = [Int: [String: [UInt64]]]()
+        for (id, layer) in pages?.layers ?? [:] {
+            result[id] = layer.decodeProfile?.snapshot
+            layer.decodeProfile = nil
+        }
+        return result
+    }
+
     package var stageCounts: [Int] {
         var counts = [Int](repeating: 0, count: 5)
         for layer in pages?.layers.values ?? [:].values {
