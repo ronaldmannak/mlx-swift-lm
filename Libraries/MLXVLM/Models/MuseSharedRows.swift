@@ -99,6 +99,24 @@ enum MuseSharedRows {
             }, axis: 1)
     }
 
+    // Use correctly shaped lazy inputs. Never evaluate the result or update matches.
+    static func projectionHints() -> [@Sendable () -> MLXArray] {
+        let dimensions = [
+            (6656, 202048), (19968, 6656), (6656, 19968),
+            (6656, 4096), (6656, 256), (4096, 6656),
+        ]
+        return dimensions.map { k, n in
+            { @Sendable in
+                let x = MLXArray.zeros([1, maximumRows, k], dtype: .float16)
+                let w = MLXArray.zeros([n, k / 8], dtype: .uint32)
+                let scale = MLXArray.zeros([n, k / 128], dtype: .float16)
+                return projection(
+                    [x, w, scale, scale],
+                    Shape(inputs: k, outputs: n, groupSize: 128, rows: maximumRows))
+            }
+        }
+    }
+
     /// Checks once for each layer shape that a block gives the bits of its tokens alone.
     static func repeatsBlocks(_ layer: Linear) -> Bool {
         guard let q = layer as? QuantizedLinear, q.weight.ndim == 2, q.mode == .affine,
@@ -140,14 +158,19 @@ enum MuseSharedRows {
     }
 
     private static func apply(_ q: QuantizedLinear, _ x: MLXArray, _ shape: Shape) -> MLXArray {
-        kernel(
-            [x, q.weight, q.scales, q.biases!],
+        projection([x, q.weight, q.scales, q.biases!], shape)
+    }
+
+    private static func projection(_ inputs: [MLXArray], _ shape: Shape) -> MLXArray {
+        let rows = inputs[0].dim(1)
+        return kernel(
+            inputs,
             template: [
                 ("K", shape.inputs), ("N", shape.outputs), ("G", shape.groupSize),
                 ("R", shape.rows),
             ],
-            grid: (32 * (shape.outputs / 4), x.dim(1) / shape.rows, 1), threadGroup: (32, 1, 1),
-            outputShapes: [[1, x.dim(1), shape.outputs]], outputDTypes: [.float16])[0]
+            grid: (32 * (shape.outputs / 4), rows / shape.rows, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[1, rows, shape.outputs]], outputDTypes: [.float16])[0]
     }
 
     /// MLX picks its one-row kernel by chip, so compare once for each shape before relying on it.
@@ -169,3 +192,13 @@ enum MuseSharedRows {
         return result
     }
 }
+
+#if canImport(Metal)
+    extension MuseGlimmerDFlashRegistration {
+        /// Compiler-only projections for the managed Glimmer 1.5 30B INT4 target.
+        @_spi(Pico)
+        public static func projectionHints() -> [@Sendable () -> MLXArray] {
+            MuseSharedRows.projectionHints()
+        }
+    }
+#endif
