@@ -14,58 +14,84 @@ enum MuseSharedRows {
         let outputs: Int
         let groupSize: Int
         let rows: Int
+        // A single tile and a multi-tile grid have separate one-row parity checks.
+        var reuseSums = false
     }
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var matches = [Shape: Bool]()
 
-    private static let kernel = MLXFast.metalKernel(
-        name: "muse_shared_rows", inputNames: ["x", "w", "scales", "biases"],
-        outputNames: ["out"],
+    // Each lane uses the same 16 inputs for every output group. Preserve the
+    // four additions per step and accumulate in FP32 before applying the bias.
+    private static let laneSums = MLXFast.metalKernel(
+        name: "muse_shared_lane_sums", inputNames: ["x"], outputNames: ["out"],
         source: """
-            // Lane and step order match MLX's one-row qmv_fast kernel.
-            int first = threadgroup_position_in_grid.x * 4;
-            int start = threadgroup_position_in_grid.y * R;
-            int lane = thread_index_in_simdgroup;
-            float acc[4][R] = {};
-            for (int k = lane * 16; k < K; k += 512) {
-                ushort4 packed[4];
+                const int i = thread_position_in_grid.x;
+                float sum = 0;
             #pragma clang loop unroll(full)
-                for (int j = 0; j < 4; j++)
-                    packed[j] = as_type<ushort4>(((const device uint2 *)w)[((first + j) * K + k) / 16]);
-                float dots[4][R] = {};
-                float sums[R] = {};
-                // Hold four inputs per row at a time to save registers.
-            #pragma clang loop unroll(full)
-                for (int l = 0; l < 4; l++) {
-                    half4 q[4];
-            #pragma clang loop unroll(full)
+                for (int l = 0; l < 4; ++l) {
+                    half4 v = ((const device half4 *)(x + i * 16))[l];
+                    sum += float(v.x) + float(v.y) + float(v.z) + float(v.w);
+                }
+                out[i] = sum;
+            """)
+
+    private static let kernel = makeKernel(reuseSums: false)
+    private static let sharedKernel = makeKernel(reuseSums: true)
+
+    private static func makeKernel(reuseSums: Bool) -> MLXFast.MLXFastKernel {
+        let compute =
+            reuseSums ? "" : "sums[t] += float(v.x) + float(v.y) + float(v.z) + float(v.w);"
+        let read = reuseSums ? "partials[((start + t) * K + k) / 16]" : "sums[t]"
+        return MLXFast.metalKernel(
+            name: reuseSums ? "muse_shared_rows_sums" : "muse_shared_rows",
+            inputNames: ["x", "w", "scales", "biases"] + (reuseSums ? ["partials"] : []),
+            outputNames: ["out"],
+            source: """
+                // Lane and step order match MLX's one-row qmv_fast kernel.
+                int first = threadgroup_position_in_grid.x * 4;
+                int start = threadgroup_position_in_grid.y * R;
+                int lane = thread_index_in_simdgroup;
+                float acc[4][R] = {};
+                for (int k = lane * 16; k < K; k += 512) {
+                    ushort4 packed[4];
+                #pragma clang loop unroll(full)
                     for (int j = 0; j < 4; j++)
-                        q[j] = half4((ushort4(packed[j][l]) >> ushort4(0, 4, 8, 12)) & 15);
-            #pragma clang loop unroll(full)
-                    for (int t = 0; t < R; t++) {
-                        half4 v = ((const device half4 *)(x + (start + t) * K + k))[l];
-                        sums[t] += float(v.x) + float(v.y) + float(v.z) + float(v.w);
-            #pragma clang loop unroll(full)
+                        packed[j] = as_type<ushort4>(((const device uint2 *)w)[((first + j) * K + k) / 16]);
+                    float dots[4][R] = {};
+                    \(reuseSums ? "" : "float sums[R] = {};")
+                    // Hold four inputs per row at a time to save registers.
+                #pragma clang loop unroll(full)
+                    for (int l = 0; l < 4; l++) {
+                        half4 q[4];
+                #pragma clang loop unroll(full)
                         for (int j = 0; j < 4; j++)
-                            dots[j][t] += (float(v.x) * float(q[j].x) + float(v.y) * float(q[j].y) +
-                                           float(v.z) * float(q[j].z) + float(v.w) * float(q[j].w));
+                            q[j] = half4((ushort4(packed[j][l]) >> ushort4(0, 4, 8, 12)) & 15);
+                #pragma clang loop unroll(full)
+                        for (int t = 0; t < R; t++) {
+                            half4 v = ((const device half4 *)(x + (start + t) * K + k))[l];
+                            \(compute)
+                #pragma clang loop unroll(full)
+                            for (int j = 0; j < 4; j++)
+                                dots[j][t] += (float(v.x) * float(q[j].x) + float(v.y) * float(q[j].y) +
+                                               float(v.z) * float(q[j].z) + float(v.w) * float(q[j].w));
+                        }
+                    }
+                #pragma clang loop unroll(full)
+                    for (int j = 0; j < 4; j++) {
+                        int group = ((first + j) * K + k) / G;
+                        float scale = float(scales[group]), bias = float(biases[group]);
+                #pragma clang loop unroll(full)
+                        for (int t = 0; t < R; t++) acc[j][t] += scale * dots[j][t] + \(read) * bias;
                     }
                 }
-            #pragma clang loop unroll(full)
-                for (int j = 0; j < 4; j++) {
-                    int group = ((first + j) * K + k) / G;
-                    float scale = float(scales[group]), bias = float(biases[group]);
-            #pragma clang loop unroll(full)
-                    for (int t = 0; t < R; t++) acc[j][t] += scale * dots[j][t] + sums[t] * bias;
-                }
-            }
-            for (int j = 0; j < 4; j++)
-                for (int t = 0; t < R; t++) {
-                    float sum = simd_sum(acc[j][t]);
-                    if (lane == 0) out[(start + t) * N + first + j] = half(sum);
-                }
-            """)
+                for (int j = 0; j < 4; j++)
+                    for (int t = 0; t < R; t++) {
+                        float sum = simd_sum(acc[j][t]);
+                        if (lane == 0) out[(start + t) * N + first + j] = half(sum);
+                    }
+                """)
+    }
 
     static let maximumBlockSize = 16
 
@@ -99,20 +125,22 @@ enum MuseSharedRows {
             }, axis: 1)
     }
 
+    private static let dimensions = [
+        (6656, 202048), (19968, 6656), (6656, 19968),
+        (6656, 4096), (6656, 256), (4096, 6656),
+    ]
+
     // Use correctly shaped lazy inputs. Never evaluate the result or update matches.
     static func projectionHints() -> [@Sendable () -> MLXArray] {
-        let dimensions = [
-            (6656, 202048), (19968, 6656), (6656, 19968),
-            (6656, 4096), (6656, 256), (4096, 6656),
-        ]
-        return dimensions.map { k, n in
+        dimensions.map { k, n in
             { @Sendable in
                 let x = MLXArray.zeros([1, maximumRows, k], dtype: .float16)
                 let w = MLXArray.zeros([n, k / 8], dtype: .uint32)
                 let scale = MLXArray.zeros([n, k / 128], dtype: .float16)
                 return projection(
                     [x, w, scale, scale],
-                    Shape(inputs: k, outputs: n, groupSize: 128, rows: maximumRows))
+                    Shape(inputs: k, outputs: n, groupSize: 128, rows: maximumRows, reuseSums: true)
+                )
             }
         }
     }
@@ -129,7 +157,11 @@ enum MuseSharedRows {
             let x = MLXRandom.normal(
                 [1, shape.rows, shape.inputs], dtype: .float16, key: MLXRandom.key(7))
             let alone = split(x, by: 1) { q($0) }
-            return arrayEqual(projectBlock(q, x), alone).item(Bool.self)
+            // Check the single-tile kernel at setup too, before the first draft round.
+            let tile = projectBlock(q, x[0..., ..<maximumRows, 0...])
+            return
+                (arrayEqual(tile, alone[0..., ..<maximumRows, 0...])
+                .&& arrayEqual(projectBlock(q, x), alone)).item(Bool.self)
         }
     }
 
@@ -143,10 +175,15 @@ enum MuseSharedRows {
             q.globalScale == nil, let biases = q.biases, q.weight.ndim == 2,
             q.weight.dtype == .uint32, q.scales.dtype == .float16, biases.dtype == .float16
         else { return nil }
-        // Cache the kernel check by tile size. repeatsBlocks also checks the full 16-row grid.
+        // The measured Glimmer projections share sums for single tiles and their tails.
+        let inputs = x.dim(2)
+        let outputs = q.weight.dim(0)
+        let reuseSums =
+            x.dim(1) <= maximumRows && q.groupSize == 128
+            && dimensions.contains { $0.0 == inputs && $0.1 == outputs }
         let shape = Shape(
-            inputs: x.dim(2), outputs: q.weight.dim(0), groupSize: q.groupSize,
-            rows: min(x.dim(1), maximumRows))
+            inputs: inputs, outputs: outputs, groupSize: q.groupSize,
+            rows: min(x.dim(1), maximumRows), reuseSums: reuseSums)
         guard shape.inputs > 0, shape.inputs.isMultiple(of: 512),
             shape.outputs > 0, shape.outputs.isMultiple(of: 8), shape.groupSize.isMultiple(of: 16),
             shape.inputs <= Int(Int32.max) / max(shape.outputs, x.dim(1)),
@@ -163,8 +200,16 @@ enum MuseSharedRows {
 
     private static func projection(_ inputs: [MLXArray], _ shape: Shape) -> MLXArray {
         let rows = inputs[0].dim(1)
-        return kernel(
-            inputs,
+        var arguments = inputs
+        if shape.reuseSums {
+            let lanes = rows * (shape.inputs / 16)
+            let sums = laneSums(
+                [inputs[0]], grid: (lanes, 1, 1), threadGroup: (32, 1, 1),
+                outputShapes: [[lanes]], outputDTypes: [.float32])
+            arguments.append(sums[0])
+        }
+        return (shape.reuseSums ? sharedKernel : kernel)(
+            arguments,
             template: [
                 ("K", shape.inputs), ("N", shape.outputs), ("G", shape.groupSize),
                 ("R", shape.rows),
@@ -194,11 +239,11 @@ enum MuseSharedRows {
 }
 
 #if canImport(Metal)
-    extension MuseGlimmerDFlashRegistration {
-        /// Compiler-only projections for the managed Glimmer 1.5 30B INT4 target.
-        @_spi(Pico)
-        public static func projectionHints() -> [@Sendable () -> MLXArray] {
-            MuseSharedRows.projectionHints()
-        }
+extension MuseGlimmerDFlashRegistration {
+    /// Compiler-only projections for the managed Glimmer 1.5 30B INT4 target.
+    @_spi(Pico)
+    public static func projectionHints() -> [@Sendable () -> MLXArray] {
+        MuseSharedRows.projectionHints()
     }
+}
 #endif
