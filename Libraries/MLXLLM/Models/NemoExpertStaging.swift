@@ -5,22 +5,36 @@ import Foundation
 import MLX
 import MLXLMCommon
 
-/// The directory owns logical slots. Reserve four physical rows per partial bank
+/// The directory owns logical slots. Reserve physical rows inside each bank
 /// and exchange them with demand slots only after the exact route is known.
 final class NemoExpertStaging {
+    enum Layout: String {
+        case uniform, wide, focused
+
+        // Nano 16 GiB replay shows most overflow in the first two partial layers.
+        func width(layer: Int) -> Int {
+            if self == .uniform { return 4 }
+            switch layer {
+            case 8: return 12
+            case 9: return 10
+            default: return self == .focused ? 0 : 4
+            }
+        }
+    }
+
     enum Mode: String {
         case reserve, trace, legacy, oracle
-        case live, ranked, updated, selective
+        case live, ranked, updated, selective, balanced
 
-        var predicts: Bool { self == .live || self == .ranked || afterMixer }
+        var predicts: Bool { self == .live || self == .ranked || self == .balanced || afterMixer }
         var afterMixer: Bool { self == .updated || self == .selective }
 
         // The fused router returns each token's strongest route first. Visit
         // equal ranks across all MTP rows before spending slots on weaker ranks.
-        func candidates(_ ids: [UInt32], k: Int) -> [Int] {
+        func candidates(_ ids: [UInt32], k: Int, width: Int = 4) -> [Int] {
             guard predicts, k > 0, ids.count.isMultiple(of: k) else { return [] }
             if self == .live { return ids.map(Int.init) }
-            let limit = self == .updated ? k : min(k, 4)
+            let limit = self == .updated ? k : min(k, self == .balanced && width > 4 ? 8 : 4)
             var result = [Int]()
             for rank in 0 ..< limit {
                 for i in stride(from: rank, to: ids.count, by: k) {
@@ -66,9 +80,11 @@ final class NemoExpertStaging {
     private var slots: [Int]
     private var jobs = [Job]()
     private var pending = false
-    static let width = 4
+    let width: Int
 
-    init(bank: ExpertBank) {
+    init(bank: ExpertBank, width: Int = 4) {
+        precondition(width > 0 && width < bank.capacity)
+        self.width = width
         self.bank = bank
         slots = Array(0 ..< bank.capacity)
         pointers = bank.weights.map {
@@ -86,14 +102,15 @@ final class NemoExpertStaging {
     func start(_ guesses: [Int], directory: NemoPartialRoutes, parts: [NemoExpertPages.Tensor])
         -> Int
     {
+        precondition(directory.capacity == bank.capacity - width)
         finish()
         for id in guesses
-        where (0 ..< 512).contains(id) && !directory.contains(id)
+        where (0 ..< parts[0].shape[0]).contains(id) && !directory.contains(id)
             && !jobs.contains(where: { $0.id == id })
         {
             let slot = slots[directory.capacity + jobs.count]
             jobs.append(Job(id: id, slot: slot, pointers: pointers, parts: parts))
-            if jobs.count == Self.width { break }
+            if jobs.count == width { break }
         }
         pending = !jobs.isEmpty
         return jobs.count
@@ -113,7 +130,7 @@ final class NemoExpertStaging {
                 } else {
                     job.done.wait()
                 }
-                slots.swapAt(copy.row, bank.capacity - Self.width + index)
+                slots.swapAt(copy.row, bank.capacity - width + index)
             } else {
                 demand.append((copy.id, slots[copy.row]))
             }

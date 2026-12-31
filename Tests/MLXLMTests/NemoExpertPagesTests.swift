@@ -267,6 +267,40 @@ struct NemoExpertPagesTests {
         }
     }
 
+    @Test func selectiveStagingReservesInsideTheBank() throws {
+        let wide = NemoExpertStaging.Layout.wide
+        #expect(wide.width(layer: 8) == 12)
+        #expect(wide.width(layer: 9) == 10)
+        #expect(wide.width(layer: 10) == 4)
+        #expect(NemoExpertStaging.Layout.focused.width(layer: 10) == 0)
+        let routes = Array(UInt32(0) ..< 20)
+        let mode = NemoExpertStaging.Mode.balanced
+        #expect(mode.candidates(routes, k: 10, width: 12).count == 16)
+        #expect(mode.candidates(routes, k: 10, width: 4).count == 8)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (parts, _, _, _) = try expertFixture(
+            url: url, rows: 1, packing: false, format: .affine3)
+        let bank = ExpertBank(
+            capacity: 24,
+            planes: parts.map {
+                .init(shape: Array($0.shape.dropFirst()), dtype: $0.dtype)
+            })
+        for width in [10, 12] {
+            let stage = NemoExpertStaging(bank: bank, width: width)
+            let directory = NemoPartialRoutes(.cpuLRU, capacity: bank.capacity - width)
+            let guesses = [-1, 12, 0] + Array(0 ..< 12)
+            #expect(stage.start(guesses, directory: directory, parts: parts) == width)
+            let plan = stage.resolve(directory.select(Array(0 ..< 12), prompt: false))
+            #expect(plan.useful == width)
+            #expect(plan.copies.count == 12 - width)
+            #expect(Set(plan.rows).count == 12)
+            #expect(plan.rows.prefix(width).map(Int.init) == Array((24 - width) ..< 24))
+            #expect(stage.start(guesses, directory: directory, parts: parts) == 0)
+        }
+    }
+
     @Test func speculativeRowsExchangeOnlyOnDemand() throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString + ".safetensors")
