@@ -236,6 +236,19 @@ struct NemoExpertPagesTests {
         }
     }
 
+    @Test func forecastsBalanceRanksAcrossMTPRows() {
+        let ids: [UInt32] = [9, 2, 1, 6, 5, 1, 8, 6, 0, 3]
+        let ranked = NemoExpertStaging.Mode.ranked
+        #expect(ranked.candidates(ids, k: 5) == [9, 1, 2, 8, 1, 6, 6, 0])
+        #expect(
+            NemoExpertStaging.Mode.selective.candidates(ids, k: 5) == ranked.candidates(ids, k: 5))
+        #expect(NemoExpertStaging.Mode.updated.candidates(ids, k: 5).suffix(2) == [5, 3])
+        #expect(NemoExpertStaging.Mode.live.candidates(ids, k: 5) == ids.map(Int.init))
+        #expect(ranked.candidates(ids, k: 3).isEmpty)
+        #expect(ranked.candidates([8, 7], k: 2) == [8, 7])
+        #expect(NemoExpertStaging.Mode.oracle.candidates(ids, k: 5).isEmpty)
+    }
+
     @Test func residentBoundaryReplaysOnlyDuringDecodeOrVerification() {
         for mode in [NemoExpertStaging.Mode.reserve, .trace, .legacy, .oracle] {
             for partial in [true, false] {
