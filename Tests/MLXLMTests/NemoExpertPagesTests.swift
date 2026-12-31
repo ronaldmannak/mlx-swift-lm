@@ -236,6 +236,61 @@ struct NemoExpertPagesTests {
         }
     }
 
+    @Test func residentBoundaryReplaysOnlyDuringDecodeOrVerification() {
+        for mode in [NemoExpertStaging.Mode.reserve, .trace, .legacy, .oracle] {
+            for partial in [true, false] {
+                let enabled = mode == .oracle || (mode == .legacy && partial)
+                #expect(
+                    mode.shouldReplay(
+                        sourcePartial: partial, destinationPartial: true, decoding: true) == enabled
+                )
+                #expect(
+                    !mode.shouldReplay(
+                        sourcePartial: partial, destinationPartial: false, decoding: true))
+                #expect(
+                    !mode.shouldReplay(
+                        sourcePartial: partial, destinationPartial: true, decoding: false))
+            }
+        }
+    }
+
+    @Test func speculativeRowsExchangeOnlyOnDemand() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (parts, _, _, _) = try expertFixture(
+            url: url, rows: 1, packing: false, format: .affine3)
+        let bank = ExpertBank(
+            capacity: 8,
+            planes: parts.map {
+                .init(shape: Array($0.shape.dropFirst()), dtype: $0.dtype)
+            })
+        let stage = NemoExpertStaging(bank: bank)
+        let directory = NemoPartialRoutes(.cpuLRU, capacity: 4)
+        let issued = stage.start([0, 1, 2, 2, 3, 4], directory: directory, parts: parts)
+        #expect(issued == 4)
+        #expect(directory.filled == 0)
+        let first = stage.resolve(directory.select([0, 3, 3, 1], prompt: false))
+        #expect(first.rows == [4, 7, 7, 5])
+        #expect(first.copies.isEmpty)
+        #expect(first.useful == 3)
+        #expect(!directory.contains(2))
+        let issuedAgain = stage.start([1, 0, 3, 5, 6], directory: directory, parts: parts)
+        #expect(issuedAgain == 2)
+        let second = stage.resolve(directory.select([0, 5, 6, 8], prompt: false))
+        #expect(second.rows == [4, 0, 2, 5])
+        #expect(second.copies.map(\.id) == [8])
+        #expect(second.copies.map(\.row) == [5])
+        #expect(second.useful == 2)
+        for (i, tensor) in parts.enumerated() {
+            let restored = bank.weights[i][0].asData(access: .copy).data
+            let source = Data(
+                bytes: tensor.mapping.address + tensor.offset + 5 * tensor.stride,
+                count: tensor.stride)
+            #expect(restored == source)
+        }
+    }
+
     @Test func nanoFirstPromptKeepsItsBank() throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString + ".safetensors")

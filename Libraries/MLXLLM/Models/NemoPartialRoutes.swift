@@ -28,6 +28,10 @@ final class NemoPartialRoutes {
         self.capacity = capacity
     }
 
+    func contains(_ id: Int) -> Bool {
+        entries.indices.contains(id) && entries[id].row >= 0
+    }
+
     func select(_ ids: [Int], prompt: Bool) -> (rows: [UInt32], copies: Copies, distinct: Int) {
         let start = stamp
         if policy == .cpuHeat && !prompt {

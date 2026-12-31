@@ -886,7 +886,7 @@ private final class NemoMoE: Module {
 
     func callAsFunction(
         _ x: MLXArray, shortcut: MLXArray,
-        early: (MLXArray, MLXArray)?, verifying: Bool = false
+        early: (MLXArray, MLXArray)?, verifying: Bool = false, stage: () -> Void = {}
     ) -> MLXArray {
         let (indices, weights) = early ?? route(shortcut, verifying: verifying)
         let common = shared(x, verifying: verifying)
@@ -899,6 +899,7 @@ private final class NemoMoE: Module {
                 if x.dim(1) == 1 || (verifying && early != nil) {
                     if early != nil {
                         asyncEval(common, latent)
+                        stage()
                     } else {
                         eval(common, latent, indices)
                     }
@@ -981,12 +982,16 @@ private final class NemoBlock: Module {
         }
     }
 
-    func callAsFunction(_ streams: MLXArray, cache: KVCache?, verification: NemoVerification? = nil)
+    func callAsFunction(
+        _ streams: MLXArray, cache: KVCache?, verification: NemoVerification? = nil,
+        next: NemoBlock? = nil
+    )
         -> MLXArray
     {
         // The shortcut reads the incoming streams, independent of this block's mixer.
         var early: (MLXArray, MLXArray)?
         var shortcutInput: MLXArray?
+        var destination: NemoExpertPages.Layer?
         if streams.dim(1) == 1 || verification != nil, let moe = mlp as? NemoMoE,
             moe.pages?.prefetch == true,
             let shortcutNorm, let shortcutWeight
@@ -996,6 +1001,19 @@ private final class NemoBlock: Module {
             let route = moe.route(input, verifying: verification != nil)
             asyncEval(route.0)
             early = route
+        }
+        if let next, let page = (next.mlp as? NemoMoE)?.pages,
+            page.stageMode?.shouldReplay(
+                sourcePartial: early != nil, destinationPartial: page.prefetch,
+                decoding: streams.dim(1) == 1 || verification != nil) == true
+        {
+            // A resident layer never calls beforeReadback. Start its successor's
+            // replay here without scheduling a read of the resident route.
+            if early == nil {
+                page.replay()
+            } else {
+                destination = page
+            }
         }
         let x = inputNorm(readStreams(streams, attnConnection.readWeight))
         let update: MLXArray
@@ -1018,7 +1036,10 @@ private final class NemoBlock: Module {
             // Routed experts read the pre-attention streams, shared experts the updated ones.
             let shortcut = shortcutInput ?? shortcutNorm(readStreams(streams, shortcutWeight))
             return ffnConnection.write(
-                y, moe(input, shortcut: shortcut, early: early, verifying: verification != nil))
+                y,
+                moe(
+                    input, shortcut: shortcut, early: early, verifying: verification != nil,
+                    stage: { destination?.replay() }))
         }
         guard let dense = mlp as? NemoMLP else {
             preconditionFailure("Missing NemoChonk feed-forward layer")
@@ -1064,6 +1085,7 @@ final class NemoPredictionLayer: Module {
 private final class NemoChonkModelInner: Module {
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
     let layers: [NemoBlock]
+    var ahead = [Int: Int]()
     @ParameterInfo(key: "head_read_weight") var headReadWeight: MLXArray
     let norm: RMSNorm
 
@@ -1088,7 +1110,9 @@ private final class NemoChonkModelInner: Module {
     {
         var streams = expandedDimensions(embeddings, axis: 2)
         for (i, layer) in layers.enumerated() {
-            streams = layer(streams, cache: cache?[i], verification: verification)
+            streams = layer(
+                streams, cache: cache?[i], verification: verification,
+                next: ahead[i].map { layers[$0] })
         }
         return norm(readStreams(streams, headReadWeight))
     }
@@ -1176,7 +1200,36 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
         return ["mtp", "language_model.mtp", "vision_tower", "multi_modal_projector"] + experts
     }
 
-    // Logical copies into staging memory. OS-cached pages do not require an SSD read.
+    package var stageCounts: [Int] {
+        var counts = [Int](repeating: 0, count: 5)
+        for layer in pages?.layers.values ?? [:].values {
+            let row = layer.stageCounts
+            for i in counts.indices { counts[i] += row[i] }
+        }
+        return counts
+    }
+
+    package var stagingByLayer: [[Int]] {
+        guard let pages else { return [] }
+        return pages.layers.keys.sorted().map { [$0] + pages.layers[$0]!.stageCounts }
+    }
+
+    /// Benchmark only. Configure once before the first prefill.
+    package func configureStaging(_ name: String, trace: [Int: [[Int]]]) throws {
+        guard let pages, let mode = NemoExpertStaging.Mode(rawValue: name) else {
+            throw NemoExpertPages.invalid("invalid staging configuration")
+        }
+        for (i, layer) in pages.layers {
+            try layer.configureStaging(mode, trace: trace[i] ?? [])
+        }
+        if mode == .legacy || mode == .oracle {
+            let ids = pages.layers.keys.sorted()
+            model.ahead = Dictionary(uniqueKeysWithValues: zip(ids, ids.dropFirst()))
+        }
+    }
+
+    package var routeLog: [Int: [[Int]]] { pages?.layers.mapValues { $0.routeLog } ?? [:] }
+
     package var stagedExpertBytes: (prefill: Int, decode: Int) {
         pages?.layers.values.reduce((0, 0)) { sum, layer in
             let counts = layer.staged

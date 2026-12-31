@@ -1,0 +1,110 @@
+// Copyright © 2026 PicoMLX
+
+import Cmlx
+import Foundation
+import MLX
+import MLXLMCommon
+
+/// The directory owns logical slots. Reserve four physical rows per partial bank
+/// and exchange them with demand slots only after the exact route is known.
+final class NemoExpertStaging {
+    enum Mode: String {
+        case reserve, trace, legacy, oracle
+
+        func shouldReplay(sourcePartial: Bool, destinationPartial: Bool, decoding: Bool) -> Bool {
+            decoding && destinationPartial
+                && (self == .oracle || (self == .legacy && sourcePartial))
+        }
+    }
+
+    // The owner keeps the bank alive until all writers have joined. Each job
+    // writes a single spare row which cannot be gathered by a pending reader.
+    private final class Job: @unchecked Sendable {
+        let id: Int
+        let slot: Int
+        let done = DispatchGroup()
+
+        init(
+            id: Int, slot: Int, pointers: [UnsafeMutableRawPointer], parts: [NemoExpertPages.Tensor]
+        ) {
+            self.id = id
+            self.slot = slot
+            nonisolated(unsafe) let addresses = pointers
+            done.enter()
+            DispatchQueue.global(qos: .userInitiated).async { [done] in
+                defer { done.leave() }
+                for (i, part) in parts.enumerated() {
+                    part.mapping.copy(
+                        to: addresses[i] + slot * part.stride,
+                        offset: part.offset + id * part.stride, bytes: part.stride)
+                }
+            }
+        }
+    }
+
+    private let bank: ExpertBank
+    private let pointers: [UnsafeMutableRawPointer]
+    private var slots: [Int]
+    private var jobs = [Job]()
+    private var pending = false
+    static let width = 4
+
+    init(bank: ExpertBank) {
+        self.bank = bank
+        slots = Array(0 ..< bank.capacity)
+        pointers = bank.weights.map {
+            UnsafeMutableRawPointer(mutating: mlx_array_data_uint8($0.ctx)!)
+        }
+    }
+
+    deinit { finish() }
+
+    private func finish() {
+        for job in jobs { job.done.wait() }
+        jobs.removeAll(keepingCapacity: true)
+    }
+
+    func start(_ guesses: [Int], directory: NemoPartialRoutes, parts: [NemoExpertPages.Tensor])
+        -> Int
+    {
+        finish()
+        for id in guesses
+        where (0 ..< 512).contains(id) && !directory.contains(id)
+            && !jobs.contains(where: { $0.id == id })
+        {
+            let slot = slots[directory.capacity + jobs.count]
+            jobs.append(Job(id: id, slot: slot, pointers: pointers, parts: parts))
+            if jobs.count == Self.width { break }
+        }
+        pending = !jobs.isEmpty
+        return jobs.count
+    }
+
+    // Called after all old lazy readers have finished on any demand miss.
+    func resolve(_ plan: (rows: [UInt32], copies: NemoPartialRoutes.Copies, distinct: Int))
+        -> (rows: [UInt32], copies: NemoPartialRoutes.Copies, useful: Int, ready: Int)
+    {
+        var demand = NemoPartialRoutes.Copies()
+        var ready = 0
+        for copy in plan.copies {
+            if pending, let index = jobs.firstIndex(where: { $0.id == copy.id }) {
+                let job = jobs[index]
+                if job.done.wait(timeout: .now()) == .success {
+                    ready += 1
+                } else {
+                    job.done.wait()
+                }
+                slots.swapAt(copy.row, bank.capacity - Self.width + index)
+            } else {
+                demand.append((copy.id, slots[copy.row]))
+            }
+        }
+        pending = false
+        // Unused guesses stay in spare slots. Join them before the next
+        // forecast reuses these slots, outside this layer's demand path.
+        return (
+            plan.rows.map { UInt32(slots[Int($0)]) }, demand, plan.copies.count - demand.count,
+            ready
+        )
+    }
+}
