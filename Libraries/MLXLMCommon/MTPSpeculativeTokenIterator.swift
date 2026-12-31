@@ -526,7 +526,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         if blockSizing == .adaptive {
             self.blockSizer = MTPBlockSizer(
                 maximumBlockSize: effectiveBlockSize,
-                parallelDraft: drafter is any GroupedWindowDraft && sampler is ArgMaxSampler)
+                parallelDraft: drafter is any GroupedWindowDraft && sampler is ArgMaxSampler,
+                measured: parameters.mtpMeasureVerificationCost && sampler is ArgMaxSampler
+                    ? MTPVerificationCostSizer(
+                        maximum: effectiveBlockSize, observer: parameters.mtpVerificationObserver)
+                    : nil)
         }
         if matchSeededSamples, let fallback = drafter as? any MTPSeededSamplingFallback {
             switchToPassthrough(reason: fallback.seededSamplingFallbackReason)
@@ -1071,9 +1075,13 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let limit = Swift.min(remaining, blockSize) - 1
         let copy = verified == nil ? promptLookup?.copied(limit: limit) : nil
         var numDraft = copy?.count ?? Swift.min(limit, (blockSizer?.blockSize ?? blockSize) - 1)
+        let measuring = blockSizer?.measuresVerification == true
+        let clipped = measuring && remaining < (blockSizer?.blockSize ?? blockSize)
         guard numDraft > 0 else {
             queuePlainStep()
-            blockSizer?.record(drafted: 0, accepted: 0, duration: roundStart.duration(to: .now))
+            if !clipped {
+                blockSizer?.record(drafted: 0, accepted: 0, duration: roundStart.duration(to: .now))
+            }
             return
         }
 
@@ -1259,7 +1267,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             eval([draftTokens] + (proposal.map { [$0] } ?? []))
             draftEnd = .now
         }
-        let verifyBegan = observeChatRound == nil ? nil : ContinuousClock.now
+        let timeVerification = observeChatRound != nil || measuring
+        let verifyBegan = timeVerification ? ContinuousClock.now : nil
         // Verify [bonus, draft_1, ..., draft_numDraft] and retain the hidden rows.
         var verifyState = state
         verifyState[mtpEmitFlagKey] = true
@@ -1439,7 +1448,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         )
 
         if museTimings != nil, treeTokens == nil { settleEnd = .now }
-        let commitBegan = observeChatRound == nil ? nil : ContinuousClock.now
+        let commitBegan = timeVerification ? ContinuousClock.now : nil
         // A single remaining output needs no further head update.
         let lastDraft = qwen4ChatPlan != nil && remaining <= accepted + 2
         let retireHead = qwen4ChatPlan == .earlyExit && !lastDraft && shouldStopQwen4ChatDrafts
@@ -1519,9 +1528,14 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // shared K/V and the next round transitions to passthrough.
         kvCachePlan.apply(to: mainCacheStorage)
         // Copy acceptance and cost do not estimate the next DFlash proposal.
-        if copy == nil {
+        if copy == nil, !clipped, !measuring || copiesBefore == qwen4CopyRounds {
+            var verification: Duration?
+            if measuring, let verifyBegan, let commitBegan {
+                verification = verifyBegan.duration(to: commitBegan)
+            }
             blockSizer?.record(
-                drafted: numDraft, accepted: accepted, duration: roundStart.duration(to: .now))
+                drafted: numDraft, accepted: accepted, duration: roundStart.duration(to: .now),
+                verification: verification)
         }
 
         y = .init(tokens: emittedFinalToken)

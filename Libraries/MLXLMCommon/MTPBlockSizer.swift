@@ -54,11 +54,18 @@ struct MTPBlockSizer {
     private let parallelDraft: Bool
     private var rounds = 0
 
-    init(maximumBlockSize: Int, parallelDraft: Bool = false) {
+    private var measured: MTPVerificationCostSizer?
+    var measuresVerification: Bool { measured != nil }
+
+    init(
+        maximumBlockSize: Int, parallelDraft: Bool = false,
+        measured: MTPVerificationCostSizer? = nil
+    ) {
         precondition(maximumBlockSize >= 2, "an MTP round verifies at least one draft")
         self.parallelDraft =
             parallelDraft && maximumBlockSize >= 8 && maximumBlockSize.nonzeroBitCount == 1
-        if self.parallelDraft { blockSize = maximumBlockSize }
+        self.measured = measured
+        if self.parallelDraft && measured == nil { blockSize = maximumBlockSize }
         roundTimes = Array(repeating: [], count: maximumBlockSize)
     }
 
@@ -71,7 +78,16 @@ struct MTPBlockSizer {
     ///   - drafted: the drafts the round verified, zero for a plain decoding step.
     ///   - accepted: the drafts the round kept.
     ///   - duration: the time from the start of the round to its emitted tokens.
-    mutating func record(drafted: Int, accepted: Int, duration: Duration) {
+    ///   - verification: interval through acceptance readback on measured rounds.
+    mutating func record(
+        drafted: Int, accepted: Int, duration: Duration, verification: Duration? = nil
+    ) {
+        if measuresVerification {
+            measured?.record(
+                drafted: drafted, accepted: accepted, duration: duration, verification: verification)
+            blockSize = measured?.blockSize ?? 1
+            return
+        }
         rounds += 1
         let fade = pow(1 - Self.memory, Double(accepted + 1))
         kept = kept * fade + Double(accepted)
