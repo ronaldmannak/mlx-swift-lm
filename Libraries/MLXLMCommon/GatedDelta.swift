@@ -423,3 +423,70 @@ public func gatedDeltaUpdate(
 
     return gatedDeltaOps(q: q, k: k, v: v, g: g, beta: beta, state: state, mask: mask)
 }
+
+// MARK: - Qwen 4 two-draft verification
+
+/// Reuse the original FP32 decay, learning rate, keys and values on rejection.
+/// Each retained prefix needs only a state, without queries or another output.
+enum Qwen4DeltaReplay {
+    // Match MLX gated_delta_seq's four consecutive key elements per SIMD lane.
+    // Input layout is [1, 3, heads, 128]. Each key serves two value heads.
+    private static let stateOnly = MLXFast.metalKernel(
+        name: "qwen4_delta_prefix",
+        inputNames: ["keys", "values", "decay", "rate", "initial"],
+        outputNames: ["updated"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint row = thread_position_in_grid.y;
+            const uint head = thread_position_in_grid.z;
+            const uint first = (head * 128 + row) * 128 + lane * 4;
+            float s[4];
+            for (int i = 0; i < 4; ++i) s[i] = initial[first + i];
+            for (int t = 0; t < Steps; ++t) {
+                const uint hv = t * 32 + head;
+                const uint base = (hv / 2) * 128 + lane * 4;
+                float prediction = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    s[i] = s[i] * decay[hv];
+                    prediction += s[i] * keys[base + i];
+                }
+                prediction = simd_sum(prediction);
+                const float delta = (values[hv * 128 + row] - prediction) * rate[hv];
+                for (int i = 0; i < 4; ++i) {
+                    s[i] = s[i] + keys[base + i] * delta;
+                }
+            }
+            for (int i = 0; i < 4; ++i) updated[first + i] = s[i];
+            """,
+        ensureRowContiguous: true)
+
+    static func run(
+        q: MLXArray, k: MLXArray, v: MLXArray, a: MLXArray, b: MLXArray,
+        aLog: MLXArray, dtBias: MLXArray, initial: MLXArray?
+    ) -> (output: MLXArray, state: MLXArray, replay: (Int) -> MLXArray)? {
+        guard let initial, initial.shape == [1, 32, 128, 128], initial.dtype == .float32,
+            q.shape == [1, 3, 16, 128], k.shape == q.shape, v.shape == [1, 3, 32, 128],
+            a.shape == [1, 3, 32], b.shape == a.shape, aLog.shape == [32], dtBias.shape == [32],
+            Device.defaultDevice().deviceType == .gpu
+        else { return nil }
+
+        let queries = q.asType(.float32)
+        let keys = k.asType(.float32)
+        let values = v.asType(.float32)
+        let decay = computeGatedDeltaG(aLog, a, dtBias).asType(.float32)
+        let rate = sigmoid(b).asType(.float32)
+        let result = MLXFast.gatedDeltaUpdate(
+            queries: queries, keys: keys, values: values, gamma: decay, beta: rate,
+            initialState: initial)
+        return (
+            result.output.asType(q.dtype), result.state,
+            { count in
+                precondition(count == 1 || count == 2)
+                return stateOnly(
+                    [keys, values, decay, rate, initial], template: [("Steps", count)],
+                    grid: (32, 128, 32), threadGroup: (32, 4, 1),
+                    outputShapes: [initial.shape], outputDTypes: [.float32])[0]
+            }
+        )
+    }
+}
