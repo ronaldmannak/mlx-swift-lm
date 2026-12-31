@@ -241,6 +241,30 @@ package final class ExpertBank {
         return (rows, copies.count)
     }
 
+    // An incoming prompt can use rows already held for decode. Keep the prompt
+    // axis intact so the sorted quantized kernels see identical inputs.
+    func fillPrompt(
+        _ ids: [Int], offset: Int, from bank: ExpertBank,
+        read: @Sendable (Int, Int, [UnsafeMutableRawBufferPointer]) -> Void
+    ) -> Int {
+        precondition(bank !== self && bank.planes.map(\.stride) == planes.map(\.stride))
+        nonisolated(unsafe) let source = bank.addresses
+        let strides = planes.map(\.stride)
+        let hits = ids.compactMap { id in bank.slots[id + offset].map { (id, $0) } }
+        let resident = Dictionary(uniqueKeysWithValues: hits)
+        withExtendedLifetime(bank) {
+            fill(ids.map { ($0, $0) }, group: 3) { id, first, rows in
+                guard let slot = resident[id] else { return read(id, first, rows) }
+                for (i, row) in rows.enumerated() {
+                    let plane = i + first
+                    row.baseAddress!.copyMemory(
+                        from: source[plane] + slot * strides[plane], byteCount: strides[plane])
+                }
+            }
+        }
+        return resident.count
+    }
+
     /// Seed a disjoint set of decode slots from the current prompt projection.
     /// Each worker owns one target row. The prompt bank is immutable until they return.
     func retainPromptRows(_ ids: [Int], offset: Int, from prompt: ExpertBank) -> Int {
