@@ -799,6 +799,9 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
     /// modulo the window. Prefill sets it, and speculative commits keep it.
     var ringOrigin = 0
 
+    /// Position the next one-token write would occupy in attention order.
+    package var nextAttentionSlot: Int { (offset - ringOrigin) % maxCacheSize }
+
     /// In ring layout all rows are live, with `idx...` preceding `keep ..< idx`.
     /// At the end of the buffer the ring is already in temporal order. Otherwise,
     /// temporal layout holds only the first `idx` rows, even when `offset` is larger.
