@@ -3,6 +3,7 @@
 #if MLX_LM_BUFFER_BENCHMARK && canImport(Metal)
 import Foundation
 import MLX
+import Synchronization
 
 /// Per-process experiment settings. Read once, and log only phases that actually run.
 enum CommandBufferBenchmark {
@@ -18,6 +19,13 @@ enum CommandBufferBenchmark {
     enum Policy: Equatable, Sendable {
         case platform
         case limits(Int32, Int32)
+
+        static func parse(_ operations: Substring, _ megabytes: Substring) -> Policy? {
+            if operations == "default", megabytes == "default" { return .platform }
+            guard let ops = Int32(operations), let mb = Int32(megabytes), ops > 0, mb > 0
+            else { return nil }
+            return .limits(ops, mb)
+        }
 
         var label: String {
             switch self {
@@ -43,18 +51,67 @@ enum CommandBufferBenchmark {
         for entry in value.split(separator: ",", omittingEmptySubsequences: false) {
             let fields = entry.split(separator: ":", omittingEmptySubsequences: false)
             guard fields.count == 3, let phase = Phase(rawValue: String(fields[0])),
-                result[phase] == nil
+                result[phase] == nil, let policy = Policy.parse(fields[1], fields[2])
             else { return nil }
-            if fields[1] == "default", fields[2] == "default" {
-                result[phase] = .platform
-            } else {
-                guard let ops = Int32(fields[1]), let mb = Int32(fields[2]), ops > 0, mb > 0
-                else { return nil }
-                result[phase] = .limits(ops, mb)
-            }
+            result[phase] = policy
         }
         return result
     }
+
+    /// A new row count selects a band on the next submission, independently per iterator.
+    struct RowSchedule: Sendable {
+        private final class Band: Sendable {
+            let minimum: Int
+            let policy: Policy
+            private let announced = Atomic<Bool>(false)
+
+            init(minimum: Int, policy: Policy) {
+                self.minimum = minimum
+                self.policy = policy
+            }
+
+            func activate(log: (String) -> Void) -> Policy {
+                if !announced.load(ordering: .relaxed),
+                    !announced.exchange(true, ordering: .relaxed)
+                {
+                    log("MLX_LM_BENCH_BUFFER_ROWS applied \(minimum):\(policy.label)")
+                }
+                return policy
+            }
+        }
+
+        private let bands: [Band]
+
+        init?(_ value: String) {
+            var parsed = [Band]()
+            for entry in value.split(separator: ",", omittingEmptySubsequences: false) {
+                let fields = entry.split(separator: ":", omittingEmptySubsequences: false)
+                guard fields.count == 3, let minimum = Int(fields[0]),
+                    minimum > (parsed.last?.minimum ?? 0),
+                    let policy = Policy.parse(fields[1], fields[2])
+                else { return nil }
+                parsed.append(Band(minimum: minimum, policy: policy))
+            }
+            guard !parsed.isEmpty else { return nil }
+            bands = parsed
+        }
+
+        func resolve(rows: Int, explicit: Policy?, log: (String) -> Void) -> Policy? {
+            guard rows > 0 else { return nil }
+            if let explicit { return explicit }
+            return bands.last { $0.minimum <= rows }?.activate(log: log)
+        }
+    }
+
+    private static let rowSchedule: RowSchedule? = {
+        let key = "MLX_LM_BENCH_BUFFER_ROWS"
+        guard let value = ProcessInfo.processInfo.environment[key] else { return nil }
+        guard let schedule = RowSchedule(value) else {
+            FileHandle.standardError.write(Data("\(key) invalid, ignored\n".utf8))
+            return nil
+        }
+        return schedule
+    }()
 
     private static let settings: [Phase: Policy] = {
         guard let value = ProcessInfo.processInfo.environment["MLX_LM_BENCH_BUFFERS"] else {
@@ -81,7 +138,11 @@ enum CommandBufferBenchmark {
     static func decodePolicy(rows: Int) -> Policy? {
         guard let phase = Phase.decode(rows: rows), Device.defaultDevice().deviceType == .gpu
         else { return nil }
-        return phase == .solo ? solo : batch
+        let explicit = phase == .solo ? solo : batch
+        guard let rowSchedule else { return explicit }
+        return rowSchedule.resolve(rows: rows, explicit: explicit) { message in
+            FileHandle.standardError.write(Data((message + "\n").utf8))
+        }
     }
 
     static func verification<T>(_ work: () -> T) -> T {

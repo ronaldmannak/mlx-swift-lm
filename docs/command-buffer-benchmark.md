@@ -16,6 +16,8 @@ xcodebuild test -scheme mlx-swift-lm-Package -destination 'platform=macOS' \
   -only-testing:MLXLMTests/CommandBufferBenchmarkTests
 ```
 
+See [the row schedule](command-buffer-row-schedule.md) for the separate multi-row tests.
+
 Confirm that all six test methods ran. Use a fresh process for each
 measurement. In Xcode, pass the setting to the benchmark process in the
 scheme. With a standalone executable, set it in its environment.
