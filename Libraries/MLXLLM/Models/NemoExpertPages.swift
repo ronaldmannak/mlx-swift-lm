@@ -263,6 +263,15 @@ final class NemoExpertPages {
             staging = rows < bank.capacity ? NemoExpertStaging(bank: bank) : nil
         }
 
+        func forecast(_ guess: MLXArray) {
+            guard let mode = stageMode, mode.predicts else { return }
+            let ids = mode.candidates(guess.asArray(UInt32.self), k: guess.dim(-1))
+            lock.withLock {
+                guard let staging, let directory else { return }
+                issued += staging.start(ids, directory: directory, parts: tensors)
+            }
+        }
+
         func replay() {
             lock.withLock {
                 guard stageMode == .oracle || stageMode == .legacy else { return }

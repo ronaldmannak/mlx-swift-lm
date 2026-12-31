@@ -10,6 +10,25 @@ import MLXLMCommon
 final class NemoExpertStaging {
     enum Mode: String {
         case reserve, trace, legacy, oracle
+        case live, ranked, updated, selective
+
+        var predicts: Bool { self == .live || self == .ranked || afterMixer }
+        var afterMixer: Bool { self == .updated || self == .selective }
+
+        // The fused router returns each token's strongest route first. Visit
+        // equal ranks across all MTP rows before spending slots on weaker ranks.
+        func candidates(_ ids: [UInt32], k: Int) -> [Int] {
+            guard predicts, k > 0, ids.count.isMultiple(of: k) else { return [] }
+            if self == .live { return ids.map(Int.init) }
+            let limit = self == .updated ? k : min(k, 4)
+            var result = [Int]()
+            for rank in 0 ..< limit {
+                for i in stride(from: rank, to: ids.count, by: k) {
+                    result.append(Int(ids[i]))
+                }
+            }
+            return result
+        }
 
         func shouldReplay(sourcePartial: Bool, destinationPartial: Bool, decoding: Bool) -> Bool {
             decoding && destinationPartial

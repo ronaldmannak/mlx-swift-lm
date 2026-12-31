@@ -992,6 +992,21 @@ private final class NemoBlock: Module {
         var early: (MLXArray, MLXArray)?
         var shortcutInput: MLXArray?
         var destination: NemoExpertPages.Layer?
+        var prediction: MLXArray?
+        let decoding = streams.dim(1) == 1 || verification != nil
+        func forecast(_ source: MLXArray, afterMixer: Bool) -> MLXArray? {
+            guard decoding, let next, let moe = next.mlp as? NemoMoE,
+                let page = moe.pages, let mode = page.stageMode, mode.predicts,
+                mode.afterMixer == afterMixer, page.prefetch, let norm = next.shortcutNorm,
+                let weight = next.shortcutWeight
+            else { return nil }
+            destination = page
+            let approximation = norm(readStreams(source, weight))
+            return moe.route(approximation, verifying: verification != nil).0
+        }
+        func stageNext() {
+            if let prediction { destination?.forecast(prediction) } else { destination?.replay() }
+        }
         if streams.dim(1) == 1 || verification != nil, let moe = mlp as? NemoMoE,
             moe.pages?.prefetch == true,
             let shortcutNorm, let shortcutWeight
@@ -999,8 +1014,13 @@ private final class NemoBlock: Module {
             let input = shortcutNorm(readStreams(streams, shortcutWeight))
             shortcutInput = input
             let route = moe.route(input, verifying: verification != nil)
-            asyncEval(route.0)
             early = route
+        }
+        prediction = forecast(streams, afterMixer: false)
+        if let early {
+            if let prediction { asyncEval(early.0, prediction) } else { asyncEval(early.0) }
+        } else if let prediction {
+            asyncEval(prediction)
         }
         if let next, let page = (next.mlp as? NemoMoE)?.pages,
             page.stageMode?.shouldReplay(
@@ -1031,15 +1051,25 @@ private final class NemoBlock: Module {
         }
         let y = attnConnection.write(streams, update)
         guard let ffnConnection, let postNorm else { return y }
+        if let later = forecast(y, afterMixer: true) {
+            prediction = later
+            asyncEval(later)
+        }
         let input = postNorm(readStreams(y, ffnConnection.readWeight))
         if let moe = mlp as? NemoMoE, let shortcutNorm, let shortcutWeight {
             // Routed experts read the pre-attention streams, shared experts the updated ones.
             let shortcut = shortcutInput ?? shortcutNorm(readStreams(streams, shortcutWeight))
-            return ffnConnection.write(
+            let output = ffnConnection.write(
                 y,
                 moe(
                     input, shortcut: shortcut, early: early, verifying: verification != nil,
-                    stage: { destination?.replay() }))
+                    stage: stageNext))
+            if early == nil, prediction != nil {
+                // Keep resident computation in flight while reading only the forecast.
+                asyncEval(output)
+                stageNext()
+            }
+            return output
         }
         guard let dense = mlp as? NemoMLP else {
             preconditionFailure("Missing NemoChonk feed-forward layer")
@@ -1222,7 +1252,7 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
         for (i, layer) in pages.layers {
             try layer.configureStaging(mode, trace: trace[i] ?? [])
         }
-        if mode == .legacy || mode == .oracle {
+        if mode == .legacy || mode == .oracle || mode.predicts {
             let ids = pages.layers.keys.sorted()
             model.ahead = Dictionary(uniqueKeysWithValues: zip(ids, ids.dropFirst()))
         }
