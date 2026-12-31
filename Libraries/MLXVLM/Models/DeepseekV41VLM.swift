@@ -196,7 +196,8 @@ extension DeepseekV41VLM: BatchDecodableModel, ResumableMediaPrefillModel {
         languageModel.prefillChunk(prompt, range: range, cache: cache)
     }
 
-    package func mediaPrefill(_ input: LMInput, prefill: PrefillParameters) throws -> MediaPrefill?
+    package func mediaPrefill(_ input: LMInput, prefill: PrefillParameters) throws
+        -> BatchRowPrefill?
     {
         let ids = input.text.tokens
         guard input.audio == nil, input.video == nil, input.text.masksNothing,
@@ -211,7 +212,7 @@ extension DeepseekV41VLM: BatchDecodableModel, ResumableMediaPrefillModel {
         let encoded = try encodeImages(input)
         let tokens = ids.reshaped(-1)
         let chunks = prefill.chunkRanges(total: tokens.size, reserving: 1)
-        return MediaPrefill(chunks: chunks) { [languageModel] range, cache in
+        return BatchRowPrefill(chunks: chunks) { [languageModel] range, cache in
             LMOutput(
                 logits: languageModel.multimodalLogits(
                     tokens: tokens[.newAxis, range],

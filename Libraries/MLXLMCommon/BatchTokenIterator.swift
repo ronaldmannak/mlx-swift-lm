@@ -11,10 +11,10 @@ import MLXNN
 /// ``BatchTokenIterator/remove(_:)`` gets no terminal event.
 public enum BatchEvent: Sendable {
     /// Prefill progress for the queued row that got a prefill chunk this step, in prompt
-    /// tokens. Emitted for a ``ResumablePrefillModel`` only, once per chunk; `processed ==
+    /// tokens. Emitted once per chunk for resumable rows only; `processed ==
     /// total` marks the final chunk, after which the row joins the batch and its first `.token`
     /// comes with the next step. An earlier `.prefill` means the chunk was submitted to the
-    /// GPU, not that it finished; the final one means the row's cache is ready. Other models
+    /// GPU, not that it finished; the final one means the row's cache is ready. Other rows
     /// prefill a queued prompt whole within one
     /// ``BatchTokenIterator/next()`` and report no `.prefill`.
     case prefill(id: Int, processed: Int, total: Int)
@@ -75,7 +75,8 @@ public struct BatchRowCacheSnapshot {
 /// Opting into Qwen4 grouped prefill allows one bounded wave per step. Unadmitted
 /// rows remain queued while the active batch continues decoding.
 ///
-/// For a ``ResumablePrefillModel``, each ``next()`` instead decodes first and then feeds at
+/// For a ``ResumablePrefillModel`` or a row eligible for
+/// ``PrefillParameters/interleaveQwen35Text``, each ``next()`` decodes first and then feeds at
 /// most one prefill chunk of the first queued prompt (first in, first out), reporting it as
 /// `.prefill`. ``PrefillParameters/decodeStepsPerChunk`` controls how often a step
 /// also prefills while rows decode. A step that only prefills returns `[.prefill(…)]`, so it is
@@ -158,6 +159,7 @@ public struct BatchTokenIterator {
 
     private let model: any LanguageModel
     private let resumableModel: (any ResumablePrefillModel)?
+    private let textPrefillModel: (any BatchTextPrefillModel)?
     private let sampler: LogitSampler
     private let processor: LogitProcessor?
     private let stopTokens: Set<Int>
@@ -213,7 +215,7 @@ public struct BatchTokenIterator {
         var row: Row
         let prompt: [Int]
         let cache: [KVCache]?
-        /// The row's prefill so far, for a ``ResumablePrefillModel``.
+        /// The row's prefill so far, if it can resume.
         var resume: Resume?
         /// The full model input, such as a prompt with images, when the row was queued with one.
         var input: LMInput? = nil
@@ -230,7 +232,7 @@ public struct BatchTokenIterator {
         let cache: [KVCache]
         let prompt: LMInput.Text
         let chunks: [Range<Int>]
-        let media: MediaPrefill?
+        let plan: BatchRowPrefill?
         var next = 0
         /// The last chunk's marker, waited on after the next chunk is submitted, so at most two
         /// chunks are in flight. Not the cache arrays themselves: a cache that writes in place
@@ -313,6 +315,13 @@ public struct BatchTokenIterator {
     ) {
         self.model = model
         self.resumableModel = model as? any ResumablePrefillModel
+        if prefill.interleaveQwen35Text, prefill.chunking != .unchunked,
+            let textModel = model as? any BatchTextPrefillModel, textModel.supportsBatchTextPrefill
+        {
+            self.textPrefillModel = textModel
+        } else {
+            self.textPrefillModel = nil
+        }
         self.sampler = sampler
         self.processor = processor
         self.stopTokens = stopTokens
@@ -675,11 +684,12 @@ public struct BatchTokenIterator {
             if let invalidation { throw invalidation }
             guard !rows.isEmpty || !pending.isEmpty else { return nil }
 
-            if let resumableModel {
+            if resumableModel != nil || pending.first.map(interleavesText) == true {
                 return try resumableStep(
-                    resumableModel, capturingPrompts: promptIDs, into: &promptSnapshots,
+                    capturingPrompts: promptIDs, into: &promptSnapshots,
                     capturing: ids, into: &snapshots)
             }
+            decodeOnlyStepsRemaining = 0
             // A bounded Qwen4 wave may leave later rows queued.
             var events =
                 pending.isEmpty
@@ -700,12 +710,20 @@ public struct BatchTokenIterator {
         }
     }
 
-    /// One step for a ``ResumablePrefillModel``: decode first, then prefill at most one chunk
+    // A partially fed row must finish its own plan even if the host changes scheduling.
+    private func interleavesText(_ item: Pending) -> Bool {
+        guard textPrefillModel != nil else { return false }
+        return item.resume != nil
+            || (item.isText && item.cache == nil && prefillStepSize == nil
+                && item.prompt.count > prefill.resolvedStepSize())
+    }
+
+    /// One resumable step, decode first, then prefill at most one chunk
     /// of the first queued row when due. The final chunk is the forward whose logits give the
     /// row's first sample; the row then joins the rows, and its first token comes with the
     /// next step.
     private mutating func resumableStep(
-        _ model: any ResumablePrefillModel, capturingPrompts promptIDs: Set<Int>,
+        capturingPrompts promptIDs: Set<Int>,
         into promptSnapshots: inout [BatchRowCacheSnapshot], capturing ids: Set<Int>,
         into snapshots: inout [BatchRowCacheSnapshot]
     ) throws -> [BatchEvent] {
@@ -742,7 +760,7 @@ public struct BatchTokenIterator {
                     if events.isEmpty && progress.isEmpty { throw CancellationError() }
                 } else if !pending.isEmpty {
                     progress += prefillStep(
-                        model, capturingPrompts: promptIDs, into: &promptSnapshots)
+                        capturingPrompts: promptIDs, into: &promptSnapshots)
                 }
             }
             events += progress
@@ -760,7 +778,7 @@ public struct BatchTokenIterator {
     /// Feeds one chunk of the first queued row's prefill. Returns its `.prefill` progress, and
     /// on the final chunk the row joins the rows; or a `.failed` event when it cannot.
     private mutating func prefillStep(
-        _ model: any ResumablePrefillModel, capturingPrompts promptIDs: Set<Int>,
+        capturingPrompts promptIDs: Set<Int>,
         into promptSnapshots: inout [BatchRowCacheSnapshot]
     ) -> [BatchEvent] {
         var item = pending[0]
@@ -793,31 +811,43 @@ public struct BatchTokenIterator {
                 let rowCache = try rowCache(for: item, joining: [], admittedState: nil)
                 item.row.promptPositionCount = promptPositionCount(for: item, cache: rowCache)
                 let prompt = LMInput.Text(tokens: MLXArray(item.prompt.map { Int32($0) }))
-                let media: MediaPrefill?
-                if let forward = item.mediaForward {
-                    media = MediaPrefill(
-                        chunks: model.prefillChunks(for: prompt, prefill: rowPrefill),
-                        forward: forward)
-                } else {
-                    media = try (model as? any ResumableMediaPrefillModel)?.mediaPrefill(
-                        item.input ?? LMInput(text: prompt), prefill: rowPrefill)
-                }
-                resume = Resume(
-                    prefill: rowPrefill, cache: rowCache, prompt: prompt,
-                    chunks: media?.chunks
+                let plan: BatchRowPrefill?
+                let chunks: [Range<Int>]
+                if let model = resumableModel {
+                    if let forward = item.mediaForward {
+                        plan = BatchRowPrefill(
+                            chunks: model.prefillChunks(for: prompt, prefill: rowPrefill),
+                            forward: forward)
+                    } else {
+                        plan = try (model as? any ResumableMediaPrefillModel)?.mediaPrefill(
+                            item.input ?? LMInput(text: prompt), prefill: rowPrefill)
+                    }
+                    chunks =
+                        plan?.chunks
                         ?? Qwen4SharedPrefix.remainingChunks(
                             cache: rowCache, total: total, prefill: rowPrefill)
-                        ?? model.prefillChunks(for: prompt, prefill: rowPrefill),
-                    media: media)
+                        ?? model.prefillChunks(for: prompt, prefill: rowPrefill)
+                } else if let textPrefillModel {
+                    let textPlan = try textPrefillModel.batchTextPrefill(
+                        prompt, prefill: rowPrefill)
+                    plan = textPlan
+                    chunks = textPlan.chunks
+                } else {
+                    throw KVCacheError(message: "No resumable prefill provider")
+                }
+                resume = Resume(
+                    prefill: rowPrefill, cache: rowCache, prompt: prompt, chunks: chunks, plan: plan
+                )
                 item.input = nil
             }
             if resume.next < resume.chunks.count {
                 let range = resume.chunks[resume.next]
                 try autoreleasepool {
-                    if let media = resume.media {
-                        _ = media.forward(range, resume.cache)
-                    } else {
-                        model.prefillChunk(resume.prompt, range: range, cache: resume.cache)
+                    if let plan = resume.plan {
+                        _ = plan.forward(range, resume.cache)
+                    } else if let resumableModel {
+                        resumableModel.prefillChunk(
+                            resume.prompt, range: range, cache: resume.cache)
                     }
                     // Submit this chunk, even for a model that leaves its cache writes lazy,
                     // then wait for the previous one: the CPU builds the next chunk's graph
@@ -844,8 +874,8 @@ public struct BatchTokenIterator {
             // The remainder the chunks leave, as the model's `prepare` leaves it.
             let start = resume.chunks.last?.upperBound ?? 0
             let output: LMOutput
-            if let media = resume.media {
-                output = media.forward(start ..< total, resume.cache)
+            if let plan = resume.plan {
+                output = plan.forward(start ..< total, resume.cache)
             } else {
                 let remainder = resume.prompt[start...]
                 output = model.nextTokenLogits(
@@ -1072,6 +1102,12 @@ public struct BatchTokenIterator {
         var events: [BatchEvent] = []
         if let groupedModel = qwen4GroupingModel {
             queued = qwen4Wave(groupedModel, events: &events)
+        } else if textPrefillModel != nil,
+            let boundary = original.firstIndex(where: interleavesText)
+        {
+            // Do not drain a later resumable prompt behind an ordinary short or cached row.
+            queued = Array(original[..<boundary])
+            pending.removeFirst(boundary)
         } else {
             queued = original
             pending = []
@@ -1583,8 +1619,8 @@ public func batchGenerate(
     return ids.map { results[$0] ?? [] }
 }
 
-/// A pending row owns its projected features until it joins the batch or is removed.
-package struct MediaPrefill {
+/// A pending row owns its forward and any position or media state until join or removal.
+package struct BatchRowPrefill {
     let chunks: [Range<Int>]
     package let forward: (Range<Int>, [KVCache]) -> LMOutput
 
@@ -1594,9 +1630,17 @@ package struct MediaPrefill {
     }
 }
 
+/// Only used by the batch iterator for cold token prompts. Unlike ResumablePrefillModel,
+/// a row can carry model state through its final forward without opting into MTP prefill.
+package protocol BatchTextPrefillModel: BatchedGenerationStateProviding {
+    var supportsBatchTextPrefill: Bool { get }
+    func batchTextPrefill(_ prompt: LMInput.Text, prefill: PrefillParameters) throws
+        -> BatchRowPrefill
+}
+
 package protocol ResumableMediaPrefillModel: ResumablePrefillModel {
     /// Return nil for an ordinary text prompt.
-    func mediaPrefill(_ input: LMInput, prefill: PrefillParameters) throws -> MediaPrefill?
+    func mediaPrefill(_ input: LMInput, prefill: PrefillParameters) throws -> BatchRowPrefill?
 }
 
 /// The tower can share a forward. Text caches and placeholder validation stay per row.

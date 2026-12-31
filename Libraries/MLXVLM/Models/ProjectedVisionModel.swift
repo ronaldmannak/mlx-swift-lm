@@ -73,7 +73,8 @@ where
         decoder.prefillChunk(prompt, range: range, cache: cache)
     }
 
-    package func mediaPrefill(_ input: LMInput, prefill: PrefillParameters) throws -> MediaPrefill?
+    package func mediaPrefill(_ input: LMInput, prefill: PrefillParameters) throws
+        -> BatchRowPrefill?
     {
         guard input.audio == nil, input.video == nil else {
             throw VLMError.processing("Expected images or text")
@@ -82,7 +83,7 @@ where
         let encoded = try encodeImages(input)
         let tokens = input.text.tokens.reshaped(-1)
         let chunks = prefill.chunkRanges(total: tokens.size, reserving: 1)
-        return MediaPrefill(chunks: chunks) { [decoder] range, cache in
+        return BatchRowPrefill(chunks: chunks) { [decoder] range, cache in
             let chunk = encoded.slice(range)
             // The original grid already includes this prompt's preceding chunks.
             // Only the portion of the cache predating this prompt is missing.
