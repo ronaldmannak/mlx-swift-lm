@@ -143,7 +143,11 @@ package struct NemotronHExpertPages {
                 return output.squeezed(axis: -2)
             }
 
+            #if MLX_LM_NATIVE_ID_READBACK
+            let ids = HostIDReadback.routeIndices(routes)
+            #else
             let ids = routes.asArray(Int32.self).map(Int.init)
+            #endif
             let groups =
                 sorted
                 ? expertRowGroups(ids, rows: ids.count, capacity: capacity) : [0 ..< ids.count]

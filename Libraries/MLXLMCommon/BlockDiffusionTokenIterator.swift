@@ -358,7 +358,11 @@ public struct BlockDiffusionTokenIterator: TokenIteratorProtocol {
         }
 
         eval(argmaxCanvas)
+        #if MLX_LM_NATIVE_ID_READBACK
+        pendingTokens = HostIDReadback.integers(argmaxCanvas.flattened())
+        #else
         pendingTokens = argmaxCanvas.flattened().asArray(Int.self)
+        #endif
         pendingIndex = 0
         committedPendingIndex = 0
     }

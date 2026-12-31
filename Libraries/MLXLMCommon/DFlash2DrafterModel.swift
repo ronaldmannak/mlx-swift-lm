@@ -172,7 +172,12 @@ package struct OrderedDFlash2Acceptance {
             return append(winners.item(Int32.self), request: request)
         }
         // Synchronize the pair once. A correction invalidates every later prediction.
-        for winner in winners.asArray(Int32.self) {
+        #if MLX_LM_NATIVE_ID_READBACK
+        let values = HostIDReadback.signed32(winners)
+        #else
+        let values = winners.asArray(Int32.self)
+        #endif
+        for winner in values {
             if !append(winner, request: request) { return false }
         }
         return true
