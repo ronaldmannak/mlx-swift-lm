@@ -229,9 +229,118 @@ private struct Trial {
     }
 }
 
+private struct CascadePrompt: Decodable {
+    let name: String
+    let ids: [Int32]
+}
+
+// TokenIterator returns the previous sample while scheduling another. Retain
+// the last pending sample so the benchmark never launches an extra forward.
+private final class CascadeSample: LogitProcessor {
+    private(set) var latest: MLXArray?
+
+    func prompt(_ prompt: MLXArray) { latest = nil }
+    func process(logits: MLXArray) -> MLXArray { logits }
+    func didSample(token: MLXArray) { latest = token }
+
+    func copy() -> CascadeSample {
+        let result = CascadeSample()
+        result.latest = latest
+        return result
+    }
+}
+
+private func cascadeSuite(_ args: [String]) throws {
+    guard args.count == 6, let slots = Int(args[4]), slots == 0 || (6 ... 128).contains(slots),
+        let count = Int(args[5]), (2 ... 4096).contains(count),
+        Device.defaultDevice().deviceType == .gpu
+    else {
+        throw ModelFactoryError.invalidConfiguration(
+            "DeepSeekExpertBench cascadeSuite MODEL PROMPTS.json SLOTS TOKENS")
+    }
+    let directory = URL(fileURLWithPath: args[2], isDirectory: true)
+    let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+    let config = try JSONDecoder().decode(NemotronHConfiguration.self, from: data)
+    let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
+    let prompts = try JSONDecoder().decode(
+        [CascadePrompt].self, from: Data(contentsOf: URL(fileURLWithPath: args[3])))
+    guard !prompts.isEmpty,
+        prompts.allSatisfy({ prompt in
+            (2 ... 4096).contains(prompt.ids.count)
+                && prompt.ids.allSatisfy { (0 ..< config.vocabSize).contains(Int($0)) }
+        })
+    else { throw ModelFactoryError.invalidConfiguration("Invalid Cascade prompts") }
+
+    let full = try NemotronHModel.streamedExpertBytes(directory: directory)
+    guard config.nRoutedExperts == 128, full == 23 * 128 * 2 * 2688 * 1856 * 36 / 64 else {
+        throw ModelFactoryError.invalidConfiguration("Expected Cascade 3 30B affine 4-bit")
+    }
+    let parity = ProcessInfo.processInfo.environment["CASCADE_PARITY"] == "1"
+    func clock() -> Double { parity ? 0 : now() }
+    Memory.cacheLimit = 1 << 30
+    let start = clock()
+    let model: NemotronHModel
+    if slots == 0 {
+        model = NemotronHModel(config)
+        try loadWeights(
+            modelDirectory: directory, model: model, perLayerQuantization: base.perLayerQuantization
+        )
+    } else if let setting = ProcessInfo.processInfo.environment["PICO_CASCADE_POLICY"] {
+        guard let policy = CascadeCache(rawValue: setting) else {
+            throw ModelFactoryError.invalidConfiguration("Unknown Cascade policy")
+        }
+        model = try NemotronHModel.streaming(
+            directory: directory, cacheBytes: full / 128 * slots, strategy: policy)
+    } else {
+        model = try NemotronHModel.streaming(directory: directory, cacheBytes: full / 128 * slots)
+    }
+    model.train(false)
+    eval(model)
+    let load = clock() - start
+    for prompt in prompts {
+        Memory.peakMemory = 0
+        let before = model.cascadeStats
+        let sample = CascadeSample()
+        let begin = clock()
+        var iterator = try TokenIterator(
+            input: LMInput(tokens: MLXArray(prompt.ids)), model: model, processor: sample,
+            sampler: ArgMaxSampler(), maxTokens: count - 1)
+        iterator.synchronizeGeneration()
+        let ready = clock()
+        var ids = [Int]()
+        ids.reserveCapacity(count)
+        while let id = iterator.next() { ids.append(id) }
+        iterator.synchronizeGeneration()
+        if let error = iterator.failure { throw error }
+        guard ids.count == count - 1, let last = sample.latest else {
+            throw ModelFactoryError.invalidConfiguration("Incomplete Cascade generation")
+        }
+        ids.append(last.item(Int.self))
+        let end = clock()
+        let after = model.cascadeStats
+        var result: [String: Any] = [
+            "name": prompt.name, "ids": ids, "requests": after[0] - before[0],
+            "misses": after[1] - before[1], "allocated": after[2], "fullLayers": after[3],
+            "prefillLoads": after[4] - before[4], "hits": after[5] - before[5],
+            "waits": after[6] - before[6],
+        ]
+        if !parity {
+            result["ttft"] = ready - begin
+            result["tps"] = Double(count - 1) / (end - ready)
+            result["peak"] = Memory.peakMemory
+            result["load"] = load
+        }
+        let json = try JSONSerialization.data(withJSONObject: result, options: .sortedKeys)
+        FileHandle.standardOutput.write(Data("cascade ".utf8) + json + Data([10]))
+    }
+}
+
 @main private enum Benchmark {
     static func main() async {
         do {
+            if CommandLine.arguments.dropFirst().first == "cascadeSuite" {
+                return try cascadeSuite(CommandLine.arguments)
+            }
             let trial = try Trial(CommandLine.arguments)
             guard let raw = ProcessInfo.processInfo.environment["DEEPSEEK_WIRED_MIB"] else {
                 return try trial.run(wiredMiB: nil, wiredLimit: nil)
