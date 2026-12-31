@@ -1002,8 +1002,11 @@ final class NemoExpertPages {
                 stride: first.reduce(0) { $0 + $1.stride }, nano: layout.width == 4096,
                 completeLayers: partialPolicy == nil ? 0 : 4)
         }
+        let env = ProcessInfo.processInfo.environment
+        let flashMode = NemoFlashSlots.Mode.resolve(
+            env["PICO_FLASH_POLICY"], width: layout.width,
+            packing: adaptive != nil || !packLayers.isEmpty)
         for (i, tensors) in parts {
-            let env = ProcessInfo.processInfo.environment
             let store = env["MLX_NEMO_PACK_DIR"].map {
                 URL(fileURLWithPath: $0).appendingPathComponent("flash-\(i).npk")
             }
@@ -1016,9 +1019,7 @@ final class NemoExpertPages {
                 build: env["MLX_NEMO_PACK_BUILD"] == "1", prepared: ready[i],
                 calibrate: adaptive?.calibrate == true, layerID: i, flashCache: flashCache,
                 allowFullBank: layout.width == 4096,
-                partialPolicy: partialPolicy,
-                flashMode: layout.width == 7168 && adaptive == nil && packLayers.isEmpty
-                    ? env["PICO_FLASH_POLICY"].flatMap(NemoFlashSlots.Mode.init(rawValue:)) : nil
+                partialPolicy: partialPolicy, flashMode: flashMode
             )
         }
         self.layers = layers

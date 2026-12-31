@@ -2,10 +2,17 @@
 
 import MLXLMCommon
 
-/// An opt-in directory for dense Flash layers. Each layer owns its metadata.
+/// A slot directory for dense Flash layers. Each layer owns its metadata.
 final class NemoFlashSlots {
     enum Mode: String {
         case cpu, parallel, retain, combined, verifyHeat
+
+        static func resolve(_ setting: String?, width: Int, packing: Bool) -> Self? {
+            guard width == 7168, !packing else { return nil }
+            guard let setting else { return .combined }
+            // "legacy" and previously unrecognized settings keep the original path.
+            return Self(rawValue: setting)
+        }
 
         var splitReads: Bool { self == .parallel || self == .combined || self == .verifyHeat }
         var seed: Bool { self == .retain || self == .combined || self == .verifyHeat }
