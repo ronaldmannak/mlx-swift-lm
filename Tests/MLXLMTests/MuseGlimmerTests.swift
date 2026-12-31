@@ -1064,6 +1064,58 @@ struct MuseGlimmerForwardTests {
         #expect(RotatingKVCache(maxSize: 16, keep: 2).attentionTail(5) == nil)
     }
 
+    @Test("Exact history preserves one-token order through wrap and rewind", arguments: [0, 4])
+    func exactHistoryRows(reserve: Int) throws {
+        guard Device.defaultDevice().deviceType == .gpu else { return }
+        let random = MLXRandom.RandomState(seed: 83)
+        func block(_ count: Int) -> (MLXArray, MLXArray) {
+            let k = MLXRandom.normal([1, 2, count, 128], dtype: .float16, key: random)
+            let v = MLXRandom.normal([1, count + 1, 2, 128], dtype: .float16, key: random)
+            return (k, v[0..., 1..., 0..., 0...].swappedAxes(1, 2))
+        }
+        let ring = RotatingKVCache(maxSize: 17, rewindCapacity: reserve)
+        let prompt = block(22)
+        _ = ring.update(keys: prompt.0, values: prompt.1)
+        let reference = try #require(ring.copy() as? RotatingKVCache)
+        let storage = KVCacheStorage([ring], plan: .disabled)
+        // Start with an oversized prefill, then wrap the physical and logical rings separately.
+        for (width, keep, rewind) in [(2, 1, 0), (7, 3, 0), (16, 14, 2), (4, 0, 0), (8, 2, 0)] {
+            let (k, v) = block(width)
+            let control = RotatingStagedKVCache(live: reference)
+            let expected = control.updateRows(keys: k, values: v)
+            let round = try #require(storage.beginRound(maximumPositions: width))
+            let staged = try #require(round.caches[0] as? RotatingStagedKVCache)
+            let actual = try #require(MuseExactHistory.rows(ring, k, v))
+            #expect(arrayEqual(actual.0, concatenated(expected.map(\.0), axis: 0)).item(Bool.self))
+            #expect(arrayEqual(actual.1, concatenated(expected.map(\.1), axis: 0)).item(Bool.self))
+            staged.stageOnly(keys: k, values: v)
+            #expect(ring.offset == reference.offset)
+            storage.commit(round, retaining: keep)
+            if rewind > 0 { #expect(storage.rewindLastRound(rewind) == rewind) }
+            control.commit(retaining: keep - rewind)
+            #expect(ring.offset == reference.offset)
+            let live = try #require(ring.logicalView(tail: 17))
+            let prior = try #require(reference.logicalView(tail: 17))
+            #expect(arrayEqual(live.0, prior.0).item(Bool.self))
+            #expect(arrayEqual(live.1, prior.1).item(Bool.self))
+        }
+    }
+
+    @Test func exactHistoryRejectsIneligibleRows() {
+        func rows(_ count: Int) -> MLXArray { MLXArray.zeros([1, 2, count, 128], dtype: .float16) }
+        let ring = RotatingKVCache(maxSize: 8)
+        _ = ring.update(keys: rows(7), values: rows(7))
+        #expect(MuseExactHistory.rows(ring, rows(4), rows(4)) == nil)
+        _ = ring.update(keys: rows(1), values: rows(1))
+        #expect(MuseExactHistory.rows(ring, rows(1), rows(1)) == nil)
+        #expect(MuseExactHistory.rows(ring, rows(9), rows(9)) == nil)
+        #expect(MuseExactHistory.rows(ring, rows(4), rows(3)) == nil)
+        #expect(MuseExactHistory.rows(ring, rows(4).asType(.float32), rows(4)) == nil)
+        let pinned = RotatingKVCache(maxSize: 8, keep: 2)
+        _ = pinned.update(keys: rows(8), values: rows(8))
+        #expect(MuseExactHistory.rows(pinned, rows(4), rows(4)) == nil)
+    }
+
     @Test func compactTiedNucleusMatchesFullSampler() throws {
         let random = MLXRandom.RandomState(seed: 99)
         let logits = MLXArray([Float(2), 2, 0, -3]).reshaped(1, 4)

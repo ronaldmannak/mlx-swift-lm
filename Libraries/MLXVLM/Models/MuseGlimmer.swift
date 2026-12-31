@@ -615,6 +615,17 @@ private class MuseGlimmerTextAttention: Module {
             let (k, v) = batch.update(keys: keys, values: values)
             output = MLXFast.scaledDotProductAttention(
                 queries: queries, keys: k, values: v, scale: scale, leftPadding: padding)
+        } else if case .verifying = rows, isSliding, slidingWindow == 2048,
+            length == 4 || length == 8,
+            let stage = cache as? any MuseStagedHistory, stage.stagedCount == 0,
+            stage.live.maxSize == slidingWindow, queries.shape == [1, 32, length, 128],
+            queries.dtype == .float16, let (k, v) = MuseExactHistory.rows(stage.live, keys, values)
+        {
+            // Give each query its own native slot order and keep the unaccepted writes staged.
+            output = MLXFast.scaledDotProductAttention(
+                queries: queries.swappedAxes(0, 2), keys: k, values: v, scale: scale, mask: .none
+            ).swappedAxes(0, 2)
+            stage.stageOnly(keys: keys, values: values)
         } else if case .verifying = rows, let cache = cache as? any RowOrderedKVCache,
             cache.canOrderRows
         {
