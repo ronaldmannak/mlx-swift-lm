@@ -43,6 +43,12 @@ public struct PrefillParameters: Sendable {
     /// rows more chances to emit tokens between chunks but can delay new rows.
     public var decodeStepsPerChunk: Int
 
+    /// Let dense Qwen3.5 vision-language readers decode peers between long text chunks.
+    /// BatchTokenIterator applies this only to fresh token-ID prompts with a fixed step
+    /// size. Hosts budgeting batch padding must allow for peer growth during prefill.
+    /// Off by default. Short prompts, supplied caches and full LMInput rows keep ordinary admission.
+    public var interleaveQwen35Text = false
+
     /// Called after each prefill chunk with `(processedPositions, totalPositions)`.
     ///
     /// Positions are the units the model prefills: prompt tokens for text

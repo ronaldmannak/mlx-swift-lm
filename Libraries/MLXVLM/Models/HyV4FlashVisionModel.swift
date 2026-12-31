@@ -214,7 +214,8 @@ public final class HyV4FlashVisionModel: Module, BatchDecodableModel, KVCacheDim
         _ = textForward(prompt.tokens.reshaped(1, -1)[0..., range], cache: cache, lastOnly: true)
     }
 
-    package func mediaPrefill(_ input: LMInput, prefill: PrefillParameters) throws -> MediaPrefill?
+    package func mediaPrefill(_ input: LMInput, prefill: PrefillParameters) throws
+        -> BatchRowPrefill?
     {
         let tokens = input.text.tokens
         guard input.audio == nil, input.text.masksNothing, tokens.size > 0,
@@ -223,7 +224,7 @@ public final class HyV4FlashVisionModel: Module, BatchDecodableModel, KVCacheDim
         guard let media = try encode(input), let positions = media.positions else { return nil }
         let ids = tokens.reshaped(1, -1)
         let chunks = prefillChunks(for: input.text, prefill: prefill)
-        return MediaPrefill(chunks: chunks) { [self] range, cache in
+        return BatchRowPrefill(chunks: chunks) { [self] range, cache in
             // The grid already includes preceding chunks. Add only the earlier turn's offset.
             let base = nextPosition(cache[cache.count - 1], excluding: range.lowerBound)
             let logits = forward(

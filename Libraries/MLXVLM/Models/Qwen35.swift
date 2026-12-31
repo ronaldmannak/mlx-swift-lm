@@ -1839,6 +1839,34 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
         return cache[index].offset
     }
 
+    // Both ordinary and interleaved prefill use one position frame for the full
+    // prompt. Only the final forward hands its rotary delta to the decoding batch.
+    private func windowForward(
+        _ input: LMInput, inputIds: MLXArray, cacheOffset: Int, positionOffset: Int,
+        state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> (Range<Int>, [KVCache]) -> LMOutput {
+        let total = inputIds.dim(-1)
+        let (embeddings, positions, deltas) = try prefillInputs(
+            input, inputIds: inputIds, positionOffset: positionOffset)
+        return { [self] range, cache in
+            let final = range.upperBound == total
+            let output = languageModel(
+                inputIds[0..., range],
+                inputsEmbeds: embeddings.map { $0[0..., range, 0...] },
+                cache: castCache(cache), state: state, mask: nil,
+                positionIds: positions[0..., 0..., range],
+                lastTokenOnly: final && prefill.mtpLastLogitOnly)
+            guard final else { return output }
+            // The offset-frame positions already count the prefix.
+            let delta = deltas - MLXArray(Int32(cacheOffset))
+            var tail = output.state ?? state ?? LMOutput.State()
+            tail[precomputedPositionIdsKey] = nil
+            tail[ropeDeltasKey] = delta
+            if state?[mtpEmitFlagKey] == true { tail[mtpPositionDeltasKey] = delta }
+            return LMOutput(logits: output.logits, state: tail)
+        }
+    }
+
     /// Warm, windowed continuation through an image-bearing remainder — the
     /// windowed forward that `prepare` also delegates to for long prompts.
     ///
@@ -1872,31 +1900,15 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
         let remainderLength = inputIds.dim(-1)
         precondition(remainderLength > 0, "prepareContinuation needs a non-empty remainder")
 
-        let (inputEmbeddings, positionIds, ropeDeltas) = try prefillInputs(
-            input, inputIds: inputIds, positionOffset: positionOffset)
-
-        // Materialize only the cache and any requested hidden rows between windows.
-        // The final window supplies the logits for sampling.
+        let window = try windowForward(
+            input, inputIds: inputIds, cacheOffset: cacheOffset,
+            positionOffset: positionOffset, state: state, prefill: prefill)
         let typedCache = castCache(cache)
         let emitDrafterState = state?[mtpEmitFlagKey] ?? false
         var emittedHiddenStates: [MLXArray] = []
 
-        /// One forward over `range`, slicing positions and embeddings in lockstep.
         func forward(_ range: Range<Int>) -> LMOutput {
-            let output = languageModel(
-                inputIds[0..., range],
-                inputsEmbeds: inputEmbeddings.map { $0[0..., range, 0...] },
-                cache: typedCache,
-                state: state,
-                mask: nil,
-                positionIds: positionIds[0..., 0..., range],
-                // Never the pixels: a non-nil value here clears the carried
-                // anchor and restarts positions at zero.
-                pixelValues: nil,
-                imageGridTHW: nil,
-                videoGridTHW: nil,
-                lastTokenOnly: range.upperBound == remainderLength && prefill.mtpLastLogitOnly
-            )
+            let output = window(range, cache)
             if emitDrafterState, let hidden = output.state?[mtpLastHiddenStatesKey] {
                 emittedHiddenStates.append(hidden)
             }
@@ -1920,21 +1932,12 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
         let lastOutput = forward(processed ..< remainderLength)
         prefill.progress?(remainderLength, remainderLength)
 
-        // Seed the post-image text tail's anchor. The vendor's flat-continuation
-        // branch positions tail token j at `tailCacheOffset + ropeDeltas + j`;
-        // after this remainder `tailCacheOffset = P + remainderLength`, so the
-        // delta the tail needs is the offset-frame `getRopeIndex` delta minus
-        // `P` (which `getRopeIndex` implicitly counted into `remainderLength`).
-        let resumeDelta = ropeDeltas - MLXArray(Int32(cacheOffset))
-        var resumeState = lastOutput.state ?? state ?? LMOutput.State()
-        resumeState[precomputedPositionIdsKey] = nil
-        resumeState[ropeDeltasKey] = resumeDelta
+        var resumeState = lastOutput.state ?? LMOutput.State()
         if emitDrafterState, !emittedHiddenStates.isEmpty {
             resumeState[mtpLastHiddenStatesKey] =
                 emittedHiddenStates.count == 1
                 ? emittedHiddenStates[0]
                 : concatenated(emittedHiddenStates, axis: 1)
-            resumeState[mtpPositionDeltasKey] = resumeDelta
         }
 
         return .logits(LMOutput(logits: lastOutput.logits, state: resumeState))
@@ -2087,6 +2090,23 @@ extension Qwen35 {
 extension Qwen35 {
     public var toolCallFormat: ToolCallFormat? { .qwen35 }
     public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.qwen35 }
+}
+
+extension Qwen35: BatchTextPrefillModel {
+    package var supportsBatchTextPrefill: Bool {
+        type(of: self) == Qwen35.self && !lookupOnly && config.textConfiguration.numExperts == 0
+            && ["qwen3_5", "qwen3_5_vl"].contains(config.modelType)
+    }
+
+    package func batchTextPrefill(
+        _ prompt: LMInput.Text, prefill: PrefillParameters
+    ) throws -> BatchRowPrefill {
+        let ids = prompt.tokens[.newAxis]
+        let forward = try windowForward(
+            LMInput(text: prompt), inputIds: ids, cacheOffset: 0, positionOffset: 0,
+            state: nil, prefill: prefill)
+        return BatchRowPrefill(chunks: prefill.chunkRanges(total: ids.dim(-1)), forward: forward)
+    }
 }
 
 // `Qwen35MoE` inherits this conformance. Merging keeps the rope deltas only: the precomputed
