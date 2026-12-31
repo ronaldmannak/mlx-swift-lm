@@ -384,7 +384,11 @@ package struct Qwen4ExpertPages {
         ) -> MLXArray {
             precondition(capacity != AdaptiveCache.fullCapacity)
             cache?.recordDecodeReadback()
+            #if MLX_LM_BUFFER_BENCHMARK && canImport(Metal)
+            let ids = Qwen4RouteReadback.decode(indices)
+            #else
             let ids = indices.asArray(Int32.self).map { Int($0) }
+            #endif
             forward?.finish()
             guard persistent else {
                 return project(expanded, indices: indices, weights: stage(tensors, ids: ids))

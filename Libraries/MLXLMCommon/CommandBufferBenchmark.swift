@@ -89,4 +89,30 @@ enum CommandBufferBenchmark {
         return verify.apply(work)
     }
 }
+
+/// Only the pooled host path reaches this hook. Never change the type of signed routes.
+enum Qwen4RouteReadback {
+    private static let native: Bool = {
+        let key = "MLX_LM_BENCH_ROUTE_IDS"
+        guard let value = ProcessInfo.processInfo.environment[key] else { return false }
+        guard value == "int32" || value == "native" else {
+            FileHandle.standardError.write(Data("\(key) invalid, ignored\n".utf8))
+            return false
+        }
+        FileHandle.standardError.write(Data("\(key) applied \(value) on uint32\n".utf8))
+        return value == "native"
+    }()
+
+    static func decode(_ indices: MLXArray) -> [Int] {
+        // Avoid logging an activation when no unsigned router actually ran.
+        read(indices, useNative: indices.dtype == .uint32 && native)
+    }
+
+    static func read(_ indices: MLXArray, useNative: Bool) -> [Int] {
+        if useNative && indices.dtype == .uint32 {
+            return indices.asArray(UInt32.self).map { Int($0) }
+        }
+        return indices.asArray(Int32.self).map { Int($0) }
+    }
+}
 #endif

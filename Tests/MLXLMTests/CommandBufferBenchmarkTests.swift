@@ -1,6 +1,7 @@
 // Copyright © 2026 PicoMLX. All rights reserved.
 
 #if MLX_LM_BUFFER_BENCHMARK && canImport(Metal)
+import MLX
 import Testing
 
 @testable import MLXLMCommon
@@ -33,6 +34,16 @@ struct CommandBufferBenchmarkTests {
     ])
     func rejectsMalformedConfiguration(_ value: String) {
         #expect(Bench.parse(value) == nil)
+    }
+
+    @Test func nativeRoutesPreserveOrderAndSignedFallback() {
+        let ids = [0, 255, 12, 12, 5, 128, 255, 0]
+        let unsigned = MLXArray(ids.map { UInt32($0) }).reshaped(2, 4)
+        let signed = MLXArray(ids.map { Int32($0) }).reshaped(2, 4)
+        for routes in [unsigned, signed] {
+            #expect(Qwen4RouteReadback.read(routes, useNative: false) == ids)
+            #expect(Qwen4RouteReadback.read(routes, useNative: true) == ids)
+        }
     }
 
     @Test func preservesResultAndRunsOnceUnderNestedLimits() {

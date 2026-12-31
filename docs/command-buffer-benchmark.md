@@ -16,7 +16,7 @@ xcodebuild test -scheme mlx-swift-lm-Package -destination 'platform=macOS' \
   -only-testing:MLXLMTests/CommandBufferBenchmarkTests
 ```
 
-Confirm that all five test methods ran. Use a fresh process for each
+Confirm that all six test methods ran. Use a fresh process for each
 measurement. In Xcode, pass the setting to the benchmark process in the
 scheme. With a standalone executable, set it in its environment.
 
@@ -67,3 +67,56 @@ the controls again in reverse order. Compare token IDs per request,
 accepted drafts and final cache state before comparing tokens/s, p95
 inter-token latency and commits/token. Include a 1 → 2 → 1 row transition
 and confirm both markers. Keep streaming disabled for this first pass.
+
+## Run the Qwen4 experiments serially
+
+Use the [expert benchmark](qwen4-expert-benchmark.md) with a local compatible
+checkpoint and file-backed n-grams. The Python checks and the default plan
+below need neither a Mac nor a model.
+
+```sh
+python3 tools/test_qwen4_submission_trials.py
+python3 tools/qwen4_submission_trials.py routes
+```
+
+On an idle Max or Ultra, build once. Set MODEL to the model directory,
+PROMPT to a synthetic JSON array of token IDs and HEAD_DIR to the matching
+MTP head directory. Use fresh output directories and keep the logs local.
+
+```sh
+BUILD="$(mktemp -d)"
+xcodebuild build -scheme Qwen4ExpertBench -configuration Release \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath "$BUILD" \
+  'OTHER_SWIFT_FLAGS=$(inherited) -DMLX_LM_BUFFER_BENCHMARK'
+bench="$BUILD/Build/Products/Release/Qwen4ExpertBench"
+python3 tools/qwen4_submission_trials.py routes --run --bench "$bench" \
+  --model "$MODEL" --prompt "$PROMPT" --out "$HOME/qwen-routes-01"
+python3 tools/qwen4_submission_trials.py solo --run --bench "$bench" \
+  --model "$MODEL" --prompt "$PROMPT" --out "$HOME/qwen-solo-01"
+python3 tools/qwen4_submission_trials.py verify --run --bench "$bench" \
+  --model "$MODEL" --prompt "$PROMPT" --head "$HEAD_DIR" --out "$HOME/qwen-mtp-01"
+```
+
+Start with `routes`. This experiment leaves submission limits alone. The pooled
+reader normally requests Int32 even when the router produced UInt32. Compare
+`MLX_LM_BENCH_ROUTE_IDS=int32` and `native` on the same binary. The latter
+widens UInt32 values on the host and preserves the original path for other
+types. The marker requires an actual unsigned route. Full banks and the GPU
+lookup path can bypass this code. The runner requires 128 slots, CPU lookup,
+host readbacks, equal request and hit counts and no pressure trims. Compare
+storage reads separately, since the OS page cache can change between runs.
+
+The other two experiments keep the model resident. `solo` exercises single-row
+batch decode. `verify` uses fixed two-draft greedy MTP. The runner rejects
+changes in the verification rounds or accepted counts. Token parity and
+matching counters do not establish equality of the underlying KV state.
+
+Each process runs one warm-up and one measured request. Two rounds reverse
+the order, giving four processes for routes and ten each for solo and verify.
+Use `--rounds 1 --tokens 32` for a smoke test. The runner verifies the activation
+marker and both token hashes against the corresponding first process before
+writing a comparison. A failure leaves diagnostics without a summary.
+`samples.jsonl` includes decode speed through the final drain, p95 token gaps,
+request time and read bytes. `summary.json` reports the median paired change
+in decode speed. Repeat promising results on more prompts before making any
+policy decision.
