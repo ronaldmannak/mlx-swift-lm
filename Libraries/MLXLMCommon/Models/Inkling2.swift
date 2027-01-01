@@ -1695,7 +1695,8 @@ package final class Inkling2DecoderLayer: Module {
             let (input, residual, blocks, state) = layer.prepareExperts(
                 args[0], normedInput: args[1],
                 attention: layer.attention.output(args[2], gate: args[3]),
-                blocks: args[6], messages: nil, states: (args[4], args[5]), mask: nil,
+                blocks: layer.extras(args, after: 6).0, messages: nil, states: (args[4], args[5]),
+                mask: nil,
                 lengths: nil, keepWindows: false, decodeOrder: false)
             let route = layer.mlp.router(input)
             return [input, route.indices, route.weights, residual, blocks!, state]
@@ -1913,9 +1914,9 @@ package final class Inkling2DecoderLayer: Module {
                 batchSize: B, topK: mlp.router.topK, forward: forward)
         {
             output = outputTrace(self, arguments + weights)
-        } else if canTrace, B == 1, !decodeOrder, !cache.rewinds, blocks != nil,
+        } else if canTrace, B == 1, !decodeOrder, !cache.rewinds,
             !cache.promptChunk, L == 1, messages == nil, cache.canProbe,
-            let pages = mlp.pages, pages.pool.pipelinesDecode, (19 ..< 24).contains(pages.index)
+            let pages = mlp.pages, pages.pool.splitsRoute(pages.index)
         {
             let route = compiledRoute(self, arguments)
             let projected = pages(route[0], indices: route[1], forward: forward)
