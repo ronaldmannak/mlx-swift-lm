@@ -457,7 +457,8 @@ final class Qwen4ExpertPagesTests: XCTestCase {
         XCTAssertEqual(try use(9), small)
 
         // Grow every layer except the last one, as if the warning arrived in between.
-        available = 64 << 30
+        // Keep this 65-expert fixture on partial banks (128 slots, then 64).
+        available = 40 << 30
         while try use(0) == small {}
         for index in 1 ..< 9 { _ = try use(index) }
         let grown = try use(0)

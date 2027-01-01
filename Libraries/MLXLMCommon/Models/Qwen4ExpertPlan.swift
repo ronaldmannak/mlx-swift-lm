@@ -24,6 +24,12 @@ public struct Qwen4ExpertPlan: Sendable, Equatable {
     /// Enough for every routed expert.
     public static let maximumCacheBytes = 256 * Qwen4ExpertPages.AdaptiveCache.bytesPerSlot
 
+    /// Round a byte ceiling down to a supported grant across all 40 expert layers.
+    public static func cacheBytes(within budget: Int) -> Int {
+        typealias Cache = Qwen4ExpertPages.AdaptiveCache
+        return Cache.tier(within: budget) * Cache.bytesPerSlot
+    }
+
     /// Validate all projections before reducing the weight reservation. The cache
     /// adapts to live headroom within this caller-supplied ceiling.
     public static func prepare(in directory: URL, cacheBytes: Int) throws -> Self {
