@@ -11,7 +11,10 @@ public struct HyV4FlashExpertPlan: Equatable, Sendable {
 
     /// Resident expert weights, including the biases derived from signed codes. Excludes Engram.
     public let offloadedBytes: Int
-    /// One layer of prompt scratch, including transient biases, plus the cache grant.
+    /// The channel partition used to compute the local reservation.
+    public let rank: Int
+    public let worldSize: Int
+    /// One local layer of prompt scratch, transient biases, read buffers and the cache grant.
     public let bufferBytes: Int
     private let cacheBytes: Int
     private let config: Data
@@ -19,24 +22,31 @@ public struct HyV4FlashExpertPlan: Equatable, Sendable {
     private let identities: [ExpertShardIdentity]
 
     /// Validate all routed projections before reducing the resident memory reservation.
-    public static func prepare(in directory: URL, cacheBytes: Int) throws -> Self {
+    public static func prepare(
+        in directory: URL, cacheBytes: Int, rank: Int = 0, worldSize: Int = 1
+    ) throws -> Self {
         guard (0 ... maximumCacheBytes).contains(cacheBytes) else {
             throw ModelFactoryError.invalidConfiguration("Invalid Hy4 expert cache budget")
         }
         let config = try Data(contentsOf: directory.appendingPathComponent("config.json"))
         let files = try safetensorWeightURLs(in: directory)
         let identities = try files.map(ExpertShardIdentity.init)
-        let pages = try HyV4FlashExpertPages(data: config, files: files, cacheBytes: cacheBytes)
+        let pages = try HyV4FlashExpertPages(
+            data: config, files: files, cacheBytes: cacheBytes, rank: rank, worldSize: worldSize)
         return Self(
             offloadedBytes: pages.layerBytes * pages.namespaces.count,
-            bufferBytes: pages.layerBytes + cacheBytes + (1 << 20),
+            rank: rank, worldSize: worldSize,
+            bufferBytes: pages.layerBytes + cacheBytes + (1 << 20) + pages.readBufferBytes,
             cacheBytes: cacheBytes, config: config, files: files, identities: identities)
     }
 
     package func open(_ configuration: ResolvedModelConfiguration, data: Data) throws
         -> HyV4FlashExpertPages
     {
-        guard configuration.tensorParallelGroup == nil, configuration.qwen4ExpertPlan == nil,
+        let group = configuration.tensorParallelGroup
+        guard (group == nil) == (worldSize == 1),
+            try (group?.rank ?? 0) == rank, try (group?.size ?? 1) == worldSize,
+            configuration.qwen4ExpertPlan == nil,
             configuration.inkling2ExpertPlan == nil,
             configuration.weightFileSelection == .automatic,
             data == config, try safetensorWeightURLs(in: configuration.modelDirectory) == files,
@@ -44,7 +54,8 @@ public struct HyV4FlashExpertPlan: Equatable, Sendable {
         else {
             throw ModelFactoryError.invalidConfiguration("Hy4 checkpoint or loading mode changed")
         }
-        return try HyV4FlashExpertPages(data: data, files: files, cacheBytes: cacheBytes)
+        return try HyV4FlashExpertPages(
+            data: data, files: files, cacheBytes: cacheBytes, rank: rank, worldSize: worldSize)
     }
 }
 
@@ -55,6 +66,11 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
 
     package let namespaces: [String]
     let layerBytes: Int
+    package let rank: Int
+    package let worldSize: Int
+    private static let blockBytes = 64 << 10
+    private var workers: Int { worldSize == 1 ? .max : 8 }
+    var readBufferBytes: Int { worldSize == 1 ? 0 : workers * Self.blockBytes }
     private let layers: [Int: [Tensor]]
     private let planes: [ExpertBank.Plane]
     private let decodePlanes: [ExpertBank.Plane]
@@ -72,7 +88,7 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
         lock.withLock { decode.values.reduce(0) { $0 + $1.byteCount } }
     }
 
-    init(data: Data, files: [URL], cacheBytes: Int) throws {
+    init(data: Data, files: [URL], cacheBytes: Int, rank: Int = 0, worldSize: Int = 1) throws {
         func invalid(_ message: String) -> ModelFactoryError {
             .invalidConfiguration("Invalid Hy4 Flash INT4 experts: " + message)
         }
@@ -87,6 +103,12 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
             let latent = text["routed_expert_hidden_size"] as? Int, (128 ... 1536).contains(latent),
             width.isMultiple(of: 128), latent.isMultiple(of: 128)
         else { throw invalid("unsupported configuration") }
+
+        guard (1 ... 2).contains(worldSize), (0 ..< worldSize).contains(rank),
+            width.isMultiple(of: 128 * worldSize)
+        else { throw invalid("unaligned expert partition") }
+        self.rank = rank
+        self.worldSize = worldSize
 
         var tensors = [String: Tensor]()
         for file in files {
@@ -124,7 +146,10 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
                     else { throw invalid(key) }
                     parts.append(tensor)
                     if layer == first {
-                        planes.append(.init(shape: [output, columns], dtype: storage))
+                        let shape =
+                            projection == "gate_up_proj"
+                            ? [output / worldSize, columns] : [output, columns / worldSize]
+                        planes.append(.init(shape: shape, dtype: storage))
                     }
                 }
             }
@@ -148,6 +173,37 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
         self.namespaces = names
         self.layers = layers
         self.planes = planes
+    }
+
+    // Match the resident tensor split. Gate and up each have one contiguous
+    // slice. Down needs the same columns from every output row.
+    static func readHalf(
+        file: Int32, offset: Int, rank: Int, downRows: Int?, into row: UnsafeMutableRawBufferPointer
+    ) -> Bool {
+        let destination = row.baseAddress!
+        guard let rows = downRows else {
+            let half = row.count / 2
+            let start = offset + rank * half
+            return readExpert(file, at: start, count: half, to: destination)
+                && readExpert(file, at: start + row.count, count: half, to: destination + half)
+        }
+        let local = row.count / rows
+        let stride = local * 2
+        let blockRows = Self.blockBytes / stride
+        return withUnsafeTemporaryAllocation(byteCount: Self.blockBytes, alignment: 16) { buffer in
+            let source = buffer.baseAddress!
+            for start in Swift.stride(from: 0, to: rows, by: blockRows) {
+                let count = min(blockRows, rows - start)
+                guard
+                    readExpert(file, at: offset + start * stride, count: count * stride, to: source)
+                else { return false }
+                for index in 0 ..< count {
+                    (destination + (start + index) * local).copyMemory(
+                        from: source + index * stride + rank * local, byteCount: local)
+                }
+            }
+            return true
+        }
     }
 
     private func releaseBank() {
@@ -192,11 +248,15 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
             let start = first == 0 ? 0 : 2
             for (i, row) in rows.prefix(2).enumerated() {
                 let tensor = tensors[start + i]
+                let file = tensor.shard.file.fileDescriptor
                 let offset = tensor.spec.offset + id * tensor.stride
-                if !readExpert(
-                    tensor.shard.file.fileDescriptor, at: offset, count: row.count,
-                    to: row.baseAddress!)
-                {
+                let success =
+                    worldSize == 1
+                    ? readExpert(file, at: offset, count: row.count, to: row.baseAddress!)
+                    : Self.readHalf(
+                        file: file, offset: offset, rank: rank,
+                        downRows: start == 0 ? nil : tensor.spec.shape[1], into: row)
+                if !success {
                     row.baseAddress!.initializeMemory(
                         as: UInt8.self, repeating: 0, count: row.count)
                     failed.withLock { $0 = true }
@@ -218,14 +278,15 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
             {
                 bank = decode[layer] ?? ExpertBank(capacity: decodeRows, planes: decodePlanes)
                 decode[layer] = bank
-                let selected = bank.select(ids, group: decodePlanes.count / 2, read: read)
+                let selected = bank.select(
+                    ids, group: decodePlanes.count / 2, workers: workers, read: read)
                 routes = MLXArray(selected.rows.map(Int32.init)).asType(indices.dtype).reshaped(
                     indices.shape)
             } else {
                 // Preserve the expert numbers for sorted prompts, including batched requests.
                 bank = scratch ?? ExpertBank(capacity: experts, planes: planes)
                 scratch = bank
-                bank.fill(Set(ids).map { ($0, $0) }, group: 2, read: read)
+                bank.fill(Set(ids).map { ($0, $0) }, group: 2, workers: workers, read: read)
                 routes = indices
             }
             let group = bank.weights.count / 2

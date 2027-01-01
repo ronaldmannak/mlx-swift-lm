@@ -66,8 +66,16 @@ to 32 GiB. Keep a separate allowance for KV caches and activations.
 
 A cache too small to hold one token's experts per layer uses the prompt buffer
 for decoding as well. Streaming can be much slower than resident inference.
-It requires a single process with DFly disabled. Keep the files unchanged.
-If a read fails, discard the output and reload the model.
+Leave DFly disabled. Keep the files unchanged. If a read fails, discard
+the output and reload the model on every rank.
+
+For two ranks, set `configuration.tensorParallelGroup` and pass the group's
+`rank` and `size` as `rank:` and `worldSize:` to `prepare`. Subtract the
+plan's offload from the **local** resident share. The reader slices the same
+channels as resident sharding, so the other rank can use a different grant
+or keep its share resident. Each Mac needs the full checkpoint. Down
+projections read blocks of complete rows and keep only local columns.
+Pipeline parallelism is unsupported.
 
 ## Tensor parallelism
 
