@@ -7,19 +7,43 @@ extension Qwen4ExpertPages {
     /// One budget for all 40 layers. Pressure events replace banks without mutating live views.
     final class AdaptiveCache: @unchecked Sendable {
         static let bytesPerSlot = 40 * 3 * (512 + 32 + 32) * 1024
-        /// Slots per layer. The largest step holds every expert.
+        /// Average slots per layer. The largest step holds every expert.
         static let fullCapacity = 256
-        static let steps = [fullCapacity, 192, 128, 96, 64, 48, 32, 16, 8]
+        static let steps = [fullCapacity, 248, 240, 224, 192, 128, 96, 64, 48, 32, 16, 8]
         // Smaller banks turn over too quickly to justify copying the prompt rows.
         private static let minimumPrefillCapacity = 96
+
+        static func tier(within budget: Int) -> Int {
+            let limit = budget / bytesPerSlot
+            return steps.first { $0 <= limit } ?? 0
+        }
 
         static func capacity(physical: Int, available: Int, budget: Int) -> Int {
             let gib = 1 << 30
             // Retain no experts on 16 GiB. Use at most a quarter of spare MLX headroom.
-            let tier = physical >= 24 * gib ? fullCapacity : 0
-            let headroom = max(0, available - 2 * gib) / 4
-            let limit = min(budget, headroom) / bytesPerSlot
-            return steps.first { $0 <= min(limit, tier) } ?? 0
+            guard physical >= 24 * gib, available > 2 * gib else { return 0 }
+            return tier(within: min(budget, (available - 2 * gib) / 4))
+        }
+
+        // A complete layer can use GPU route IDs directly. Keep opt-in GPU lookup
+        // on its uniform banks, since paired windows require equal widths.
+        private func capacity(for layer: Int, average: Int) -> Int {
+            guard lookup == .cpu else { return average }
+            let complete: Int
+            switch average {
+            case 192: complete = 24
+            case 224: complete = 30
+            case 240: complete = 35
+            case 248: complete = 38
+            default: return average
+            }
+            // 17 is coprime to 40. Spread complete banks across the network
+            // and distribute the remaining slots without exceeding the grant.
+            let rank = (layer * 17) % 40
+            if rank < complete { return Self.fullCapacity }
+            let remaining = 40 * average - complete * Self.fullCapacity
+            let partial = 40 - complete
+            return remaining / partial + (rank - complete < remaining % partial ? 1 : 0)
         }
 
         private let budget: Int
@@ -80,18 +104,21 @@ extension Qwen4ExpertPages {
         private func resize(_ target: Int) {
             guard target != slots else { return }
             if target < slots { trims += 1 }
-            // Release memory now. Larger banks are built when a layer next decodes.
+            // Even an increase from 240 to 248 shrinks two partial banks.
+            // Release excess rows before growing any other layer on demand.
             if target == 0 {
                 pools.removeAll()
-            } else if target < slots {
+            } else {
                 // One layer at a time, so shrinking needs little extra memory. Leave
                 // the banks that had not grown yet. A copy of `pools` would hold them all.
-                for layer in Array(pools.keys) where pools[layer]!.capacity > target {
+                for layer in Array(pools.keys) {
+                    let width = capacity(for: layer, average: target)
+                    guard let count = pools[layer]?.capacity, count > width else { continue }
                     // Full banks have no recency order. Release them without copying.
-                    if pools[layer]!.capacity == Self.fullCapacity {
+                    if count == Self.fullCapacity {
                         pools.removeValue(forKey: layer)
                     } else {
-                        pools[layer] = pools[layer]!.resized(to: target)
+                        pools[layer] = pools[layer]?.resized(to: width)
                     }
                     Memory.clearCache()
                 }
@@ -103,15 +130,12 @@ extension Qwen4ExpertPages {
         // changes the contents of a bank that still has work in flight.
         func pool(for layer: Int, prefill: Bool = false, retainPrompt: Bool = false) -> DecodePool?
         {
-            let partialOnly = prefill && budget < Self.fullCapacity * Self.bytesPerSlot
             let canRetain = retainPrompt && retainPrefill
-            if partialOnly && !canRetain { return nil }
             return lock.withLock {
                 guard pressure != .critical else { return nil }
                 // A partial bank may be seeded once, from the first prompt chunk.
                 // Never replace a warm layer or regrow a bank trimmed under pressure.
                 let fresh = canRetain && pressure == .normal && requests == 0 && pools[layer] == nil
-                if partialOnly && !fresh { return nil }
                 if layer == 0 && replaced {
                     // MLX keeps replaced banks, and `systemLimits` counts them as used.
                     Memory.clearCache()
@@ -132,23 +156,24 @@ extension Qwen4ExpertPages {
                     }
                 }
                 guard slots > 0 else { return nil }
-                if prefill && slots != Self.fullCapacity {
-                    guard fresh, slots >= Self.minimumPrefillCapacity, trims == 0 else {
+                let width = capacity(for: layer, average: slots)
+                if prefill && width != Self.fullCapacity {
+                    guard fresh, width >= Self.minimumPrefillCapacity, trims == 0 else {
                         return nil
                     }
                 }
                 if let pool = pools[layer],
-                    pool.capacity == slots || pressure == .warning && pool.capacity < slots
+                    pool.capacity == width || pressure == .warning && pool.capacity < width
                 {
                     return pool
                 }
                 replaced = replaced || pools[layer] != nil
                 // Full banks always start in expert-ID order, even after growing an LRU.
                 let pool: DecodePool
-                if slots != Self.fullCapacity, let previous = pools[layer] {
-                    pool = previous.resized(to: slots)
+                if width != Self.fullCapacity, let previous = pools[layer] {
+                    pool = previous.resized(to: width)
                 } else {
-                    pool = DecodePool(persistent: true, slots: slots)
+                    pool = DecodePool(persistent: true, slots: width)
                 }
                 pools[layer] = pool
                 return pool
@@ -255,6 +280,7 @@ extension Qwen4ExpertPages {
             lock.withLock {
                 [
                     "slotsPerLayer": slots, "layers": pools.count,
+                    "allocatedSlots": pools.values.reduce(0) { $0 + $1.capacity },
                     "capacityBytes": slots * Self.bytesPerSlot, "requests": requests,
                     "hits": hits, "trims": trims,
                     "fullBanks": pools.values.filter { $0.isFull }.count,
