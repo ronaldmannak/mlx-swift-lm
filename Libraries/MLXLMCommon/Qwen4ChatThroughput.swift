@@ -1,4 +1,4 @@
-/// Host time per completed greedy chat round, without extra MLX evaluation.
+/// Host time per completed chat round, without extra MLX evaluation.
 /// Deferred work is charged to the stage that waits for it, usually verification.
 @_spi(Pico) public struct Qwen4ChatRound: Sendable {
     public let drafted: Int
@@ -18,7 +18,24 @@ private func seconds(_ duration: Duration) -> Double {
     return Double(parts.seconds) + Double(parts.attoseconds) / 1e18
 }
 
-/// A local decision for one greedy reply, with no shared history.
+/// Cost of five useful ordinary steps in this request. Omit the first
+/// (which can still wait on prefill), then take the median to resist stalls.
+struct Qwen4ChatBaseline {
+    var fastRetirement = false
+    private var samples = [Double]()
+
+    mutating func observe(_ duration: Duration) -> Double? {
+        samples.append(seconds(duration))
+        guard samples.count == 5 else { return nil }
+        let warm = samples.dropFirst().sorted()
+        let median = (warm[1] + warm[2]) / 2
+        return median > 0 ? 1 / median : nil
+    }
+
+    var complete: Bool { samples.count >= 5 }
+}
+
+/// A local decision for one reply, with no shared history.
 struct Qwen4ChatThroughput {
     private let ordinaryTokensPerSecond: Double
     private let fastRetirement: Bool

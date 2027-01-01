@@ -48,6 +48,8 @@ package final class DraftProposalSampler: LogitSampler {
     let distribution: any LogitDistributionSampler
     let suppressor: SuppressTokensProcessor?
     let randomState: MLXRandom.RandomState
+    /// Only opted-in Qwen chat rounds draw proposals. Target-only sampling keeps greedy drafts.
+    package var sampleQwen4Chat = false
     private var proposals = [MLXArray]()
 
     init(
