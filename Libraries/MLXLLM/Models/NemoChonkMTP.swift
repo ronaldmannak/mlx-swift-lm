@@ -389,6 +389,15 @@ struct NemoDraftController {
 /// Each step yields one token per row. The caller handles EOS and output limits.
 /// A batch commits only the prefix verified for every row.
 public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
+    private var decodeProfile: NemoDecodeProfile?
+
+    package func startVerificationProfile() { decodeProfile = NemoDecodeProfile() }
+
+    package func finishVerificationProfile() -> [String: [UInt64]] {
+        defer { decodeProfile = nil }
+        return decodeProfile?.snapshot ?? [:]
+    }
+
     private let target: NemoChonkModel
     private let fixedDepth: Int
     private var controller: NemoDraftController?
@@ -760,7 +769,9 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
         let choices =
             targetSampler.map { $0.sample(logits: logits[0]).reshaped(1, -1).asType(.int32) }
             ?? argMax(logits, axis: -1).asType(.int32)
+        let readStart = decodeProfile?.now() ?? 0
         let tokens = stacked([block, choices], axis: 0).asArray(Int32.self)
+        decodeProfile?.finish(.verify, since: readStart)
         let width = depth + 1
         let base = rows * width
         var matched = 0

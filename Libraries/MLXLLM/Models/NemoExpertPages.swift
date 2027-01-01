@@ -252,6 +252,8 @@ final class NemoExpertPages {
                 forecasts = trace
             }
         }
+        // The benchmark installs and removes this on the serial decode thread.
+        var decodeProfile: NemoDecodeProfile?
         private var cursor = 0
         var routeLog: [[Int]] { lock.withLock { actual } }
         var stageCounts: [Int] { lock.withLock { [issued, useful, ready, covered, missBlocks] } }
@@ -269,14 +271,18 @@ final class NemoExpertPages {
 
         func forecast(_ guess: MLXArray) {
             guard let mode = stageMode, mode.predicts else { return }
-            let ids = mode.candidates(
-                guess.asArray(UInt32.self), k: guess.dim(-1), width: spareRows)
+            let start = decodeProfile?.now() ?? 0
+            let raw = guess.asArray(UInt32.self)
+            decodeProfile?.finish(.forecastRead, since: start)
+            let submit = decodeProfile?.now() ?? 0
+            let ids = mode.candidates(raw, k: guess.dim(-1), width: spareRows)
             lock.withLock {
                 guard let staging, let directory else { return }
                 let candidates =
                     mode.targetsSet
                     ? mode.missing(ids, directory: directory, width: staging.width) : ids
                 issued += staging.start(candidates, directory: directory, parts: tensors)
+                decodeProfile?.finish(.dispatch, since: submit)
             }
         }
 
@@ -287,7 +293,9 @@ final class NemoExpertPages {
                 guard let staging, let directory, forecasts.indices.contains(cursor) else { return }
                 let ids = forecasts[cursor]
                 guard ids.allSatisfy({ (0 ..< 512).contains($0) }) else { return }
+                let submit = decodeProfile?.now() ?? 0
                 issued += staging.start(ids, directory: directory, parts: tensors)
+                decodeProfile?.finish(.dispatch, since: submit)
             }
         }
         private var complete = false
@@ -562,31 +570,49 @@ final class NemoExpertPages {
             if let weights = fullWeights(prompt: prompt, routes: indices.size) {
                 return run(latent, weights, indices)
             }
+            let profile = prompt ? nil : decodeProfile
+            var readNanos: UInt64 = 0
             func planned(_ bank: ExpertBank, _ directory: NemoPartialRoutes, ids: [Int]) -> MLXArray
             {
                 if !prompt && stageMode == .trace { actual.append(ids) }
+                let selectionStart = profile?.now() ?? 0
                 let plan = directory.select(ids, prompt: prompt)
+                profile?.finish(.select, since: selectionStart)
                 var copies = plan.copies
                 var physical = plan.rows
                 if !plan.copies.isEmpty {
+                    let drainStart = profile?.now() ?? 0
                     finishReaders()
+                    profile?.finish(.drain, since: drainStart)
                     if !prompt { missBlocks += 1 }
                 }
                 if let staging {
+                    let resolveStart = profile?.now() ?? 0
                     let result = staging.resolve(plan)
+                    profile?.finish(.resolve, since: resolveStart)
                     copies = result.copies
                     physical = result.rows
                     useful += result.useful
                     ready += result.ready
                     if !prompt && !plan.copies.isEmpty && copies.isEmpty { covered += 1 }
                 }
+                if let profile {
+                    let event: NemoDecodeProfile.Event =
+                        plan.copies.isEmpty
+                        ? .routeHit : (copies.isEmpty ? .routeStaged : .routeDemand)
+                    profile.record(event, elapsed: readNanos)
+                }
                 if !copies.isEmpty {
+                    let fillStart = profile?.now() ?? 0
                     let parts = tensors
                     bank.fill(copies, group: parts.count) { id, _, rows in
                         Self.copy(id, to: rows, parts: parts, file: nil)
                     }
+                    profile?.finish(.fill, since: fillStart)
                 } else if readers.count >= 8 {
+                    let drainStart = profile?.now() ?? 0
                     finishReaders()
+                    profile?.finish(.drain, since: drainStart)
                 }
                 if prompt {
                     prefillBytes += plan.copies.count * bytes
@@ -602,10 +628,12 @@ final class NemoExpertPages {
             beforeReadback()
             // Nano's router already submitted UInt32 indices. A cast here would
             // dispatch another GPU operation before each partial layer can proceed.
+            let readStart = profile?.now() ?? 0
             let ids =
                 indices.dtype == .uint32
                 ? indices.asArray(UInt32.self).map(Int.init)
                 : indices.asArray(Int32.self).map(Int.init)
+            if let profile { readNanos = profile.now() - readStart }
             if let partialPolicy, !prompt, indices.size <= 32,
                 let output = lock.withLock({ () -> MLXArray? in
                     clearStale()
