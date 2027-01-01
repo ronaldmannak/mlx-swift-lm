@@ -55,15 +55,41 @@ package enum MuseExactHistory {
             k.dim(2) >= window - 1, k.dim(2) <= Int(Int32.max) - window,
             (0 ..< k.dim(2)).contains(start), (0 ..< window).contains(ring.nextAttentionSlot)
         else { return nil }
+        return dispatch(k, v, keys, values, start: start, slot: ring.nextAttentionSlot, window: window)
+    }
+
+    private static func dispatch(
+        _ k: MLXArray, _ v: MLXArray, _ keys: MLXArray, _ values: MLXArray,
+        start: Int, slot: Int, window: Int
+    ) -> (MLXArray, MLXArray) {
         let width = keys.dim(2)
         let shape = [width, 2, window, 128]
         let result = gather(
             [
-                k, v, keys, values, MLXArray(Int32(start)), MLXArray(Int32(ring.nextAttentionSlot)),
+                k, v, keys, values, MLXArray(Int32(start)), MLXArray(Int32(slot)),
                 MLXArray(Int32(window)),
             ],
             grid: (window * 32, 2, width), threadGroup: (256, 1, 1),
             outputShapes: [shape, shape], outputDTypes: [.float16, .float16])
         return (result[0], result[1])
     }
+
+    #if canImport(Metal)
+        static func verificationHint() -> MLXArray {
+            let window = 2048
+            let history = MLXArray.zeros([1, 2, window, 128], dtype: .float16)
+            let block = MLXArray.zeros([1, 2, 4, 128], dtype: .float16)
+            return dispatch(history, history, block, block, start: 0, slot: 0, window: window).0
+        }
+    #endif
 }
+
+#if canImport(Metal)
+    extension MuseGlimmerDFlashRegistration {
+        /// Lazy compiler input for the first verification with a full Glimmer 1.5 window.
+        @_spi(Pico)
+        public static func verificationGatherHint() -> MLXArray {
+            MuseExactHistory.verificationHint()
+        }
+    }
+#endif
