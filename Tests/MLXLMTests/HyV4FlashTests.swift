@@ -20,7 +20,8 @@ private struct TinyHyV4Flash {
     var engramSizes = [2: [[101, 103], [107, 109]], 12: [[113, 127], [131, 137]]]
 
     private let hidden = 64
-    private let experts = 8
+    var experts = 8
+    var routes = 3
 
     private func isSparse(_ layer: Int) -> Bool { [0, 1, 5, 9].contains(layer) }
 
@@ -32,7 +33,7 @@ private struct TinyHyV4Flash {
             let text: [String: Any] = [
                 "vocab_size": 320, "hidden_size": hidden, "intermediate_size": 96,
                 "moe_intermediate_size": moeWidth, "routed_expert_hidden_size": latent,
-                "n_routed_experts": experts, "num_experts_per_tok": 3,
+                "n_routed_experts": experts, "num_experts_per_tok": routes,
                 "routed_scaling_factor": 2.5, "swiglu_limit": 0.5,
                 "num_hidden_layers": layers, "first_k_dense_replace": 1, "layer_types": kinds,
                 "num_attention_heads": 4, "qk_nope_head_dim": 24, "qk_rope_head_dim": 8,
@@ -886,6 +887,59 @@ struct HyV4FlashTests {
         #expect(expected.map(\.count) == limits)
         for step in [256, 512, 1024] {
             #expect(try run(prompts, limits: limits, step: step) == expected)
+        }
+    }
+
+    @Test func streamedDecodeSharesWeightsWithoutChangingLogits() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HyV4Flash-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tiny = TinyHyV4Flash(
+            layers: 3, latent: 128, moeWidth: 128, engramSizes: [2: [[101, 103], [107, 109]]],
+            experts: 48, routes: 16)
+        _ = try tiny.write(to: directory) { weights in
+            for layer in 1 ... 2 {
+                for projection in ["gate_up_proj", "down_proj"] {
+                    let name = "model.layers.\(layer).mlp.experts." + projection
+                    let p = pack(weights.removeValue(forKey: name)!, groupSize: 128)
+                    weights[name + "_packed"] = p.words
+                    weights[name + "_scale"] = p.scale
+                }
+            }
+        }
+        var config = ModelConfiguration(directory: directory)
+        config.hyV4FlashExpertPlan = try .prepare(in: directory, cacheBytes: 4 << 20)
+        let context = try await LLMModelFactory.shared._load(
+            configuration: config.resolved(
+                modelDirectory: directory, tokenizerDirectory: directory),
+            tokenizerLoader: TestTokenizerLoader())
+        let model = try #require(context.model as? HyV4FlashModel)
+        let lengths = [3, 7, 8, 9, 14, 15, 16, 19]
+        func cache(_ lengths: [Int]) throws -> [KVCache] {
+            let rows = try lengths.map { count in
+                let cache = try model.newCache(parameters: nil)
+                let prompt = (0 ..< count).map { Int32(($0 + count) % 25 + 3) }
+                eval(model(MLXArray(prompt).reshaped(1, -1), cache: cache))
+                return cache
+            }
+            return try rows[0].indices.map { layer in
+                try IndependentAttentionCache.merge(rows.map { $0[layer] })
+            }
+        }
+        let singles = try lengths.map { try cache([$0]) }
+        let batches = try [2, 4, 8].map { try cache(Array(lengths.prefix($0))) }
+        for step in 0 ..< 4 {
+            let tokens = MLXArray(lengths.map { Int32($0 + step) }).reshaped(-1, 1)
+            let solo = concatenated(
+                singles.indices.map {
+                    model(tokens[$0 ..< $0 + 1], cache: singles[$0])
+                })
+            eval(solo)
+            for (width, cache) in zip([2, 4, 8], batches) {
+                let result = model(tokens[..<width], cache: cache)
+                #expect(result.asData().data == solo[..<width].asData().data)
+            }
         }
     }
 
