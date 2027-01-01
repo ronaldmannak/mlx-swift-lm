@@ -712,10 +712,70 @@ struct HyV4FlashTests {
                 #expect(largestDifference(a, b) < 1e-4)
             }
             #expect(sharded.generationFailure == nil)
+            #if os(macOS)
+            if packed && ring {
+                let rank = try group.rank
+                for mixed in [false, true] {
+                    var resolved = ResolvedModelConfiguration(directory: directory)
+                    resolved.tensorParallelGroup = group
+                    if !mixed || rank == 0 {
+                        resolved.hyV4FlashExpertPlan = try .prepare(
+                            in: directory, cacheBytes: rank == 0 ? 0 : 256 << 10,
+                            rank: rank, worldSize: size)
+                    }
+                    let context = try await LLMModelFactory.shared._load(
+                        configuration: resolved, tokenizerLoader: TestTokenizerLoader())
+                    let decoder = try #require(context.model as? HyV4FlashModel)
+                    #expect(decoder.isSharded)
+                    #expect((decoder.expertPages != nil) == (!mixed || rank == 0))
+                    let streamed = try shardingLogits(decoder)
+                    for (a, b) in zip(streamed, actual) {
+                        #expect(largestDifference(a, b) < 1e-4)
+                    }
+                    #expect(decoder.generationFailure == nil)
+                }
+            }
+            #endif
         }
     }
 
     #if os(macOS)
+    @Test func streamedRankSlices() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let prefix = 19
+        let source = (0 ..< (prefix + 1536 * 768)).map {
+            UInt8(truncatingIfNeeded: $0 &* 37 ^ ($0 >> 9))
+        }
+        try Data(source).write(to: url)
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        // Gate and up use two segments. Down has a partial final read block.
+        for (rows, bytes) in [(2, 1536), (1536, 768), (1536, 24)] {
+            for rank in 0 ..< 2 {
+                var result = [UInt8](repeating: 0, count: rows * bytes / 2)
+                let success = result.withUnsafeMutableBytes {
+                    HyV4FlashExpertPages.readHalf(
+                        file: file.fileDescriptor, offset: prefix, rank: rank,
+                        downRows: rows == 2 ? nil : rows, into: $0)
+                }
+                #expect(success)
+                var expected = [UInt8]()
+                for index in 0 ..< rows {
+                    let start = prefix + index * bytes + rank * (bytes / 2)
+                    expected.append(contentsOf: source[start ..< start + bytes / 2])
+                }
+                #expect(result == expected)
+            }
+        }
+        var missing = [UInt8](repeating: 0, count: 32)
+        let success = missing.withUnsafeMutableBytes {
+            HyV4FlashExpertPages.readHalf(
+                file: file.fileDescriptor, offset: source.count - 1, rank: 0, downRows: 2, into: $0)
+        }
+        #expect(!success)
+    }
+
     @Test func streamedExpertsMatchResidentThroughEviction() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("HyV4Flash-\(UUID().uuidString)")
@@ -736,6 +796,19 @@ struct HyV4FlashTests {
         let expected = try shardingLogits(whole)
         let batch = MLXArray(Array(Self.tokens.prefix(16))).reshaped(2, 8)
         let expectedBatch = whole(batch, cache: nil)
+        let full = try HyV4FlashExpertPlan.prepare(in: directory, cacheBytes: 0)
+        for rank in 0 ..< 2 {
+            let half = try HyV4FlashExpertPlan.prepare(
+                in: directory, cacheBytes: 0, rank: rank, worldSize: 2)
+            #expect(half.offloadedBytes * 2 == full.offloadedBytes)
+            #expect(half.bufferBytes == half.offloadedBytes + (1 << 20) + (512 << 10))
+            #expect(throws: ModelFactoryError.self) {
+                _ = try half.open(.init(directory: directory), data: tiny.configuration)
+            }
+        }
+        #expect(throws: ModelFactoryError.self) {
+            _ = try HyV4FlashExpertPlan.prepare(in: directory, cacheBytes: 0, rank: 2, worldSize: 2)
+        }
         func projected(_ model: HyV4FlashModel) -> MLXArray {
             let ids = batch[0 ..< 1]
             let positions = broadcast(MLXArray(0 ..< 8).reshaped(1, 8, 1), to: [1, 8, 3])
@@ -850,6 +923,9 @@ struct HyV4FlashTests {
             _ = try HyV4FlashExpertPlan.prepare(in: directory, cacheBytes: 0)
         }
         try write(groupSize: 128)
+        #expect(throws: ModelFactoryError.self) {
+            _ = try HyV4FlashExpertPlan.prepare(in: directory, cacheBytes: 0, rank: 0, worldSize: 2)
+        }
         let plan = try HyV4FlashExpertPlan.prepare(in: directory, cacheBytes: 0)
         var resolved = ResolvedModelConfiguration(directory: directory)
         resolved.hyV4FlashExpertPlan = plan

@@ -819,7 +819,7 @@ public final class LLMModelFactory: GenericModelFactory {
             if let plan = configuration.hyV4FlashExpertPlan {
                 guard pipeline == nil else {
                     throw ModelFactoryError.invalidConfiguration(
-                        "Hy4 streaming requires one process")
+                        "Hy4 streaming cannot use pipeline parallelism")
                 }
                 let pages = try plan.open(configuration, data: modelConfigData)
                 let args = try JSONDecoder.json5().decode(

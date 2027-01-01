@@ -510,12 +510,19 @@ extension HyV4FlashModel: TensorParallelModel {
     /// Split each routed expert's intermediate channels. Keep attention, routing and
     /// Engram on every rank, including the token history used to select table rows.
     public func shard(group: MLXDistributed.Group) throws {
-        guard expertPages == nil else { throw HyV4FlashError("Streaming requires one rank") }
         guard !isSharded else { throw TensorParallelError.alreadySharded }
         try validateShardable(self)
         let layers = model.layers.compactMap { $0.mlp as? HyV4FlashMoE }
         guard !layers.isEmpty else { throw HyV4FlashError("No routed experts to shard") }
         let size = try group.size
+        if let pages = expertPages {
+            guard size == 2, pages.worldSize == size, try group.rank == pages.rank else {
+                throw HyV4FlashError("Expert pages do not match the tensor parallel group")
+            }
+            // The reader already selects this rank's intermediate channels.
+            for layer in layers { layer.rankGroup = group }
+            return
+        }
         for layer in layers {
             try layer.experts!.validateExpertSharding(size: size)
         }
