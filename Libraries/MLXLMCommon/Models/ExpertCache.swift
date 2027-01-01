@@ -313,6 +313,13 @@ package final class ExpertForward {
     package func finish() {
         guard let pending else { return }
         eval(pending.output)
+        releaseAfterDependentRead()
+    }
+
+    // A host read of a tensor downstream of the held output already completed
+    // every bank access. Never use this for independent or parallel branches.
+    func releaseAfterDependentRead() {
+        guard let pending else { return }
         self.pending = nil
         pending.release()
     }

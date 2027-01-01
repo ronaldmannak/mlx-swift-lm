@@ -539,10 +539,22 @@ private class NemotronHMoE: Module, UnaryLayer, NemotronHMixer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        callAsFunction(x, forward: nil)
+    }
+
+    func callAsFunction(_ x: MLXArray, forward: ExpertForward?) -> MLXArray {
         let (inds, scores) = gate(x)
         let expertInput = fc1LatentProj.map { $0(x) } ?? x
+        var shared: MLXArray?
+        if pages?.overlap == true, x.dim(1) == 1, let sharedExperts {
+            asyncEval(inds)
+            let output = sharedExperts(x)
+            asyncEval(output, expertInput)
+            shared = output
+        }
         var y =
-            pages?(expertInput, indices: inds, activation: relu2) ?? switchMLP!(expertInput, inds)
+            pages?(expertInput, indices: inds, forward: forward, activation: relu2)
+            ?? switchMLP!(expertInput, inds)
         y = weightedExpertSum(y, scores).asType(y.dtype)
         // Reduce only the routed output. The latent bias and shared path apply once.
         if let rankGroup { y = MLXDistributed.allSum(y, group: rankGroup) }
@@ -551,7 +563,7 @@ private class NemotronHMoE: Module, UnaryLayer, NemotronHMixer {
         }
 
         if let sharedExperts {
-            y = y + sharedExperts(x)
+            y = y + (shared ?? sharedExperts(x))
         }
 
         return y
@@ -603,9 +615,12 @@ private class NemotronHBlock: Module {
         _ x: MLXArray,
         attentionMask: MLXFast.ScaledDotProductAttentionMaskMode,
         ssmMask: MLXArray?,
-        cache: KVCache?
+        cache: KVCache?, forward: ExpertForward? = nil
     ) -> MLXArray {
         let hidden = norm(x)
+        if let forward, let moe = mixer as? NemotronHMoE {
+            return x + moe(hidden, forward: forward)
+        }
 
         // Cast to protocol and call - all mixer types conform to NemotronHMixer
         let mixerFunc = mixer as! NemotronHMixer
@@ -629,9 +644,11 @@ private class NemotronHBackbone: Module {
     // Python: ssm_idx counts Attention layers before first Mamba
     let firstAttentionCacheIndex: Int?
     let firstMambaCacheIndex: Int?
+    let leaseBanks: Bool
 
     init(_ args: NemotronHConfiguration, pages: NemotronHExpertPages?) {
         self.args = args
+        leaseBanks = pages?.layers.values.contains(where: { $0.needsForward }) == true
         precondition(args.vocabSize > 0)
 
         self._embeddings.wrappedValue = Embedding(
@@ -699,6 +716,8 @@ private class NemotronHBackbone: Module {
         }()
 
         // Track which cache to use for each layer
+        let forward = leaseBanks ? ExpertForward() : nil
+        defer { forward?.finish() }
         var cacheCounter = 0
         for layer in layers {
             let c: KVCache?
@@ -709,7 +728,8 @@ private class NemotronHBackbone: Module {
                 c = nil
             }
 
-            hidden = layer(hidden, attentionMask: attentionMask, ssmMask: ssmMask, cache: c)
+            hidden = layer(
+                hidden, attentionMask: attentionMask, ssmMask: ssmMask, cache: c, forward: forward)
         }
 
         return normF(hidden)
@@ -722,6 +742,15 @@ public class NemotronHModel: Module, LLMModel, KVCacheDimensionProvider, LoRAMod
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public var kvCacheStart: KVCacheStart { .deferred }
+
+    package var cascadeStats: [Int] {
+        var sums = [Int](repeating: 0, count: 7)
+        for layer in backbone.layers {
+            guard let stats = (layer.mixer as? NemotronHMoE)?.pages?.cascadeStats else { continue }
+            for i in sums.indices { sums[i] += stats[i] }
+        }
+        return sums
+    }
 
     @ModuleInfo(key: "backbone") private var backbone: NemotronHBackbone
     let configuration: NemotronHConfiguration
@@ -831,9 +860,11 @@ public class NemotronHModel: Module, LLMModel, KVCacheDimensionProvider, LoRAMod
 }
 
 extension NemotronHModel {
-    private static func expertPages(directory: URL, cacheBytes: Int) throws -> (
-        NemotronHConfiguration, BaseConfiguration.PerLayerQuantization, NemotronHExpertPages
-    ) {
+    private static func expertPages(directory: URL, cacheBytes: Int, strategy: CascadeCache? = nil)
+        throws -> (
+            NemotronHConfiguration, BaseConfiguration.PerLayerQuantization, NemotronHExpertPages
+        )
+    {
         let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
         let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
         let args = try JSONDecoder().decode(NemotronHConfiguration.self, from: data)
@@ -850,7 +881,8 @@ extension NemotronHModel {
                     index, layer.moeLatentSize ?? layer.hiddenSize, layer.moeIntermediateSize,
                     layer.nRoutedExperts, layer.numExpertsPerTok
                 )
-            }, cacheBytes: cacheBytes)
+            }, cacheBytes: cacheBytes,
+            strategy: strategy)
         return (args, quantization, pages)
     }
 
@@ -860,10 +892,17 @@ extension NemotronHModel {
     }
 
     /// Stream stacked 4-bit affine expert weights on macOS. Keep the checkpoint immutable
-    /// while the model is alive. Each layer gets an equal share of the cache budget.
+    /// while the model is alive. Cascade 3 may allocate complete early layers
+    /// within the requested budget to keep their routing on the GPU.
     public static func streaming(directory: URL, cacheBytes: Int) throws -> NemotronHModel {
+        try streaming(directory: directory, cacheBytes: cacheBytes, strategy: nil)
+    }
+
+    package static func streaming(directory: URL, cacheBytes: Int, strategy: CascadeCache?) throws
+        -> NemotronHModel
+    {
         let (args, quantization, pages) = try expertPages(
-            directory: directory, cacheBytes: cacheBytes)
+            directory: directory, cacheBytes: cacheBytes, strategy: strategy)
         let model = NemotronHModel(args, pages: pages)
         try loadWeights(
             modelDirectory: directory, model: model, perLayerQuantization: quantization)

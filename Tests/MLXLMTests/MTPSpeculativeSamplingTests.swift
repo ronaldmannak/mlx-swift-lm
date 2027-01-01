@@ -49,6 +49,33 @@ struct MTPSpeculativeSamplingTests {
         #expect(kept.asArray(Bool.self) == [true, true])
     }
 
+    @Test(arguments: [Float(0.6), 1]) func draftRowsRecordFilteredDraws(temperature: Float) throws {
+        let sampler = DraftProposalSampler(
+            distribution: TopPSampler(temperature: temperature, topP: 0.9, topK: 2, minP: 0.15),
+            suppressor: SuppressTokensProcessor(tokenIds: [0]),
+            randomState: MLXRandom.RandomState(seed: 42))
+        let first = sampler.sample(logits: MLXArray([Float(9), 3, 2.6, 1.5, -1], [1, 5]))
+        let second = sampler.sample(logits: MLXArray([Float(9), -1, 3, 2.6, 1.5], [1, 5]))
+        let draws = concatenated([first, second])
+        let proposal = try #require(sampler.takeProposals())
+        #expect(proposal.shape == [2, 5])
+        #expect(sampler.takeProposals() == nil)
+
+        let p = 1 / (1 + exp(Float(-0.4) / temperature))
+        let expected = MLXArray([0, p, 1 - p, 0, 0, 0, 0, p, 1 - p, 0], [2, 5])
+        #expect(maxDifference(exp(proposal), expected) < 1e-5)
+        let replay = MLXRandom.RandomState(seed: 42)
+        let tokens = (0 ..< 2).map { categorical(proposal[$0 ..< ($0 + 1)], key: replay) }
+        #expect(arrayEqual(draws, concatenated(tokens)).item(Bool.self))
+
+        // Both proposals exclude token 4. A target concentrated there must correct both.
+        let target = log(MLXArray([Float(0), 0, 0, 0, 1, 0, 0, 0, 0, 1], [2, 5]))
+        let (kept, corrections) = speculativeSamplingDecisions(
+            target: target, proposal: proposal, drafts: draws, randomState: replay)
+        #expect(kept.asArray(Bool.self) == [false, false])
+        #expect(corrections.asArray(Int.self) == [4, 4])
+    }
+
     @Test func distributionsMatchTheSamplers() {
         let logits = MLXArray([2, 1, 0.5, -1, 3] as [Float], [1, 5])
         let categorical = CategoricalSampler(temperature: 0.7)

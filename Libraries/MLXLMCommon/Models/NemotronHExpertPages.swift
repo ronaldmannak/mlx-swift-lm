@@ -17,7 +17,7 @@ package struct NemotronHExpertPages {
     package init(
         directory: URL, quantization: BaseConfiguration.PerLayerQuantization,
         layouts: [(index: Int, input: Int, width: Int, experts: Int, topK: Int)],
-        cacheBytes: Int
+        cacheBytes: Int, strategy requested: CascadeCache? = nil
     ) throws {
         guard !layouts.isEmpty, cacheBytes >= 0 else {
             throw Self.invalid("expected routed layers and a nonnegative cache budget")
@@ -41,7 +41,14 @@ package struct NemotronHExpertPages {
         var bytes = 0
         var layers = [Int: Layer]()
         var prefixes = [String]()
-        for (index, input, width, experts, topK) in layouts {
+        let strategy = requested ?? CascadeCache.preferred(layouts: layouts, cacheBytes: cacheBytes)
+        let first = layouts[0]
+        let uniform = layouts.allSatisfy {
+            $0.input == first.input && $0.width == first.width && $0.experts == first.experts
+                && $0.topK == first.topK
+        }
+        for (ordinal, layout) in layouts.enumerated() {
+            let (index, input, width, experts, topK) = layout
             guard input > 0, width > 0, input.isMultiple(of: 64), width.isMultiple(of: 64),
                 topK > 0, experts >= topK
             else { throw Self.invalid("invalid dimensions at layer \(index)") }
@@ -79,7 +86,12 @@ package struct NemotronHExpertPages {
             guard capacity >= topK else {
                 throw Self.invalid("cache cannot hold one token's routes at layer \(index)")
             }
-            layers[index] = Layer(tensors: planes, capacity: capacity)
+            let rows =
+                uniform
+                ? strategy.capacity(
+                    at: ordinal, layers: layouts.count, experts: experts,
+                    topK: topK, uniform: capacity) : capacity
+            layers[index] = Layer(tensors: planes, capacity: rows, strategy: strategy)
         }
         guard tensors.isEmpty else { throw Self.invalid("unexpected routed weights") }
         self.layers = layers
@@ -90,10 +102,32 @@ package struct NemotronHExpertPages {
     package final class Layer {
         private let tensors: [Qwen4ExpertPages.Tensor]
         private let capacity: Int
-        private let lock = NSLock()
+        private let lock = NSCondition()
+        private var leased = false
+        private let strategy: CascadeCache
+        private let directory: CascadeSlots?
+        private var requests = 0
+        private var misses = 0
+        private var prefill = 0
+        private var hits = 0
+        private var drains = 0
+        private var full: Bool { capacity == tensors[0].spec.shape[0] }
+        package var needsForward: Bool { !full && strategy.forward }
+        package var overlap: Bool { !full && strategy.overlapShared }
+        package var cascadeStats: [Int] {
+            lock.withLock {
+                [requests, misses, bank?.byteCount ?? 0, full ? 1 : 0, prefill, hits, drains]
+            }
+        }
         private var bank: ExpertBank?
 
-        fileprivate init(tensors: [Qwen4ExpertPages.Tensor], capacity: Int) {
+        fileprivate init(tensors: [Qwen4ExpertPages.Tensor], capacity: Int, strategy: CascadeCache)
+        {
+            self.strategy = strategy
+            let experts = tensors[0].spec.shape[0]
+            directory =
+                strategy == .base || capacity == experts
+                ? nil : CascadeSlots(experts: experts, capacity: capacity, heat: strategy.frequency)
             self.tensors = tensors
             self.capacity = capacity
         }
@@ -103,8 +137,12 @@ package struct NemotronHExpertPages {
             if capacity == tensors[0].spec.shape[0] { _ = fullBank() }
         }
 
-        private func fullBank() -> ExpertBank {
+        private func fullBank(routes: Int = 0) -> ExpertBank {
             lock.withLock {
+                if routes > 0 {
+                    requests += routes
+                    hits += 1
+                }
                 if let bank { return bank }
                 let tensors = tensors
                 let complete = ExpertBank(capacity: capacity, planes: tensors.map(\.plane))
@@ -119,17 +157,19 @@ package struct NemotronHExpertPages {
         }
 
         package func callAsFunction(
-            _ x: MLXArray, indices: MLXArray, activation: (MLXArray) -> MLXArray
+            _ x: MLXArray, indices: MLXArray, forward: ExpertForward? = nil,
+            activation: (MLXArray) -> MLXArray
         ) -> MLXArray {
             let expanded = MLX.expandedDimensions(x, axes: [-2, -3])
-            let full = capacity == tensors[0].spec.shape[0]
+            let prompt = x.dim(1) != 1
             // Match NemotronHSwitchMLP for full banks. Group by capacity for eviction.
             let sorted = indices.size > (full ? 64 : capacity)
-            let (input, routes, inverse) =
-                sorted ? gatherSort(x: expanded, indices: indices) : (expanded, indices, MLXArray())
             if full {
+                let (input, routes, inverse) =
+                    sorted
+                    ? gatherSort(x: expanded, indices: indices) : (expanded, indices, MLXArray())
                 // Rows never move, so both projections can use the GPU's expert IDs directly.
-                let weights = fullBank().weights
+                let weights = fullBank(routes: prompt ? 0 : indices.size).weights
                 func project(_ input: MLXArray, _ offset: Int) -> MLXArray {
                     MLX.gatherQuantizedMM(
                         input, weights[offset], scales: weights[offset + 1],
@@ -143,30 +183,86 @@ package struct NemotronHExpertPages {
                 return output.squeezed(axis: -2)
             }
 
-            #if MLX_LM_NATIVE_ID_READBACK
-            let ids = HostIDReadback.routeIndices(routes)
-            #else
-            let ids = routes.asArray(Int32.self).map(Int.init)
-            #endif
+            let input: MLXArray
+            let inverse: MLXArray
+            let ids: [Int]
+            if sorted && prompt && strategy.keepRecent {
+                let original = indices.asArray(UInt32.self).map(Int.init)
+                let order = CascadeSlots.order(original, experts: tensors[0].spec.shape[0])
+                let k = indices.dim(-1)
+                input =
+                    expanded.flattened(start: 0, end: -3)[MLXArray(order.map { UInt32($0 / k) })]
+                inverse = argSort(MLXArray(order.map(UInt32.init)))
+                ids = order.map { original[$0] }
+            } else {
+                let routes: MLXArray
+                (input, routes, inverse) =
+                    sorted
+                    ? gatherSort(x: expanded, indices: indices) : (expanded, indices, MLXArray())
+                #if MLX_LM_NATIVE_ID_READBACK
+                ids = HostIDReadback.routeIndices(routes)
+                #else
+                ids =
+                    strategy.typed
+                    ? routes.asArray(UInt32.self).map(Int.init)
+                    : routes.asArray(Int32.self).map(Int.init)
+                #endif
+            }
+            // This layer's IDs depend on the previous routed output. Only its
+            // owning forward may release that bank before acquiring the next one.
+            forward?.releaseAfterDependentRead()
+            let useMapping = strategy.useMapping
             let groups =
                 sorted
                 ? expertRowGroups(ids, rows: ids.count, capacity: capacity) : [0 ..< ids.count]
             let tensors = tensors
             return lock.withLock {
+                while leased { lock.wait() }
                 let bank = self.bank ?? ExpertBank(capacity: capacity, planes: tensors.map(\.plane))
                 self.bank = bank
                 var outputs = [MLXArray]()
                 for group in groups {
-                    // Finish every pending read before overwriting its row, even across calls.
-                    if let previous = bank.previous { eval(previous) }
-                    bank.previous = nil
-                    let selection = bank.select(Array(ids[group]), group: 3) { id, first, rows in
+                    if let previous = bank.previous {
+                        eval(previous)
+                        drains += 1
+                        bank.previous = nil
+                    }
+                    let copy: @Sendable (Int, Int, [UnsafeMutableRawBufferPointer]) -> Void = {
+                        id, first, rows in
                         for (offset, row) in rows.enumerated() {
-                            tensors[first + offset].read(id, to: row.baseAddress!)
+                            let tensor = tensors[first + offset]
+                            if useMapping {
+                                tensor.shard.copy(
+                                    at: tensor.spec.offset + id * tensor.stride,
+                                    count: tensor.stride, to: row.baseAddress!)
+                            } else {
+                                tensor.read(id, to: row.baseAddress!)
+                            }
                         }
                     }
-                    let slots = MLXArray(selection.rows.map(Int32.init)).asType(indices.dtype)
-                        .reshaped(sorted ? [group.count] : indices.shape)
+                    let loaded: Int
+                    let mapped: MLXArray
+                    if let directory {
+                        let plan = directory.select(ids[group], prompt: prompt)
+                        loaded = plan.copies.count
+                        if loaded > 0 { bank.fill(plan.copies, group: 3, read: copy) }
+                        mapped =
+                            strategy.typed
+                            ? MLXArray(plan.rows).asType(indices.dtype)
+                            : MLXArray(plan.rows.map(Int32.init)).asType(indices.dtype)
+                    } else {
+                        let plan = bank.select(Array(ids[group]), group: 3, read: copy)
+                        loaded = plan.loaded
+                        mapped = MLXArray(plan.rows.map(Int32.init)).asType(indices.dtype)
+                    }
+                    if prompt {
+                        prefill += loaded
+                    } else {
+                        requests += group.count
+                        misses += loaded
+                        if loaded == 0 { hits += 1 }
+                    }
+                    let slots = mapped.reshaped(sorted ? [group.count] : indices.shape)
                     func project(_ input: MLXArray, _ offset: Int) -> MLXArray {
                         // Sorting by expert ID does not sort the cache row numbers.
                         MLX.gatherQuantizedMM(
@@ -177,7 +273,20 @@ package struct NemotronHExpertPages {
                     let up = project(sorted ? input[group] : input, 0)
                     let output = project(activation(up), 3)
                     // A cached prompt tile would retain its activations across every layer.
-                    if sorted { eval(output) } else { bank.previous = output }
+                    if sorted {
+                        eval(output)
+                    } else if strategy.forward, let forward {
+                        leased = true
+                        forward.hold(output) { [self] in
+                            lock.withLock {
+                                leased = false
+                                // A prompt can take the bank without another lease to release.
+                                lock.broadcast()
+                            }
+                        }
+                    } else {
+                        bank.previous = output
+                    }
                     outputs.append(output)
                 }
                 if !sorted { return outputs[0].squeezed(axis: -2) }
