@@ -228,7 +228,7 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
 
     package func project(
         _ input: MLXArray, indices: MLXArray, layer: Int, decoding: Bool,
-        forward: ExpertForward? = nil,
+        forward: ExpertForward? = nil, segments: [Int] = [],
         activate: (MLXArray, MLXArray) -> MLXArray
     ) -> MLXArray {
         #if MLX_LM_NATIVE_ID_READBACK
@@ -290,19 +290,36 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
                 routes = indices
             }
             let group = bank.weights.count / 2
+            // Several prompt tiles share one staging bank and one pair of bias arrays.
+            let gateBias = group == 3 ? bank.weights[2] : bank.weights[1] * -8
+            let downBias = group == 3 ? bank.weights[group + 2] : bank.weights[group + 1] * -8
             func multiply(_ plane: Int, _ x: MLXArray, _ ids: MLXArray, _ sorted: Bool) -> MLXArray
             {
-                let scale = bank.weights[plane + 1]
-                // The checkpoint stores signed values as unsigned codes offset by eight.
-                let bias = group == 3 ? bank.weights[plane + 2] : scale * -8
-                return MLX.gatherQuantizedMM(
-                    x, bank.weights[plane], scales: scale, biases: bias, rhsIndices: ids,
+                MLX.gatherQuantizedMM(
+                    x, bank.weights[plane], scales: bank.weights[plane + 1],
+                    biases: plane == 0 ? gateBias : downBias, rhsIndices: ids,
                     transpose: true, groupSize: 128, bits: 4, sortedIndices: sorted)
             }
-            let result = FusedGateUpSwitchGLU.project(
-                input, indices: routes, quantized: true,
-                gateUp: { multiply(0, $0, $1, $2) }, activate: activate,
-                down: { multiply(group, $0, $1, $2) })
+            func projectRows(_ x: MLXArray, _ ids: MLXArray) -> MLXArray {
+                FusedGateUpSwitchGLU.project(
+                    x, indices: ids, quantized: true,
+                    gateUp: { multiply(0, $0, $1, $2) }, activate: activate,
+                    down: { multiply(group, $0, $1, $2) })
+            }
+            let result: MLXArray
+            if segments.isEmpty {
+                result = projectRows(input, routes)
+            } else {
+                // Keep route sorting and the quantized kernel choice local to each tile.
+                var start = 0
+                result = concatenated(
+                    segments.map { count in
+                        let range = start ..< start + count
+                        start += count
+                        return projectRows(input[range], routes[range])
+                    })
+                precondition(start == input.dim(0))
+            }
             if let forward {
                 busy = true
                 forward.hold(result, release: releaseBank)

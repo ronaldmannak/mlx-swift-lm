@@ -417,3 +417,45 @@ extension CacheList: BatchableKVCache {
         return CacheList(caches: merged)
     }
 }
+
+/// A decoder that batches expert reads while keeping each request's original attention shape.
+package protocol IndependentAttentionModel: BatchDecodableModel {
+    var usesIndependentAttention: Bool { get }
+}
+
+/// Each entry is the same one-row cache that BatchTokenIterator uses for a lone request.
+/// Only the decoder updates the entries. No padding or rotation changes when peers join.
+package final class IndependentAttentionCache: BaseKVCache, BatchableKVCache {
+    package private(set) var rows: [any BatchableKVCache]
+
+    private init(_ rows: [any BatchableKVCache]) {
+        self.rows = rows
+        super.init()
+    }
+
+    package static func merge(_ caches: [any KVCache]) throws -> any BatchableKVCache {
+        guard !caches.isEmpty else { throw KVCacheError(message: "Missing attention row") }
+        let rows = try caches.map { try mergeCaches([$0]) }
+        for row in rows.dropFirst() { try rows[0].validateExtension(other: row) }
+        return IndependentAttentionCache(rows)
+    }
+
+    package func validateExtension(other: any KVCache) throws {
+        guard let other = other as? IndependentAttentionCache else {
+            throw KVCacheError(message: "Cannot append padded attention to independent rows")
+        }
+        try rows[0].validateExtension(other: other.rows[0])
+    }
+
+    package func extend(other: any KVCache) {
+        rows += (other as! IndependentAttentionCache).rows
+    }
+
+    package func filter(batchIndices: MLXArray) {
+        rows = batchIndices.asArray(Int32.self).map { rows[Int($0)] }
+    }
+
+    package func extract(_ index: Int) -> any KVCache { rows[index].extract(0) }
+
+    package override func innerState() -> [MLXArray] { rows.flatMap { $0.innerState() } }
+}
