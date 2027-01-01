@@ -776,6 +776,99 @@ struct HyV4FlashTests {
         #expect(!success)
     }
 
+    @Test func streamedTextKeepsSoloTokensAcrossChunksAndRows() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HyV4Flash-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tiny = TinyHyV4Flash(
+            layers: 2, latent: 128, moeWidth: 256, engramSizes: [2: [[101, 103], [107, 109]]])
+        _ = try tiny.write(to: directory) { weights in
+            for projection in ["gate_up_proj", "down_proj"] {
+                let name = "model.layers.1.mlp.experts." + projection
+                let p = pack(weights.removeValue(forKey: name)!, groupSize: 128)
+                weights[name + "_packed"] = p.words
+                weights[name + "_scale"] = p.scale
+            }
+        }
+        var config = ModelConfiguration(directory: directory)
+        config.hyV4FlashExpertPlan = try .prepare(in: directory, cacheBytes: 1 << 20)
+        let context = try await LLMModelFactory.shared._load(
+            configuration: config.resolved(
+                modelDirectory: directory, tokenizerDirectory: directory),
+            tokenizerLoader: TestTokenizerLoader())
+        let model = try #require(context.model as? HyV4FlashModel)
+        let ids = (0 ..< 1835).map { Int(Self.tokens[$0 % Self.tokens.count]) }
+        let text = LMInput.Text(tokens: MLXArray(ids.map(Int32.init)))
+        let reference = PrefillParameters(stepSize: 256)
+        let tiles = model.prefillChunks(for: text, prefill: reference)
+        #expect(tiles.count == 8)
+        for step in [512, 1024] {
+            let chunks = model.prefillChunks(for: text, prefill: .init(stepSize: step))
+            #expect(chunks.count == 2048 / step)
+            #expect(chunks.allSatisfy { $0.count <= step })
+            #expect(chunks.flatMap { Array($0) } == Array(0 ..< 1834))
+            #expect(
+                chunks.allSatisfy { group in tiles.contains { $0.upperBound == group.upperBound } })
+        }
+
+        func firstLogits(_ size: Int, _ step: Int) throws -> Data {
+            let prompt = LMInput(tokens: MLXArray(ids.prefix(size).map(Int32.init)))
+            let cache = try model.newCache(parameters: nil)
+            let prepared = try model.prepare(
+                prompt, cache: cache, state: nil, prefill: .init(stepSize: step))
+            guard case .tokens(let tail) = prepared else {
+                throw HyV4FlashError("Missing final prompt forward")
+            }
+            return model(tail.tokens.reshaped(1, -1), cache: cache)[0, -1].asData().data
+        }
+        for size in [256, 257, 258, 513, 963] {
+            let solo = try firstLogits(size, 256)
+            for step in [512, 1024] {
+                #expect(try firstLogits(size, step) == solo, "prompt \(size), step \(step)")
+            }
+        }
+
+        func run(_ prompts: [[Int]], limits: [Int], step: Int) throws -> [[Int]] {
+            var iterator = BatchTokenIterator(
+                model: model, prefill: .init(stepSize: step),
+                cacheEvaluationPolicy: .attentionDependencies)
+            let requests = iterator.insert(prompts: prompts, maxTokens: limits)
+            var outputs = [Int: [Int]]()
+            var snapshots = Set<Int>()
+            var peak = 0
+            while let next = try iterator.next(capturingFinalCachesFor: Set(requests)) {
+                var active = 0
+                for event in next.events {
+                    switch event {
+                    case .token(let id, let token):
+                        outputs[id, default: []].append(token)
+                        active += 1
+                    case .failed(_, let error): throw error
+                    default: break
+                    }
+                }
+                peak = max(peak, active)
+                for row in next.caches {
+                    snapshots.insert(row.id)
+                    #expect(row.snapshot.cache.allSatisfy { !($0 is IndependentAttentionCache) })
+                }
+            }
+            #expect(snapshots == Set(requests))
+            #expect(peak == prompts.count)
+            return requests.map { outputs[$0] ?? [] }
+        }
+        let prompts = [963, 7, 16, 9, 22, 18, 41, 31].map { Array(ids.prefix($0)) }
+        let limits = [13, 11, 17, 16, 12, 9, 15, 10]
+        let expected = try prompts.indices.map { i in
+            try run([prompts[i]], limits: [limits[i]], step: 256)[0]
+        }
+        #expect(expected.map(\.count) == limits)
+        for step in [256, 512, 1024] {
+            #expect(try run(prompts, limits: limits, step: step) == expected)
+        }
+    }
+
     @Test func streamedExpertsMatchResidentThroughEviction() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("HyV4Flash-\(UUID().uuidString)")

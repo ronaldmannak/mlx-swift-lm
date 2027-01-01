@@ -49,9 +49,18 @@ final class HyV4FlashHyperConnection: Module {
     func collapse(_ streams: MLXArray) -> MLXArray { sum(streams, mixes(streams)) }
 
     func callAsFunction(_ streams: MLXArray, sublayer: (MLXArray) -> MLXArray) -> MLXArray {
+        let (input, gate) = prepare(streams)
+        return combine(streams, gate: gate, output: sublayer(input))
+    }
+
+    func prepare(_ streams: MLXArray) -> (input: MLXArray, gate: MLXArray) {
         let mixes = mixes(streams)
         let gate = magnitude * sigmoid(mixes[.ellipsis, count...] * scale[1] + base[count...]) + eps
-        let update = sublayer(sum(streams, mixes)).asType(.float32).expandedDimensions(axis: -2)
+        return (sum(streams, mixes), gate)
+    }
+
+    func combine(_ streams: MLXArray, gate: MLXArray, output: MLXArray) -> MLXArray {
+        let update = output.asType(.float32).expandedDimensions(axis: -2)
         return (streams.asType(.float32) + gate.expandedDimensions(axis: -1) * update)
             .asType(streams.dtype)
     }
@@ -166,11 +175,32 @@ private final class HyV4FlashMoE: Module, UnaryLayer {
             } else {
                 experts!(latent, indices)
             }
+        return combine(flat, weights: weights, outputs: outputs).reshaped(x.shape)
+    }
+
+    /// Stage the union of the routes once. Every projection and reduction keeps its solo shape.
+    func grouped(_ inputs: [MLXArray], forward: ExpertForward) -> [MLXArray] {
+        let flat = inputs.map { $0.reshaped(-1, $0.dim(-1)) }
+        let routes = flat.map { gate($0) }
+        let counts = flat.map { $0.dim(0) }
+        let outputs = pages!.project(
+            concatenated(flat.map { latentDown($0) }), indices: concatenated(routes.map { $0.0 }),
+            layer: layer, decoding: counts.allSatisfy { $0 == 1 },
+            forward: forward, segments: counts, activate: activate)
+        var start = 0
+        return inputs.indices.map { i in
+            let range = start ..< start + counts[i]
+            start += counts[i]
+            return combine(flat[i], weights: routes[i].1, outputs: outputs[range])
+                .reshaped(inputs[i].shape)
+        }
+    }
+
+    private func combine(_ flat: MLXArray, weights: MLXArray, outputs: MLXArray) -> MLXArray {
         var routed = weightedExpertSum(outputs, weights.asType(outputs.dtype))
         // The latent up projection, shared experts and normalization run once per rank.
         if let rankGroup { routed = MLXDistributed.allSum(routed, group: rankGroup) }
         return outputNorm(HyV4FlashExact.project(latentUp, routed) + sharedExperts(flat))
-            .reshaped(x.shape)
     }
 }
 
@@ -210,16 +240,37 @@ private final class HyV4FlashLayer: Module {
         forward: ExpertForward?,
         share: ((HyV4FlashHistory) -> Void)?
     ) -> MLXArray {
-        let list = cache as? CacheList
-        let streams = attentionHC(x) {
-            attention(
-                inputNorm($0), mask: mask, cache: list?[0] ?? cache, indexCache: list?[1],
-                rotations: rotations, share: share)
-        }
+        let streams = attend(x, mask: mask, cache: cache, rotations: rotations, share: share)
         return mlpHC(streams) {
             let input = postNorm($0)
             if let moe = mlp as? HyV4FlashMoE { return moe(input, forward: forward) }
             return mlp(input)
+        }
+    }
+
+    func attend(
+        _ x: MLXArray, mask: MLXArray?, cache: KVCache, rotations: HyV4FlashRotations? = nil,
+        share: ((HyV4FlashHistory) -> Void)? = nil
+    ) -> MLXArray {
+        let list = cache as? CacheList
+        return attentionHC(x) {
+            attention(
+                inputNorm($0), mask: mask, cache: list?[0] ?? cache, indexCache: list?[1],
+                rotations: rotations, share: share)
+        }
+    }
+
+    func feedForward(_ streams: [MLXArray], forward: ExpertForward) -> [MLXArray] {
+        let parts = streams.map { mlpHC.prepare($0) }
+        let inputs = parts.map { postNorm($0.input) }
+        let outputs: [MLXArray]
+        if let moe = mlp as? HyV4FlashMoE {
+            outputs = moe.grouped(inputs, forward: forward)
+        } else {
+            outputs = inputs.map { mlp($0) }
+        }
+        return streams.indices.map { i in
+            mlpHC.combine(streams[i], gate: parts[i].gate, output: outputs[i])
         }
     }
 }
@@ -300,6 +351,50 @@ private final class HyV4FlashBackbone: Module {
         return HyV4FlashMemory(
             rows: Dictionary(uniqueKeysWithValues: zip(order, rows)),
             keep: MLXArray(keep, [batch, length]))
+    }
+
+    /// Decode rows own separate caches. Prompt tiles share one cache and advance it in order.
+    func grouped(_ tokens: [MLXArray], caches: [[KVCache]]) -> [MLXArray] {
+        let forward = ExpertForward()
+        defer { forward.finish() }
+        let memories: [HyV4FlashMemory?] = tokens.indices.map { row in
+            guard !args.engramLayerIds.isEmpty else { return nil }
+            return memory(tokens[row], history: (caches[row][0] as! CacheList)[2])
+        }
+        var streams = tokens.map {
+            broadcast(
+                embedTokens($0).expandedDimensions(axis: 2),
+                to: [1, $0.dim(1), args.hcMult, args.hiddenSize])
+        }
+        // Each layer of a kind sees the same offsets, including through window rollover.
+        var masks = [HyV4FlashConfiguration.AttentionKind: [MLXArray?]]()
+        for (i, layer) in layers.enumerated() {
+            let kind = args.layerTypes[i]
+            var layerMasks = [MLXArray?]()
+            let attended = tokens.indices.map { row in
+                let cache = caches[row][i]
+                var x = streams[row]
+                if let engram = layer.engram, let memory = memories[row] {
+                    x = engram(x, rows: memory.rows[i]!, keep: memory.keep)
+                }
+                let mask: MLXArray?
+                if let saved = masks[kind] {
+                    mask = saved[row]
+                } else {
+                    let attention = (cache as? CacheList)?[0] ?? cache
+                    let mode = attention.makeMask(
+                        n: tokens[row].dim(1),
+                        windowSize: kind == .sliding ? args.slidingWindow : nil,
+                        returnArray: true)
+                    if case .array(let array) = mode { mask = array } else { mask = nil }
+                    layerMasks.append(mask)
+                }
+                return layer.attend(x, mask: mask, cache: cache)
+            }
+            if !layerMasks.isEmpty { masks[kind] = layerMasks }
+            streams = layer.feedForward(attended, forward: forward)
+        }
+        return streams.map { norm(head.collapse($0)) }
     }
 
     /// - Parameter share: receives the keys of each layer that the drafter reads.
@@ -393,7 +488,15 @@ public final class HyV4FlashModel: Module, LLMModel, KVCacheDimensionProvider,
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        logits(model(inputs, cache: cache))
+        if let cache, cache.first is IndependentAttentionCache {
+            let layers = cache.map { ($0 as! IndependentAttentionCache).rows }
+            let rows = 0 ..< inputs.dim(0)
+            let caches: [[KVCache]] = rows.map { row in layers.map { $0[row] } }
+            if rows.count == 1 { return logits(model(inputs, cache: caches[0])) }
+            let hidden = model.grouped(rows.map { inputs[$0 ..< $0 + 1] }, caches: caches)
+            return concatenated(hidden.map { logits($0) })
+        }
+        return logits(model(inputs, cache: cache))
     }
 
     package var embeddingWidth: Int { configuration.hiddenSize }
@@ -499,6 +602,72 @@ public final class HyV4FlashModel: Module, LLMModel, KVCacheDimensionProvider,
 
     package func loadCheckpointSidecars(directory: URL) throws {
         model.tables = try HyV4FlashNgramTable.load(configuration, directory: directory)
+    }
+}
+
+extension HyV4FlashModel: IndependentAttentionModel {
+    package var usesIndependentAttention: Bool { expertPages?.worldSize == 1 }
+
+    // The shipped streamed schedule balances the prompt under a 256-token ceiling.
+    private static let referenceStep = 256
+
+    public func prefillChunks(for prompt: LMInput.Text, prefill: PrefillParameters) -> [Range<Int>]
+    {
+        let total = prompt.tokens.size
+        let step = prefill.resolvedStepSize()
+        guard usesIndependentAttention, prefill.chunking == .balanced, step > Self.referenceStep
+        else {
+            guard total > step else { return [] }
+            return prefill.chunkRanges(
+                total: total, reserving: prefill.chunking == .remainder ? step : 1)
+        }
+        guard total > Self.referenceStep else { return [] }
+        let tiles = PrefillParameters(stepSize: Self.referenceStep).chunkRanges(total: total)
+        var groups = [Range<Int>]()
+        for tile in tiles {
+            if let last = groups.last, tile.upperBound - last.lowerBound <= min(step, 1024) {
+                groups[groups.count - 1] = last.lowerBound ..< tile.upperBound
+            } else {
+                groups.append(tile)
+            }
+        }
+        return groups
+    }
+
+    public func prefillChunk(_ prompt: LMInput.Text, range: Range<Int>, cache: [KVCache]) {
+        if usesIndependentAttention, !cache.isEmpty, range.count > Self.referenceStep,
+            let width = PrefillParameters(stepSize: Self.referenceStep)
+                .chunkLength(forChunking: prompt.tokens.size - 1),
+            range.lowerBound.isMultiple(of: width),
+            range.upperBound == prompt.tokens.size - 1 || range.upperBound.isMultiple(of: width)
+        {
+            let tokens = stride(from: range.lowerBound, to: range.upperBound, by: width).map {
+                prompt[.newAxis, $0 ..< min($0 + width, range.upperBound)].tokens
+            }
+            _ = model.grouped(tokens, caches: Array(repeating: cache, count: tokens.count))
+        } else {
+            _ = model(prompt[.newAxis, range].tokens, cache: cache.isEmpty ? nil : cache)
+        }
+        asyncEval(cache)
+    }
+
+    public func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        guard usesIndependentAttention, state == nil, prefill.chunking == .balanced,
+            prefill.resolvedStepSize() > Self.referenceStep
+        else { return try prepareInChunks(input, cache: cache, state: state, prefill: prefill) }
+        let prompt = input.text
+        let groups = prefillChunks(for: prompt, prefill: prefill)
+        guard !groups.isEmpty else { return .tokens(prompt) }
+        let processed = try withPreparedCache(cache, lengths: prompt.sequenceLengths) {
+            let count = try prefill.forEachChunk(in: groups, total: prompt.tokens.size) {
+                prefillChunk(prompt, range: $0, cache: cache)
+            }
+            eval(cache)
+            return count
+        }
+        return .tokens(prompt[processed...])
     }
 }
 

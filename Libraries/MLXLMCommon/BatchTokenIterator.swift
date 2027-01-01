@@ -1162,6 +1162,13 @@ public struct BatchTokenIterator {
         return events + joined
     }
 
+    private func mergeLayer(_ rows: [KVCache]) throws -> any BatchableKVCache {
+        if (model as? any IndependentAttentionModel)?.usesIndependentAttention == true {
+            return try IndependentAttentionCache.merge(rows)
+        }
+        return try mergeCaches(rows)
+    }
+
     /// Merges prefilled rows into the batch and samples their first tokens. Returns a
     /// `.failed` event for each when they cannot merge or their first tokens cannot be
     /// submitted, leaving the batch unchanged.
@@ -1176,7 +1183,7 @@ public struct BatchTokenIterator {
             merged = try admitted[0].cache.indices.map { layer in
                 let joined =
                     admitted.count == 1
-                    ? admitted[0].batches[layer] : try mergeCaches(admitted.map { $0.cache[layer] })
+                    ? admitted[0].batches[layer] : try mergeLayer(admitted.map { $0.cache[layer] })
                 if !rows.isEmpty {
                     try cache[layer].validateExtension(other: joined)
                 }
@@ -1419,7 +1426,7 @@ public struct BatchTokenIterator {
         }
         // Check every layer against the active rows and the rows admitted before it, so a
         // row that cannot join fails alone.
-        let batches = try rowCache.map { try mergeCaches([$0]) }
+        let batches = try rowCache.map { try mergeLayer([$0]) }
         for layer in batches.indices {
             for previous in admitted {
                 try previous.batches[layer].validateExtension(other: batches[layer])
@@ -1451,7 +1458,8 @@ public struct BatchTokenIterator {
         do {
             try model.checkGeneration()
             nextTokens = try sampleNext(
-                output.logits[0..., -1, 0...], operations: decodeBufferOperations, decodeRows: rows.count)
+                output.logits[0..., -1, 0...], operations: decodeBufferOperations,
+                decodeRows: rows.count)
         } catch {
             // The forward has written the caches and `state` already.
             invalidation = error

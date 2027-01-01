@@ -26,6 +26,9 @@ public enum KVCacheEvaluationPolicy: Sendable, Equatable {
             if cacheType == CacheList.self, let list = cache as? CacheList {
                 return evaluationState(for: list.children)
             }
+            if let independent = cache as? IndependentAttentionCache {
+                return evaluationState(for: independent.rows)
+            }
             // QSA serialization joins the logical history. Evaluate the actual buffers.
             if cache is Qwen4ExpIndexerKeyCache || cache is Qwen4ExpBatchIndexerKeyCache
                 || cache is Qwen4SplitKV || cache is Qwen4SplitBatch
