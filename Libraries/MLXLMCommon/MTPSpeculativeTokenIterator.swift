@@ -25,8 +25,14 @@ private func compareMTPProposals(
     _ draftTokens: MLXArray, with targetTokens: MLXArray
 ) -> (tokens: [Int], accepted: Int, finalToken: MLXArray) {
     // Both argmax and categorical produce UInt32. Widen only the emitted IDs on the host.
+    #if MLX_LM_BUFFER_BENCHMARK && canImport(Metal)
+    let tokens = CommandBufferBenchmark.verification {
+        concatenated([draftTokens.asType(targetTokens.dtype), targetTokens]).asArray(UInt32.self)
+    }
+    #else
     let tokens = concatenated([draftTokens.asType(targetTokens.dtype), targetTokens])
         .asArray(UInt32.self)
+    #endif
     let numDraft = draftTokens.size
     var accepted = 0
     while accepted < numDraft, tokens[accepted] == tokens[numDraft + accepted] {
