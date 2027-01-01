@@ -1982,15 +1982,19 @@ struct MuseGlimmerForwardTests {
         #expect(MuseSharedRows.project(layer, wide) == nil)
     }
 
-    @Test("Projection hints describe all six four-token targets without evaluating weights")
+    @Test("Projection hints cover shared lane sums and both tile sizes without evaluating weights")
     func projectionHintShapes() {
         guard Device.defaultDevice().deviceType == .gpu else { return }
         let outputs = [202048, 6656, 19968, 4096, 256, 6656]
         let hints = MuseSharedRows.projectionHints()
-        #expect(hints.count == outputs.count)
-        for (hint, columns) in zip(hints, outputs) {
+        let tiles = outputs.flatMap { [[1, 4, $0], [1, 16, $0]] }
+        #expect(hints.count == 1 + tiles.count)
+        let sums = hints.first?()
+        #expect(sums?.shape == [4 * (6656 / 16)])
+        #expect(sums?.dtype == .float32)
+        for (hint, shape) in zip(hints.dropFirst(), tiles) {
             let result = hint()
-            #expect(result.shape == [1, 4, columns])
+            #expect(result.shape == shape)
             #expect(result.dtype == .float16)
         }
     }
