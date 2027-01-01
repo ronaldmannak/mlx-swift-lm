@@ -17,10 +17,18 @@ import Testing
         return try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: Data(text.utf8))
     }
 
-    private func fixture() throws -> (Qwen4ExpModel, Qwen4MTPHead) {
-        let config = try configuration()
+    private func fixture(uniformVocabulary: Int? = nil) throws -> (Qwen4ExpModel, Qwen4MTPHead) {
+        var config = try configuration()
+        if let uniformVocabulary { config.text.vocabularySize = uniformVocabulary }
         let target = Qwen4ExpModel(config)
         let head = Qwen4MTPHead(config, deltaNorms: false)
+        if let uniformVocabulary {
+            // Both networks project through this matrix, so p == q for every history.
+            target.update(
+                parameters: ModuleParameters.unflattened([
+                    "lm_head.weight": MLXArray.zeros([uniformVocabulary, config.text.hiddenSize])
+                ]))
+        }
         target.apply { $0.dtype.isFloatingPoint ? $0.asType(.bfloat16) : $0 }
         head.apply { $0.dtype.isFloatingPoint ? $0.asType(.bfloat16) : $0 }
         target.train(false)
@@ -546,6 +554,166 @@ import Testing
         }
     }
 
+    @Test(arguments: [0, 1, 2])
+    func targetSamplingCommitsOnlyTheMatchingPrefix(accepted: Int) throws {
+        let (target, head) = try fixture(uniformVocabulary: 2)
+        let input = LMInput(tokens: MLXArray([Int32(1), 0, 1, 1, 0]))
+        var params = try speculativeParameters()
+        params.temperature = 0.6
+        params.qwen4ChatDraftCount = 2
+        params.qwen4ChatSampling = .target
+
+        // Greedy drafts are both zero. Pick a stream by its first two post-prefill
+        // draws so the cases do not depend on hard-coded MLX random sequences.
+        let logits = MLXArray.zeros([1, 2])
+        let seed = (UInt64(0) ..< 128).first { seed in
+            let sampler = CategoricalSampler(temperature: params.temperature, seed: seed)
+            _ = sampler.sample(logits: logits)
+            let ids = (0 ..< 2).map { _ in sampler.sample(logits: logits).item(Int.self) }
+            return ids.prefix(while: { $0 == 0 }).count == accepted
+        }
+        params.qwen4ChatBenchmarkSeed = try #require(seed)
+        var reference = params
+        reference.seed = seed
+        var ordinary = try TokenIterator(input: input, model: target, parameters: reference)
+        var it = try MTPSpeculativeTokenIterator(
+            input: input, mainModel: target, drafter: head, parameters: params, blockSize: 3)
+        #expect(it.draftSampler is ArgMaxSampler)
+        for _ in 0 ..< 2 { #expect(it.next() == ordinary.next()) }
+        #expect(it.proposedCount == 2)
+        #expect(it.acceptedCount == accepted)
+        let committed = input.text.tokens.size + 1 + accepted
+        #expect(it.mainCacheStorage.processedTokenCount == committed)
+        #expect(it.drafterState?.nextPosition == committed)
+        it.finalizeGeneration()
+        it.synchronizeGeneration()
+        // Only the first verified output was consumed. Drop any accepted lookahead.
+        #expect(it.mainCacheStorage.processedTokenCount == committed - max(0, accepted - 1))
+    }
+
+    @Test(arguments: [1, 2])
+    func sampledChatAcceptsEveryDraftWhenDistributionsMatch(depth: Int) throws {
+        let (target, head) = try fixture(uniformVocabulary: 2)
+        let input = LMInput(tokens: MLXArray([Int32(0), 1, 1, 0, 1]))
+        var params = try speculativeParameters()
+        params.temperature = 0.6
+        params.maxTokens = 61
+        params.qwen4ChatDraftCount = depth
+        params.qwen4ChatSampling = .speculative
+        params.qwen4ChatBenchmarkSeed = 541
+        let observed = Mutex<[Qwen4ChatSampling]>([])
+        params.qwen4ChatSamplingObserver = { mode in observed.withLock { $0.append(mode) } }
+        var it = try MTPSpeculativeTokenIterator(
+            input: input, mainModel: target, drafter: head, parameters: params, blockSize: 3)
+        #expect(it.blockSize == depth + 1)
+        var ids = [Int]()
+        while let token = it.next() { ids.append(token) }
+        #expect(it.passthroughReason == nil)
+        #expect(observed.withLock { $0 } == [.speculative])
+        #expect(it.proposedCount == 60 / (depth + 1) * depth)
+        #expect(it.acceptedCount == it.proposedCount)
+        #expect(ids.count == 61)
+        // Inspect the proposals separately. Random bonus tokens can hide greedy drafts.
+        let drafted = ids.dropFirst().enumerated().filter { $0.offset % (depth + 1) < depth }
+        let ones = drafted.filter { $0.element == 1 }.count
+        #expect(ones > drafted.count / 10 && ones < drafted.count * 9 / 10)
+        #expect(it.mainCacheStorage.processedTokenCount == input.text.tokens.size + 60)
+    }
+
+    @Test(arguments: [Float(0.6), 1])
+    func filteredChatSamplingRespectsUserAndBenchmarkSeeds(temperature: Float) throws {
+        let (target, head) = try withRandomState(MLXRandom.RandomState(seed: 73)) {
+            try fixture()
+        }
+        let input = LMInput(tokens: MLXArray(Int32(2) ..< 29))
+        var params = try speculativeParameters()
+        params.temperature = temperature
+        params.topP = 0.9
+        params.topK = 8
+        params.minP = 0.05
+        params.qwen4ChatDraftCount = 2
+        params.qwen4ChatBenchmarkSeed = 99
+
+        func generate(_ mode: Qwen4ChatSampling, seed: UInt64? = nil) throws -> [Int] {
+            var request = params
+            request.qwen4ChatSampling = mode
+            request.seed = seed
+            let observed = Mutex<[Qwen4ChatSampling]>([])
+            request.qwen4ChatSamplingObserver = { mode in observed.withLock { $0.append(mode) } }
+            var it = try MTPSpeculativeTokenIterator(
+                input: input, mainModel: target, drafter: head, parameters: request, blockSize: 3)
+            var ids = [Int]()
+            while let id = it.next() { ids.append(id) }
+            let actual: Qwen4ChatSampling = seed == nil ? mode : .target
+            #expect(observed.withLock { $0 } == [actual])
+            #expect(it.passthroughReason == nil)
+            #expect(it.proposedCount > it.acceptedCount)
+            #expect(ids.count == params.maxTokens)
+            #expect(Set(ids).count > 1)
+            #expect(
+                it.mainCacheStorage.processedTokenCount == input.text.tokens.size + ids.count - 1)
+            return ids
+        }
+
+        let sampled = try generate(.speculative)
+        #expect(try generate(.speculative) == sampled)
+        params.seed = 117
+        let reference = Array(try TokenIterator(input: input, model: target, parameters: params))
+        #expect(try generate(.target, seed: 117) == reference)
+        #expect(try generate(.speculative, seed: 117) == reference)
+    }
+
+    @Test(arguments: [Qwen4ChatSampling.target, .speculative])
+    func chatCalibrationKeepsTheVerifiedPrefix(mode: Qwen4ChatSampling) throws {
+        let (target, head) = try fixture(uniformVocabulary: 2)
+        let input = LMInput(tokens: MLXArray([Int32(0), 1, 1, 0, 1]))
+        var params = try speculativeParameters()
+        params.temperature = 0.6
+        params.maxTokens = 40
+        params.qwen4ChatDraftCount = 2
+        params.qwen4ChatSampling = mode
+        params.qwen4ChatBenchmarkSeed = 541
+        params.qwen4ChatEarlyExit = true
+        params.qwen4ChatCostOnly = true
+        var reference = params
+        reference.seed = params.qwen4ChatBenchmarkSeed
+        var ordinary = try TokenIterator(input: input, model: target, parameters: reference)
+        var it = try MTPSpeculativeTokenIterator(
+            input: input, mainModel: target, drafter: head, parameters: params, blockSize: 3)
+        // Prompt draw and five ordinary steps advance both caches before drafting.
+        for _ in 0 ..< 6 { #expect(it.next() == ordinary.next()) }
+        #expect(it.proposedCount == 0)
+        #expect(it.drafterState?.nextPosition == input.text.tokens.size + 5)
+        for index in 6 ..< 40 {
+            let next = it.next()
+            let token = try #require(next)
+            if mode == .target { #expect(token == ordinary.next()) }
+            if index == 6 { #expect(it.proposedCount == 2) }
+        }
+        #expect(it.next() == nil)
+        #expect(it.passthroughReason == nil)
+        #expect(it.mainCacheStorage.processedTokenCount == input.text.tokens.size + 39)
+    }
+
+    @Test func chatSamplingRequiresOptInAndPositiveTemperature() throws {
+        let (target, head) = try fixture(uniformVocabulary: 2)
+        let input = LMInput(tokens: MLXArray([Int32(1), 0, 1, 0, 1]))
+        var params = try speculativeParameters()
+        params.qwen4ChatDraftCount = 1
+        params.seed = 57
+        for greedy in [false, true] {
+            params.temperature = greedy ? 0 : 0.6
+            params.qwen4ChatSampling = greedy ? .speculative : nil
+            var ordinary = try TokenIterator(input: input, model: target, parameters: params)
+            var it = try MTPSpeculativeTokenIterator(
+                input: input, mainModel: target, drafter: head, parameters: params, blockSize: 3)
+            while let id = ordinary.next() { #expect(it.next() == id) }
+            #expect(it.next() == nil)
+            #expect((it.proposedCount > 0) == greedy)
+            #expect((it.passthroughReason == nil) == greedy)
+        }
+    }
+
     @Test(arguments: [1, 2]) func chatStopsDraftingWithoutChangingGreedyTokens(depth: Int) throws {
         try withRandomState(MLXRandom.RandomState(seed: 73)) {
             let (target, head) = try fixture()
@@ -703,13 +871,21 @@ import Testing
         }
     }
 
-    @Test func interruptedChatTailRestoresTheSamePrefixAsBoundedDecode() throws {
+    @Test(arguments: [nil, .target, .speculative] as [Qwen4ChatSampling?])
+    func interruptedChatTailRestoresTheSamePrefixAsBoundedDecode(mode: Qwen4ChatSampling?) throws {
         let (target, head) = try withRandomState(MLXRandom.RandomState(seed: 73)) { try fixture() }
         let input = LMInput(tokens: MLXArray(Int32(2) ..< 29))
         let count = 21  // Five two-draft rounds can emit at most 16 tokens including prefill.
         func start(limit: Int?) throws -> MTPSpeculativeTokenIterator {
             var params = try speculativeParameters()
             params.maxTokens = limit
+            if let mode {
+                params.temperature = 0.6
+                params.qwen4ChatSampling = mode
+                params.qwen4ChatDraftCount = 2
+                // Exercise private lookahead. A user seed requires a synchronous tail.
+                params.qwen4ChatBenchmarkSeed = 113
+            }
             params.qwen4ChatEarlyExit = true
             params.qwen4ChatFastRetirement = true
             params.qwen4ChatOrdinaryTokensPerSecond = 1e9

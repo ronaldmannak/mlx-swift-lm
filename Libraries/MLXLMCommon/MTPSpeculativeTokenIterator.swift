@@ -101,8 +101,8 @@ private func processDrafts(
 /// single-token "passthrough" mode for the remainder of generation —
 /// a mid-generation capability loss never crashes or corrupts the stream.
 ///
-/// Unseeded sampling uses probability-ratio verification. With a seed the verifier
-/// compares drafts against ordinary target draws, stopping at the first mismatch.
+/// Seeded sampling and greedy Qwen 4 chat drafts compare against ordinary target
+/// draws until the first mismatch. Sampled drafts can use probability-ratio verification.
 ///
 /// Port of `_speculative_walk` from mlx-vlm/generate.py at SHA `d49d428`,
 /// with no-mutation-during-eval idioms (state is threaded through method
@@ -154,6 +154,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
     private enum ChatPlan { case fixed, earlyExit }
     private var qwen4ChatPlan: ChatPlan?
+    private var chatCostOnly = false
+    private var observeChatSampling: (@Sendable (Qwen4ChatSampling) -> Void)?
     private var expandedQ4 = false
     private var observeLayer: (@Sendable (Int, Int, String, Double) -> Void)?
     private var routedQ4 = false
@@ -161,6 +163,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     private var pairQ4 = false
     private var observeQ4Output: (@Sendable (Int) -> Void)?
     private var chatThroughput: Qwen4ChatThroughput?
+    private var chatBaseline: Qwen4ChatBaseline?
     private var observeChatRound: (@Sendable (Qwen4ChatRound) -> Void)?
     /// True when low acceptance or sustained cost retired the chat head before the reply ended.
     @_spi(Pico) public private(set) var qwen4ChatStoppedEarly = false
@@ -204,7 +207,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     private let matchSeededSamples: Bool
 
     /// The sampler the drafter's own state updates draw with.
-    private var drafterSampler: any LogitSampler { proposalSampler ?? sampler }
+    private var drafterSampler: any LogitSampler {
+        if draftSampler is ArgMaxSampler { return draftSampler }
+        return proposalSampler ?? sampler
+    }
 
     public var tokenCount: Int { telemetry.emittedTokenCount }
     public let maxTokens: Int?
@@ -372,12 +378,24 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         let kvCachePlan = try parameters.kvCachePlan()
         let head = drafter as? Qwen4MTPHead
-        let plainChat =
+        let chatInput =
             head != nil && head?.proposals == nil && mainCache == nil
             && !parameters.usePromptLookup && blockSizing == .fixed
-            && parameters.temperature == 0 && (2 ... 3).contains(blockSize)
+            && (2 ... 3).contains(blockSize)
             && input.image == nil && input.video == nil && input.audio == nil
             && input.text.mask == nil && input.text.tokens.ndim == 1
+        // Only a fresh, plain chat can opt out of the head's greedy-only default.
+        // A model's built-in token suppressor is applied by the verifier.
+        let sampledChat =
+            chatInput && parameters.qwen4ChatSampling != nil && input.text.tokens.size > 0
+            && parameters.temperature.isFinite && parameters.temperature > 0
+            && (0 ... 1).contains(parameters.topP) && (0 ... 1).contains(parameters.minP)
+            && parameters.topK >= 0 && parameters.logProbabilities == nil
+            && parameters.maxKVSize == nil && parameters.kvBits == nil && parameters.kvScheme == nil
+            && parameters.kvCache?.capacity == nil
+            && (parameters.kvCache?.strategy ?? .fullPrecision) == .fullPrecision
+            && components.logitProcessorFactory == nil && parameters.processor() == nil
+        let plainChat = chatInput && (parameters.temperature == 0 || sampledChat)
         let count = parameters.qwen4ChatDraftCount ?? 0
         let capped = plainChat && (1 ... 2).contains(count)
         try self.init(
@@ -389,13 +407,15 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             parameters: parameters,
             blockSize: capped ? Swift.min(blockSize, count + 1) : blockSize,
             blockSizing: blockSizing,
-            components: components)
+            components: components, sampledQwen4Chat: sampledChat)
         if plainChat && parameters.qwen4ChatEarlyExit {
             qwen4ChatPlan = .earlyExit
-        } else if capped {
+        } else if capped || sampledChat {
             qwen4ChatPlan = .fixed
         }
-        if qwen4ChatPlan != nil, sampler is ArgMaxSampler {
+        if qwen4ChatPlan != nil {
+            chatCostOnly = parameters.qwen4ChatCostOnly
+            if sampledChat { observeChatSampling = parameters.qwen4ChatSamplingObserver }
             observeChatRound = parameters.qwen4ChatRoundObserver
             observeLayer = parameters.qwen4ChatLayerObserver
             routedQ4 = parameters.qwen4ChatRoutedQ4
@@ -404,6 +424,15 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 chatThroughput = Qwen4ChatThroughput(
                     ordinaryTokensPerSecond: parameters.qwen4ChatOrdinaryTokensPerSecond,
                     fastRetirement: parameters.qwen4ChatFastRetirement)
+                if chatCostOnly, chatThroughput == nil {
+                    if (parameters.maxTokens ?? Int.max) >= 32 {
+                        chatBaseline = Qwen4ChatBaseline()
+                        chatBaseline?.fastRetirement = parameters.qwen4ChatFastRetirement
+                    } else {
+                        // A short answer has too little runway to repay calibration.
+                        chatCostOnly = false
+                    }
+                }
             }
         }
         if qwen4ChatPlan != nil && parameters.qwen4ChatExpandedQ4 {
@@ -424,7 +453,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         blockSize: Int,
         blockSizing: MTPBlockSizing = .fixed,
         components: GenerationComponents = .init(),
-        editPrefix: VerifiedEditPrompt? = nil, fullPrompt: MLXArray? = nil
+        editPrefix: VerifiedEditPrompt? = nil, fullPrompt: MLXArray? = nil,
+        sampledQwen4Chat: Bool = false
     ) throws {
         try drafter.validateCompatibility(with: mainModel)
 
@@ -457,7 +487,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         self.mainState = mainState
         self.continuationToResume = mtpContinuation
         var sampling = parameters
-        if let seed = MuseDecodeOptions.benchmarkSeed, parameters.seed == nil,
+        if sampledQwen4Chat, parameters.seed == nil {
+            sampling.seed = parameters.qwen4ChatBenchmarkSeed
+        } else if let seed = MuseDecodeOptions.benchmarkSeed, parameters.seed == nil,
             drafter is any SampledTreeDrafter
         {
             sampling.seed = seed
@@ -476,12 +508,18 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // ids have to be masked at the drafter's own sampler: a proposal the
         // verifier will always reject is a wasted speculation slot.
         let suppressor = makeSuppressTokensProcessor(model: mainModel)
-        if let distribution = self.sampler as? any LogitDistributionSampler {
+        if sampledQwen4Chat && (parameters.qwen4ChatSampling != .speculative || matchSeededSamples)
+        {
+            // Reserve the target RNG for the verified prefix and its final draw.
+            self.proposalSampler = nil
+            self.draftSampler = ArgMaxSampler()
+        } else if let distribution = self.sampler as? any LogitDistributionSampler {
             // Separate from the sampler's stream, which draws the first token from the same seed.
             let proposalSampler = DraftProposalSampler(
                 distribution: distribution, suppressor: suppressor,
                 randomState: sampling.seed.map { MLXRandom.RandomState(seed: $0 &+ 1) }
                     ?? MLXRandom.RandomState())
+            proposalSampler.sampleQwen4Chat = sampledQwen4Chat
             self.proposalSampler = proposalSampler
             self.draftSampler = proposalSampler
         } else if let suppressor {
@@ -552,7 +590,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 reason: "one-token verification requires full-precision append-only KV")
         }
 
-        let needsGreedy = drafter.requiresGreedySampling && parameters.temperature != 0
+        let needsGreedy =
+            drafter.requiresGreedySampling && parameters.temperature != 0 && !sampledQwen4Chat
         let greedyReason =
             "the selected block drafter requires temperature == 0; generating without speculation"
         if singleTokenVerification {
@@ -1078,6 +1117,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // drafter and can still pay even when the sizer prefers a plain step.
         let remaining = (maxTokens ?? Int.max) - tokenCount
         guard remaining > 0 else { return }
+        if chatBaseline != nil, verified == nil {
+            queuePlainStep()
+            return
+        }
         let limit = Swift.min(remaining, blockSize) - 1
         let copy = verified == nil ? promptLookup?.copied(limit: limit) : nil
         var numDraft = copy?.count ?? Swift.min(limit, (blockSizer?.blockSize ?? blockSize) - 1)
@@ -1259,6 +1302,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // drawing, and each proposal is the draft itself.
         let proposal = prepared?.proposal ?? proposalSampler?.takeProposals()
         guard
+            proposalSampler?.sampleQwen4Chat != true || proposal != nil,
             branches != nil
                 || (proposal.map({ $0.dim(0) == (layout?.primary ?? numDraft) }) ?? (layout == nil))
         else {
@@ -1437,6 +1481,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         }
         proposedCount += numDraft
         acceptedCount += accepted
+        if let observer = observeChatSampling {
+            observer(proposalSampler?.sampleQwen4Chat == true ? .speculative : .target)
+            observeChatSampling = nil
+        }
         lastRoundAccepted = accepted
         if let verifyHidden = mainResult.state?[mtpLastHiddenStatesKey] {
             lastVerifyHidden = verifyHidden
@@ -1585,7 +1633,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     // A two-draft round cost about 2.55 ordinary steps on the Studio. Allow some margin
     // and use a lower floor for one draft. This floor is independent of the optional cost check.
     private var shouldStopQwen4ChatDrafts: Bool {
-        guard proposedCount >= 16 else { return false }
+        guard !chatCostOnly, proposedCount >= 16 else { return false }
         return blockSize == 3
             ? acceptedCount * 4 < proposedCount * 3 : acceptedCount * 2 < proposedCount
     }
@@ -1762,6 +1810,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     ) -> (token: Int, logProbabilities: DeferredTokenLogProbabilities?)? {
         if let maxTokens, tokenCount >= maxTokens { return nil }
 
+        let calibrationStart =
+            maintainingDrafterState && chatBaseline != nil ? ContinuousClock.now : nil
         var stepState = mainState
         if maintainingDrafterState {
             stepState = stepState ?? LMOutput.State()
@@ -1785,6 +1835,18 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let logits = processor?.process(logits: modelLogits) ?? modelLogits
         let token = sampler.sample(logits: logits)
         processor?.didSample(token: token)
+        if let calibrationStart {
+            // Synchronize only during calibration, before updating the head.
+            eval(token)
+            let rate = chatBaseline?.observe(calibrationStart.duration(to: .now))
+            if chatBaseline?.complete == true {
+                chatThroughput = Qwen4ChatThroughput(
+                    ordinaryTokensPerSecond: rate,
+                    fastRetirement: chatBaseline?.fastRetirement == true)
+                if chatThroughput == nil { chatCostOnly = false }
+                chatBaseline = nil
+            }
+        }
         var settled = [token]
 
         if !passthrough, maintainingDrafterState,
@@ -1866,10 +1928,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         return step.token
     }
 
-    /// Only a retired chat with private caches can write one token ahead. Stateful
-    /// processors and scored output keep the synchronous passthrough contract.
+    /// Only a retired chat with private caches can write one token ahead. Unseeded
+    /// chat samplers own their RNG. A cancelled lookahead rewinds the cache on finalization.
+    /// Explicitly seeded draws, stateful processors and scored output stay synchronous.
     private mutating func submitRetiredChatStep() {
-        guard qwen4ChatStoppedEarly, sampler is ArgMaxSampler,
+        guard qwen4ChatStoppedEarly, !matchSeededSamples,
             processor == nil || processor is SuppressTokensProcessor,
             mainState == nil, logProbabilityTopK == nil,
             kvCachePlan.configuration?.strategy == .fullPrecision,

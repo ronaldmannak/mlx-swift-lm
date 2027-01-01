@@ -162,11 +162,11 @@ extension Qwen4MTPHead: VariableMTPDrafter, GreedyPrefixMTPDrafter {
     public var maximumBlockSize: Int? { proposals?.copyEnabled == true ? 16 : 8 }
     public var requiresSharedTargetKV: Bool { false }
     public var requiresPromptPrefill: Bool { true }
-    // The edit head proposes deterministic tokens. The verifier samples the full target.
+    // The iterator also permits sampling for explicitly enabled plain chat rounds.
     public var requiresGreedySampling: Bool { proposals?.copyEnabled != true }
 
     public func validateCompatibility(with target: any LanguageModel) throws {
-        // Only the standard greedy head has a transactional partial-cache verifier.
+        // Only the plain chat head has a transactional partial-cache verifier.
         guard let qwen = target as? Qwen4ExpModel,
             proposals == nil
                 ? qwen.qwen4Backbone.supportsMTPVerification
@@ -239,9 +239,20 @@ extension Qwen4MTPHead: VariableMTPDrafter, GreedyPrefixMTPDrafter {
         }
         var stream = state.seedHidden!
         let limit = proposals?.threshold == nil ? min(blockSize, 8) : min(blockSize, 3)
+        func chatToken(_ hidden: MLXArray) -> MLXArray {
+            let logits = model.mtpProjection(mix(hidden))
+            if proposals == nil, let proposal = sampler as? DraftProposalSampler,
+                proposal.sampleQwen4Chat
+            {
+                // Suppression and filtering expect rows. Keep the head's [1, 1] token shape.
+                return proposal.sample(logits: logits.reshaped(1, -1)).asType(.int32)
+                    .reshaped(1, 1)
+            }
+            return argMax(logits, axis: -1).asType(.int32)
+        }
         // One chat proposal reads the seed without forking or advancing the head's KV.
         if limit == 2, proposals == nil {
-            return argMax(model.mtpProjection(mix(stream)), axis: -1).asType(.int32)
+            return chatToken(stream)
         }
         let history = draftHistory(state.cache[0] as! CacheList, scratch: true)
         var tokens = [MLXArray]()
@@ -255,7 +266,7 @@ extension Qwen4MTPHead: VariableMTPDrafter, GreedyPrefixMTPDrafter {
                     return context.adaptive ? MLXArray.zeros([1, 0], dtype: .int32) : token
                 }
             } else {
-                token = argMax(model.mtpProjection(mix(stream)), axis: -1).asType(.int32)
+                token = chatToken(stream)
             }
             tokens.append(token)
             if i + 1 < limit {

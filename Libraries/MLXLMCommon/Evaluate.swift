@@ -184,6 +184,14 @@ public enum LogProbabilitySource: Sendable, Hashable {
     }
 }
 
+/// Verification for plain, fixed-width Qwen 4 chat at positive temperatures.
+@_spi(Pico) public enum Qwen4ChatSampling: Sendable, Equatable {
+    /// Compare greedy drafts with ordinary draws from the target sampler.
+    case target
+    /// Sample drafts and verify with probability ratios. Explicit seeds use target draws.
+    case speculative
+}
+
 /// Parameters for text generation, see ``TokenIterator``.
 ///
 /// This produces:
@@ -343,10 +351,23 @@ public struct GenerateParameters: Sendable {
     /// Cap fixed-width Qwen 4 chat at one or two drafts. Other values keep the caller's width.
     @_spi(Pico) public var qwen4ChatDraftCount: Int?
 
-    /// Stop drafting for the rest of a greedy Qwen 4 chat reply if acceptance stays low.
+    /// Opt in to sampled Qwen 4 chat. By default positive temperatures use ordinary decode.
+    @_spi(Pico) public var qwen4ChatSampling: Qwen4ChatSampling?
+
+    /// Reproduce an unseeded chat trial without requesting seeded target-draw verification.
+    /// Ignored when an explicit generation seed is present.
+    @_spi(Pico) public var qwen4ChatBenchmarkSeed: UInt64?
+
+    /// Reports the actual strategy once, after the first sampled chat round verifies.
+    @_spi(Pico) public var qwen4ChatSamplingObserver: (@Sendable (Qwen4ChatSampling) -> Void)?
+
+    /// Stop drafting for the rest of a Qwen 4 chat reply if acceptance stays low.
     @_spi(Pico) public var qwen4ChatEarlyExit = false
 
-    /// Optional measured ordinary decode rate on this target. Only adaptive greedy
+    /// When using early exit, retire by cost alone and skip the acceptance threshold.
+    @_spi(Pico) public var qwen4ChatCostOnly = false
+
+    /// Optional measured ordinary decode rate on this target. Only adaptive
     /// Qwen 4 chats may retire a slow drafter. Invalid or absent rates disable the check.
     @_spi(Pico) public var qwen4ChatOrdinaryTokensPerSecond: Double?
 
@@ -358,10 +379,10 @@ public struct GenerateParameters: Sendable {
     @_spi(Pico) public var qwen4ChatRoundObserver: (@Sendable (Qwen4ChatRound) -> Void)?
 
     /// Share Q4 weights on the 35B target's attention and shared expert outputs.
-    /// Only applies during short greedy chat verification with an explicit draft plan.
+    /// Only applies during short chat verification with an explicit draft plan.
     @_spi(Pico) public var qwen4ChatExpandedQ4 = false
 
-    /// Also dispatch both shared expert projections together when expanding greedy Q4 verification.
+    /// Also dispatch both shared expert projections together when expanding Q4 verification.
     @_spi(Pico) public var qwen4ChatPairExpert = false
 
     /// Receives the input width for each added output or expert pair while constructing the graph.
