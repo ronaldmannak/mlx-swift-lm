@@ -3,9 +3,10 @@
 import Foundation
 import MLX
 import MLXNN
+import Synchronization
 import Testing
 
-@_spi(Testing) @testable import MLXLMCommon
+@_spi(Pico) @_spi(Testing) @testable import MLXLMCommon
 
 // MARK: - Synthetic mocks for iterator plumbing
 
@@ -821,6 +822,35 @@ struct MTPAdaptiveBlockSizingTests {
         #expect(telemetry.targetVerifiedTokenCount == 6)
         #expect(telemetry.emittedTokenCount == 7)
         #expect(cache.offset == 9)
+    }
+
+    @Test("opt-in measured sizing keeps greedy tokens across a sliding window")
+    func measuredSizingMatchesGreedy() throws {
+        let prompt = Array(1 ... Int32(24))
+        let script = mixedAcceptanceScript(drafted: 7)
+        let model = PositionScriptedMainModel(script: script, slidingWindow: 8)
+        let drafter = MockDrafter(draftedTokenValue: 7)
+        var parameters = GenerateParameters(maxTokens: 64, temperature: 0)
+        parameters.mtpMeasureVerificationCost = true
+        let samples = Mutex<[MTPVerificationSample]>([])
+        parameters.mtpVerificationObserver = { sample in
+            samples.withLock { $0.append(sample) }
+        }
+        var iterator = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray(prompt)), mainModel: model, drafter: drafter,
+            mainCache: model.newCache(parameters: nil), parameters: parameters,
+            blockSize: 4, blockSizing: .adaptive)
+        var actual = [Int]()
+        while let token = iterator.next() { actual.append(token) }
+        let expected = try runGreedy(
+            model: PositionScriptedMainModel(script: script, slidingWindow: 8),
+            prompt: prompt, maxTokens: 64)
+        let observed = samples.withLock { $0 }
+        #expect(Array(observed.prefix(4).map(\.requestedWidth)) == [1, 1, 4, 4])
+        #expect(observed.allSatisfy { $0.verification <= $0.round })
+        #expect(actual == expected)
+        #expect(iterator.passthroughReason == nil)
+        #expect(drafter.draftBlockCallCount > 0)
     }
 
     @Test("plain steps and rounds across a sliding window match greedy decoding")

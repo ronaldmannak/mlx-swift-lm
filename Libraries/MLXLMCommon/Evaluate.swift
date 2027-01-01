@@ -321,6 +321,12 @@ public struct GenerateParameters: Sendable {
     /// Allow a supported model to tune Metal command buffers during ordinary decode.
     public var useModelDecodeCommandBuffers = false
 
+    /// Price observed verification cost and yield per width in greedy adaptive MTP.
+    @_spi(Pico) public var mtpMeasureVerificationCost = false
+
+    /// Receives completed cost samples only when the measured policy is active.
+    @_spi(Pico) public var mtpVerificationObserver: (@Sendable (MTPVerificationSample) -> Void)?
+
     /// Allow compatible MTP drafters to propose verbatim continuations from this request.
     /// The target verifies every position. Deterministic copies have unit proposal probability.
     public var usePromptLookup = false
