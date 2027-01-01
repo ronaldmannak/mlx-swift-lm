@@ -132,17 +132,28 @@ enum MuseSharedRows {
 
     // Use correctly shaped lazy inputs. Never evaluate the result or update matches.
     static func projectionHints() -> [@Sendable () -> MLXArray] {
-        dimensions.map { k, n in
-            { @Sendable in
-                let x = MLXArray.zeros([1, maximumRows, k], dtype: .float16)
-                let w = MLXArray.zeros([n, k / 8], dtype: .uint32)
-                let scale = MLXArray.zeros([n, k / 128], dtype: .float16)
-                return projection(
-                    [x, w, scale, scale],
-                    Shape(inputs: k, outputs: n, groupSize: 128, rows: maximumRows, reuseSums: true)
-                )
+        // The single-tile path reads shared lane sums. The full block uses
+        // a different kernel with inline sums. Both are checked at load time.
+        var hints: [@Sendable () -> MLXArray] = [{
+            let x = MLXArray.zeros([1, maximumRows, dimensions[0].0], dtype: .float16)
+            return sharedLaneSums(x, lanes: maximumRows * (dimensions[0].0 / 16))
+        }]
+        for (k, n) in dimensions {
+            for reuse in [true, false] {
+                hints.append {
+                    let rows = reuse ? maximumRows : maximumBlockSize
+                    let x = MLXArray.zeros([1, rows, k], dtype: .float16)
+                    let w = MLXArray.zeros([n, k / 8], dtype: .uint32)
+                    let scale = MLXArray.zeros([n, k / 128], dtype: .float16)
+                    return projection(
+                        [x, w, scale, scale],
+                        Shape(
+                            inputs: k, outputs: n, groupSize: 128, rows: maximumRows,
+                            reuseSums: reuse))
+                }
             }
         }
+        return hints
     }
 
     /// Checks once for each layer shape that a block gives the bits of its tokens alone.
@@ -198,15 +209,17 @@ enum MuseSharedRows {
         projection([x, q.weight, q.scales, q.biases!], shape)
     }
 
+    private static func sharedLaneSums(_ x: MLXArray, lanes: Int) -> MLXArray {
+        return laneSums(
+            [x], grid: (lanes, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[lanes]], outputDTypes: [.float32])[0]
+    }
+
     private static func projection(_ inputs: [MLXArray], _ shape: Shape) -> MLXArray {
         let rows = inputs[0].dim(1)
         var arguments = inputs
         if shape.reuseSums {
-            let lanes = rows * (shape.inputs / 16)
-            let sums = laneSums(
-                [inputs[0]], grid: (lanes, 1, 1), threadGroup: (32, 1, 1),
-                outputShapes: [[lanes]], outputDTypes: [.float32])
-            arguments.append(sums[0])
+            arguments.append(sharedLaneSums(inputs[0], lanes: rows * (shape.inputs / 16)))
         }
         return (shape.reuseSums ? sharedKernel : kernel)(
             arguments,
