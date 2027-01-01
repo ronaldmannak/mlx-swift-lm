@@ -272,21 +272,33 @@ final class HyV4FlashAttention: Module {
         let keyRope: MLXArray
     }
 
-    private func project(_ x: MLXArray, offset: RoPEOffset, rotation: HyV4FlashRotation? = nil)
-        -> Projections
-    {
+    private func projectInputs(_ x: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
         let residual = qANorm(HyV4FlashExact.project(qAProj, x))
         let q = HyV4FlashExact.project(qBProj, residual)
             .reshaped(x.dim(0), x.dim(1), heads.count, -1).swappedAxes(1, 2)
         let kv = HyV4FlashExact.project(kvAProj, x).expandedDimensions(axis: 1)
+        return (residual, q, kv)
+    }
+
+    private func project(_ x: MLXArray, offset: RoPEOffset, rotation: HyV4FlashRotation? = nil)
+        -> Projections
+    {
+        let (residual, q, kv) = projectInputs(x)
+        return positioned(residual, q, kv, offset: offset, rotation: rotation)
+    }
+
+    private func positioned(
+        _ residual: MLXArray, _ q: MLXArray, _ kv: MLXArray, offset: RoPEOffset,
+        rotation: HyV4FlashRotation? = nil
+    ) -> Projections {
         // Exact verification must use the same position arithmetic as single-token decode.
         func rotate(_ input: MLXArray) -> MLXArray {
             if let rotation { return rotation(input) }
-            guard HyV4FlashExact.isOn, x.dim(1) > 1 else {
+            guard HyV4FlashExact.isOn, residual.dim(1) > 1 else {
                 return applyRotaryPosition(rope, to: input, offset: offset)
             }
             return concatenated(
-                (0 ..< x.dim(1)).map { row in
+                (0 ..< residual.dim(1)).map { row in
                     applyRotaryPosition(
                         rope, to: input[0..., 0..., row ..< row + 1, 0...], offset: offset + row)
                 }, axis: 2)
@@ -326,6 +338,35 @@ final class HyV4FlashAttention: Module {
             }
             return output(x, attendRows(new, picks: picks, cache: cache, share: share))
         }
+        let attended = attendProjected(
+            x, new: new, mask: mask, cache: cache, indexCache: indexCache, offset: offset,
+            rotations: rotations, share: share)
+        return output(x, attended)
+    }
+
+    /// Read projection weights together. Positions, picks and attention histories stay per row.
+    func decodeBatch(_ rows: [MLXArray], masks: [MLXArray?], caches: [KVCache]) -> [MLXArray] {
+        let x = concatenated(rows)
+        let (residual, q, kv) = HyV4FlashExact.$isOn.withValue(true) { projectInputs(x) }
+        let attended = rows.indices.map { i in
+            let list = caches[i] as? CacheList
+            let cache = list?[0] ?? caches[i]
+            let offset = cache.ropeOffset
+            let range = i ..< i + 1
+            let new = positioned(residual[range], q[range], kv[range], offset: offset)
+            return attendProjected(
+                rows[i], new: new, mask: masks[i], cache: cache, indexCache: list?[1],
+                offset: offset, rotations: nil, share: nil)
+        }
+        let result = HyV4FlashExact.$isOn.withValue(true) { output(x, concatenated(attended)) }
+        return rows.indices.map { result[$0 ..< $0 + 1] }
+    }
+
+    private func attendProjected(
+        _ x: MLXArray, new: Projections, mask: MLXArray?, cache: KVCache, indexCache: KVCache?,
+        offset: RoPEOffset, rotations: HyV4FlashRotations?, share: ((HyV4FlashHistory) -> Void)?
+    ) -> MLXArray {
+        let length = x.dim(1)
         var picks: MLXArray?
         if let indexer, let indexCache {
             picks = indexer(
@@ -340,11 +381,9 @@ final class HyV4FlashAttention: Module {
             mask = createCausalMask(n: length, offset: latent.dim(2) - length)
         }
         // Projecting every cached key only pays off for long inputs.
-        let attended =
-            length <= 8
+        return length <= 8
             ? decode(new.queries, new.queryRope, history, mask: mask)
             : prefill(new.queries, new.queryRope, history, mask: mask!)
-        return output(x, attended)
     }
 
     /// A block of draft positions, which attends to the picked keys of a target layer and,

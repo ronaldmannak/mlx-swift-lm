@@ -307,7 +307,13 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
                     down: { multiply(group, $0, $1, $2) })
             }
             let result: MLXArray
-            if segments.isEmpty {
+            // A gather stays on the one-vector kernel below four routes per bank slot.
+            // Avoid crossing either the sorting or the matrix-kernel threshold.
+            let shareDecode =
+                decoding && ids.count < 4 * bank.capacity
+                && shouldSortExpertRoutes(routeCount: ids.count, quantized: true)
+                    == shouldSortExpertRoutes(routeCount: indices.dim(-1), quantized: true)
+            if segments.isEmpty || shareDecode {
                 result = projectRows(input, routes)
             } else {
                 // Keep route sorting and the quantized kernel choice local to each tile.

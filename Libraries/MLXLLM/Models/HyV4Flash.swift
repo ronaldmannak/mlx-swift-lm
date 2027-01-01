@@ -178,15 +178,32 @@ private final class HyV4FlashMoE: Module, UnaryLayer {
         return combine(flat, weights: weights, outputs: outputs).reshaped(x.shape)
     }
 
-    /// Stage the union of the routes once. Every projection and reduction keeps its solo shape.
+    /// Share decode projections while keeping routing and each weighted sum in solo order.
     func grouped(_ inputs: [MLXArray], forward: ExpertForward) -> [MLXArray] {
         let flat = inputs.map { $0.reshaped(-1, $0.dim(-1)) }
         let routes = flat.map { gate($0) }
         let counts = flat.map { $0.dim(0) }
+        let indices = concatenated(routes.map { $0.0 })
+        if counts.allSatisfy({ $0 == 1 }) {
+            let rows = concatenated(flat)
+            let latent = HyV4FlashExact.$isOn.withValue(true) {
+                HyV4FlashExact.project(latentDown, rows)
+            }
+            let outputs = pages!.project(
+                latent, indices: indices, layer: layer, decoding: true,
+                forward: forward, segments: counts, activate: activate)
+            let routed = concatenated(
+                inputs.indices.map { i in
+                    weightedExpertSum(outputs[i ..< i + 1], routes[i].1.asType(outputs.dtype))
+                })
+            let result = HyV4FlashExact.$isOn.withValue(true) {
+                outputNorm(HyV4FlashExact.project(latentUp, routed) + sharedExperts(rows))
+            }
+            return inputs.indices.map { result[$0 ..< $0 + 1].reshaped(inputs[$0].shape) }
+        }
         let outputs = pages!.project(
-            concatenated(flat.map { latentDown($0) }), indices: concatenated(routes.map { $0.0 }),
-            layer: layer, decoding: counts.allSatisfy { $0 == 1 },
-            forward: forward, segments: counts, activate: activate)
+            concatenated(flat.map { latentDown($0) }), indices: indices,
+            layer: layer, decoding: false, forward: forward, segments: counts, activate: activate)
         var start = 0
         return inputs.indices.map { i in
             let range = start ..< start + counts[i]
@@ -257,6 +274,15 @@ private final class HyV4FlashLayer: Module {
             attention(
                 inputNorm($0), mask: mask, cache: list?[0] ?? cache, indexCache: list?[1],
                 rotations: rotations, share: share)
+        }
+    }
+
+    func decode(_ streams: [MLXArray], masks: [MLXArray?], caches: [KVCache]) -> [MLXArray] {
+        let parts = streams.map { attentionHC.prepare($0) }
+        let inputs = parts.map { inputNorm($0.input) }
+        let outputs = attention.decodeBatch(inputs, masks: masks, caches: caches)
+        return streams.indices.map { i in
+            attentionHC.combine(streams[i], gate: parts[i].gate, output: outputs[i])
         }
     }
 
@@ -366,12 +392,13 @@ private final class HyV4FlashBackbone: Module {
                 embedTokens($0).expandedDimensions(axis: 2),
                 to: [1, $0.dim(1), args.hcMult, args.hiddenSize])
         }
+        let decoding = tokens.allSatisfy { $0.dim(1) == 1 }
         // Each layer of a kind sees the same offsets, including through window rollover.
         var masks = [HyV4FlashConfiguration.AttentionKind: [MLXArray?]]()
         for (i, layer) in layers.enumerated() {
             let kind = args.layerTypes[i]
             var layerMasks = [MLXArray?]()
-            let attended = tokens.indices.map { row in
+            let inputs = tokens.indices.map { row in
                 let cache = caches[row][i]
                 var x = streams[row]
                 if let engram = layer.engram, let memory = memories[row] {
@@ -389,9 +416,15 @@ private final class HyV4FlashBackbone: Module {
                     if case .array(let array) = mode { mask = array } else { mask = nil }
                     layerMasks.append(mask)
                 }
-                return layer.attend(x, mask: mask, cache: cache)
+                // Prompt tiles share a cache. Each tile must advance it before the next mask.
+                return decoding ? x : layer.attend(x, mask: mask, cache: cache)
             }
             if !layerMasks.isEmpty { masks[kind] = layerMasks }
+            let attended =
+                decoding
+                ? layer.decode(
+                    inputs, masks: masks[kind] ?? layerMasks, caches: caches.map { $0[i] })
+                : inputs
             streams = layer.feedForward(attended, forward: forward)
         }
         return streams.map { norm(head.collapse($0)) }
@@ -494,6 +527,9 @@ public final class HyV4FlashModel: Module, LLMModel, KVCacheDimensionProvider,
             let caches: [[KVCache]] = rows.map { row in layers.map { $0[row] } }
             if rows.count == 1 { return logits(model(inputs, cache: caches[0])) }
             let hidden = model.grouped(rows.map { inputs[$0 ..< $0 + 1] }, caches: caches)
+            if inputs.dim(1) == 1 {
+                return HyV4FlashExact.$isOn.withValue(true) { logits(concatenated(hidden)) }
+            }
             return concatenated(hidden.map { logits($0) })
         }
         return logits(model(inputs, cache: cache))
