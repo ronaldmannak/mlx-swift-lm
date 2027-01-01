@@ -203,6 +203,11 @@ public enum GuidedGenerationLoop {
         // the first iteration). Subsequent arrays are built in the overlap window.
         var mask = try constraint.computeMask()
         var maskArray = buildMaskArray(for: mask, vocabSize: vocabSize, logitDim: logitDim)
+        // Cancellation, a mask error or a stop can bypass the next sample.
+        var pendingForward = false
+        defer {
+            if pendingForward { eval(logits) }
+        }
 
         while tokenCount < maxTokens {
             // Cooperative cancellation: exit promptly when the enclosing Task
@@ -211,19 +216,11 @@ public enum GuidedGenerationLoop {
 
             // Diagnostic: capture mask state before sampling
             if diagnosticLog {
-                let snapshot = mask.mask.withUnsafeBufferPointer { buffer -> MaskSnapshot in
-                    let ptr: UnsafePointer<UInt32>? =
-                        mask.needsApply
-                        ? UnsafeRawPointer(buffer.baseAddress!).assumingMemoryBound(
-                            to: UInt32.self)
-                        : nil
-                    return MaskSnapshot.capture(
-                        sampleMask: ptr,
-                        vocabSize: vocabSize,
-                        tokenIndex: tokenCount,
-                        isStop: mask.isTerminated
-                    )
-                }
+                let snapshot = MaskSnapshot.capture(
+                    sampleMask: mask.needsApply ? mask.mask : nil,
+                    vocabSize: vocabSize,
+                    tokenIndex: tokenCount,
+                    isStop: mask.isTerminated)
                 logger.info("\(snapshot.summary())")
             }
 
@@ -294,6 +291,7 @@ public enum GuidedGenerationLoop {
                 logitProcessor: processor,
                 logitSampler: logitSampler
             )
+            pendingForward = false
             let tokenId = Int(token)
 
             // A caller's sampler must not pick a token the grammar excludes.
@@ -433,21 +431,6 @@ public enum GuidedGenerationLoop {
                         logits = result.logits
                     }
                 }
-
-                // Quantize the KV cache after the forward pass(es), matching the
-                // unconstrained TokenIterator. No-op unless `kvBits` is set.
-                kvCachePlan.apply(to: cacheStorage)
-
-                // Kick off GPU computation asynchronously
-                asyncEval(logits)
-
-                // Overlap: compute the next mask AND build its sample array on the
-                // CPU while the GPU runs the forward pass.
-                mask = try constraint.computeMask()
-                maskArray = buildMaskArray(for: mask, vocabSize: vocabSize, logitDim: logitDim)
-
-                // Wait for GPU to finish (may already be done)
-                eval(logits)
             } else {
                 // Normal single-token forward pass (lazy)
                 let nextInput = LMInput.Text(tokens: MLXArray([Int32(token)]))
@@ -459,22 +442,14 @@ public enum GuidedGenerationLoop {
                 cacheStorage.commitProcessedTokens(nextInput.cacheSequenceLength)
                 modelState = result.state
                 logits = result.logits
-
-                // Quantize the KV cache after the forward pass, matching the
-                // unconstrained TokenIterator. No-op unless `kvBits` is set.
-                kvCachePlan.apply(to: cacheStorage)
-
-                // Kick off GPU computation asynchronously
-                asyncEval(logits)
-
-                // Overlap: compute the next mask AND build its sample array on the
-                // CPU while the GPU runs the forward pass.
-                mask = try constraint.computeMask()
-                maskArray = buildMaskArray(for: mask, vocabSize: vocabSize, logitDim: logitDim)
-
-                // Wait for GPU to finish (may already be done)
-                eval(logits)
             }
+
+            // Let the next sample depend on the in-flight forward while the CPU runs the grammar.
+            kvCachePlan.apply(to: cacheStorage)
+            asyncEval(logits)
+            pendingForward = true
+            mask = try constraint.computeMask()
+            maskArray = buildMaskArray(for: mask, vocabSize: vocabSize, logitDim: logitDim)
         }
 
         if !consumerStopped, let text = detokenizer.finish(), !text.isEmpty {
@@ -542,11 +517,7 @@ public enum GuidedGenerationLoop {
         return stopTokenIDs
     }
 
-    /// Apply a *prebuilt* grammar mask and optional bias to logits, then argmax.
-    ///
-    /// The mask is built once per token in the eval loop's overlap window (see
-    /// `buildMaskArray`) and passed in here, so this runs no `bitmaskToMLXArray`
-    /// work on the sampling critical path.
+    /// Apply a lazy grammar mask and optional bias to logits, then sample.
     ///
     /// - Parameters:
     ///   - logits: Raw model output logits (shape: [batch, seq, vocab]).
@@ -591,6 +562,10 @@ public enum GuidedGenerationLoop {
         }
 
         let sampled = logitSampler?.sample(logits: logits) ?? argMax(logits, axis: -1)
+        // A custom sampler or processor can ignore its input. Submit both roots together.
+        if logitSampler != nil || logitProcessor != nil {
+            eval(sampled, rawLogits)
+        }
         return sampled.item(UInt32.self)
     }
 
@@ -606,18 +581,21 @@ public enum GuidedGenerationLoop {
     /// Build the additive grammar-mask array for a freshly computed `MaskResult`,
     /// or nil when the grammar needs no mask applied (unconditional FF splice).
     ///
-    /// Hoisted out of `applyMaskAndSample` so the loop can build it in the
-    /// CPU/GPU overlap window (alongside `computeMask`) instead of on the
-    /// critical path at sample time. `logitDim` is the model's logit dimension
-    /// (constant across the generation); `vocabSize` is the grammar bitmask's
-    /// valid-bit count.
+    /// Only the packed words cross from Swift into MLX. Sampling evaluates the mask.
     static func buildMaskArray(for mask: MaskResult, vocabSize: Int, logitDim: Int) -> MLXArray? {
         guard mask.needsApply else { return nil }
         return mask.mask.withUnsafeBufferPointer { buffer in
-            let ptr = UnsafeRawPointer(buffer.baseAddress!).assumingMemoryBound(to: UInt32.self)
-            return bitmaskToMLXArray(ptr, maskBitCount: vocabSize, totalCount: logitDim)
+            buffer.withMemoryRebound(to: UInt32.self) { words in
+                guard let ptr = words.baseAddress else {
+                    return MLXArray.full([logitDim], values: MLXArray(-Float.infinity))
+                }
+                return bitmaskToMLXArray(
+                    ptr, maskBitCount: min(vocabSize, words.count * 32), totalCount: logitDim)
+            }
         }
     }
+
+    private static let bitValues = (0 ..< 32).map { UInt32(1) << $0 }
 
     /// Convert a packed bitmask (1 bit per token) to an MLXArray of floats.
     /// Allowed tokens get 0.0, disallowed tokens get -inf.
@@ -635,15 +613,17 @@ public enum GuidedGenerationLoop {
         maskBitCount: Int,
         totalCount: Int
     ) -> MLXArray {
-        var floats = [Float](repeating: -Float.infinity, count: totalCount)
         let readCount = min(maskBitCount, totalCount)
-        for i in 0 ..< readCount {
-            let word = maskPtr[i / 32]
-            let bit = (word >> (UInt32(i) % 32)) & 1
-            if bit == 1 {
-                floats[i] = 0.0
-            }
+        guard readCount > 0 else {
+            return MLXArray.full([totalCount], values: MLXArray(-Float.infinity))
         }
-        return MLXArray(floats)
+        let wordCount = (readCount + 31) / 32
+        let words = MLXArray(UnsafeBufferPointer(start: maskPtr, count: wordCount), [wordCount, 1])
+        let allowed = bitwiseAnd(words, MLXArray(bitValues)) .!= 0
+        let expanded = MLX.where(allowed, Float(0), -Float.infinity).flattened()
+        let prefix = expanded.size == readCount ? expanded : expanded[..<readCount]
+        guard totalCount > readCount else { return prefix }
+        let padding = MLXArray.full([totalCount - readCount], values: MLXArray(-Float.infinity))
+        return concatenated([prefix, padding])
     }
 }

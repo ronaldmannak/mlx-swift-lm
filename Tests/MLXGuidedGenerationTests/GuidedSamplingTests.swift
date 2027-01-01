@@ -78,6 +78,7 @@ private struct RecordingProcessor: LogitProcessor {
     let history: History
     var token: Int?
     var shift: Float = -1000
+    var cancelOnEmit = false
 
     mutating func prompt(_ prompt: MLXArray) {
         history.prompt = prompt.asArray(Int32.self).map(Int.init)
@@ -89,7 +90,10 @@ private struct RecordingProcessor: LogitProcessor {
             + which(positions .== MLXArray(Int32(token)), MLXArray(shift), MLXArray(Float(0)))
     }
     mutating func didSample(token: MLXArray) { history.sampled.append(token.item(Int.self)) }
-    mutating func didEmit(token: Int) { history.emitted.append(token) }
+    mutating func didEmit(token: Int) {
+        history.emitted.append(token)
+        if cancelOnEmit { withUnsafeCurrentTask { $0?.cancel() } }
+    }
     mutating func finalizeGeneration() { history.finalized += 1 }
 }
 
@@ -106,7 +110,8 @@ struct GuidedSamplingTests {
         grammar: String = #"root ::= "{\"key\":\"" ("A" | "B") "\"}""#,
         fastForward: Bool = true,
         processor: (any LogitProcessor)? = nil,
-        sampler: (any LogitSampler)? = nil
+        sampler: (any LogitSampler)? = nil,
+        maxTokens: Int = 64
     ) throws -> String {
         let tokenizer = ByteTokenizer()
         let vocabulary = (0 ..< 256).map { String(format: "<0x%02X>", $0) }
@@ -121,7 +126,7 @@ struct GuidedSamplingTests {
         var output = ""
         _ = try GuidedGenerationLoop.run(
             input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), context: context,
-            constraint: constraint, maxTokens: 64, vocabSize: 256,
+            constraint: constraint, maxTokens: maxTokens, vocabSize: 256,
             logitProcessor: processor, logitSampler: sampler
         ) {
             output += $0
@@ -192,11 +197,59 @@ struct GuidedSamplingTests {
     }
 
     /// A sampler that ignores the mask is an error, not a successful stop.
-    @Test func samplerChoosingAnExcludedTokenThrows() throws {
-        try Stream.withNewDefaultStream(device: .cpu) {
+    @Test func samplerChoosingAnExcludedTokenThrows() {
+        Stream.withNewDefaultStream(device: .cpu) {
+            let history = History()
             #expect(throws: GrammarError.self) {
-                _ = try generate(sampler: ConstantSampler(token: 255))
+                try generate(
+                    processor: RecordingProcessor(history: history),
+                    sampler: ConstantSampler(token: 255))
             }
+            #expect(history.emitted.isEmpty)
+            #expect(history.finalized == 1)
         }
+    }
+
+    @Test func exhaustedBudgetFinalizesAfterSubmittingTheLastForward() {
+        Stream.withNewDefaultStream(device: .cpu) {
+            let history = History()
+            #expect(throws: GuidedGenerationError.incompleteOutput) {
+                try generate(
+                    grammar: #"root ::= "A" "B" "C""#, fastForward: false,
+                    processor: RecordingProcessor(history: history), maxTokens: 2)
+            }
+            #expect(history.emitted == [65, 66])
+            #expect(history.finalized == 1)
+        }
+    }
+
+    @Test func independentSamplerRejectsSecondTokenAndFinalizes() {
+        Stream.withNewDefaultStream(device: .cpu) {
+            let history = History()
+            #expect(throws: GrammarError.self) {
+                try generate(
+                    grammar: #"root ::= "A" "B""#, fastForward: false,
+                    processor: RecordingProcessor(history: history),
+                    sampler: ConstantSampler(token: 65))
+            }
+            #expect(history.sampled == [65])
+            #expect(history.emitted == [65])
+            #expect(history.finalized == 1)
+        }
+    }
+
+    @Test func cancellationBeforeNextSampleFinalizesOnce() async {
+        await Task {
+            Stream.withNewDefaultStream(device: .cpu) {
+                let history = History()
+                #expect(throws: CancellationError.self) {
+                    try generate(
+                        grammar: #"root ::= "A" "B""#, fastForward: false,
+                        processor: RecordingProcessor(history: history, cancelOnEmit: true))
+                }
+                #expect(history.emitted == [65])
+                #expect(history.finalized == 1)
+            }
+        }.value
     }
 }
