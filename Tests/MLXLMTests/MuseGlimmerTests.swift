@@ -1982,6 +1982,37 @@ struct MuseGlimmerForwardTests {
         #expect(MuseSharedRows.project(layer, wide) == nil)
     }
 
+    @Test("Projection hints describe all six four-token targets without evaluating weights")
+    func projectionHintShapes() {
+        guard Device.defaultDevice().deviceType == .gpu else { return }
+        let outputs = [202048, 6656, 19968, 4096, 256, 6656]
+        let hints = MuseSharedRows.projectionHints()
+        #expect(hints.count == outputs.count)
+        for (hint, columns) in zip(hints, outputs) {
+            let result = hint()
+            #expect(result.shape == [1, 4, columns])
+            #expect(result.dtype == .float16)
+        }
+    }
+
+    @Test("Shared activation sums preserve strided Glimmer rows and wider tiles")
+    func activationSums() throws {
+        guard Device.defaultDevice().deviceType == .gpu else { return }
+        let layer = QuantizedLinear(6656, 256, bias: false, groupSize: 128, bits: 4)
+        layer.apply { $0.dtype.isFloatingPoint ? $0.asType(.float16) : $0 }
+        let x = MLXRandom.normal([1, 8, 6660], dtype: .float16, key: MLXRandom.key(35))[
+            0..., 0..., ..<6656]
+        let reference = concatenated(
+            (0 ..< 8).map { layer(x[0..., $0 ..< ($0 + 1), 0...]) }, axis: 1)
+        for count in [4, 8, 2, 3, 4] {
+            let block = x[0..., ..<count, 0...]
+            let shared = MuseSharedRows.project(layer, block)
+            if MuseSharedRows.supportsBlocks { #expect(shared != nil) }
+            let result = shared ?? MuseSharedRows.projectBlock(layer, block)
+            #expect(arrayEqual(result, reference[0..., ..<count, 0...]).item(Bool.self))
+        }
+    }
+
     @Test("Full tiles in one dispatch preserve every row", arguments: [8, 12, 16])
     func projectionTiles(count: Int) throws {
         let layer = QuantizedLinear(1024, 512, bias: false, groupSize: 128, bits: 4)

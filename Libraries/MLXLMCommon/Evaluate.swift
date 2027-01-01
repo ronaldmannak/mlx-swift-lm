@@ -321,6 +321,12 @@ public struct GenerateParameters: Sendable {
     /// Allow a supported model to tune Metal command buffers during ordinary decode.
     public var useModelDecodeCommandBuffers = false
 
+    /// Price observed verification cost and yield per width in greedy adaptive MTP.
+    @_spi(Pico) public var mtpMeasureVerificationCost = false
+
+    /// Receives completed cost samples only when the measured policy is active.
+    @_spi(Pico) public var mtpVerificationObserver: (@Sendable (MTPVerificationSample) -> Void)?
+
     /// Allow compatible MTP drafters to propose verbatim continuations from this request.
     /// The target verifies every position. Deterministic copies have unit proposal probability.
     public var usePromptLookup = false
@@ -1672,7 +1678,8 @@ public struct TokenIterator: TokenIteratorProtocol {
     /// - Throws: `MLXError` when MLX cannot submit the evaluation, such as when an allocation
     ///   fails.
     private mutating func evaluateTokenAndLogProbabilities(
-        _ token: MLXArray, cacheState: [MLXArray] = [], operations: Int32? = nil
+        _ token: MLXArray, cacheState: [MLXArray] = [], operations: Int32? = nil,
+        decodeRows: Int = 0
     ) throws {
         try model.checkGeneration()
         var evaluationState = [token] + cacheState
@@ -1682,7 +1689,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         if let deferredLogProbabilities {
             evaluationState += deferredLogProbabilities.arrays
         }
-        try submitTokenEvaluation(evaluationState, operations: operations)
+        try submitTokenEvaluation(evaluationState, operations: operations, decodeRows: decodeRows)
         pendingRawLogits = nil
     }
 
@@ -1735,7 +1742,7 @@ public struct TokenIterator: TokenIteratorProtocol {
                 // state the caller guarantees is already consumed by the logits.
                 try evaluateTokenAndLogProbabilities(
                     token, cacheState: evaluationPolicy.evaluationState(for: cache),
-                    operations: decodeBufferOperations)
+                    operations: decodeBufferOperations, decodeRows: 1)
             } catch {
                 // The step's cache writes cannot be undone, so generation ends here.
                 failure = error
@@ -2153,7 +2160,13 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         }
 
         // Resolve drafts and target samples together, before widening any IDs in Swift.
+        #if MLX_LM_BUFFER_BENCHMARK && canImport(Metal)
+        let ids = CommandBufferBenchmark.verification {
+            concatenated(draftTokens + [mainTokens]).asArray(UInt32.self)
+        }
+        #else
         let ids = concatenated(draftTokens + [mainTokens]).asArray(UInt32.self)
+        #endif
         var accepted = 0
         for i in 0 ..< numDraft {
             guard ids[numDraft + i] == ids[i] else {
@@ -4230,9 +4243,17 @@ public enum TokenGeneration: Sendable {
 }
 
 /// Scope the model's Metal limits to the actual submission, never the graph construction.
-func submitTokenEvaluation(_ evaluationState: [MLXArray], operations: Int32?) throws {
+func submitTokenEvaluation(
+    _ evaluationState: [MLXArray], operations: Int32?, decodeRows: Int = 0
+) throws {
     try withError {
         #if canImport(Metal)
+        #if MLX_LM_BUFFER_BENCHMARK
+        if let policy = CommandBufferBenchmark.decodePolicy(rows: decodeRows) {
+            policy.apply { asyncEval(evaluationState) }
+            return
+        }
+        #endif
         if let operations, operations > 0, Device.defaultDevice().deviceType == .gpu {
             GPU.withCommandBufferLimits(operations: operations, megabytes: 1 << 20) {
                 asyncEval(evaluationState)

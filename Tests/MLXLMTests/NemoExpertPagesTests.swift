@@ -236,6 +236,24 @@ struct NemoExpertPagesTests {
         }
     }
 
+    @Test func forecastCoversDistinctMissesAcrossAllVerificationRows() {
+        let cache = NemoPartialRoutes(.cpuLRU, capacity: 12)
+        _ = cache.select([2, 3, 4], prompt: true)
+        let mode = NemoExpertStaging.Mode.cover
+        let ranks = mode.candidates([2, 5, 8, 3, 3, 8, 6, 7], k: 4)
+        #expect(mode.missing(ranks, directory: cache, width: 4) == [5, 8, 6, 7])
+        #expect(mode.missing(ranks, directory: cache, width: 3) == [5, 8, 6])
+        let fit = NemoExpertStaging.Mode.fit
+        #expect(fit.missing(ranks, directory: cache, width: 3).isEmpty)
+        #expect(fit.missing(ranks, directory: cache, width: 4) == [5, 8, 6, 7])
+        #expect(fit.missing([-1, 512, 2, 3, 4], directory: cache, width: 4).isEmpty)
+        #expect(cache.filled == 3)
+        let expanded = NemoExpertStaging.Mode.expand
+        let both = expanded.candidates(Array(UInt32(0) ..< 32), k: 16)
+        #expect(both.suffix(4) == [14, 30, 15, 31])
+        #expect(mode.candidates(Array(UInt32(0) ..< 20), k: 10).suffix(2) == [9, 19])
+    }
+
     @Test func forecastsBalanceRanksAcrossMTPRows() {
         let ids: [UInt32] = [9, 2, 1, 6, 5, 1, 8, 6, 0, 3]
         let ranked = NemoExpertStaging.Mode.ranked

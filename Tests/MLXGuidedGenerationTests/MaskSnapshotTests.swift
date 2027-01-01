@@ -19,10 +19,7 @@ struct MaskSnapshotTests {
     @Test
     func captureWithNonNilMaskProducesHexHash() {
         // A single UInt32 word with all bits set
-        var maskWord: UInt32 = 0xFFFF_FFFF
-        let snapshot = withUnsafePointer(to: &maskWord) { ptr in
-            MaskSnapshot.capture(sampleMask: ptr, vocabSize: 32, tokenIndex: 5)
-        }
+        let snapshot = MaskSnapshot.capture(sampleMask: [-1], vocabSize: 32, tokenIndex: 5)
         let summary = snapshot.summary()
         // Hash should be a hex string prefixed with 0x
         #expect(summary.contains("maskHash=0x"))
@@ -33,30 +30,19 @@ struct MaskSnapshotTests {
     @Test
     func stableHashForIdenticalMasks() {
         // Same mask data should produce identical hashes
-        let mask1: [UInt32] = [0xDEAD_BEEF, 0xCAFE_BABE]
-        let mask2: [UInt32] = [0xDEAD_BEEF, 0xCAFE_BABE]
-
-        let snapshot1 = mask1.withUnsafeBufferPointer { buf in
-            MaskSnapshot.capture(sampleMask: buf.baseAddress!, vocabSize: 64, tokenIndex: 0)
-        }
-        let snapshot2 = mask2.withUnsafeBufferPointer { buf in
-            MaskSnapshot.capture(sampleMask: buf.baseAddress!, vocabSize: 64, tokenIndex: 0)
-        }
+        let words = [Int32(bitPattern: 0xDEAD_BEEF), Int32(bitPattern: 0xCAFE_BABE)]
+        let snapshot1 = MaskSnapshot.capture(sampleMask: words, vocabSize: 64, tokenIndex: 0)
+        let snapshot2 = MaskSnapshot.capture(sampleMask: words, vocabSize: 64, tokenIndex: 0)
 
         #expect(snapshot1.summary() == snapshot2.summary())
     }
 
     @Test
     func differentMasksProduceDifferentHashes() {
-        let mask1: [UInt32] = [0xDEAD_BEEF, 0xCAFE_BABE]
-        let mask2: [UInt32] = [0xDEAD_BEEF, 0x0000_0000]
-
-        let snapshot1 = mask1.withUnsafeBufferPointer { buf in
-            MaskSnapshot.capture(sampleMask: buf.baseAddress!, vocabSize: 64, tokenIndex: 0)
-        }
-        let snapshot2 = mask2.withUnsafeBufferPointer { buf in
-            MaskSnapshot.capture(sampleMask: buf.baseAddress!, vocabSize: 64, tokenIndex: 0)
-        }
+        let head = Int32(bitPattern: 0xDEAD_BEEF)
+        let snapshot1 = MaskSnapshot.capture(
+            sampleMask: [head, Int32(bitPattern: 0xCAFE_BABE)], vocabSize: 64, tokenIndex: 0)
+        let snapshot2 = MaskSnapshot.capture(sampleMask: [head, 0], vocabSize: 64, tokenIndex: 0)
 
         #expect(snapshot1.summary() != snapshot2.summary())
     }
@@ -64,10 +50,7 @@ struct MaskSnapshotTests {
     @Test
     func summaryFormatIsFixedWidthForDiffing() {
         // The hash should be zero-padded to 16 hex digits for consistent width
-        var maskWord: UInt32 = 0x0000_0001
-        let snapshot = withUnsafePointer(to: &maskWord) { ptr in
-            MaskSnapshot.capture(sampleMask: ptr, vocabSize: 32, tokenIndex: 42)
-        }
+        let snapshot = MaskSnapshot.capture(sampleMask: [1], vocabSize: 32, tokenIndex: 42)
         let summary = snapshot.summary()
         // Format: [Diag] token=NNN isStop=F maskHash=0x0000000000000000
         #expect(summary.hasPrefix("[Diag] "))
@@ -87,5 +70,19 @@ struct MaskSnapshotTests {
         )
         let summary = snapshot.summary()
         #expect(summary.contains("isStop=T"))
+    }
+
+    @Test func shortMasksHashOnlyTheAvailableWords() {
+        let word = Int32.min | 1
+        let full = MaskSnapshot.capture(sampleMask: [word], vocabSize: 32, tokenIndex: 0)
+        let short = MaskSnapshot.capture(sampleMask: [word], vocabSize: 97, tokenIndex: 0)
+        let partial = MaskSnapshot.capture(sampleMask: [word, -1], vocabSize: 1, tokenIndex: 0)
+        #expect(short.summary() == full.summary())
+        #expect(partial.summary() == full.summary())
+    }
+
+    @Test func emptyRequiredMaskHasAnEmptyFNVHash() {
+        let empty = MaskSnapshot.capture(sampleMask: [], vocabSize: 96, tokenIndex: 0)
+        #expect(empty.summary().contains("maskHash=0xCBF29CE484222325"))
     }
 }

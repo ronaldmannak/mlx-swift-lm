@@ -925,6 +925,12 @@ private class MuseGlimmerTextModel: Module {
             h = layer(
                 h, mask: layer.isSliding ? slidingMask : fullMask, cache: layerCache[i],
                 rows: rows)
+            // Start the GPU while Swift builds the last 20 layers of a four-row verification.
+            if i == 31, case .verifying = rows, layers.count == 52,
+                h.shape == [1, 4, 6656], Device.defaultDevice().deviceType == .gpu
+            {
+                asyncEval(h)
+            }
             if targetLayers.contains(i) { taps.append(h) }
         }
         return (norm(h), taps.isEmpty ? nil : concatenated(taps, axis: -1))

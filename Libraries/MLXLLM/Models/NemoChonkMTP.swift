@@ -595,7 +595,11 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
                 .int32
             )
             .reshaped(rows, 1)
+        #if MLX_LM_NATIVE_ID_READBACK
+        pending = [HostIDReadback.integers(firstToken)]
+        #else
         pending = [firstToken.asArray(Int.self)]
+        #endif
         bonus = firstToken
         lookup?.append(first.map { Int32($0) } + [Int32(pending[0][0])])
         let shifted =
@@ -688,7 +692,11 @@ public final class NemoChonkMTPGreedyIterator: IteratorProtocol {
             }
             ?? argMax(scores, axis: -1).asType(.int32)
         // Stopped and deferred turns have one row. Avoid an MLX cast on the target path.
+        #if MLX_LM_NATIVE_ID_READBACK
+        let tokens = draft == nil ? [bonus.item(Int.self)] : HostIDReadback.integers(bonus)
+        #else
         let tokens = draft == nil ? [bonus.item(Int.self)] : bonus.asArray(Int.self)
+        #endif
         return (tokens, hidden)
     }
 

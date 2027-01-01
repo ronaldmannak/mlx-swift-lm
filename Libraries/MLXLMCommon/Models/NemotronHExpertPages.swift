@@ -199,10 +199,14 @@ package struct NemotronHExpertPages {
                 (input, routes, inverse) =
                     sorted
                     ? gatherSort(x: expanded, indices: indices) : (expanded, indices, MLXArray())
+                #if MLX_LM_NATIVE_ID_READBACK
+                ids = HostIDReadback.routeIndices(routes)
+                #else
                 ids =
                     strategy.typed
                     ? routes.asArray(UInt32.self).map(Int.init)
                     : routes.asArray(Int32.self).map(Int.init)
+                #endif
             }
             // This layer's IDs depend on the previous routed output. Only its
             // owning forward may release that bank before acquiring the next one.

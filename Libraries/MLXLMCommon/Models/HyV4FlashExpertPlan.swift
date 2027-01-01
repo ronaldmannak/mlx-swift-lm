@@ -175,7 +175,11 @@ package final class HyV4FlashExpertPages: @unchecked Sendable {
         forward: ExpertForward? = nil,
         activate: (MLXArray, MLXArray) -> MLXArray
     ) -> MLXArray {
+        #if MLX_LM_NATIVE_ID_READBACK
+        let ids = HostIDReadback.integers(indices)
+        #else
         let ids = indices.asArray(Int.self)
+        #endif
         // Reading the next routes usually completes the previous projection.
         forward?.finish()
         guard let tensors = layers[layer], ids.allSatisfy({ (0 ..< experts).contains($0) }) else {

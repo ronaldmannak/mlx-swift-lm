@@ -2,6 +2,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 import Testing
 
 @testable import MLXGuidedGeneration
@@ -11,6 +12,40 @@ import Testing
 /// `applyMaskAndSample`, instead of being built inside it.
 @Suite
 struct MaskRelocationTests {
+
+    @Test(arguments: [(1, 32), (31, 64), (32, 32), (33, 96), (65, 35), (65, 96), (96, 96)])
+    func packedWordsRespectBothBoundaries(vocab: Int, logits: Int) throws {
+        let mask = MaskResult(
+            mask: [Int32.min | 1, Int32.min | 3, -1], isTerminated: false, needsApply: true)
+        let result = try #require(
+            GuidedGenerationLoop.buildMaskArray(for: mask, vocabSize: vocab, logitDim: logits))
+        let expected = (0 ..< logits).map {
+            GuidedGenerationLoop.maskAllows(mask, tokenId: $0, vocabSize: vocab)
+                ? Float(0) : -Float.infinity
+        }
+        #expect(result.dtype == .float32)
+        #expect(result.shape == [logits])
+        #expect(result.asArray(Float.self) == expected)
+    }
+
+    @Test func packedMaskPreservesSeededSamplingAndExcludesPadding() throws {
+        let mask = MaskResult(mask: [Int32.min, 1, -1], isTerminated: false, needsApply: true)
+        let dense = MLXArray(
+            (0 ..< 96).map { [31, 32, 64].contains($0) ? Float(0) : -Float.infinity })
+        let logits = MLXArray((0 ..< 96).map { $0 < 65 ? Float(0) : Float(100) }, [1, 1, 96])
+        let reference = CategoricalSampler(temperature: 0.6, seed: 127)
+        let sampler = CategoricalSampler(temperature: 0.6, seed: 127)
+        for _ in 0 ..< 12 {
+            let lazy = try #require(
+                GuidedGenerationLoop.buildMaskArray(for: mask, vocabSize: 65, logitDim: 96))
+            let actual = GuidedGenerationLoop.applyMaskAndSample(
+                logits: logits, maskArray: lazy, logitSampler: sampler)
+            let expected = GuidedGenerationLoop.applyMaskAndSample(
+                logits: logits, maskArray: dense, logitSampler: reference)
+            #expect(actual == expected)
+            #expect([31, 32, 64].contains(Int(actual)))
+        }
+    }
 
     @Test
     func buildMaskArrayMapsAllowedToZeroAndRestToNegInf() {

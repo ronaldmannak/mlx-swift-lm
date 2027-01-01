@@ -853,6 +853,19 @@ private final class NemoMoE: Module {
         _shared.wrappedValue = NemoMLP(args, width: moe.expertHiddenDim, decode: decode)
     }
 
+    // Forecasting can include near misses. Keep the real gate's top-k and weights unchanged.
+    func forecastIDs(_ shortcut: MLXArray, count: Int) -> MLXArray {
+        let logits = decode.project(gate, shortcut).asType(.float32)
+        let selection = (moe.routerBiasSpace == "logit" ? logits : sigmoid(logits)) + routerBiases
+        if supportsFusedRouterTopK(selection, k: count) {
+            return fusedRouterTopK(
+                selection: selection, values: selection, k: count, normalize: false,
+                order: .descending
+            ).0
+        }
+        return argSort(-selection, axis: -1)[.ellipsis, ..<count]
+    }
+
     func route(_ shortcut: MLXArray, verifying: Bool = false) -> (MLXArray, MLXArray) {
         if verifying {
             // Fused decode routing and bulk partition can order ties differently.
@@ -1002,6 +1015,18 @@ private final class NemoBlock: Module {
             else { return nil }
             destination = page
             let approximation = norm(readStreams(source, weight))
+            if mode.targetsSet {
+                let count = min(
+                    moe.moe.numExperts, moe.moe.numExpertsPerTok + (mode == .expand ? 6 : 0))
+                if verification != nil {
+                    let rows = (0 ..< approximation.dim(1)).map { i in
+                        moe.forecastIDs(
+                            approximation[0..., i ..< (i + 1), 0...].contiguous(), count: count)
+                    }
+                    return concatenated(rows, axis: 1)
+                }
+                return moe.forecastIDs(approximation, count: count)
+            }
             return moe.route(approximation, verifying: verification != nil).0
         }
         func stageNext() {

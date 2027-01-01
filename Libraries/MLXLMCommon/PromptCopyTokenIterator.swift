@@ -109,7 +109,11 @@ import MLX
         // those that agree with the copy follows the target's distribution.
         let rows = result.logits[0, (-(copy.count + 1))..., 0...]
         let sampled = sampler.sample(logits: base.processor?.process(logits: rows) ?? rows)
+        #if MLX_LM_NATIVE_ID_READBACK
+        let tokens = HostIDReadback.integers(sampled)
+        #else
         let tokens = sampled.asArray(Int.self)
+        #endif
         let accepted = zip(copy, tokens).prefix { Int($0) == $1 }.count
 
         storage.commit(round, retaining: accepted + 1)

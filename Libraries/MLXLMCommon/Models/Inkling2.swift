@@ -1901,7 +1901,7 @@ package final class Inkling2DecoderLayer: Module {
         let canTrace = mlp.routeObserver == nil && !orderRows
         if orderRows, !decodeOrder, L == 1, !cache.rewinds,
             !cache.promptChunk, mlp.routeObserver == nil,
-            let pages = mlp.pages, pages.pool.pipelinesDecode,
+            let pages = mlp.pages, pages.pool.supportsPinnedPrefill,
             let weights = pages.decodeWeights(
                 batchSize: B, topK: mlp.router.topK, forward: forward)
         {

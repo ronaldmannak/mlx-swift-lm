@@ -451,7 +451,13 @@ public struct DFlash2SpeculativeTokenIterator: TokenIteratorProtocol {
         } else {
             verify = verifyBlock()
         }
-        if verify.orderedAcceptance == nil { asyncEval(verify.logits) }
+        if verify.orderedAcceptance == nil {
+            #if MLX_LM_BUFFER_BENCHMARK && canImport(Metal)
+            CommandBufferBenchmark.verification { asyncEval(verify.logits) }
+            #else
+            asyncEval(verify.logits)
+            #endif
+        }
         profiler?.verified(verify)
         let rows = verify.orderedAcceptance?.verifiedRows ?? verify.logits.dim(1)
         let calls = verify.orderedAcceptance?.targetModelCalls ?? (verifiesInOrder ? rows : 1)

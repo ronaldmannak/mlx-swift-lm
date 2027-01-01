@@ -904,8 +904,9 @@ public struct BatchTokenIterator {
     /// - Throws: `MLXError` when MLX cannot submit the evaluation, such as when an
     ///   allocation fails. The submitted work then stays as it was.
     @discardableResult
-    private mutating func submit(_ outputs: [MLXArray], operations: Int32? = nil) throws -> MLXArray
-    {
+    private mutating func submit(
+        _ outputs: [MLXArray], operations: Int32? = nil, decodeRows: Int = 0
+    ) throws -> MLXArray {
         // Give the marker the current stream and its own tiny backing buffer. Include
         // the previous marker so this one still covers work submitted on other streams.
         let placeholder = MLXArray(Int32(0)).expandedDimensions(axis: 0)
@@ -916,7 +917,8 @@ public struct BatchTokenIterator {
             ? placeholder : depends(input: placeholder, dependencies: dependencies)
         // A graph that fails to evaluate stays unevaluated. Keeping a marker that depends on
         // it would fail again in every later submission and in `synchronizeGeneration()`.
-        try submitTokenEvaluation(outputs + [marker], operations: operations)
+        try submitTokenEvaluation(
+            outputs + [marker], operations: operations, decodeRows: decodeRows)
         submittedWork = marker
         return marker
     }
@@ -1449,7 +1451,7 @@ public struct BatchTokenIterator {
         do {
             try model.checkGeneration()
             nextTokens = try sampleNext(
-                output.logits[0..., -1, 0...], operations: decodeBufferOperations)
+                output.logits[0..., -1, 0...], operations: decodeBufferOperations, decodeRows: rows.count)
         } catch {
             // The forward has written the caches and `state` already.
             invalidation = error
@@ -1461,9 +1463,9 @@ public struct BatchTokenIterator {
     /// Every row's next token from its `[B, V]` logits, through the rows' processors.
     ///
     /// - Throws: `MLXError` when the tokens cannot be submitted for evaluation.
-    private mutating func sampleNext(_ logits: MLXArray, operations: Int32? = nil) throws
-        -> MLXArray
-    {
+    private mutating func sampleNext(
+        _ logits: MLXArray, operations: Int32? = nil, decodeRows: Int = 0
+    ) throws -> MLXArray {
         // Preserve the raw graph even when a processor or sampler replaces its input.
         let rawLogits = cacheEvaluationPolicy == .attentionDependencies ? logits[.ellipsis] : nil
         var logits = logits
@@ -1487,7 +1489,7 @@ public struct BatchTokenIterator {
         if let state, let stateModel {
             evaluationState.append(contentsOf: stateModel.generationStateArrays(state))
         }
-        try submit(evaluationState, operations: operations)
+        try submit(evaluationState, operations: operations, decodeRows: decodeRows)
         return sampled
     }
 
