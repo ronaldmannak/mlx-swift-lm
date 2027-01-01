@@ -233,6 +233,7 @@ public struct BatchTokenIterator {
         let prompt: LMInput.Text
         let chunks: [Range<Int>]
         let plan: BatchRowPrefill?
+        let grouped: GroupedPrefill?
         var next = 0
         /// The last chunk's marker, waited on after the next chunk is submitted, so at most two
         /// chunks are in flight. Not the cache arrays themselves: a cache that writes in place
@@ -812,6 +813,7 @@ public struct BatchTokenIterator {
                 item.row.promptPositionCount = promptPositionCount(for: item, cache: rowCache)
                 let prompt = LMInput.Text(tokens: MLXArray(item.prompt.map { Int32($0) }))
                 let plan: BatchRowPrefill?
+                var grouped: GroupedPrefill?
                 let chunks: [Range<Int>]
                 if let model = resumableModel {
                     if let forward = item.mediaForward {
@@ -822,8 +824,13 @@ public struct BatchTokenIterator {
                         plan = try (model as? any ResumableMediaPrefillModel)?.mediaPrefill(
                             item.input ?? LMInput(text: prompt), prefill: rowPrefill)
                     }
+                    if plan == nil {
+                        grouped = (model as? any GroupedPrefillModel)?.groupedPrefill(
+                            prompt, prefill: rowPrefill)
+                    }
                     chunks =
                         plan?.chunks
+                        ?? grouped?.chunks
                         ?? Qwen4SharedPrefix.remainingChunks(
                             cache: rowCache, total: total, prefill: rowPrefill)
                         ?? model.prefillChunks(for: prompt, prefill: rowPrefill)
@@ -836,7 +843,8 @@ public struct BatchTokenIterator {
                     throw KVCacheError(message: "No resumable prefill provider")
                 }
                 resume = Resume(
-                    prefill: rowPrefill, cache: rowCache, prompt: prompt, chunks: chunks, plan: plan
+                    prefill: rowPrefill, cache: rowCache, prompt: prompt, chunks: chunks,
+                    plan: plan, grouped: grouped
                 )
                 item.input = nil
             }
@@ -845,6 +853,8 @@ public struct BatchTokenIterator {
                 try autoreleasepool {
                     if let plan = resume.plan {
                         _ = plan.forward(range, resume.cache)
+                    } else if let grouped = resume.grouped {
+                        grouped.feed(range, resume.cache)
                     } else if let resumableModel {
                         resumableModel.prefillChunk(
                             resume.prompt, range: range, cache: resume.cache)
@@ -1627,6 +1637,21 @@ public func batchGenerate(
         }
     }
     return ids.map { results[$0] ?? [] }
+}
+
+/// A row can group several reference tiles for shared reads without changing its final forward.
+package struct GroupedPrefill {
+    package let chunks: [Range<Int>]
+    package let feed: (Range<Int>, [KVCache]) -> Void
+
+    package init(chunks: [Range<Int>], feed: @escaping (Range<Int>, [KVCache]) -> Void) {
+        self.chunks = chunks
+        self.feed = feed
+    }
+}
+
+package protocol GroupedPrefillModel: ResumablePrefillModel {
+    func groupedPrefill(_ prompt: LMInput.Text, prefill: PrefillParameters) -> GroupedPrefill?
 }
 
 /// A pending row owns its forward and any position or media state until join or removal.

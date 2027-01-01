@@ -804,13 +804,33 @@ struct HyV4FlashTests {
         let tiles = model.prefillChunks(for: text, prefill: reference)
         #expect(tiles.count == 8)
         for step in [512, 1024] {
-            let chunks = model.prefillChunks(for: text, prefill: .init(stepSize: step))
+            let parameters = PrefillParameters(stepSize: step)
+            #expect(model.prefillChunks(for: text, prefill: parameters) == tiles)
+            let chunks = try #require(model.groupedPrefill(text, prefill: parameters)).chunks
             #expect(chunks.count == 2048 / step)
             #expect(chunks.allSatisfy { $0.count <= step })
             #expect(chunks.flatMap { Array($0) } == Array(0 ..< 1834))
             #expect(
                 chunks.allSatisfy { group in tiles.contains { $0.upperBound == group.upperBound } })
         }
+
+        // Identical ranges in remainder mode must still execute one full forward per range.
+        let legacy = PrefillParameters(stepSize: 512, chunking: .remainder)
+        let prompt = LMInput(tokens: MLXArray(ids.prefix(1025).map(Int32.init)))
+        #expect(model.groupedPrefill(prompt.text, prefill: legacy) == nil)
+        let ranges = model.prefillChunks(for: prompt.text, prefill: legacy)
+        #expect(ranges == [0 ..< 512, 512 ..< 1024])
+        let resumed = try model.newCache(parameters: nil)
+        for range in ranges { model.prefillChunk(prompt.text, range: range, cache: resumed) }
+        let direct = try model.newCache(parameters: nil)
+        guard
+            case .tokens(let tail) = try model.prepare(
+                prompt, cache: direct, state: nil, prefill: legacy)
+        else { throw HyV4FlashError("Missing remainder") }
+        #expect(tail.tokens.size == 1)
+        let last = tail.tokens.reshaped(1, -1)
+        #expect(
+            model(last, cache: direct).asData().data == model(last, cache: resumed).asData().data)
 
         func firstLogits(_ size: Int, _ step: Int) throws -> Data {
             let prompt = LMInput(tokens: MLXArray(ids.prefix(size).map(Int32.init)))

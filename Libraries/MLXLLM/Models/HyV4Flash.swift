@@ -605,7 +605,7 @@ public final class HyV4FlashModel: Module, LLMModel, KVCacheDimensionProvider,
     }
 }
 
-extension HyV4FlashModel: IndependentAttentionModel {
+extension HyV4FlashModel: IndependentAttentionModel, GroupedPrefillModel {
     package var usesIndependentAttention: Bool { expertPages?.worldSize == 1 }
 
     // The shipped streamed schedule balances the prompt under a 256-token ceiling.
@@ -622,47 +622,49 @@ extension HyV4FlashModel: IndependentAttentionModel {
                 total: total, reserving: prefill.chunking == .remainder ? step : 1)
         }
         guard total > Self.referenceStep else { return [] }
-        let tiles = PrefillParameters(stepSize: Self.referenceStep).chunkRanges(total: total)
+        return PrefillParameters(stepSize: Self.referenceStep).chunkRanges(total: total)
+    }
+
+    package func groupedPrefill(_ prompt: LMInput.Text, prefill: PrefillParameters)
+        -> GroupedPrefill?
+    {
+        let step = min(prefill.resolvedStepSize(), 1024)
+        guard usesIndependentAttention, prefill.chunking == .balanced, step > Self.referenceStep
+        else { return nil }
+        let tiles = prefillChunks(for: prompt, prefill: prefill)
+        guard !tiles.isEmpty else { return nil }
         var groups = [Range<Int>]()
         for tile in tiles {
-            if let last = groups.last, tile.upperBound - last.lowerBound <= min(step, 1024) {
+            if let last = groups.last, tile.upperBound - last.lowerBound <= step {
                 groups[groups.count - 1] = last.lowerBound ..< tile.upperBound
             } else {
                 groups.append(tile)
             }
         }
-        return groups
-    }
-
-    public func prefillChunk(_ prompt: LMInput.Text, range: Range<Int>, cache: [KVCache]) {
-        if usesIndependentAttention, !cache.isEmpty, range.count > Self.referenceStep,
-            let width = PrefillParameters(stepSize: Self.referenceStep)
-                .chunkLength(forChunking: prompt.tokens.size - 1),
-            range.lowerBound.isMultiple(of: width),
-            range.upperBound == prompt.tokens.size - 1 || range.upperBound.isMultiple(of: width)
-        {
+        // Only this plan combines forwards. A legacy remainder range can have identical bounds.
+        let width = tiles[0].count
+        return GroupedPrefill(chunks: groups) { [self] range, cache in
+            guard range.count > width, !cache.isEmpty else {
+                prefillChunk(prompt, range: range, cache: cache)
+                return
+            }
             let tokens = stride(from: range.lowerBound, to: range.upperBound, by: width).map {
                 prompt[.newAxis, $0 ..< min($0 + width, range.upperBound)].tokens
             }
             _ = model.grouped(tokens, caches: Array(repeating: cache, count: tokens.count))
-        } else {
-            _ = model(prompt[.newAxis, range].tokens, cache: cache.isEmpty ? nil : cache)
+            asyncEval(cache)
         }
-        asyncEval(cache)
     }
 
     public func prepare(
         _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
     ) throws -> PrepareResult {
-        guard usesIndependentAttention, state == nil, prefill.chunking == .balanced,
-            prefill.resolvedStepSize() > Self.referenceStep
+        guard state == nil, let plan = groupedPrefill(input.text, prefill: prefill)
         else { return try prepareInChunks(input, cache: cache, state: state, prefill: prefill) }
         let prompt = input.text
-        let groups = prefillChunks(for: prompt, prefill: prefill)
-        guard !groups.isEmpty else { return .tokens(prompt) }
         let processed = try withPreparedCache(cache, lengths: prompt.sequenceLengths) {
-            let count = try prefill.forEachChunk(in: groups, total: prompt.tokens.size) {
-                prefillChunk(prompt, range: $0, cache: cache)
+            let count = try prefill.forEachChunk(in: plan.chunks, total: prompt.tokens.size) {
+                plan.feed($0, cache)
             }
             eval(cache)
             return count
