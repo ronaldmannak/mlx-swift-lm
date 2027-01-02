@@ -723,6 +723,40 @@ final class Inkling2ExpertPagesTests: XCTestCase {
         XCTAssertEqual(pool.statistics["decodeMisses"], 32)
     }
 
+    func testUnsignedSoloRoutesOnBothSidesOfTheCoreAcrossTrims() throws {
+        let (first, firstWeights) = try fixture(0)
+        let (last, lastWeights) = try fixture(23)
+        let stride = first.reduce(0) { $0 + $1.stride }
+        let x = MLXRandom.normal([1, 1, 128]).asType(.bfloat16)
+        let ids = MLXArray([UInt32(15), 2, 11, 0, 13, 6, 9, 4]).reshaped(1, 1, 8)
+        for pins in [6 ..< 18, 4 ..< 18] {
+            let pool = Pages.Pool(
+                layout: first, cacheBytes: (pins.count * 16 + 16) * stride,
+                readMode: .positional, layerIndices: Array(0 ..< 24), pinned: pins,
+                compileProjection: true)
+            let head = Pages.Layer(index: 0, tensors: first, pool: pool, gateCap: 4, upCap: 25)
+            let tail = Pages.Layer(index: 23, tensors: last, pool: pool, gateCap: 4, upCap: 25)
+            let expectedHead = head.project(x, indices: ids, weights: firstWeights).asData().data
+            let expectedTail = tail.project(x, indices: ids, weights: lastWeights).asData().data
+            let forward = Pages.Forward()
+            let initial = head(x, indices: ids, forward: forward)
+            let pending = tail(x, indices: ids, forward: forward)
+            XCTAssertEqual(pool.statistics["decodeMisses"], 16)
+            // The trimmed bank must replace all eight rows despite identical expert IDs.
+            pool.adjust(to: .critical)
+            let trimmedHead = head(x, indices: ids, forward: forward)
+            let trimmedTail = tail(x, indices: ids, forward: forward)
+            forward.finish()
+            XCTAssertEqual(initial.asData().data, expectedHead)
+            XCTAssertEqual(pending.asData().data, expectedTail)
+            XCTAssertEqual(trimmedHead.asData().data, expectedHead)
+            XCTAssertEqual(trimmedTail.asData().data, expectedTail)
+            XCTAssertEqual(pool.statistics["mutableBytes"], 8 * stride)
+            XCTAssertEqual(pool.statistics["decodeReadbacks"], 4)
+            XCTAssertEqual(pool.statistics["decodeMisses"], 32)
+        }
+    }
+
     func testGroupedDecodeAcceptsOnlyTheResidentPrefix() throws {
         let fixtures = try (19 ..< 24).map { try fixture($0, experts: 128) }
         let layout = fixtures[0].0
@@ -871,6 +905,8 @@ final class Inkling2ExpertPagesTests: XCTestCase {
         for pins in [6 ..< 18, 4 ..< 18] {
             let (pool, layers, planes, _) = try pinnedLoadFixture(spareRows: 7, pins: pins)
             XCTAssertFalse(pool.supportsPinnedPrefill)
+            XCTAssertFalse(pool.splitsRoute(0))
+            XCTAssertFalse(pool.splitsRoute(23))
             var weights = pinnedCheckpoint(planes, start: pins.lowerBound)
             XCTAssertThrowsError(try pool.install(layers, from: &weights, pinnedOnly: true))
             XCTAssertEqual(weights.count, pins.count * 6)
@@ -1049,6 +1085,8 @@ final class Inkling2ExpertPagesTests: XCTestCase {
                 }
                 let forward = Pages.Forward()
                 for i in tensors.indices.reversed() {
+                    let split = !mixed && gib >= 7 && !expected.contains(i)
+                    XCTAssertEqual(pools[i].splitsRoute(i), split, "layer \(i) at \(gib) GiB")
                     let layer = Pages.Layer(
                         index: i, tensors: tensors[i], pool: pools[i], gateCap: 4, upCap: 25)
                     let reference = layer.project(x, indices: ids, weights: fixtures[i].1)

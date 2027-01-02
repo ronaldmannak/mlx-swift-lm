@@ -1517,6 +1517,58 @@ struct HyV4FlashTests {
         }
     }
 
+    @Test func eightRowDecodeMatchesSoloBytes() throws {
+        try Device.withDefaultDevice(.gpu) {
+            for dtype in [DType.bfloat16, .float32] {
+                let weight = MLXRandom.normal([576, 3072], key: MLXRandom.key(9)).asType(dtype)
+                #expect(HyV4FlashExact.sharesRows(weight, dtype))
+                for seed in [3, 5] {
+                    let x = MLXRandom.normal([8, 3072], key: MLXRandom.key(UInt64(seed))).asType(
+                        dtype)
+                    let alone = concatenated((0 ..< 8).map { matmul(x[$0 ..< $0 + 1], weight.T) })
+                    let expected = alone.asData(access: .copy).data
+                    if HyV4FlashExact.eightRowDevice == Device.defaultDevice() {
+                        let projected = try #require(HyV4FlashExact.projectEight(x, weight))
+                        #expect(projected.asData(access: .copy).data == expected)
+                    } else {
+                        #expect(HyV4FlashExact.projectEight(x, weight) == nil)
+                    }
+                    let block = HyV4FlashExact.$eightRowDecode.withValue(true) {
+                        HyV4FlashExact.$isOn.withValue(true) {
+                            HyV4FlashExact.multiply(x.reshaped(8, 1, 3072), weight)
+                        }
+                    }
+                    #expect(block.shape == [8, 1, 576])
+                    #expect(block.asData(access: .copy).data == expected)
+                }
+            }
+        }
+    }
+
+    @Test func eightRowDecodeFallsBackForOtherLayouts() {
+        Device.withDefaultDevice(.gpu) {
+            for (count, outputs, dtype) in [
+                (7, 128, DType.float32), (8, 132, .float32), (8, 128, .float16),
+            ] {
+                let weight = MLXRandom.normal([outputs, 128], key: MLXRandom.key(9)).asType(dtype)
+                let x = MLXRandom.normal([count, 128], key: MLXRandom.key(3)).asType(dtype)
+                #expect(HyV4FlashExact.projectEight(x, weight) == nil)
+                let baseline = HyV4FlashExact.$isOn.withValue(true) {
+                    HyV4FlashExact.multiply(x, weight)
+                }
+                let result = HyV4FlashExact.$eightRowDecode.withValue(true) {
+                    HyV4FlashExact.$isOn.withValue(true) { HyV4FlashExact.multiply(x, weight) }
+                }
+                #expect(result.asData(access: .copy).data == baseline.asData(access: .copy).data)
+            }
+        }
+        Device.withDefaultDevice(.cpu) {
+            #expect(
+                HyV4FlashExact.projectEight(MLXArray.zeros([8, 128]), MLXArray.zeros([128, 128]))
+                    == nil)
+        }
+    }
+
     /// One attention layer of the released size, where MLX picks other kernels than for the tiny
     /// model. The rounds run before, across and after the point where the window is full (512) and
     /// where the indexer starts to pick (2,048), each with a rejected draft.
