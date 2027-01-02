@@ -141,6 +141,9 @@ public struct LMInput {
     /// task marker or a reminder follows its delimiter.
     package var reasoningPrimed: Bool?
 
+    /// Tokenize a tool result only when an eligible verifier actually needs a copy source.
+    package var toolCopySource: (@Sendable () -> [Int32])?
+
     /// Representation of tokenized input text.
     public struct Text {
 

@@ -129,6 +129,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     var kvCachePlan: KVCachePlan { mainCacheStorage.plan }
     var drafterState: MTPDrafterState?
     private var promptLookup: VerifiedPromptLookup?
+    private var copyRows = 0
     private var useTree = false
     /// Benchmark only. Fences change scheduling, so never use these samples for throughput.
     package var museTimings: [[Double]]?
@@ -324,8 +325,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         }
         let offset = hit?.tokens.count ?? 0
         let cache = try hit?.cache.map { $0.copy() } ?? mainModel.newCache(parameters: parameters)
+        var suffix = offset == 0 ? input : LMInput(tokens: prompt[offset...])
+        suffix.toolCopySource = input.toolCopySource
         try self.init(
-            input: offset == 0 ? input : LMInput(tokens: prompt[offset...]),
+            input: suffix,
             mainModel: mainModel, drafter: drafter,
             mainCacheStorage: KVCacheStorage(
                 cache, plan: try parameters.kvCachePlan(), processedTokenCount: offset),
@@ -659,7 +662,19 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             mainCacheStorage.processedTokenCount == 0 || editPrefix != nil,
             mtpContinuation == nil
         {
-            promptLookup = VerifiedPromptLookup()
+            // The requested block bounds target work. Only the learned path is capped
+            // by the number of noise positions in the checkpoint.
+            copyRows = effectiveBlockSize
+            if let wide = drafter as? any WidePromptLookupDrafter,
+                blockSize > effectiveBlockSize, blockSizing == .fixed,
+                sampler is ArgMaxSampler || (parameters.seed == nil && proposalSampler != nil)
+            {
+                let cap = sampler is ArgMaxSampler ? 16 : type(of: wide).maximumCopyRows
+                copyRows = Swift.min(blockSize, cap, Self.maximumBlockSize(for: mainCache))
+            }
+            let widen = copyRows > effectiveBlockSize
+            promptLookup = VerifiedPromptLookup(
+                wide: widen, toolTokens: widen ? input.toolCopySource?() ?? [] : [])
             if sampler is ArgMaxSampler, blockSizing == .fixed,
                 let floor = parameters.minimumDSparkConfidence, floor > 0, floor <= 1
             {
@@ -1122,7 +1137,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             return
         }
         let limit = Swift.min(remaining, blockSize) - 1
-        let copy = verified == nil ? promptLookup?.copied(limit: limit) : nil
+        let copy =
+            verified == nil ? promptLookup?.copied(limit: Swift.min(remaining, copyRows) - 1) : nil
         var numDraft = copy?.count ?? Swift.min(limit, (blockSizer?.blockSize ?? blockSize) - 1)
         let measuring = blockSizer?.measuresVerification == true
         let clipped = measuring && remaining < (blockSizer?.blockSize ?? blockSize)
@@ -1462,6 +1478,17 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 of: [MLXArray(result.tokens)], model: [modelLogits[0 ..< (accepted + 1)]],
                 processed: [logits[0 ..< (accepted + 1)]])
             emittedFinalToken = result.finalToken
+        } else if let copy, copyRows > blockSize, !matchSeededSamples,
+            logProbabilityTopK == nil, processor == nil || processor is SuppressTokensProcessor
+        {
+            // A copy has all its mass on one token. Drawing each target row and stopping
+            // at the first mismatch avoids a dense proposal and residual for every row.
+            let rows = mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...]
+            let samples = sampler.sample(logits: processor?.process(logits: rows) ?? rows)
+            let ids = samples.asArray(Int.self)
+            accepted = zip(copy, ids).prefix { Int($0) == $1 }.count
+            pendingTokens = Array(ids[...accepted])
+            emittedFinalToken = samples[accepted ..< (accepted + 1)]
         } else if let proposalSampler, !matchSeededSamples,
             proposal != nil || !(mainModel is any Inkling2LanguageModel)
         {

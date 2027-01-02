@@ -222,7 +222,7 @@ final class DeepseekV41DSparkTests: XCTestCase {
             let cache = try target.newCache(parameters: nil)
             eval(target(tokens[0..., ..<7], cache: cache))
             let storage = KVCacheStorage(cache, plan: .disabled)
-            XCTAssertNil(storage.beginRound(maximumPositions: 7))
+            XCTAssertNil(storage.beginRound(maximumPositions: 513))
             let round = try XCTUnwrap(storage.beginRound(maximumPositions: 6))
             eval(target(tokens[0..., 7 ..< 13], cache: round.caches))
             XCTAssertTrue(cache.allSatisfy { $0.offset == 7 })
@@ -323,6 +323,122 @@ final class DeepseekV41DSparkTests: XCTestCase {
             for _ in 0 ..< 12 { XCTAssertNotNil(sampled.next()) }
             XCTAssertNil(sampled.passthroughReason)
             XCTAssertGreaterThan(sampled.proposedCount, 0)
+        }
+    }
+
+    func testLookupGrowth() throws {
+        let source = Array(Int32(0) ..< 1200)
+        var lookup = VerifiedPromptLookup(wide: true, toolTokens: source)
+        var position = 6
+        lookup.append(Array(source[..<position]))
+        for width in [7, 15, 63, 255, 511, 9] {
+            let copy = try XCTUnwrap(lookup.copied(limit: width == 9 ? 9 : 511))
+            XCTAssertEqual(copy, Array(source[position ..< position + width]))
+            position += width
+            lookup.append(copy + [source[position]], accepted: width)
+            position += 1
+        }
+        XCTAssertEqual(lookup.copyAccepted, 860)
+        XCTAssertEqual(lookup.copied(limit: 511)?.count, source.count - position)
+        lookup.append([999], accepted: 0)
+        lookup.append(Array(source[..<12]))
+        XCTAssertEqual(lookup.copied(limit: 511)?.count, 7)
+        XCTAssertNil(DeepseekV41Processor.plainSource("let x = 1"))
+        XCTAssertEqual(
+            DeepseekV41Processor.plainSource(#"{"content":"  7|abc\n8|  def\n9|ghi\n"}"#),
+            "abc\n  def\nghi\n")
+        XCTAssertEqual(
+            DeepseekV41Processor.plainSource("1: one\n2: two\n3: three"), "one\ntwo\nthree")
+        XCTAssertNil(DeepseekV41Processor.plainSource("1: one\n3: three\n4: four"))
+    }
+
+    func testWideCopy() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let (target, draft) = try models()
+            try target.update(
+                parameters: .unflattened(["lm_head.weight": MLXArray.zeros([64, 32])]),
+                verify: [.noUnusedKeys])
+            for temperature: Float in [0, 0.6] {
+                var p = GenerateParameters(maxTokens: 857, temperature: temperature, topK: 1)
+                p.usePromptLookup = true
+                let token = p.sampler().sample(logits: MLXArray.zeros([1, 64])).item(Int32.self)
+                let prompt: [Int32] = [1, 2, 3, 4, 5]
+                let source = prompt + Array(repeating: token, count: 856)
+                var input = LMInput(tokens: MLXArray(prompt))
+                input.toolCopySource = { source }
+                let cache = try target.newCache(parameters: nil)
+                var it = try MTPSpeculativeTokenIterator(
+                    input: input, mainModel: target, drafter: draft, mainCache: cache,
+                    parameters: p, blockSize: 512)
+                XCTAssertEqual(it.blockSize, 6)
+                for _ in 0 ..< 10 { XCTAssertEqual(it.next(), Int(token)) }
+                XCTAssertEqual(it.promptLookupRounds, 2)
+                XCTAssertEqual(it.promptLookupAccepted, 22)
+                XCTAssertEqual(it.proposedCount, 22)
+                for _ in 10 ..< 346 { XCTAssertEqual(it.next(), Int(token)) }
+                if temperature == 0 {
+                    XCTAssertEqual(it.promptLookupRounds, 23)
+                    XCTAssertEqual(it.promptLookupAccepted, 7 + 22 * 15)
+                } else {
+                    XCTAssertEqual(it.promptLookupRounds, 5)
+                    XCTAssertEqual(it.promptLookupAccepted, 7 + 15 + 63 + 255 + 511)
+                }
+                XCTAssertNil(it.passthroughReason)
+                it.finalizeGeneration()
+                XCTAssertTrue(cache.allSatisfy { $0.offset == prompt.count + 346 })
+            }
+        }
+    }
+
+    func testWideCorrection() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let (target, draft) = try models()
+            try target.update(
+                parameters: .unflattened(["lm_head.weight": MLXArray.zeros([64, 32])]),
+                verify: [.noUnusedKeys])
+            let prefix: [Int32] = [1, 2, 3, 4, 5]
+            // After the first seven copies and bonus, six tokens match and the seventh differs.
+            let ids =
+                prefix + Array(repeating: Int32(0), count: 15)
+                + Array(repeating: Int32(1), count: 9) + prefix
+            var p = GenerateParameters(maxTokens: 25, temperature: 0)
+            p.usePromptLookup = true
+            let cache = try target.newCache(parameters: nil)
+            var it = try MTPSpeculativeTokenIterator(
+                input: LMInput(tokens: MLXArray(ids)), mainModel: target, drafter: draft,
+                mainCache: cache, parameters: p, blockSize: 16)
+            for _ in 0 ..< 16 { XCTAssertEqual(it.next(), 0) }
+            XCTAssertEqual(it.promptLookupAccepted, 13)
+            XCTAssertEqual(it.proposedCount, 22)
+            XCTAssertTrue(cache.allSatisfy { $0.offset == ids.count + 15 })
+            for _ in 16 ..< 25 { XCTAssertEqual(it.next(), 0) }
+            XCTAssertNil(it.next())
+            XCTAssertNil(it.passthroughReason)
+        }
+    }
+
+    func testWidePartialCommit() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let (target, _) = try models()
+            let tokens = MLXArray((0 ..< 519).map { Int32($0 % 61) }).reshaped(1, 519)
+            let cache = try target.newCache(parameters: nil)
+            eval(target(tokens[0..., ..<7], cache: cache))
+            let storage = KVCacheStorage(cache, plan: .disabled)
+            let round = try XCTUnwrap(storage.beginRound(maximumPositions: 512))
+            eval(target(tokens[0..., 7...], cache: round.caches))
+            storage.commit(round, retaining: 258)
+            for length in [265, 10] {
+                if length == 10 { XCTAssertEqual(storage.rewindLastRound(255), 255) }
+                let reference = try target.newCache(parameters: nil)
+                eval(target(tokens[0..., ..<length], cache: reference))
+                for (a, b) in zip(cache, reference) {
+                    XCTAssertEqual(a.offset, length)
+                    XCTAssertEqual(a.state.map(\.shape), b.state.map(\.shape))
+                    for (x, y) in zip(a.state, b.state) where x.shape == y.shape {
+                        XCTAssertLessThan(abs(x - y).max().item(Float.self), 1e-4)
+                    }
+                }
+            }
         }
     }
 

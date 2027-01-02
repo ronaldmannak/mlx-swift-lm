@@ -58,7 +58,7 @@ final class DeepseekV41StagedRows {
 
 extension DeepseekV41BatchCache: KVCacheRoundProviding {
     func makeRoundStrategy(slot: Int, maximumPositions: Int) -> (any KVCacheRoundStrategy)? {
-        let limit = DeepseekV41DSparkConfiguration.maximumDraftTokens + 1
+        let limit = DeepseekV41DSparkDraftModel.maximumCopyRows
         guard (1 ... limit).contains(maximumPositions), runs.count == 1, runs[0].count == 1,
             runs[0].staging == nil
         else { return nil }

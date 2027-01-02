@@ -1,3 +1,4 @@
+import Foundation
 import MLX
 import MLXLMCommon
 
@@ -23,7 +24,54 @@ package struct DeepseekV41Processor: UserInputProcessor {
         let (tokens, primed) = try encode(input: input, messages: messages, allowImages: false)
         var result = LMInput(tokens: MLXArray(tokens))
         result.reasoningPrimed = primed
+        result.toolCopySource = toolSource(messages)
         return result
+    }
+
+    /// Keep this outside the model prompt and any reusable cache. Only the latest
+    /// tool result is eligible, and only its text is used to propose tokens.
+    package func toolSource(_ messages: [Message]) -> (@Sendable () -> [Int32])? {
+        guard let message = messages.last(where: { $0["role"] as? String == "tool" }),
+            let text = message["content"] as? String, text.utf8.count <= 131_072
+        else { return nil }
+        return { [tokenizer] in
+            guard let source = Self.plainSource(text) else { return [] }
+            let ids = tokenizer.encode(text: source, addSpecialTokens: false)
+            guard ids.count <= 16_384 else { return [] }
+            return ids.map { Int32($0) }
+        }
+    }
+
+    static func plainSource(_ text: String) -> String? {
+        let json = try? JSONSerialization.jsonObject(
+            with: Data(text.utf8), options: .fragmentsAllowed)
+        let object = json as? [String: Any]
+        let source =
+            object?["content"] as? String ?? object?["text"] as? String
+            ?? json as? String ?? text
+        let lines = source.split(separator: "\n", omittingEmptySubsequences: false)
+        var previous: Int?
+        var stripped = [Substring]()
+        for line in lines {
+            if line.isEmpty && stripped.count == lines.count - 1 {
+                stripped.append(line)
+                break
+            }
+            let trimmed = line.drop(while: { $0 == " " })
+            let digits = trimmed.prefix(while: { $0.isASCII && $0.isNumber })
+            guard let number = Int(digits),
+                previous.map({ $0 < Int.max && number == $0 + 1 }) ?? true
+            else { break }
+            let rest = trimmed.dropFirst(digits.count)
+            guard let separator = [" | ", ": ", "|", "\t"].first(where: { rest.hasPrefix($0) })
+            else { break }
+            stripped.append(rest.dropFirst(separator.count))
+            previous = number
+        }
+        if stripped.count == lines.count, lines.count >= 3 {
+            return stripped.joined(separator: "\n")
+        }
+        return source == text ? nil : source
     }
 
     package func encode(input: UserInput, messages: [Message], allowImages: Bool) throws -> (
