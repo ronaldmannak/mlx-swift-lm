@@ -360,6 +360,12 @@ package struct Inkling2ExpertPages {
             compileProjection && !fits && !pinned.contains(layer)
         }
 
+        // The first layer creates its own residual block. At 7 and 8 GiB
+        // it streams experts just like the layers after the repeated core.
+        func splitsRoute(_ layer: Int) -> Bool {
+            supportsPinnedPrefill && (0 ..< 24).contains(layer) && !pinned.contains(layer)
+        }
+
         private let lock = NSCondition()
         private var busy = false
         private var probeGroups = 0
@@ -688,7 +694,8 @@ package struct Inkling2ExpertPages {
                 }
             }
             // Keep the fused router's unsigned IDs on both sides of the host read.
-            let direct = pipelinesDecode && !prefill && indices.dtype == .uint32
+            let solo = supportsPinnedPrefill && indices.dim(0) == 1
+            let direct = (pipelinesDecode || solo) && !prefill && indices.dtype == .uint32
             func routeIDs() -> [Int] {
                 if direct { return indices.asArray(UInt32.self).map(Int.init) }
                 return indices.asArray(Int32.self).map(Int.init)
@@ -743,7 +750,7 @@ package struct Inkling2ExpertPages {
                         return MLXArray(rows.map(Int32.init)).asType(indices.dtype)
                     }
                     requests += ids.count
-                    if pipelinesDecode && keys.count <= bank.capacity {
+                    if (pipelinesDecode || direct) && keys.count <= bank.capacity {
                         let selected = bank.select(keys, group: 3, read: read)
                         misses += selected.loaded
                         result = project(
