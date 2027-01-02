@@ -526,11 +526,15 @@ public final class HyV4FlashModel: Module, LLMModel, KVCacheDimensionProvider,
             let rows = 0 ..< inputs.dim(0)
             let caches: [[KVCache]] = rows.map { row in layers.map { $0[row] } }
             if rows.count == 1 { return logits(model(inputs, cache: caches[0])) }
-            let hidden = model.grouped(rows.map { inputs[$0 ..< $0 + 1] }, caches: caches)
-            if inputs.dim(1) == 1 {
-                return HyV4FlashExact.$isOn.withValue(true) { logits(concatenated(hidden)) }
+            let eightRowDecode =
+                rows.count == 8 && inputs.dim(1) == 1 && expertPages?.worldSize == 1
+            return HyV4FlashExact.$eightRowDecode.withValue(eightRowDecode) {
+                let hidden = model.grouped(rows.map { inputs[$0 ..< $0 + 1] }, caches: caches)
+                if inputs.dim(1) == 1 {
+                    return HyV4FlashExact.$isOn.withValue(true) { logits(concatenated(hidden)) }
+                }
+                return concatenated(hidden.map { logits($0) })
             }
-            return concatenated(hidden.map { logits($0) })
         }
         return logits(model(inputs, cache: cache))
     }
