@@ -102,7 +102,10 @@ private final class DeepseekV41DraftLayers: Module {
 
 /// Five parallel noise positions share the target's embedding and vocabulary projection.
 /// The iterator owns three sliding windows containing only verified target features.
-public final class DeepseekV41DSparkDraftModel: Module, WindowedEditDrafter, VariableMTPDrafter {
+public final class DeepseekV41DSparkDraftModel: Module, WindowedEditDrafter, VariableMTPDrafter,
+    WidePromptLookupDrafter
+{
+    package static let maximumCopyRows = 512
     package var maximumLookupWidth: Int { configuration.blockSize + 1 }
     public let configuration: DeepseekV41DSparkConfiguration
     public var maximumBlockSize: Int? { configuration.blockSize + 1 }
@@ -196,11 +199,12 @@ public final class DeepseekV41DSparkDraftModel: Module, WindowedEditDrafter, Var
     }
 
     public func commitDrafterState(
-        target _: any LanguageModel, targetHidden: MLXArray, draftTokens _: MLXArray,
+        target _: any LanguageModel, targetHidden: MLXArray, draftTokens: MLXArray,
         acceptedCount: Int, finalToken _: MLXArray, positionDeltas _: MLXArray?,
         state: inout MTPDrafterState, sampler _: any LogitSampler
     ) {
-        precondition((0 ... configuration.blockSize).contains(acceptedCount))
+        precondition((0 ..< Self.maximumCopyRows).contains(acceptedCount))
+        precondition(acceptedCount <= draftTokens.dim(-1))
         precondition(targetHidden.dim(1) > acceptedCount)
         appendContext(targetHidden[0..., 0 ... acceptedCount], state: &state)
     }

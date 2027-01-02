@@ -106,10 +106,11 @@ struct DeepseekV41ImageProcessor: UserInputProcessor {
         }
         let generator = DeepseekV41MessageGenerator()
         let messages = generator.generate(from: input)
-        let (tokens, primed) = try DeepseekV41Processor(
+        let processor = DeepseekV41Processor(
             tokenizer: tokenizer, messageGenerator: generator
         )
-        .encode(input: input, messages: messages, allowImages: true)
+        let (tokens, primed) = try processor.encode(
+            input: input, messages: messages, allowImages: true)
         let id = config.imageTokenId
         guard tokens.filter({ $0 == id }).count == input.images.count else {
             throw VLMError.processing(
@@ -118,6 +119,7 @@ struct DeepseekV41ImageProcessor: UserInputProcessor {
         if input.images.isEmpty {
             var result = LMInput(tokens: MLXArray(tokens))
             result.reasoningPrimed = primed
+            result.toolCopySource = processor.toolSource(messages)
             return result
         }
         var pixels = [MLXArray]()
