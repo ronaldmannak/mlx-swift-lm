@@ -1064,6 +1064,15 @@ struct MuseGlimmerForwardTests {
         #expect(RotatingKVCache(maxSize: 16, keep: 2).attentionTail(5) == nil)
     }
 
+    #if canImport(Metal)
+        @Test func verificationHintShape() {
+            guard Device.defaultDevice().deviceType == .gpu else { return }
+            let hint = MuseExactHistory.verificationHint()
+            #expect(hint.shape == [4, 2, 2048, 128])
+            #expect(hint.dtype == .float16)
+        }
+    #endif
+
     @Test("Exact history preserves one-token order through wrap and rewind", arguments: [0, 4])
     func exactHistoryRows(reserve: Int) throws {
         guard Device.defaultDevice().deviceType == .gpu else { return }
